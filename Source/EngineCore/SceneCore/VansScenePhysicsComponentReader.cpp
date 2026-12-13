@@ -151,6 +151,39 @@ VansScenePhysicsNodeConfig VansScenePhysicsComponentReader::ReadPhysicsNode(
 	config.hitRegion = ReadOptionalStringField(physicsNode, "hitRegion");
 	config.mesh = ReadOptionalStringField(physicsNode, "mesh");
 	config.name = ReadOptionalStringField(physicsNode, "name");
+    if (const auto* field=FindObjectField(physicsNode,"hinge"))
+    {
+        if (field->kind!=VansSerializedValue::Kind::Object)
+            config.validationError="Physics.hinge must be an object";
+        else
+        {
+            VansEngine::VansPhysicsHingeSettings hinge;
+            const auto vector=[&](const char* key,glm::vec3& value)
+            {
+                const auto* raw=FindObjectField(*field,key);
+                if (!raw) return;
+                auto v=ReadOptionalFloat3Field(*field,key);
+                if (!v || raw->arrayItems.size()!=3) config.validationError=std::string("Physics.hinge.")+key+" requires three numbers";
+                else value={(*v)[0],(*v)[1],(*v)[2]};
+            };
+            const auto scalar=[&](const char* key,float& value)
+            {
+                if (!FindObjectField(*field,key)) return;
+                const auto v=ReadOptionalFloatField(*field,key);
+                if (!v) config.validationError=std::string("Physics.hinge.")+key+" requires a number";
+                else value=*v;
+            };
+            vector("localAnchor",hinge.localAnchor); vector("localAxis",hinge.localAxis);
+            scalar("lowerAngleDegrees",hinge.lowerAngleDegrees); scalar("upperAngleDegrees",hinge.upperAngleDegrees);
+            scalar("angularDamping",hinge.angularDamping); scalar("maximumAngularSpeed",hinge.maximumAngularSpeed);
+            scalar("characterPushForce",hinge.characterPushForce);
+            if (config.validationError.empty()) hinge.Validate(config.validationError);
+            if (config.validationError.empty() && (config.bodyType.value_or("static")!="dynamic" ||
+                config.isTrigger.value_or(false) || !std::isfinite(config.mass.value_or(1)) || config.mass.value_or(1)<=0))
+                config.validationError="Physics.hinge requires a non-trigger dynamic body with positive mass";
+            config.hinge=hinge;
+        }
+    }
 	return config;
 }
 

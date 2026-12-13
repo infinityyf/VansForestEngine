@@ -1,0 +1,13 @@
+{
+  "layers": [
+    {
+      "index": 0,
+      "name": "Default"
+    }
+  ],
+  "collisionMatrix": {
+    "Default": [
+      "Default"
+    ]
+  }
+}

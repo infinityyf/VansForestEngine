@@ -21,7 +21,7 @@ namespace VansEngine
     //
     // Each node wraps one OpenAL source and either one static buffer or a streaming buffer ring.
     // Open(), Close(), Tick(), and transport controls are expected to run on the main thread.
-    class VansAudioDecoder;
+    class VansMediaDecodeSession;
 
     class VansAudioNode : public VansGraphics::VansNode, public VansAudioVoice
     {
@@ -63,6 +63,14 @@ namespace VansEngine
         void Tick() override;
 
     private:
+        struct AudioPCMChunk
+        {
+            std::vector<int16_t> samples;
+            int channels = 2, sampleRate = 48000;
+            bool endOfStream = false;
+        };
+        // Callers serialize decode/reset through m_DecoderMutex.
+        AudioPCMChunk DecodeNextChunk();
         bool OpenStatic();
         bool EnsureStreamingReady();
         bool OpenStreaming();
@@ -80,7 +88,6 @@ namespace VansEngine
         uint32_t m_StaticBufferId = 0;
 
         static constexpr int STREAM_BUFFER_COUNT = 4;
-        static constexpr int STREAM_CHUNK_SAMPLES = 8192;
         uint32_t m_StreamBuffers[STREAM_BUFFER_COUNT] = {};
         bool m_StreamingReady = false;
         bool m_StreamingInitFailed = false;
@@ -88,7 +95,7 @@ namespace VansEngine
         bool m_LogicalPlaying = false;
         bool m_LogicalPaused = false;
 
-        std::unique_ptr<VansAudioDecoder> m_Decoder;
+        std::unique_ptr<VansMediaDecodeSession> m_Decoder;
         std::mutex                        m_DecoderMutex;
         std::queue<std::vector<int16_t>>  m_PCMQueue;
         std::mutex                        m_PCMQueueMtx;

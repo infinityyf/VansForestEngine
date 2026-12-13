@@ -5,4 +5,14 @@ layout(std430, set=VANS_TRANSPARENCY_SET, binding=VANS_TRANSPARENCY_BINDING_META
 {
     uint transparencyMetadata[];
 };
+uint TransparencyTilePage(uvec2 pixel, uint columns)
+{
+    uvec2 tile = pixel / VANS_TRANSPARENCY_TILE_SIZE;
+    return transparencyMetadata[VANS_TRANSPARENCY_METADATA_HEADER_WORDS + tile.y * columns + tile.x];
+}
+// Read only between demand publication and the resident background pass.
+bool TransparencyPageNeedsRadiance(uint page, uint suffix)
+{
+    return transparencyMetadata[suffix] != 0u || transparencyMetadata[suffix + 1u + page] != 0u;
+}
 #endif

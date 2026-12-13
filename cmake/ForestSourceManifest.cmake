@@ -5,6 +5,8 @@ include_guard(GLOBAL)
 include("${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/IOCore/VansIOSources.cmake")
 
 set(FOREST_RUNTIME_CORE_SOURCES
+    "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/SceneCore/VansScenePostProcessComponentConfig.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/PostProcessCore/VansPostProcessCompositor.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/PhysicsCore/Hair/VansHairSimulation.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/PhysicsCore/Hair/VansHairGuideBinding.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/SceneCore/VansSceneClothConfig.cpp"
@@ -84,6 +86,7 @@ set(FOREST_RUNTIME_CORE_SOURCES
 	"${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/AnimationCore/VansClothBindingResolver.cpp"
 	"${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/AnimationCore/VansAnimationFrameMemory.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/AnimationCore/VansAnimationLayer.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/AnimationCore/VansLocalAnimator.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/AnimationCore/VansAnimationNode.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/AnimationCore/VansAnimationSampler.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/AnimationCore/VansCrowdLocomotion.cpp"
@@ -95,7 +98,6 @@ set(FOREST_RUNTIME_CORE_SOURCES
 	"${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/AnimationCore/VansBoneMask.cpp"
 	"${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/AnimationCore/VansAnimatorRuntimeCompiler.cpp"
 	"${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/AnimationCore/VansPoseMath.cpp"
-	"${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/AnimationCore/VansPosePayloadMixer.cpp"
 	"${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/AnimationCore/Storage/VansBoneMaskStorage.cpp"
 	"${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/AnimationCore/Storage/VansAnimationRigStorage.cpp"
 	"${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/AnimationCore/Storage/VansRetargetProfileStorage.cpp"
@@ -188,7 +190,6 @@ set(FOREST_RUNTIME_CORE_SOURCES
 	"${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/TimelineRuntime/VansTimelineWriterRegistry.cpp"
 	"${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/Timeline/VansEngineTimelineRegistry.cpp"
 	"${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/MediaCore/VansMediaDecodeSession.cpp"
-	"${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/AudioCore/VansAudioDecoder.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/AudioCore/VansAudioManager.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/AudioCore/VansAudioMixConfig.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/AudioCore/VansAudioNode.cpp"
@@ -541,6 +542,7 @@ set(FOREST_RUNTIME_CORE_SOURCES
 	"${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/RuntimeCore/VansCharacterLocomotionResolver.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/RuntimeCore/VansRuntimeFrameScheduler.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/RuntimeCore/VansRuntimeServices.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/PluginCore/VansPluginHost.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/RuntimeCore/VansRuntimeWindow.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/SceneRuntime/VansEntityCommandBuffer.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/SceneRuntime/VansEntityRegistry.cpp"
@@ -605,6 +607,7 @@ set(FOREST_RUNTIME_CORE_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/RenderCore/SceneBuild/VansSceneRuntimeEntityBatch.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/SceneCore/VansSceneVehicleComponentReader.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/ScriptCore/VansLuaFileReader.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/ScriptCore/VansLuaWebSocketBridge.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/ScriptCore/VansLuaScriptInspectorService.cpp"
 	"${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/ScriptCore/VansLuaUIBridge.cpp"
 	"${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/ScriptCore/VansLuaGameplayActionBridge.cpp"
@@ -796,9 +799,13 @@ set(FOREST_RUNTIME_EXPORT_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/RuntimeExport/VansRuntimeHost.cpp"
 )
 
+set(FOREST_PLUGIN_TEST_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/Source/Tests/PluginContractTests.cpp")
+
 set(FOREST_CONTRACT_TEST_SOURCES
+    "${CMAKE_CURRENT_SOURCE_DIR}/Source/Tests/PostProcessCompositionContractTests.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/Tests/IOCoreContractTests.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/Tests/AnimationScenePreviewContractTests.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Source/Tests/LocalAnimatorContractTests.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/Tests/SceneDependencyContractTests.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/Tests/ProfilerExportContractTests.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/Tests/ProfilerTraceContractTests.cpp"

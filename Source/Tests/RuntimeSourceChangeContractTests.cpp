@@ -30,7 +30,10 @@ struct VansPunctualShadowDeltaAccess
         const VansGraphics::VansPunctualShadowFrameState& state, std::uint64_t identity)
     {
         const auto found=state.m_MaterialResidentLights.find(identity);
-        return found==state.m_MaterialResidentLights.end()?std::vector<std::uint32_t>{}:found->second;
+        std::vector<std::uint32_t> lights;
+        if (found != state.m_MaterialResidentLights.end())
+            for (const auto& entry : found->second) lights.push_back(entry.first);
+        return lights;
     }
 
 };
@@ -337,33 +340,34 @@ void CheckSecondaryMaterialContentInvalidation()
     RequireSourceChange(secondary!=0,"Point fixture did not allocate real secondary six-face group");
     manager.NotifyRenderJobsSubmitted();
     const auto position=lights[secondary-100u].position;
-    VansShadowAABB bounds;bounds.min=position-glm::vec3(.1f);bounds.max=position+glm::vec3(.1f);
-    const auto secondaryJobs=[&] {
-        std::uint32_t count=0,mask=0,atomic=0;
-        for(const auto& job:manager.GetRenderJobs())if(job.stableLightId==secondary)
-        {
-            ++count;mask|=1u<<job.faceIndex;
-            if(!atomic)atomic=job.atomicGroupId;
-            RequireSourceChange(atomic==job.atomicGroupId && !job.rendersPendingAllocation &&
-                (job.dirtyReasons&VansShadowDirty_ResourceContents)!=0,"Content update lost existing-group atomic/reason contract");
-        }
-        RequireSourceChange(count==6 && mask==0x3fu && atomic!=0,"Content update did not schedule all six secondary faces");
+    const auto bounds = [&](float z) {
+        const auto center = position + glm::vec3(0, 0, z);
+        return VansRenderAABB{center - glm::vec3(.1f), center + glm::vec3(.1f)};
     };
-    manager.InvalidateCastersInBounds(bounds,bounds,VansShadowDirty_CasterTransform);
-    manager.PrepareFrame(camera,lights,3);
-    RequireSourceChange(std::none_of(manager.GetRenderJobs().begin(),manager.GetRenderJobs().end(),
-        [&](const auto& job){return job.stableLightId==secondary;}),"Ordinary movement changed the secondary cache policy");
+    const auto check = [&](std::uint32_t frame, std::uint32_t expected, std::uint32_t reason) {
+        manager.PrepareFrame(camera, lights, frame);
+        std::uint32_t mask = 0, atomic = 0;
+        for (const auto& job : manager.GetRenderJobs()) if (job.stableLightId == secondary)
+        {
+            if (!atomic) atomic = job.atomicGroupId;
+            const auto bit = 1u << job.faceIndex;
+            RequireSourceChange(!(mask & bit) && atomic && atomic == job.atomicGroupId &&
+                !job.rendersPendingAllocation && (job.dirtyReasons & reason), "Invalid secondary face group");
+            mask |= bit;
+        }
+        const auto& gpu = manager.GetGPUShadowData()[manager.GetShadowMetaIndex(secondary)];
+        RequireSourceChange(mask == expected && (gpu.flags & VansShadowGPU_HasAtlas) && gpu.viewCount == 6,
+            "Dirty faces or current-frame view publication mismatch");
+    };
+    manager.InvalidateCastersInBounds(bounds(1), bounds(-1), VansShadowDirty_CasterTransform);
+    check(3, 0x30u, VansShadowDirty_CasterTransform);
+    check(4, 0x30u, VansShadowDirty_CasterTransform);
     manager.NotifyRenderJobsSubmitted();
-    manager.InvalidateCastersInBounds(bounds,bounds,VansShadowDirty_ResourceContents);
-    manager.PrepareFrame(camera,lights,4);secondaryJobs();
-    RequireSourceChange((manager.GetGPUShadowData()[manager.GetShadowMetaIndex(secondary)].flags&VansShadowGPU_HasAtlas)==0,
-        "Outdated content remained sampleable before accepted six-face update");
-    // 不确认本批，下一次真实Prepare仍必须重试且不得发布旧cache。
-    manager.PrepareFrame(camera,lights,5);secondaryJobs();
-    RequireSourceChange((manager.GetGPUShadowData()[manager.GetShadowMetaIndex(secondary)].flags&VansShadowGPU_HasAtlas)==0,
-        "Failed submission resurrected outdated secondary content");
+    manager.InvalidateCastersInBounds(bounds(1), {}, VansShadowDirty_ResourceContents);
+    check(5, 0x3fu, VansShadowDirty_ResourceContents);
+    check(6, 0x3fu, VansShadowDirty_ResourceContents);
     manager.NotifyRenderJobsSubmitted();
-    manager.PrepareFrame(camera,lights,6);
+    manager.PrepareFrame(camera,lights,7);
     RequireSourceChange((manager.GetGPUShadowData()[manager.GetShadowMetaIndex(secondary)].flags&VansShadowGPU_HasAtlas)!=0,
         "Accepted material update did not republish secondary group");
     for(const auto& light:manager.CaptureDebugSnapshot().lights)if(light.stableLightId==secondary)
@@ -427,24 +431,21 @@ void CheckSubmittedMaterialCacheDependencies()
     };
     RequireSourceChange(containsSecondary(),"Accepted six-face cache lost its real material dependency");
     state.NotifyRenderJobsSubmitted();
-    // The ordinary secondary policy preserves its old image at A while the caster moves to B.
+    // Only the old +Z face is affected. Its previous dependency survives a rejected submission.
     scene->shadowCasters.Edit(sourceIndex,[](auto& caster) {
         caster.bounds=MakeRenderBoundsFromLocalAABB(glm::vec3(-.2f),glm::vec3(.2f),
             glm::translate(glm::mat4(1),glm::vec3(1000,0,0)));++caster.updateRevision;
     });
     prepare(3);
-    RequireSourceChange(secondaryJobCount()==0 && containsSecondary(),"Movement changed cached dependency/static reuse policy");
-    state.NotifyRenderJobsSubmitted();
+    RequireSourceChange(secondaryJobCount()==1 && containsSecondary(), "Movement missed the old resident face");
     prepare(4,{materials[2].GetRenderResourceId()});
-    RequireSourceChange(secondaryJobCount()==0,"Unrelated material invalidated another resident image");
-    state.NotifyRenderJobsSubmitted();
+    RequireSourceChange(secondaryJobCount()==1 && containsSecondary(), "Unrelated content expanded a pending update");
     prepare(5,{identity});
     RequireSourceChange(secondaryJobCount()==6 && containsSecondary(),
         "Content change failed to invalidate cached old location after caster moved away");
-    const auto meta=std::find_if(scene->punctualShadow.lights.begin(),scene->punctualShadow.lights.end(),
-        [&](const auto& light){return light.stableLightId==secondary;})->gpuLightIndex;
-    RequireSourceChange((state.GetGPUShadowData()[meta].flags&VansShadowGPU_HasAtlas)==0,
-        "Old-position cache remained sampleable after real content invalidation");
+    const auto meta = scene->punctualShadow.lights[sourceIndex].gpuLightIndex;
+    RequireSourceChange((state.GetGPUShadowData()[meta].flags & VansShadowGPU_HasAtlas) != 0,
+        "A complete current-frame replacement must publish its new views");
     // No acknowledgement: the old dependency survives a rejected empty-content redraw.
     prepare(6,{identity});
     RequireSourceChange(secondaryJobCount()==6 && containsSecondary(),"Unaccepted redraw dropped old resident dependencies");

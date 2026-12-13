@@ -1,0 +1,18 @@
+{
+  "projectName": "PostProcessContract",
+  "engineVersion": "0.1.0",
+  "sceneSchemaVersion": 2,
+  "defaultScene": "Scenes/Main.json",
+  "assetDatabase": {
+    "assetsRoot": "Assets",
+    "importedArtifactRoot": "Library/Artifacts"
+  },
+  "runtimeAssetBindings": {
+    "cube": "671a671e-56f5-55d1-b093-de8cdf19457d"
+  },
+  "audioSettings": "ProjectSettings/AudioMix.json",
+  "physicsSettings": "ProjectSettings/PhysicsSettings.json",
+  "navigationSettings": "ProjectSettings/NavigationSettings.json",
+  "collisionLayerSettings": "ProjectSettings/PhysicsLayers.json",
+  "renderSettings": "ProjectSettings/RenderSettings.json"
+}

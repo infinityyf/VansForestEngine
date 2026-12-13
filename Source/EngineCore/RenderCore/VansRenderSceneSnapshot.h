@@ -313,7 +313,7 @@ namespace VansGraphics
 	struct VansRenderMaterialBufferSnapshot final
 	{
 		std::uint32_t elementStride = 0;
-		std::vector<std::uint8_t> bytes;
+		std::shared_ptr<const std::vector<std::uint8_t>> bytes; // null denotes an empty table
 	};
 
 	// Material/editor/timeline parameters remain Main-owned.  The published frame
@@ -384,7 +384,7 @@ namespace VansGraphics
 		VansRenderLightFrameData light;
 		VansAtmosphereLightingFrame atmosphereLighting{};
 		VansRenderPublishedArray<VansRenderTransformFrameData> transforms;
-		std::vector<VansRenderAnimationFrameData> animations;
+		VansRenderPublishedArray<VansRenderAnimationFrameData, 1> animations;
 		struct DrawLod
 		{
 			VansProjectSceneBucket bucket;

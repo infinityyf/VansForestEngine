@@ -1,4 +1,6 @@
 selector,classification,reason
+--local-animator-project,workspace-assets,Requires the actual OfficeMale body and face assets plus an explicit report path; compares 780 frames of original idle and walk against the masked facial clip without editing assets
+--local-animator-scene-gpu,gpu-required,Requires the original configured project Vulkan validation and an explicit output directory; verifies actual face and body skinning with AudioClip transport and captures the native display
 --animation-dependency-plan-gpu,gpu-required,Requires Debug Vulkan validation and an explicit project with two independent skeletons; checks live same-frame target poses and execution-plan invalidation on binding and hierarchy changes without editing assets
 --cloth-source-physics,workspace-assets,Requires an explicit project native mesh import reports placement JSON and fresh evidence directory; runs real source cloth particles with shared weather wind and records physics and worker traces without Vulkan
 --tree-wind-gpu,gpu-required,Requires a wind-baked GLB leaf part and Vulkan; validated in Debug with explicit validation layer; optional fresh artifact directory records wind-speed trajectories slow-frame equivalence and GPU timestamps

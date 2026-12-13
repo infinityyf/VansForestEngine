@@ -310,31 +310,26 @@ void VansVKHair::RecordDepthResolve(const VansHairRenderFrame& frame, const Vans
     frame.passes.EndRenderPass(frame.command, frame.state);
 }
 
-void VansVKHair::RecordBaseLighting(const VansHairRenderFrame& frame, bool hasMedia, VkCommandBuffer timingCommand)
-{
-    VANS_GPU_SCOPE(timingCommand, "HairLighting.BasePass");
-    frame.passes.BeginRenderPass(frame.passes.GetVansHairLightingPass(), frame.command, frame.state, frame.slot);
-    if (!hasMedia)
-        RecordLightingDraws(frame, false);
-    frame.passes.EndRenderPass(frame.command, frame.state);
-}
-
-void VansVKHair::RecordMediaLighting(const VansHairRenderFrame& frame, const VansTransparencyResolveParamsGPU& region,
+void VansVKHair::RecordLighting(const VansHairRenderFrame& frame, const VansTransparencyResolveParamsGPU* media,
     bool packed, VkCommandBuffer timingCommand)
 {
     {
-        VANS_GPU_SCOPE(timingCommand, "HairLighting.MediaDraw");
-        frame.passes.BeginRenderPass(frame.passes.GetVansHairLightingLoadPass(), frame.command, frame.state, frame.slot);
-        frame.command.SetScissor(0u, {{{static_cast<std::int32_t>(region.x), static_cast<std::int32_t>(region.y)},
-            {region.width, region.height}}});
-        if (packed)
+        VANS_GPU_SCOPE(timingCommand, media ? "HairLighting.MediaDraw" : "HairLighting.BasePass");
+        frame.passes.BeginRenderPass(frame.passes.GetVansHairLightingPass(), frame.command, frame.state, frame.slot);
+        if (media)
         {
-            VANS_GPU_SCOPE(timingCommand, "HairLighting.PackedSeed");
-            RecordFullscreen(frame, m_PackedLightingSeed, &region);
+            frame.command.SetScissor(0u, {{{static_cast<std::int32_t>(media->x), static_cast<std::int32_t>(media->y)},
+                {media->width, media->height}}});
+            if (packed)
+            {
+                VANS_GPU_SCOPE(timingCommand, "HairLighting.PackedSeed");
+                RecordFullscreen(frame, m_PackedLightingSeed, media);
+            }
         }
-        RecordLightingDraws(frame, true);
+        RecordLightingDraws(frame, media != nullptr);
         frame.passes.EndRenderPass(frame.command, frame.state);
     }
+    if (!media) return;
     // Transparency resolve consumes the query state written by the media draw.
     VkMemoryBarrier queryReady{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     queryReady.srcAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
@@ -375,20 +370,21 @@ void VansVKHair::RecordFullscreen(const VansHairRenderFrame& frame, VansGraphics
     frame.command.Draw(3, 1, 0, 0);
 }
 
-void VansVKHair::RecordComposite(const VansHairRenderFrame& frame)
+void VansVKHair::RecordComposite(const VansHairRenderFrame& frame, bool overflowOnly)
 {
     if (!m_CompositeShader || m_CompositeSets.empty())
         return;
     auto& shader = *m_CompositeShader;
     frame.state.vertexInputBindingDescriptions = nullptr;
     frame.state.vertexInputAttributeDescriptions = nullptr;
-    const std::vector<VkDescriptorSetLayout> layouts{frame.scene.GetGlobalDescriptorSetLayout(), m_CompositeLayout};
-    const std::vector<VkDescriptorSet> sets{frame.scene.GetGlobalDescriptorSet(), m_CompositeSets[frame.slot]};
-    auto* pipeline = frame.command.EnsureGraphicsShader(shader, frame.state, layouts);
-    if (!pipeline)
-        return;
-    frame.command.BindDescriptorSets(VK_PIPELINE_BIND_POINT_GRAPHICS, shader, 0, sets, {});
+    auto* pipeline = frame.command.EnsureGraphicsShader(shader, frame.state,
+        {frame.scene.GetGlobalDescriptorSetLayout(), m_CompositeLayout});
+    if (!pipeline) throw std::runtime_error("Hair composite pipeline unavailable");
+    frame.command.BindDescriptorSets(VK_PIPELINE_BIND_POINT_GRAPHICS, shader, 0,
+        {frame.scene.GetGlobalDescriptorSet(), m_CompositeSets[frame.slot]}, {});
     frame.command.BindGraphicsPipeline(*pipeline);
+    const std::uint32_t mode = overflowOnly;
+    frame.command.UpdatePushConstants(*pipeline, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(mode), &mode);
     frame.command.Draw(3, 1, 0, 0);
 }
 

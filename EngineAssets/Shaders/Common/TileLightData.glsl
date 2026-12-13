@@ -41,38 +41,37 @@ readonly buffer TileLightIndexList
 };
 
 // Ascending indices preserve the accumulation order of the original full light loop.
-// Only set bits are visited; each mask word is fetched once per iterator.
+// The builder counts one member per set bit. Stop loading words after the last member.
 struct TileLightIterator
 {
     uint nextWord;
-    uint endWord;
+    uint remaining;
     uint bits;
-    uint baseIndex;
-    uint nextBase;
+    uint wordEnd;
     uint lightIndex;
 };
 
-TileLightIterator MakeTileLightIterator(uint offset, uint words, uint count)
+TileLightIterator MakeTileLightIterator(uint offset, uint count)
 {
-    return TileLightIterator(offset, offset + (count == 0u ? 0u : words), 0u, 0u, 0u, 0u);
+    return TileLightIterator(offset, count, 0u, 0u, 0u);
 }
 TileLightIterator GetTilePointLights(TileLightHeader header)
-{ return MakeTileLightIterator(header.pointOffset, uint(TILE_LIGHT_POINT_WORDS), header.pointCount); }
+{ return MakeTileLightIterator(header.pointOffset, header.pointCount); }
 TileLightIterator GetTileSpotLights(TileLightHeader header)
-{ return MakeTileLightIterator(header.spotOffset, uint(TILE_LIGHT_SPOT_WORDS), header.spotCount); }
+{ return MakeTileLightIterator(header.spotOffset, header.spotCount); }
 TileLightIterator GetTileRectLights(TileLightHeader header)
-{ return MakeTileLightIterator(header.rectOffset, uint(TILE_LIGHT_RECT_WORDS), header.rectCount); }
+{ return MakeTileLightIterator(header.rectOffset, header.rectCount); }
 
 bool AdvanceTileLight(inout TileLightIterator iterator)
 {
     while (iterator.bits == 0u)
     {
-        if (iterator.nextWord == iterator.endWord) return false;
+        if (iterator.remaining == 0u) return false;
         iterator.bits = tileLightIndices[iterator.nextWord++];
-        iterator.baseIndex = iterator.nextBase;
-        iterator.nextBase += 32u;
+        iterator.remaining -= uint(bitCount(iterator.bits));
+        iterator.wordEnd += 32u;
     }
-    iterator.lightIndex = iterator.baseIndex + uint(findLSB(iterator.bits));
+    iterator.lightIndex = iterator.wordEnd - 32u + uint(findLSB(iterator.bits));
     iterator.bits &= iterator.bits - 1u;
     return true;
 }

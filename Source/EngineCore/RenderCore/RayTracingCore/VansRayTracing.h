@@ -291,6 +291,8 @@ namespace VansGraphics
             struct RecordedQueueRequests
             {
                 std::vector<GIProbeQueueEvent> events;
+                // 已录制的物理状态清理：成功提交消费，取消时退回原 owner。
+                std::array<std::vector<uint32_t>, kGIMaximumRegionCount> stateClears;
                 uint32_t regionResets = 0;
                 uint32_t sourceMask = 0;
                 bool worldResidencyRefresh = false;

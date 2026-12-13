@@ -305,7 +305,7 @@ bool VansGraphics::VansRenderFrameBuilder::SetScene(
 	const auto validMaterialBuffer = [](const VansRenderMaterialBufferSnapshot& buffer)
 	{
 		return buffer.elementStride > 0 &&
-			(buffer.bytes.size() % buffer.elementStride) == 0;
+			(!buffer.bytes || buffer.bytes->size() % buffer.elementStride == 0);
 	};
 	const bool validMaterialFrame = scene.materials.prepared &&
 		validMaterialBuffer(scene.materials.pbr) &&

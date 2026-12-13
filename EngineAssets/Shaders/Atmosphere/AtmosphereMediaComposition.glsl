@@ -32,7 +32,7 @@ vec3 SampleFarAerialOpticalDepthAt(vec2 uv, float distanceMeters)
 
 vec3 SampleNearMediaScatteringAt(vec2 uv, float viewDepthMeters)
 {
-    float nearViewDepth = uLocalMedia.nearMediaDepthRangeAndGrid.x;
+    float nearViewDepth = uLocalMedia.depthRangeAndGrid.x;
     if (viewDepthMeters <= nearViewDepth)
         return vec3(0.0);
     float sliceCount =
@@ -40,8 +40,8 @@ vec3 SampleNearMediaScatteringAt(vec2 uv, float viewDepthMeters)
     float slice = ParticipatingMediaFroxelSliceCoordinate(
         viewDepthMeters,
         nearViewDepth,
-        uLocalMedia.nearMediaDepthRangeAndGrid.y,
-        uLocalMedia.nearMediaSliceHistoryAndVolumeCount.x);
+        uLocalMedia.depthRangeAndGrid.y,
+        uLocalMedia.sliceHistoryAndJitter.x);
     float firstIntervalWeight = min(slice * sliceCount, 1.0);
     float textureZ = clamp(slice - 0.5 / sliceCount,
         0.5 / sliceCount, 1.0 - 0.5 / sliceCount);
@@ -51,7 +51,7 @@ vec3 SampleNearMediaScatteringAt(vec2 uv, float viewDepthMeters)
 
 vec3 SampleNearMediaOpticalDepthAt(vec2 uv, float viewDepthMeters)
 {
-    float nearViewDepth = uLocalMedia.nearMediaDepthRangeAndGrid.x;
+    float nearViewDepth = uLocalMedia.depthRangeAndGrid.x;
     if (viewDepthMeters <= nearViewDepth)
         return vec3(0.0);
     float sliceCount =
@@ -59,8 +59,8 @@ vec3 SampleNearMediaOpticalDepthAt(vec2 uv, float viewDepthMeters)
     float slice = ParticipatingMediaFroxelSliceCoordinate(
         viewDepthMeters,
         nearViewDepth,
-        uLocalMedia.nearMediaDepthRangeAndGrid.y,
-        uLocalMedia.nearMediaSliceHistoryAndVolumeCount.x);
+        uLocalMedia.depthRangeAndGrid.y,
+        uLocalMedia.sliceHistoryAndJitter.x);
     float firstIntervalWeight = min(slice * sliceCount, 1.0);
     float textureZ = clamp(slice - 0.5 / sliceCount,
         0.5 / sliceCount, 1.0 - 0.5 / sliceCount);
@@ -160,9 +160,9 @@ void ExtractBaseMediaInterval(
         return;
 
     float nearRangeStart = NearMediaRayDistanceFromViewDepth(
-        rayDirection, uLocalMedia.nearMediaDepthRangeAndGrid.x);
+        rayDirection, uLocalMedia.depthRangeAndGrid.x);
     float nearRangeEnd = NearMediaRayDistanceFromViewDepth(
-        rayDirection, uLocalMedia.nearMediaDepthRangeAndGrid.y);
+        rayDirection, uLocalMedia.depthRangeAndGrid.y);
     float overlapStart = max(startDistance, nearRangeStart);
     float overlapEnd = min(endDistance, nearRangeEnd);
 

@@ -13,6 +13,7 @@ shared uint scratchRemaining;
 shared GIQueueCandidate prefetched[128];
 shared uint candidateIndices[128];
 shared bool regionServiced;
+shared uint batchHasWork;
 bool HasWorkBudget()
 {
     return remaining.x>0u && remaining.w>=GI_PROBE_STARTUP_RAYS && scratchRemaining>0u;
@@ -51,7 +52,15 @@ void main()
     if(lane==0u)
     {
         remaining=queueInput.value.limits;worldLighting=queueInput.value.worldLimits.xy;
-        scratchRemaining=queueInput.value.events.z;
+        // 前四类是可见的首次发布、几何、照明和精度请求。每区预留一次服务，
+        // 稳态使用四分之一方向预算，有紧急工作时按完整球面扩展到原上限。
+        if(!GI_LayoutIsFixedWorld())
+        {
+            uint urgent=queueStorage.words[queueInput.value.storage.w+4u*32u];
+            uint demand=(urgent+queueInput.value.frame.z)*GI_PROBE_REFRESH_RAYS;
+            remaining.w=min(remaining.w,max(remaining.w/4u,demand));
+        }
+        scratchRemaining=queueInput.value.events.z;batchHasWork=0u;
     }
     barrier();
     uint regionCount=queueInput.value.frame.z,frame=queueInput.value.frame.x;
@@ -87,11 +96,18 @@ void main()
         {
             candidateIndices[lane]=queueStorage.words[queueInput.value.storage.z+index];
             prefetched[lane]=GI_QueueCandidate(candidateIndices[lane]);
+            // 剩余方向预算单调减少，当前放不下的候选之后也不能准入。
+            uint rays=prefetched[lane].work.scheduling.y;
+            if(rays>0u && rays<=remaining.w)atomicOr(batchHasWork,1u);
         }
         barrier();
         if(lane==0u)
-            for(uint item=0u;item<min(128u,candidates-first) && HasWorkBudget();++item)
-                Admit(candidateIndices[item],prefetched[item]);
+        {
+            if(batchHasWork!=0u)
+                for(uint item=0u;item<min(128u,candidates-first) && HasWorkBudget();++item)
+                    Admit(candidateIndices[item],prefetched[item]);
+            batchHasWork=0u;
+        }
         barrier();
     }
     if(lane!=0u)return;

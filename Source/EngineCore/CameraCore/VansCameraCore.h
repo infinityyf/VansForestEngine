@@ -80,7 +80,8 @@ enum VansCameraChannel : std::uint32_t
 	VansCameraChannel_FieldOfView = 1u << 2u,
 	VansCameraChannel_NearClip = 1u << 3u,
 	VansCameraChannel_FarClip = 1u << 4u,
-	VansCameraChannel_All = (1u << 5u) - 1u
+    VansCameraChannel_LookSource = 1u << 5u,
+	VansCameraChannel_All = (1u << 6u) - 1u
 };
 
 struct VansCameraPose
@@ -110,11 +111,29 @@ struct VansCameraLensLimits
 	float minimumClipSeparation = 0.001f;
 };
 
+struct VansCameraLookSource
+{
+    std::uint64_t identity=0;
+    float weight=1.0f;
+};
 struct VansCameraViewSnapshot
 {
 	VansCameraPose pose;
 	VansCameraLens lens;
+    std::vector<VansCameraLookSource> lookSources;
 };
+
+struct VansCameraProjectedPoint
+{
+	glm::vec3 viewport{ 0.0f };
+	glm::vec2 screenDirection{ 0.0f };
+	bool inFront = false;
+	bool onScreen = false;
+};
+
+// 不读取 Transform；普通相机与最终仲裁视图复用同一投影和屏外方向约定。
+bool VansProjectCameraPoint(const VansCameraViewSnapshot& view, float aspectRatio,
+	const glm::vec3& worldPosition, VansCameraProjectedPoint& result);
 
 bool VansValidateCameraLensLimits(
 	const VansCameraLensLimits& limits,

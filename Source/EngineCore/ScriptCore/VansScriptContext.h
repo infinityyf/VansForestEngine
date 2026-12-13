@@ -1,4 +1,5 @@
 #pragma once
+#include "../PluginCore/VansPluginHost.h"
 #include "../AudioCore/VansAudioOcclusion.h"
 #include "../AudioCore/VansAudioDirectionality.h"
 #include "../AudioCore/VansAudioReverbPreset.h"
@@ -502,6 +503,8 @@ public:
 	VansScriptContext& operator=(const VansScriptContext&) = delete;
 
 	void VansScriptSetup();
+	bool StartRuntimePlugins(std::string& error);
+	void StopRuntimePlugins();
 	void VansScriptUpdate();
 	void VansScriptUpdateNonCameraScripts();
 	void VansScriptUpdateCameraScripts();
@@ -543,6 +546,7 @@ private:
 		Vans::VansComponentHandle runtimeComponent;
 	};
 
+	Vans::VansPluginHost m_Plugins;
 	lua_State* m_LuaState = nullptr;
 	std::thread::id m_LuaThreadId;
 	VansGraphics::VansScene* m_Scene = nullptr;

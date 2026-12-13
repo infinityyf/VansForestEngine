@@ -1,11 +1,14 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
+#define HIZ_STAY_AT_LEAF_ON_MISS
 #include "../Common/Common.glsl"
 #include "../Common/CameraData.glsl"
 #include "../Common/SSRRay.glsl"
 #include "../Common/SSRResolution.h"
+#include "../BRDF/ReflectionProbeData.glsl"
 
-layout(local_size_x = 4, local_size_y = 8, local_size_z = 8) in;
+layout(local_size_x = SSR_GLOSSY_RAYS, local_size_y = SSR_TRACE_GROUP_WIDTH,
+    local_size_z = SSR_TRACE_GROUP_HEIGHT) in;
 layout(push_constant) uniform SSRReprojectionParameters { vec2 historyJitterDeltaUV; };
 layout(set = 1, binding = 0) uniform sampler2D inputNormal;
 layout(set = 1, binding = 1) uniform sampler2D inputRoughness;
@@ -13,19 +16,8 @@ layout(set = 1, binding = 2) uniform sampler2D inputPosition;
 layout(set = 1, binding = 3) uniform sampler2D inputHIZ;
 layout(set = 1, binding = 4, rgba32f) writeonly uniform image2D traceRadiance;
 layout(set = 1, binding = 5, r32f) writeonly uniform image2D traceDistance;
-layout(set = 1, binding = 6, std430) readonly buffer SSRTileListBuffer
-{
-    uint tileList[];
-};
-layout(set = 1, binding = 7, std430) readonly buffer SSRTraceControlBuffer
-{
-    uint tileCount;
-    uint dispatchX;
-    uint dispatchY;
-    uint dispatchZ;
-};
-layout(set = 1, binding = 8) uniform sampler2D inputColor;
-layout(set = 1, binding = 9) uniform sampler2D inputMotionVector;
+layout(set = 1, binding = 6) uniform sampler2D inputColor;
+layout(set = 1, binding = 7) uniform sampler2D inputMotionVector;
 
 float ScreenConfidence(vec2 uv)
 {
@@ -35,8 +27,9 @@ float ScreenConfidence(vec2 uv)
 }
 
 // The four adjacent lanes process one pixel's rays and preserve the original sum order.
-shared vec4 rayRadiance[64 * SSR_GLOSSY_RAYS];
-shared float rayDistances[64 * SSR_GLOSSY_RAYS];
+const uint pixelCount = gl_WorkGroupSize.y * gl_WorkGroupSize.z;
+shared vec4 rayRadiance[pixelCount * SSR_GLOSSY_RAYS];
+shared float rayDistances[pixelCount * SSR_GLOSSY_RAYS];
 
 struct SSRPixelSource
 {
@@ -50,125 +43,114 @@ struct SSRPixelSource
     SSRGlossyLobe lobe;
     uint rayCount;
 };
-shared SSRPixelSource pixelSources[64];
+shared SSRPixelSource pixelSources[pixelCount];
 
-
-bool SampleRay(vec3 origin, vec3 normal, vec3 position, vec3 direction, ivec2 size,
-    out vec4 radiance, out float distance)
+void SampleRay(SSRPixelSource source, vec3 direction,
+    inout vec4 radiance, inout float distance)
 {
-    if (dot(direction, normal) <= 0.0)
-        return false;
+    if (dot(direction, source.normal) <= 0.0)
+        return;
 
+    // Wider GGX lobes rely more on the spatial filter and probe fallback.
+    int iterations = int(mix(192.0, 64.0, smoothstep(0.01, 0.16, source.lobe.alpha)));
     HiZTraceResult hit = TraceHiZ_UV_BoundedTraversal(inputHIZ, ViewMatrix, ProjectionMatrix,
-        origin, direction, FarPlane, 1.0, 1.0, 192, 0.05, 5, true, true, inputNormal);
+        source.origin, direction, FarPlane, 1.0, 1.0, iterations, 0.05, 5, true, true, inputNormal);
     if (!hit.hit)
-        return false;
-    ivec2 hitPixel = clamp(ivec2(hit.uv * ScreenParams.xy), ivec2(0), size - 1);
+        return;
+    ivec2 hitPixel = clamp(ivec2(hit.uv * ScreenParams.xy), ivec2(0), ivec2(ScreenParams.xy) - 1);
     vec4 hitSurface = texelFetch(inputPosition, hitPixel, 0);
     vec3 hitNormal = texelFetch(inputNormal, hitPixel, 0).xyz;
     if (!(hitSurface.w > 0.0 && dot(hitNormal, hitNormal) >= 0.25))
-        return false;
+        return;
 
     vec4 world = vec4(hitSurface.xyz, 1.0);
     if (!((LastVPMatrix * world).w > 0.0))
-        return false;
+        return;
     vec2 hitCenterUV = (vec2(hitPixel) + 0.5) * ScreenParams.zw;
     vec2 previousUV = SSRPreviousUV(hitCenterUV, texelFetch(inputMotionVector, hitPixel, 0).xy, historyJitterDeltaUV);
     float confidence = min(ScreenConfidence(hit.uv), ScreenConfidence(previousUV));
     if (!(confidence > 0.0))
-        return false;
+        return;
     vec3 color = max(texelFetch(inputColor, ivec2(previousUV * ScreenParams.xy), 0).rgb, vec3(0.0));
     if (any(isnan(color)) || any(isinf(color)))
-        return false;
+        return;
 
     radiance = vec4(KarisTonemap(color), 1.0) * confidence;
-    distance = length(hitSurface.xyz - position);
-    return true;
+    distance = length(hitSurface.xyz - source.position);
 }
 
 void main()
 {
-    uint index = gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x;
-    if (index >= tileCount)
-        return;
-    uint pixelLane = gl_LocalInvocationIndex / SSR_GLOSSY_RAYS;
-    uint ray = gl_LocalInvocationID.x;
-    uint mask = tileList[index * 3u + 1u + (pixelLane >> 5u)];
-    bool activePixel = (mask & (1u << (pixelLane & 31u))) != 0u;
-    uint gridWidth = (uint(imageSize(traceRadiance).x) + 7u) / 8u;
-    uint tile = tileList[index * 3u];
-    ivec2 tracePixel = ivec2(tile % gridWidth, tile / gridWidth) * 8 + ivec2(gl_LocalInvocationID.yz);
+    ivec2 origin = ivec2(gl_WorkGroupID.xy * gl_WorkGroupSize.yz);
+    ivec2 extent = imageSize(traceRadiance);
+    uint lane = gl_LocalInvocationIndex;
 
-    // A contiguous group of 64 lanes prepares the 64 pixels once, before all
-    // 256 lanes trace their rays. Geometry, sequence and GGX lobe stay in SSR.
-    uint prepareLane = gl_LocalInvocationIndex;
-    if (prepareLane < 64u)
+    // Classify the source once, then share it across its four ray lanes.
+    if (lane < pixelCount)
     {
-        uint prepareMask = tileList[index * 3u + 1u + (prepareLane >> 5u)];
-        if ((prepareMask & (1u << (prepareLane & 31u))) != 0u)
+        ivec2 dst = origin + ivec2(lane % gl_WorkGroupSize.y, lane / gl_WorkGroupSize.y);
+        pixelSources[lane].rayCount = 0u;
+        if (!SSR_CAMERA_HISTORY_RESET && all(lessThan(dst, extent)))
         {
-            ivec2 prepareTracePixel = ivec2(tile % gridWidth, tile / gridWidth) * 8 +
-                ivec2(prepareLane & 7u, prepareLane >> 3u);
-            ivec2 pixel = VansSSRSourcePixel(prepareTracePixel, ivec2(ScreenParams.xy), uint(FrameIndex));
+            ivec2 pixel = VansSSRSourcePixel(dst, ivec2(ScreenParams.xy), uint(FrameIndex));
+            vec4 position = texelFetch(inputPosition, pixel, 0);
+            vec3 normal = texelFetch(inputNormal, pixel, 0).xyz;
             float roughness = texelFetch(inputRoughness, pixel, 0).a;
-            bool mirror = roughness < SSR_MIRROR_ROUGHNESS;
-            SSRPixelSource source;
-            source.rayCount = mirror ? 1u : SSR_GLOSSY_RAYS;
-            source.normal = normalize(texelFetch(inputNormal, pixel, 0).xyz);
-            source.position = texelFetch(inputPosition, pixel, 0).xyz;
-            source.view = normalize(cameraPosition.xyz - source.position);
-            source.origin = source.position + source.normal * SSR_START_BIAS;
-            source.basis = mat3(0.0);
-            source.tangentView = vec3(0.0);
-            source.sequence = SSRRaySequence(0.0, 0u);
-            source.lobe = SSRGlossyLobe(vec3(0.0), 0.0, 0.0);
-            if (!mirror)
+            if (roughness < reflectionProbeLightingParams.y && SSRValidReceiver(position, normal, roughness) &&
+                dot(normal, cameraPosition.xyz - position.xyz) > 0.0)
             {
-                source.basis = GetTangentBasis(source.normal);
-                source.tangentView = transpose(source.basis) * source.view;
-                source.sequence = SSRPrepareRaySequence(pixel);
-                source.lobe = SSRPrepareGlossyLobe(source.tangentView, roughness);
+                bool mirror = roughness < SSR_MIRROR_ROUGHNESS;
+                SSRPixelSource source;
+                source.rayCount = mirror ? 1u : SSR_GLOSSY_RAYS;
+                source.normal = normalize(normal);
+                source.position = position.xyz;
+                source.view = normalize(cameraPosition.xyz - source.position);
+                source.origin = source.position + source.normal * SSR_START_BIAS;
+                source.basis = mat3(0.0);
+                source.tangentView = vec3(0.0);
+                source.sequence = SSRRaySequence(0.0, 0u);
+                source.lobe = SSRGlossyLobe(vec3(0.0), 0.0, 0.0);
+                if (!mirror)
+                {
+                    source.basis = GetTangentBasis(source.normal);
+                    source.tangentView = transpose(source.basis) * source.view;
+                    source.sequence = SSRPrepareRaySequence(pixel);
+                    source.lobe = SSRPrepareGlossyLobe(source.tangentView, roughness);
+                }
+                pixelSources[lane] = source;
             }
-            pixelSources[prepareLane] = source;
         }
     }
     barrier();
 
+    uint pixelLane = lane / SSR_GLOSSY_RAYS;
+    uint ray = gl_LocalInvocationID.x;
+    uint rayCount = pixelSources[pixelLane].rayCount;
     vec4 radiance = vec4(0.0);
     float distance = FarPlane;
-    uint rayCount = 1u;
-    if (activePixel)
+    if (ray < rayCount)
     {
         SSRPixelSource source = pixelSources[pixelLane];
-        rayCount = source.rayCount;
-        if (ray < rayCount)
-        {
-            vec3 direction = rayCount == 1u ? reflect(-source.view, source.normal) :
-                SSRGlossyDirection(source.basis, source.tangentView, source.lobe, SSRHammersley(source.sequence, ray));
-            vec4 hitRadiance;
-            float hitDistance;
-            if (SampleRay(source.origin, source.normal, source.position, direction, ivec2(ScreenParams.xy), hitRadiance, hitDistance))
-            {
-                radiance = hitRadiance;
-                distance = hitDistance;
-            }
-        }
+        vec3 direction = rayCount == 1u ? reflect(-source.view, source.normal) :
+            SSRGlossyDirection(source.basis, source.tangentView, source.lobe, SSRHammersley(source.sequence, ray));
+        SampleRay(source, direction, radiance, distance);
     }
-    rayRadiance[gl_LocalInvocationIndex] = radiance;
-    rayDistances[gl_LocalInvocationIndex] = distance;
+    rayRadiance[lane] = radiance;
+    rayDistances[lane] = distance;
     barrier();
 
-    if (activePixel && ray == 0u)
+    ivec2 tracePixel = origin + ivec2(gl_LocalInvocationID.yz);
+    if (ray == 0u && all(lessThan(tracePixel, extent)))
     {
         vec4 sum = vec4(0.0);
         float nearestDistance = FarPlane;
         for (uint i = 0u; i < rayCount; ++i)
         {
-            uint entry = gl_LocalInvocationIndex + i;
+            uint entry = lane + i;
             sum += rayRadiance[entry];
             nearestDistance = min(nearestDistance, rayDistances[entry]);
         }
-        imageStore(traceRadiance, tracePixel, sum / float(rayCount));
+        imageStore(traceRadiance, tracePixel, sum / float(max(rayCount, 1u)));
         imageStore(traceDistance, tracePixel, vec4(sum.a > 0.0 ? nearestDistance : 0.0));
     }
 }

@@ -26,12 +26,16 @@ void main()
     uint token = uint(VansGetDrawData().passUser0) + uint(gl_PrimitiveID);
     TransparencyTransport surface = TransparencyIdentity();
 #if HAIR_CAPTURE_LOCAL_RADIANCE
-    // mode 在整个 draw 中一致；在逐片元 key 选择之前完成原纹理/BSDF，保留 quad 导数。
-    // 冻结 draw 选用查询变体，但实测后可能已无查询消费者；相机空间 Hair 仍读原 Lighting 均值。
     if (transparencyFrame.mode == VANS_TRANSPARENCY_MODE_CAPTURE && transparencyFrame.suffixEntryCount != 0u)
     {
-        vec3 radiance = EvaluateHairSurfaceRadiance(fragUV,normalWS,tangentWS,bitangentWS,positionWS);
-        surface = TransparencyTransport(radiance*alpha,vec3(1.0-alpha));
+        // Camera-only tiles shade after the third-layer depth test. Queries need every retained layer.
+        uint page = TransparencyTilePage(uvec2(gl_FragCoord.xy), transparencyFrame.tileColumns);
+        if (!TransparencyUsesPackedRecords(transparencyFrame) || (page < transparencyFrame.activeTileCapacity &&
+            TransparencyPageNeedsRadiance(page, transparencyFrame.suffixOffsetWords)))
+        {
+            vec3 radiance = EvaluateHairSurfaceRadiance(fragUV,normalWS,tangentWS,bitangentWS,positionWS);
+            surface = TransparencyTransport(radiance*alpha,vec3(1.0-alpha));
+        }
     }
 #endif
     TransparencyRecordFragment(gl_FragCoord.z, token, VANS_TRANSPARENCY_KIND_HAIR, floatBitsToUint(opticalDepth),

@@ -1,0 +1,22 @@
+return {
+ {n='west_walk',x=13.8,z=1.5},
+ {n='west_broken_water_approach',look={16.65,.001,.82},capture=true},
+ {n='west_pool_east_walk',x=19.6,z=1.3,tolerance=.12},
+ {n='west_broken_water_same_review_angle',look={16.65,.001,.82},capture=true,hold=4},
+ {n='footprints_gate_walk',x=18.65,z=.50},
+ {n='footprints_exit_route',look={20.15,.001,.96},capture=true},
+ {n='footprints_east_walk',x=22.4,z=1.52},
+ {n='footprints_back_oblique',look={20.15,.001,.96},capture=true},
+ {n='east_public_walk',x=31.6,z=1.4},
+ {n='east_broken_water_approach',look={33.8,.001,1.25},capture=true},
+ {n='east_water_light_return_walk',x=34.2,z=.55,tolerance=.12},
+ {n='east_broken_water_existing_lamp',fixedYaw=45,fixedPitch=38,hold=5},
+ {n='east_pool_end',x=36.1,z=1.45},
+ {n='east_broken_water_return_oblique',look={33.8,.001,1.25},capture=true},
+ {n='round_original_van',x=38,z=6.1},
+ {n='far_crossing',x=37.8,z=10.6},
+ {n='garden_front_walk',x=8.3,z=11.0},
+ {n='garden_damp_soil',look={5.6,.001,11.85},capture=true},
+ {n='garden_west_walk',x=3.7,z=11.0},
+ {n='garden_damp_return',look={5.6,.001,11.85},capture=true}
+}

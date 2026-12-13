@@ -17,6 +17,7 @@ namespace VansGraphics
 
         bool m_IsRightMouseDown;
         std::uint64_t m_CameraCutSerial = 0;
+        std::vector<Vans::VansCameraLookSource> m_LookSources;
 
         // ── Transform 绑定 ──────────────────────────────────────────────────
         // UINT32_MAX 表示未绑定 Transform（降级路径，直接修改 m_Position/m_Rotation）
@@ -26,6 +27,8 @@ namespace VansGraphics
 
         void SetRightMouseDown(bool down);
         void NotifyCameraCut() { ++m_CameraCutSerial; }
+        std::uint64_t GetCameraCutSerial() const { return m_CameraCutSerial; }
+        void SetLookSource(std::uint64_t identity) { m_LookSources={{identity,1.0f}}; }
 
         void HandleMouseMovement(float deltaX, float deltaY);
 

@@ -113,8 +113,8 @@ void VerifyTreeShadowGpu(VansGraphics::VansVKDevice& device)
     lightFrame.prepared = true; lightFrame.punctualShadowMapWidth = 1;
     lightFrame.directionalLights.resize(1);
     for (auto& matrix : lightFrame.directionalLights[0].m_ShadowMatrix) matrix = glm::mat4(1);
-    std::vector<uint8_t> lightBytes;
-    Check(VansLightManager::BuildRenderLightBufferPayload(lightFrame, {}, {}, lightBytes), "Tree shadow light payload");
+    std::vector<uint8_t> lightBytes(VansLightManager::GetLightBufferPayloadSize(), 0xcd);
+    Check(VansLightManager::BuildRenderLightBufferPayload(lightFrame, {}, {}, lightBytes.data(), lightBytes.size()), "Tree shadow light payload");
     Buffer(device, r.lights, lightBytes.size(), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, lightBytes.data());
     // Two independent material slots and three exactly sampled alpha texels.
     std::array<glm::vec4, 4> pbr{};

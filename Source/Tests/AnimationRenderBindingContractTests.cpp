@@ -1159,7 +1159,9 @@ void TestAnimationRenderBindingGpu(VansGraphics::VansVKDevice& device)
     Require(!binding.CaptureRasterSkinningBounds(2,0,2),"Non-affine uploaded pose supplied a proof");
     invalidPose=initial;invalidPose.boneMatrices[0][0][0]=std::numeric_limits<float>::quiet_NaN();
     binding.UploadPose(2,invalidPose,false);
-    Require(!binding.CaptureRasterSkinningBounds(2,0,2),"Zero-weight sampled NaN matrix supplied a proof");
+    Require(binding.CaptureRasterSkinningBounds(2,0,2).has_value(),"Zero-weight matrix affected the skin proof");
+    invalidPose.boneMatrices[2][0][0]=std::numeric_limits<float>::quiet_NaN();binding.UploadPose(2,invalidPose,false);
+    Require(!binding.CaptureRasterSkinningBounds(2,0,2),"Contributing NaN matrix supplied a proof");
     binding.UploadPose(2,initial,false);binding.ResolveRecordedFrame(false);
     std::cout<<"ANIMATION_SKIN_BOUNDS_GPU_PASS exactUploadedSlot=1 zeroWeightIds=inBounds invalidPose=unknown buffersUnchanged=1\n";
     BoneMatricesSSBO first = initial, second = initial;

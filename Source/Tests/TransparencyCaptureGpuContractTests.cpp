@@ -33,6 +33,8 @@
 namespace
 {
 using namespace VansGraphics;
+constexpr std::uint32_t SortGroupsPerTile =
+    VANS_TRANSPARENCY_TILE_SIZE * VANS_TRANSPARENCY_TILE_SIZE / VANS_TRANSPARENCY_SORT_GROUP_SIZE;
 void Check(bool condition, const std::string& message)
 {
     if (!condition) throw std::runtime_error(message);
@@ -684,7 +686,7 @@ void TestRaster(VansVKDevice& device, std::uint32_t pageCapacity, bool empty, st
     if (captureDelta < 0) captured.pop_back();
     if (captureDelta > 0) { auto extra=surfaces.front(); extra.token=0xffffff00u; captured.push_back(extra); }
     raster.Draw(command.value, *resources.GetParameters(VANS_TRANSPARENCY_MODE_CAPTURE), captured);
-    raster.Dispatch(command.value, raster.sort, &frame, sizeof(frame), (frame.frontKeyCapacity / 3u + 63u) / 64u, 3u);
+    raster.Dispatch(command.value, raster.sort, &frame, sizeof(frame), frame.activeTileCapacity * SortGroupsPerTile, 3u);
     std::vector<VkBufferMemoryBarrier> barriers;
     for (std::size_t role = 0; role < offsets.size(); ++role)
     {
@@ -1057,7 +1059,7 @@ void TestActivePageValidation(VansVKDevice& device)
         raster.AllocateProtected(command.value,resources);
         raster.Draw(command.value,*resources.GetParameters(VANS_TRANSPARENCY_MODE_CAPTURE),surfaces);
         if (fault>=2u) corrupt(frame.metadataStatsOffset+VANS_TRANSPARENCY_STAT_ACTIVE_PAGES,fault==2u?0u:2u);
-        raster.Dispatch(command.value,raster.sort,&frame,sizeof(frame),(frame.frontKeyCapacity/3u+63u)/64u,3u);
+        raster.Dispatch(command.value,raster.sort,&frame,sizeof(frame),frame.activeTileCapacity * SortGroupsPerTile,3u);
         VkMemoryBarrier readable{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         readable.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_TRANSFER_WRITE_BIT;
         readable.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT;
@@ -1442,7 +1444,7 @@ void TestCompleteQuery(VansVKDevice& device,bool resident,bool peeling=false,boo
         raster.Draw(command.value,*resources.GetParameters(VANS_TRANSPARENCY_MODE_COUNT_RECORDS),surfaces);
         raster.AllocateProtected(command.value,resources);
         raster.Draw(command.value,*resources.GetParameters(VANS_TRANSPARENCY_MODE_CAPTURE),surfaces);
-        raster.Dispatch(command.value,raster.sort,&frame,sizeof(frame),(frame.frontKeyCapacity/3u+63u)/64u,3u);
+        raster.Dispatch(command.value,raster.sort,&frame,sizeof(frame),frame.activeTileCapacity * SortGroupsPerTile,3u);
         raster.Dispatch(command.value,raster.resolve,operation.data(),sizeof(operation),width);
     }
     operation[0]=1u;raster.Dispatch(command.value,raster.resolve,operation.data(),sizeof(operation),width);
@@ -2033,7 +2035,7 @@ void TestSameFrameMeasurement(VansVKDevice& backend)
         }
         Check(mappedPages == (trial == 11u ? 1u : expectedPages), "Unexpected admitted Capture page count");
         const auto groups = trial >= 9u ? 0u :
-            expectedPages * (VANS_TRANSPARENCY_TILE_SIZE * VANS_TRANSPARENCY_TILE_SIZE / VANS_TRANSPARENCY_SORT_GROUP_SIZE);
+            expectedPages * SortGroupsPerTile;
         Check(words[2u * tileCount + 1u] == std::min(groups, 2u) &&
             words[2u * tileCount + 2u] == (groups ? groups / 2u : 1u) &&
             words[2u * tileCount + 3u] == 1u, "Measured Capture produced incorrect indirect sort dimensions");
@@ -2234,7 +2236,7 @@ void TestPackedAdmissionRasterOrder(VansVKDevice& backend)
     std::cout << "TRANSPARENCY_PACKED_ADMISSION_RASTER_ORDER_GPU_PASS tiles=70 frames=2 partialTail=1\n";
 }
 
-void TestRasterCoverageProof(VansVKDevice& backend)
+void TestRasterCoverageProof(VansVKDevice& backend,unsigned skinVariant)
 {
     auto& device=backend.GetLogicDevice();
     VansTransparencyCaptureResources resources;VansTransparencyCaptureRequest request;
@@ -2269,11 +2271,12 @@ void TestRasterCoverageProof(VansVKDevice& backend)
     Check(vkCreateDescriptorSetLayout(device,&setInfo,nullptr,&owner.set)==VK_SUCCESS,"Coverage descriptor layout failed");
     setInfo.bindingCount=0;setInfo.pBindings=nullptr;
     Check(vkCreateDescriptorSetLayout(device,&setInfo,nullptr,&owner.emptySet)==VK_SUCCESS,"Coverage empty descriptor layout failed");
-    const std::array<VkDescriptorSetLayoutBinding,3> skinBindings{{{0,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_VERTEX_BIT,nullptr},
-        {1,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_VERTEX_BIT,nullptr},{2,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_VERTEX_BIT,nullptr}}};
-    setInfo.bindingCount=3;setInfo.pBindings=skinBindings.data();
+    const std::array<VkDescriptorSetLayoutBinding,4> skinBindings{{{0,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_VERTEX_BIT,nullptr},
+        {1,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_VERTEX_BIT,nullptr},{2,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_VERTEX_BIT,nullptr},
+        {3,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_VERTEX_BIT,nullptr}}};
+    setInfo.bindingCount=4;setInfo.pBindings=skinBindings.data();
     Check(vkCreateDescriptorSetLayout(device,&setInfo,nullptr,&owner.skinSet)==VK_SUCCESS,"Coverage skin descriptor layout failed");
-    VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,5};VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};pool.maxSets=2;pool.poolSizeCount=1;pool.pPoolSizes=&size;
+    VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,6};VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};pool.maxSets=2;pool.poolSizeCount=1;pool.pPoolSizes=&size;
     Check(vkCreateDescriptorPool(device,&pool,nullptr,&owner.pool)==VK_SUCCESS,"Coverage descriptor pool failed");
     VkDescriptorSet set{};VkDescriptorSetAllocateInfo allocate{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};allocate.descriptorPool=owner.pool;allocate.descriptorSetCount=1;allocate.pSetLayouts=&owner.set;
     Check(vkAllocateDescriptorSets(device,&allocate,&set)==VK_SUCCESS,"Coverage descriptor allocation failed");
@@ -2288,14 +2291,15 @@ void TestRasterCoverageProof(VansVKDevice& backend)
         glm::translate(glm::mat4(1),glm::vec3(-.1f,.16f,-.04f))*1.25f};
     double minimumSum=4.0,maximumSum=0.0;
     for(auto* buffer:{&skinIds,&skinWeights,&skinMatrices})
-        Check(buffer->value.CreatVulkanBuffer(device,buffer==&skinMatrices ? bones.size()*sizeof(glm::mat4) : 36u*sizeof(glm::vec4),
+        Check(buffer->value.CreatVulkanBuffer(device,buffer==&skinMatrices ? (bones.size()+1u)*sizeof(glm::mat4) : 36u*sizeof(glm::vec4),
             VK_FORMAT_UNDEFINED,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) &&
             buffer->value.PersistentMap(),"Coverage skin buffer allocation failed");
     std::memcpy(skinMatrices.value.GetMappedPtr(),bones.data(),bones.size()*sizeof(glm::mat4));
+    static_cast<glm::mat4*>(skinMatrices.value.GetMappedPtr())[bones.size()]=glm::mat4(std::numeric_limits<float>::quiet_NaN());
     for(unsigned v=0;v<36;++v)
     {
-        const glm::vec4 weights=glm::vec4(.13f,.27f,.31f,.29f)*(v%3==0 ? .5f : v%3==1 ? 1.0f : 2.0f);
-        static_cast<glm::ivec4*>(skinIds.value.GetMappedPtr())[v]=glm::ivec4(0,1,2,3);
+        const glm::vec4 weights=(skinVariant ? glm::vec4(.4f,.6f,0,0) : glm::vec4(.13f,.27f,.31f,.29f))*(v%3==0 ? .5f : v%3==1 ? 1.0f : 2.0f);
+        static_cast<glm::ivec4*>(skinIds.value.GetMappedPtr())[v]=skinVariant ? glm::ivec4(0,1,4,4) : glm::ivec4(0,1,2,3);
         static_cast<glm::vec4*>(skinWeights.value.GetMappedPtr())[v]=weights;
         const double sum=double(weights.x)+weights.y+weights.z+weights.w;
         minimumSum=std::min(minimumSum,sum);maximumSum=std::max(maximumSum,sum);
@@ -2304,12 +2308,13 @@ void TestRasterCoverageProof(VansVKDevice& backend)
     Check(skinBounds.has_value(),"Coverage skin controls did not obtain a bound");
     VkDescriptorSet skinSet{};allocate.pSetLayouts=&owner.skinSet;
     Check(vkAllocateDescriptorSets(device,&allocate,&skinSet)==VK_SUCCESS,"Coverage skin descriptor allocation failed");
-    const std::array<VkDescriptorBufferInfo,3> skinBuffers{{{skinIds.value.GetNativeBuffer(),0,skinIds.value.GetBufferSize()},
-        {skinMatrices.value.GetNativeBuffer(),0,skinMatrices.value.GetBufferSize()},{skinWeights.value.GetNativeBuffer(),0,skinWeights.value.GetBufferSize()}}};
-    std::array<VkWriteDescriptorSet,3> skinWrites{};
-    for(unsigned i=0;i<3;++i) { skinWrites[i]={VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};skinWrites[i].dstSet=skinSet;skinWrites[i].dstBinding=i;
+    const std::array<VkDescriptorBufferInfo,4> skinBuffers{{{skinIds.value.GetNativeBuffer(),0,skinIds.value.GetBufferSize()},
+        {skinMatrices.value.GetNativeBuffer(),0,skinMatrices.value.GetBufferSize()},{skinWeights.value.GetNativeBuffer(),0,skinWeights.value.GetBufferSize()},
+        {skinMatrices.value.GetNativeBuffer(),0,skinMatrices.value.GetBufferSize()}}};
+    std::array<VkWriteDescriptorSet,4> skinWrites{};
+    for(unsigned i=0;i<4;++i) { skinWrites[i]={VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};skinWrites[i].dstSet=skinSet;skinWrites[i].dstBinding=i;
         skinWrites[i].descriptorType=VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;skinWrites[i].descriptorCount=1;skinWrites[i].pBufferInfo=&skinBuffers[i]; }
-    vkUpdateDescriptorSets(device,3,skinWrites.data(),0,nullptr);
+    vkUpdateDescriptorSets(device,4,skinWrites.data(),0,nullptr);
     const std::array<VkDescriptorSetLayout,4> layouts{owner.set,owner.emptySet,owner.emptySet,owner.skinSet};
     VkPushConstantRange push{VK_SHADER_STAGE_VERTEX_BIT,0,128};VkPipelineLayoutCreateInfo layout{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};layout.setLayoutCount=4;layout.pSetLayouts=layouts.data();layout.pushConstantRangeCount=1;layout.pPushConstantRanges=&push;
     Check(vkCreatePipelineLayout(device,&layout,nullptr,&owner.layout)==VK_SUCCESS,"Coverage pipeline layout failed");
@@ -2358,7 +2363,7 @@ void TestRasterCoverageProof(VansVKDevice& backend)
         else coverage[i]=i%4>1 ? projector.Project(VansRasterPrimitiveCluster{bounds.center-bounds.halfExtent,bounds.center+bounds.halfExtent,12u}) : projector.Project(bounds);
         const bool empty=coverage[i] && !coverage[i]->width;proved+=empty;
         if(i<7) Check(empty,"Explicit clipped GPU control did not obtain a proof");
-        for(unsigned v=0;v<8;++v) corners[i*8+v]=glm::vec4(bounds.center+bounds.halfExtent*glm::vec3(v&1 ? 1 : -1,v&2 ? 1 : -1,v&4 ? 1 : -1),float(half)+float(i>=staticCases ? 2 : 0));
+        for(unsigned v=0;v<8;++v) corners[i*8+v]=glm::vec4(bounds.center+bounds.halfExtent*glm::vec3(v&1 ? 1 : -1,v&2 ? 1 : -1,v&4 ? 1 : -1),float(half)+float(i>=staticCases ? (skinVariant==2 ? 6 : 2) : 0));
     }
     auto* initial=static_cast<unsigned*>(output.value.GetMappedPtr());
     for(unsigned i=0;i<cases;++i) { initial[i*5]=0;initial[i*5+1]=initial[i*5+2]=UINT32_MAX;initial[i*5+3]=initial[i*5+4]=0; }
@@ -2390,7 +2395,7 @@ void TestRasterCoverageProof(VansVKDevice& backend)
     }
     Check(fragments[7u*5]>0 && fragments[8u*5]>0 && proved>=7 && covered>300 && bounded>300,"Coverage GPU controls were vacuous");
     Check(skinVisible>90 && skinBounded>90,"Skin coverage GPU controls were vacuous");
-    std::cout<<"TRANSPARENCY_SKIN_COVERAGE_GPU_PASS cases="<<skinCases<<" visible="<<skinVisible<<" bounded="<<skinBounded<<" productionSkinning=1 nonUnitWeightSums=1 halfPositions=1\n";
+    std::cout<<"TRANSPARENCY_SKIN_COVERAGE_GPU_PASS cases="<<skinCases<<" visible="<<skinVisible<<" bounded="<<skinBounded<<" productionSkinning=1 nonUnitWeightSums=1 halfPositions=1 skinVariant="<<skinVariant<<"\n";
     std::cout<<"TRANSPARENCY_CLIPPED_COVERAGE_GPU_PASS cases="<<cases<<" provedEmpty="<<proved<<" rasterVisible="<<covered<<" boundedVisible="<<bounded<<" depthClamp=0 halfPrecision=1 nearStraddleVisible=1 actualFragmentBounds=1\n";
 }
 
@@ -2554,7 +2559,7 @@ bool RunTransparencyCaptureGpuContractTests()
     {
         TestDrawArenaCapacity(device);
         TestIndexedPrimitiveRanges(device);
-        TestRasterCoverageProof(device);
+        for(unsigned variant=0;variant<3;++variant) TestRasterCoverageProof(device,variant);
         TestSameFrameMeasurement(device);
         TestPackedAdmissionRasterOrder(device);
         TestParticleMotionVertices(device);

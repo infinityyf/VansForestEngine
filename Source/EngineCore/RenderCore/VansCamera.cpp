@@ -36,6 +36,7 @@ Vans::VansCameraViewSnapshot VansGraphics::VansCamera::CaptureView() const
 	view.lens.fieldOfView = m_Fov;
 	view.lens.nearClip = m_NearClip;
 	view.lens.farClip = m_FarClip;
+    view.lookSources=m_LookSources;
 	return view;
 }
 
@@ -55,6 +56,7 @@ void VansGraphics::VansCamera::ApplyView(const Vans::VansCameraViewSnapshot& vie
 	m_Fov = applied.lens.fieldOfView;
 	m_NearClip = applied.lens.nearClip;
 	m_FarClip = applied.lens.farClip;
+    m_LookSources=applied.lookSources;
 	if (m_TransformID != UINT32_MAX)
 	{
 		Vans::VansTransform transform = Vans::VansTransformStore::Read(m_TransformID);
@@ -129,6 +131,7 @@ void VansGraphics::VansCamera::DetachTransformPreservingPose()
 {
     SyncFromTransform();
     m_TransformID = UINT32_MAX;
+    m_LookSources.clear();
 }
 
 // The base camera Transform retains its established pitch/yaw convention. Raw
@@ -296,6 +299,7 @@ VansGraphics::VansCamera::BuildRenderViewSnapshot(
 	snapshot.viewportHeight = viewportHeight;
 	snapshot.fieldOfViewRadians = glm::radians(m_Fov);
 	snapshot.aspectRatio = m_AspectRatio;
+    snapshot.lookSources=m_LookSources;
 	return snapshot;
 }
 
@@ -305,19 +309,11 @@ bool VansGraphics::VansCamera::ProjectWorldToViewport(
 {
     // 脚本投影可能发生在 render frame snapshot 之前，因此主动读取最新绑定 Transform。
     SyncFromTransform();
-    const glm::vec4 clip = GetProjectiveMatrix() * GetViewMatrix() * glm::vec4(worldPosition, 1.0f);
-    if (clip.w <= 0.0001f)
-        return false;
-
-    const glm::vec3 ndc = glm::vec3(clip) / clip.w;
-    viewportPosition = glm::vec3(
-        ndc.x * 0.5f + 0.5f,
-        0.5f - ndc.y * 0.5f,
-        ndc.z);
-
-    return ndc.x >= -1.0f && ndc.x <= 1.0f &&
-           ndc.y >= -1.0f && ndc.y <= 1.0f &&
-           ndc.z >= -1.0f && ndc.z <= 1.0f;
+    Vans::VansCameraProjectedPoint projected;
+    if (!Vans::VansProjectCameraPoint(CaptureView(), m_AspectRatio, worldPosition, projected) ||
+        !projected.inFront) return false;
+    viewportPosition = projected.viewport;
+    return projected.onScreen;
 }
 
 VansGraphics::VansCamera::~VansCamera()

@@ -3,6 +3,7 @@
 #extension GL_EXT_nonuniform_qualifier : require
 #include "../GI/GIRegionCapacity.h"
 
+#define HIZ_STAY_AT_LEAF_ON_MISS
 #include "../Common/Common.glsl"
 #include "../Common/CameraData.glsl"
 #include "../SSGI/SSGISurface.glsl"
@@ -47,24 +48,13 @@ layout(set = 1, binding = 22) uniform sampler2D inputMotionVector;
 
 #define GI_LAYOUT_SET 1
 #define GI_LAYOUT_BINDING 20
-#include "../GI/GIProbeLayoutData.glsl"
-GIProbeState LoadScreenCacheProbeState(uint regionIndex, uint address)
-{
-    if(address==GI_INVALID_ADDRESS)return GIProbeState(vec4(0),vec4(0),uvec4(0));
-    return probeStateBuffers[nonuniformEXT(regionIndex)].states[address];
-}
-
-#define GI_LOAD_PROBE_STATE_AT_ADDRESS(regionIndex, probeLinearIndex) \
-    LoadScreenCacheProbeState(regionIndex, probeLinearIndex)
 #define GI_RECEIVER_BINDING 24
 #define GI_RECEIVER_BIAS_BINDING 30
-#include "../GIReceiverBias/GIReceiverBiasCommon.glsl"
-#include "../GI/GIReceiverVisibilityRead.glsl"
-#include "../GI/GIProbeCommon.glsl"
+#include "../SSGI/SSGIFallback.glsl"
 
 // 世界原点已经偏移；不再按整像素切掉近场辐亮度。
 const float SSGI_TRACE_BASE_PIXEL_STEP = 0.0;
-const int SSGI_TRACE_ITERATION_BUDGET = 128;
+const int SSGI_TRACE_ITERATION_BUDGET = 80;
 // 按上一接受帧的方向照明划分互不重叠的完整余弦域。
 // Advance a progressive fixed-point sequence by the actual ray count.
 #include "SSGIClipmapHistory.glsl"
@@ -91,24 +81,6 @@ vec3 ComputeCacheGeometricNormal(
     footprint = max(length(dx), length(dy));
     return SSGI_NormalFromDerivatives(dx, dy, fallback);
 }
-
-vec4 SampleRegionDDGI(uint regionIndex, vec3 worldPosition, GIReceiverNormals normal, float normalBiasScale)
-{
-    GIRegionParams region = regions[regionIndex];
-    GIProbeLighting value = GI_SampleProbeIrradianceAtlas(regionIndex, ivec3(region.gridDimensionsAndPriority.xyz),
-        irradianceAtlas[nonuniformEXT(regionIndex)], visibilityAtlas[nonuniformEXT(regionIndex)],
-        worldPosition, normal, region.volumeMin.xyz, region.volumeSizeAndBias.xyz,
-        region.volumeSizeAndBias.w * normalBiasScale, 1.0);
-    receiverLightingCorrection = value.visibilityCorrection;
-    return vec4(value.irradiance, value.published);
-}
-#define GI_SAMPLE_REGION SampleRegionDDGI
-#define GI_SAMPLE_SKY(N) SampleSkyDiffuseCube(inputSkyDiffuse, N)
-#include "../GI/GIRegionBlend.glsl"
-#undef GI_SAMPLE_REGION
-#undef GI_SAMPLE_SKY
-
-#include "../SSGI/SSGIFallback.glsl"
 
 
 layout(set=1,binding=SSGI_CLIPMAP_STATISTICS_BINDING,std430) buffer ClipmapSamplingStatistics
@@ -143,10 +115,7 @@ void SSGI_UpdateClipmapAnchor()
     // 缓存方向属于稳定的几何表面；材质法线只参与BRDF测度。
     vec3 frameNormal=SSGI_ClipmapFrameNormal(geometry,shading),tangent,bitangent;
     BuildTBN(frameNormal,tangent,bitangent);mat3 basis=mat3(tangent,bitangent,frameNormal);
-    SSGI_LoadClipmapDirections(anchor,fullSize,position,geometry,shading,material,footprint,basis,states);
-    uint knownHistory=0u;
-    for(uint bin=0u;bin<SSGI_CLIPMAP_DIRECTION_COUNT;++bin)
-        if(SSGI_ClipmapDirectionKnown(states[bin]))++knownHistory;
+    uint knownHistory=SSGI_LoadClipmapDirections(anchor,fullSize,position,geometry,shading,material,footprint,basis,states);
     atomicAdd(localStatistics[7],knownHistory);
     bool lightingChanged=SSGI_LightingResponseAt(position.xyz);
     bool hardLighting=lightingChanged && lightingMinimum.w>=.5;
@@ -180,15 +149,14 @@ void SSGI_UpdateClipmapAnchor()
     // 一次锚点查询，所有方向共用；保留薄叶正背面与完整DDGI回退。
     vec3 baseline=SSGI_EvaluateFallback(position.xyz,GIReceiverNormals(geometry,shading),translucency);
     float guide[SSGI_CLIPMAP_DIRECTION_COUNT],probabilities[SSGI_CLIPMAP_DIRECTION_COUNT];
-    vec3 measured[SSGI_CLIPMAP_DIRECTION_COUNT];
-    float coverage[SSGI_CLIPMAP_DIRECTION_COUNT],count[SSGI_CLIPMAP_DIRECTION_COUNT];
-    float inverseProbability[SSGI_CLIPMAP_DIRECTION_COUNT],sourceResponse[SSGI_CLIPMAP_DIRECTION_COUNT];
-    bool rejected[SSGI_CLIPMAP_DIRECTION_COUNT];
+    // 每方向独立累加 RGB 与覆盖率，权重为观测次数和逆概率之和。舍入到同一方向的样本仍全部计入。
+    uint rejected=0u,invalidated=0u;
+    vec4 measured[SSGI_CLIPMAP_DIRECTION_COUNT];
+    vec2 weights[SSGI_CLIPMAP_DIRECTION_COUNT];
     for(uint bin=0u;bin<SSGI_CLIPMAP_DIRECTION_COUNT;++bin)
     {
-        measured[bin]=vec3(0);
-        coverage[bin]=0.0;count[bin]=0.0;rejected[bin]=false;
-        inverseProbability[bin]=0.0;sourceResponse[bin]=0.0;
+        measured[bin]=vec4(0);
+        weights[bin]=vec2(0);
     }
     // 每锚点两接受帧刷新一次；每8次刷新中的两次依次覆盖16个方向。
     // 最坏16接受帧必有真实观测，避免随机缺测到期造成与PDF相关的历史删失偏差。
@@ -246,7 +214,7 @@ void SSGI_UpdateClipmapAnchor()
                     // 几何验证的切向偏移再次解释成源运动并清空成熟方向历史。
                     // 源失配才立即撤销旧贡献，照明变化仍走独立的光照响应。
                     if(!valid && previousSurface.w>=65536.0 && previousSurface.w<=16777215.0 &&
-                        !any(isnan(previousSurface.xyz)) && !any(isinf(previousSurface.xyz)))sourceResponse[bin]=1.0;
+                        !any(isnan(previousSurface.xyz)) && !any(isinf(previousSurface.xyz)))invalidated|=1u<<bin;
                 }
                 if(valid)
                 {
@@ -263,7 +231,7 @@ void SSGI_UpdateClipmapAnchor()
         if(!trace.hit)atomicAdd(localStatistics[5],1u);
         if(!observed)
         {
-            atomicAdd(localStatistics[6],1u);rejected[bin]=true;
+            atomicAdd(localStatistics[6],1u);rejected|=1u<<bin;
             // 已追踪但没有可靠屏幕替换时v=0；这不同于从未观测的方向。
             screen=vec3(0);replacement=0.0;
         }
@@ -274,30 +242,29 @@ void SSGI_UpdateClipmapAnchor()
             atomicMax(localStatistics[9],floatBitsToUint(maximumSource));
             if(replacement>0.0)atomicMax(localStatistics[10],floatBitsToUint(maximumSource*replacement/float(SSGI_CLIPMAP_DIRECTION_COUNT)));
         }
-        measured[bin]+=screen*replacement;coverage[bin]+=replacement;
-        count[bin]+=1.0;
-        inverseProbability[bin]+=float(bitCount(stratum));
+        measured[bin]+=vec4(screen*replacement,replacement);
+        weights[bin]+=vec2(1.0,float(bitCount(stratum)));
     }
+    atomicAdd(localStatistics[11],uint(bitCount(rejected)));
     float response=lightingChanged?lightingMinimum.w:0.0;
     vec3 integrated=vec3(0),motionCorrection=vec3(0);float integratedCoverage=0.0;uint knownOutput=0u;
     for(uint bin=0u;bin<SSGI_CLIPMAP_DIRECTION_COUNT;++bin)
     {
         vec3 previousLighting=SSGI_ClipmapConditionalLighting(baseline,states[bin]);
-        if(rejected[bin])atomicAdd(localStatistics[11],1u);
-        if(count[bin]>0.0)
+        float sourceResponse=float((invalidated>>bin)&1u);
+        if(weights[bin].x>0.0)
         {
-            vec3 nextScreen=measured[bin]/count[bin];float nextCoverage=coverage[bin]/count[bin];
-            float oldCount=SSGI_ClipmapDirectionKnown(states[bin])?states[bin].observations:0.0;
-            float alpha=SSGI_ClipmapObservationWeight(oldCount,inverseProbability[bin],
-                max(response,sourceResponse[bin]));
-            states[bin].screen=mix(states[bin].screen,nextScreen,alpha);
-            states[bin].coverage=mix(states[bin].coverage,nextCoverage,alpha);
-            states[bin].observations=min(oldCount+count[bin],SSGI_CLIPMAP_MAX_OBSERVATIONS);states[bin].age=0.0;
+            vec4 next=measured[bin]/weights[bin].x;
+            float oldCount=states[bin].observations;
+            float alpha=SSGI_ClipmapObservationWeight(oldCount,weights[bin].y,max(response,sourceResponse));
+            states[bin].screen=mix(states[bin].screen,next.rgb,alpha);
+            states[bin].coverage=mix(states[bin].coverage,next.a,alpha);
+            states[bin].observations=min(oldCount+weights[bin].x,SSGI_CLIPMAP_MAX_OBSERVATIONS);states[bin].age=0.0;
         }
         if(SSGI_ClipmapDirectionKnown(states[bin]))++knownOutput;
         vec3 lighting=SSGI_ClipmapConditionalLighting(baseline,states[bin]);
         integrated+=lighting/float(SSGI_CLIPMAP_DIRECTION_COUNT);
-        motionCorrection+=(lighting-previousLighting)*sourceResponse[bin]/float(SSGI_CLIPMAP_DIRECTION_COUNT);
+        motionCorrection+=(lighting-previousLighting)*sourceResponse/float(SSGI_CLIPMAP_DIRECTION_COUNT);
         integratedCoverage+=states[bin].coverage/float(SSGI_CLIPMAP_DIRECTION_COUNT);
     }
     atomicAdd(localStatistics[8],knownOutput);

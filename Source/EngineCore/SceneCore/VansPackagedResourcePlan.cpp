@@ -157,7 +157,6 @@ namespace
 		json["assetGuid"] = request.assetGuid;
 		json["path"] = request.path;
 		json["artifactPath"] = MakeStoredPath(request.artifactPath, contentRoot);
-		json["needTangent"] = request.needTangent;
 		json["supportRayTracing"] = request.supportRayTracing;
 		json["uploadGpu"] = request.uploadGpu;
 		json["needCpuData"] = request.needCpuData;
@@ -175,7 +174,6 @@ namespace
 		request.assetGuid = json.at("assetGuid").get<std::string>();
 		request.path = json.value("path", "");
 		request.artifactPath = ResolveStoredPath(json.value("artifactPath", ""), contentRoot);
-		request.needTangent = json.value("needTangent", request.needTangent);
 		request.supportRayTracing = json.value("supportRayTracing", request.supportRayTracing);
 		request.uploadGpu = json.at("uploadGpu").get<bool>();
 		request.needCpuData = json.value("needCpuData", request.needCpuData);

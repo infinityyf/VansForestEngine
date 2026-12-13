@@ -14,30 +14,21 @@ struct GIProbeCandidateLayers
     GIProbeCandidates fine,coarse;
     float coarseWeight;
 };
-// Position storage belongs to the query source, not to each returned corner.
-// Cell candidates read one immutable xyz/spacing record when consumed. Regular
-// candidates reconstruct the same clamped logical coordinate from effective bounds.
 vec4 GI_CandidatePositionAndRange(uint region,uint probe,uint sourceCell,
     ivec3 counts,vec3 minimum,vec3 size)
 {
     if(probe==0xffffffffu)return vec4(0.0);
 #ifdef GI_PROBE_LAYOUT_DATA_GLSL
-    vec4 stored=GI_LayoutPosition(region,probe);
-    float range=length(vec3(stored.w));
-    if(sourceCell!=0xffffffffu)return vec4(stored.xyz,range);
-#endif
-    ivec3 logical=ivec3(int(probe)%counts.x,(int(probe)/counts.x)%counts.y,int(probe)/(counts.x*counts.y));
-#ifdef GI_PROBE_LAYOUT_DATA_GLSL
-    if(GI_LayoutRegionScrolls(region))
-        logical=ivec3((uvec3(logical)+uvec3(counts)-GI_LayoutRingOffset(region))%uvec3(counts));
-#endif
-    vec3 spacing=size/vec3(counts);
-    vec3 position=minimum+(vec3(logical)+0.5)*spacing;
-#ifdef GI_PROBE_LAYOUT_DATA_GLSL
-    return vec4(position,range);
+    bool scroll = sourceCell == GI_INVALID_ADDRESS && GI_LayoutRegionScrolls(region);
+    vec4 stored = scroll ? GI_LayoutRegionMin(region) : GI_LayoutPosition(region,probe);
+    float range = length(vec3(stored.w));
+    if (sourceCell != GI_INVALID_ADDRESS) return vec4(stored.xyz,range);
+    ivec3 logical = GI_LayoutRegularCoordinate(probe, counts, scroll ? ivec3(GI_LayoutRingOffset(region)) : ivec3(0));
 #else
-    return vec4(position,length(spacing));
+    ivec3 logical = ivec3(int(probe)%counts.x,(int(probe)/counts.x)%counts.y,int(probe)/(counts.x*counts.y));
+    float range = length(size / vec3(counts));
 #endif
+    return vec4(minimum + (vec3(logical) + 0.5) * (size / vec3(counts)), range);
 }
 
 GIProbeCandidates GI_EmptyProbeCandidates(vec3 samplePosition)
@@ -78,14 +69,6 @@ GIProbeCandidates GI_GatherCellCandidates(uint region, uint cellAddress, vec3 sa
     }
     return result;
 }
-bool GI_HasCandidateAddresses(GIProbeCandidates candidates)
-{
-    for (uint i = 0u; i < 8u; ++i)
-        if (candidates.probes[i] != GI_INVALID_ADDRESS && candidates.weights[i] > 0.0) return true;
-    return false;
-}
-// Hierarchy selection only needs the address, weight and published identity.
-// Only the chosen stencil is returned; consumers load positions when needed.
 float GI_FixedWorldCellReadyFraction(uint region,uint address,vec4 cell,vec3 samplePos)
 {
     vec4 lower,upper;
@@ -179,43 +162,35 @@ GIProbeCandidateLayers GI_GatherFixedWorldCandidateLayers(uint region,vec3 world
     return GIProbeCandidateLayers(fine,coarse,coarseWeight);
 }
 #endif
-GIProbeCandidates GI_GatherProbeCandidates(uint region, ivec3 counts,
+GIProbeCandidates GI_GatherVolumeCandidates(uint region, ivec3 counts,
     vec3 worldPos, vec3 N, vec3 volumeMin, vec3 volumeSize, float normalBias)
 {
-#ifdef GI_RECEIVER_NORMAL_BIAS
-    normalBias=GI_RECEIVER_NORMAL_BIAS(region,normalBias);
-#endif
     GIProbeCandidates result = GI_EmptyProbeCandidates(worldPos);
 #ifdef GI_PROBE_LAYOUT_DATA_GLSL
     if (GI_LayoutRegionIsSparse(region))
     {
-        if(GI_LayoutIsFixedWorld())return GI_GatherFixedWorldCandidateLayers(region,worldPos,N,normalBias).fine;
         vec3 samplePos;
         uint node = GI_LayoutLocateSampleNode(region, worldPos, N, normalBias, samplePos);
-        result.samplePosition = samplePos;
-        if (node == GI_INVALID_ADDRESS) return result;
-        uint leaf = GI_LayoutNodeLeaf(node);
-        if (leaf != GI_INVALID_ADDRESS)
+        uint maxDepth = min(GI_LayoutRegionWord(region, 3u).x, 24u);
+        for (uint level = 0u; node != GI_INVALID_ADDRESS && level <= maxDepth + 1u; ++level)
         {
-            result = GI_GatherCellCandidates(region, leaf, samplePos);
-            if (GI_HasCandidateAddresses(result))return result;
-        }
-        // 空间 miss 或缺页读取父层；每次返回同一层最多八个真实来源，不累加父子光照。
-        uint maximumDepth = min(GI_LayoutRegionWord(region, 3u).x, 24u);
-        for (uint depth = 0u; node != GI_INVALID_ADDRESS && depth <= maximumDepth; ++depth)
-        {
-            uvec2 lighting = GI_LayoutNodeLighting(node);
-            if (lighting.x != GI_INVALID_ADDRESS)
+            // A leaf needs valid addresses. Ancestors also need at least one published probe.
+            uint cell;
+            if (level == 0u) cell = GI_LayoutNodeLeaf(node);
+            else
             {
-                GIProbeCandidates parent = GI_GatherCellCandidates(region, GI_PARENT_CELL_BIT | lighting.x, samplePos);
-                for (uint i = 0u; i < 8u; ++i)
-                {
-                    if (parent.probes[i] == GI_INVALID_ADDRESS || parent.weights[i] <= 0.0) continue;
-                    GIProbeState state = GI_LOAD_PROBE_STATE_AT_ADDRESS(region,parent.probes[i]);
-                    if (state.metadata.x == 1u) return parent;
-                }
+                uvec2 lighting = GI_LayoutNodeLighting(node);
+                cell = GI_PARENT_CELL_BIT | lighting.x;
+                node = lighting.y;
             }
-            node = lighting.y;
+            if (cell == GI_INVALID_ADDRESS) continue;
+            GIProbeCandidates layer = GI_GatherCellCandidates(region, cell, samplePos);
+            for (uint i = 0u; i < 8u; ++i)
+            {
+                uint probe = layer.probes[i];
+                if (probe == GI_INVALID_ADDRESS || layer.weights[i] <= 0.0) continue;
+                if (level == 0u || GI_LOAD_PROBE_STATE_AT_ADDRESS(region,probe).metadata.x == 1u) return layer;
+            }
         }
         return GI_EmptyProbeCandidates(samplePos);
     }
@@ -226,33 +201,51 @@ GIProbeCandidates GI_GatherProbeCandidates(uint region, ivec3 counts,
         volumeMin + spacing * 0.5, volumeMin + volumeSize - spacing * 0.5);
     vec3 coordinate = (result.samplePosition - volumeMin) / spacing - 0.5;
     ivec3 base = ivec3(floor(coordinate));
+#ifdef GI_PROBE_LAYOUT_DATA_GLSL
+    ivec3 offset = GI_LayoutRegionScrolls(region) ? ivec3(GI_LayoutRingOffset(region)) : ivec3(0);
+#endif
     vec3 fraction = clamp(coordinate - floor(coordinate), vec3(0.0), vec3(1.0));
+#ifdef GI_TETRAHEDRAL_FILTER
+    // Rank each axis by fraction. Resolve ties in x, y, z order.
+    int xy=int(fraction.x>=fraction.y), xz=int(fraction.x>=fraction.z), yz=int(fraction.y>=fraction.z);
+    ivec3 rank=ivec3(xy+xz,1-xy+yz,2-xz-yz);
+    float lo=min(fraction.x,fraction.y), hi=max(fraction.x,fraction.y);
+    vec3 sorted=vec3(max(hi,fraction.z),clamp(fraction.z,lo,hi),min(lo,fraction.z));
+    vec4 weights=vec4(1.0,sorted)-vec4(sorted,0.0);
+    for (uint i=0u; i<4u; ++i)
+    {
+        bvec3 corner=greaterThanEqual(rank,ivec3(3u-i));
+#else
     for (uint i = 0u; i < 8u; ++i)
     {
-        ivec3 corner = ivec3(i & 1u, (i >> 1u) & 1u, i >> 2u);
-        ivec3 tap = clamp(base + corner, ivec3(0), counts - 1);
+        bvec3 corner = bvec3(uvec3(i) & uvec3(1, 2, 4));
         vec3 blend = mix(1.0 - fraction, fraction, vec3(corner));
-        result.probes[i] = GI_ProbeAtlasLinearIndex(tap, counts);
-#ifdef GI_PROBE_LAYOUT_DATA_GLSL
-        result.probes[i] = GI_LayoutRegularAddress(region, tap, counts);
 #endif
+        ivec3 tap = clamp(base + ivec3(corner), ivec3(0), counts - 1);
+#ifdef GI_PROBE_LAYOUT_DATA_GLSL
+        tap += offset;
+        tap -= counts * ivec3(greaterThanEqual(tap, counts));
+#endif
+        result.probes[i] = GI_ProbeAtlasLinearIndex(tap, counts);
+#ifdef GI_TETRAHEDRAL_FILTER
+        result.weights[i] = weights[i];
+#else
         result.weights[i] = blend.x * blend.y * blend.z;
+#endif
     }
     return result;
 }
 GIProbeCandidateLayers GI_GatherProbeCandidateLayers(uint region,ivec3 counts,vec3 worldPos,vec3 normal,
     vec3 minimum,vec3 size,float normalBias)
 {
-#ifdef GI_PROBE_LAYOUT_DATA_GLSL
-    if(GI_LayoutIsFixedWorld())
-    {
 #ifdef GI_RECEIVER_NORMAL_BIAS
-        normalBias=GI_RECEIVER_NORMAL_BIAS(region,normalBias);
+    normalBias=GI_RECEIVER_NORMAL_BIAS(region,normalBias);
 #endif
+#ifdef GI_PROBE_LAYOUT_DATA_GLSL
+    if (GI_LayoutIsFixedWorld())
         return GI_GatherFixedWorldCandidateLayers(region,worldPos,normal,normalBias);
-    }
 #endif
-    return GIProbeCandidateLayers(GI_GatherProbeCandidates(region,counts,worldPos,normal,minimum,size,normalBias),
+    return GIProbeCandidateLayers(GI_GatherVolumeCandidates(region,counts,worldPos,normal,minimum,size,normalBias),
         GI_EmptyProbeCandidates(worldPos),0.0);
 }
 #endif

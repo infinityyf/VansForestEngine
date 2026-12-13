@@ -75,21 +75,7 @@ bool VansAudioSourceBinding::Bind(
 
 bool VansAudioSourceBinding::SwitchSource(const std::string& sourceName)
 {
-    if (!m_Manager)
-        return false;
-
-    VansAudioNode* resource = m_Manager->Get(sourceName);
-    std::unique_ptr<VansAudioVoice> voice = CreateVoice(resource);
-    if (!voice)
-        return false;
-
-    if (m_Voice)
-        m_Voice->Stop();
-    m_Resource = resource;
-    m_Voice = std::move(voice);
-    m_SourceName = sourceName;
-    m_Manager->SuppressResourceAutoPlay(m_SourceName);
-    return true;
+	return Bind(m_Manager, sourceName);
 }
 
 void VansAudioSourceBinding::Clear()

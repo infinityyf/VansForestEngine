@@ -386,6 +386,8 @@ std::optional<Vans::VansSerializedValue> DefaultSerializedArrayElement(
     const Vans::EditorAPI::ParticleAuthoringSchemaSnapshot& particleSchema)
 {
     using Value = Vans::VansSerializedValue;
+	if (componentType == "Animation" && label == "localAnimators")
+		return Vans::VansComponentTypeCatalog::CreateLocalAnimatorBinding();
     if (componentType == "UIScreen" || componentType == "UIComponent")
     {
         const bool screen = componentType == "UIScreen";
@@ -1975,8 +1977,8 @@ bool VansInspectorWindow::Impl::DrawSerializedValue(
                 ImGui::TreePop();
                 break;
             }
-			const std::string semanticParent =
-				Vans::ReadSerializedStringField(value, "module", label);
+			const std::string semanticParent = componentType == "Animation" && parentKey == "localAnimators"
+				? parentKey : Vans::ReadSerializedStringField(value, "module", label);
             const bool passTargets = renderPass && pointer == "/asset/targets";
             const bool passParameters = renderPass && pointer == "/asset/parameters";
             const bool passColor = renderPass && pointer.rfind("/asset/targets/color/", 0) == 0 &&
@@ -3125,6 +3127,12 @@ bool VansInspectorWindow::Impl::DrawComponent(Vans::EditorAPI::IEngineEditorAPI&
 					ImGui::TextColored(VansEditorTheme::Color(VansEditorColor::Error), "Timeline asset GUID is missing");
 			}
             const bool navigation=type=="NavigationSurface" || type=="NavigationSource" || type=="NavigationModifier" || type=="NavigationAgent" || type=="NavigationObstacle" || type=="NavigationLink";
+			if (type == "Animation" && !Vans::FindObjectField(*data, "localAnimators") &&
+				ImGui::SmallButton("Add Local Animators"))
+			{
+				Vans::SetSerializedObjectField(*data, "localAnimators", Vans::VansSerializedValue::Array({}));
+				changed = true;
+			}
             if(navigation) changed|=DrawNavigationData(api,*data,type,Vans::ReadSerializedStringField(component,"id"),pointer);
             if (type == "ModelRenderer" && MatchesPropertyLabel("Texture Streaming", query))
             {

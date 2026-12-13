@@ -2,6 +2,7 @@
 
 #include "VansRenderSerial.h"
 #include "VansRenderSceneSnapshot.h"
+#include "../CameraCore/VansCameraCore.h"
 
 #include <cstdint>
 #include <glm/glm.hpp>
@@ -92,6 +93,7 @@ namespace VansGraphics
 		std::uint32_t viewportWidth = 0;
 		std::uint32_t viewportHeight = 0;
 		VansRenderViewHistoryReset historyReset = VansRenderViewHistoryReset::None;
+        std::vector<Vans::VansCameraLookSource> lookSources;
 	};
 
 	struct VansRenderFrameTimingSnapshot final

@@ -94,23 +94,19 @@ namespace VansGraphics
 				: lodMeshes[submeshIndex-perSubmeshBoneData.size()]->GetLodSkin().vertices;
             auto& support=m_SkinWeightSupport[submeshIndex];support={};
             support.vertexCount=boneData.size();support.minimumSum=std::numeric_limits<double>::infinity();
-            std::array<bool,MAX_BONES> contributing{},sampled{};
+            std::array<bool,MAX_BONES> contributing{};
             for (const auto& vertex:boneData)
             {
                 double sum=0.0;
                 for (std::uint32_t influence=0;influence<MAX_BONE_INFLUENCE;++influence)
                 {
                     const auto sourceId=vertex.boneIDs[influence];const auto weight=vertex.weights[influence];sum+=weight;
-                    const auto id=sourceId>=0 && sourceId<static_cast<int>(MAX_BONES) ? sourceId : 0;
-                    sampled[id]=true;contributing[id]=contributing[id] || weight>0.0f;
+                    if (weight>0.0f) contributing[sourceId]=true;
                 }
                 support.minimumSum=std::min(support.minimumSum,sum);support.maximumSum=std::max(support.maximumSum,sum);
             }
             for (std::uint32_t bone=0;bone<MAX_BONES;++bone)
-            {
                 if (contributing[bone]) support.contributingBones.push_back(bone);
-                if (sampled[bone]) support.sampledBones.push_back(bone);
-            }
 			const VkDeviceSize idBufferSize = boneData.empty()
 				? 64
 				: sizeof(VertexBoneID) * boneData.size();
@@ -143,8 +139,7 @@ namespace VansGraphics
 					++influenceIndex)
 				{
                     const int sourceId=boneData[vertexIndex].boneIDs[influenceIndex];
-                    // 生产着色器会读取全部四项；零权重的空 ID 也必须指向合法矩阵。
-                    // 正权重非法 ID 已由 ValidateSkinWeights 拒绝，权重和有效 ID 保持原值。
+                    // 保持上传索引合法；正权重非法 ID 已由 ValidateSkinWeights 拒绝。
                     boneIds[vertexIndex].boneIDs[influenceIndex] =
                         sourceId>=0 && sourceId<static_cast<int>(MAX_BONES) ? sourceId : 0;
 					boneWeights[vertexIndex].weights[influenceIndex] =
@@ -221,13 +216,6 @@ namespace VansGraphics
         if (support.vertexCount != vertexCount) return std::nullopt;
         const auto read=[&](std::uint32_t bone)
         { glm::mat4 matrix;std::memcpy(&matrix,bytes+offsetof(BoneMatricesSSBO,boneMatrices)+bone*sizeof(matrix),sizeof(matrix));return matrix; };
-        // 零权重项仍被生产着色器采样，不能忽略它们引用矩阵中的 NaN/Inf。
-        for (const auto bone:support.sampledBones)
-        {
-            const auto matrix=read(bone);
-            for (int column=0;column<4;++column) for (int row=0;row<4;++row)
-                if (!std::isfinite(matrix[column][row])) return std::nullopt;
-        }
         std::vector<glm::mat4> transforms;transforms.reserve(support.contributingBones.size());
         for (const auto bone:support.contributingBones) transforms.push_back(read(bone));
         return VansRasterSkinningBounds::Build(transforms,support.minimumSum,support.maximumSum);

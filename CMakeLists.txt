@@ -106,8 +106,7 @@ target_link_libraries(ForestEditor
         ForestEditorCore
 )
 
-forest_copy_runtime_dlls(ForestEditor)
-add_dependencies(ForestEditor ForestEngineBuiltInAssets)
+add_dependencies(ForestEditor ForestRuntimeFiles ForestEngineBuiltInAssets)
 
 add_executable(ForestPackageTool
     Source/Application/ForestPackageToolEntry.cpp
@@ -126,7 +125,7 @@ target_link_libraries(ForestPackageTool
         ForestPackagingCore
 )
 
-forest_copy_runtime_dlls(ForestPackageTool)
+add_dependencies(ForestPackageTool ForestRuntimeFiles)
 
 add_executable(ForestAssetTool
     Source/Application/ForestAssetToolEntry.cpp
@@ -140,7 +139,7 @@ target_link_libraries(ForestAssetTool
         ForestAssetAuthoring
 )
 
-forest_copy_runtime_dlls(ForestAssetTool)
+add_dependencies(ForestAssetTool ForestRuntimeFiles)
 
 add_executable(ForestGameLauncher
     Source/Application/ForestGameLauncherEntry.cpp
@@ -149,7 +148,7 @@ add_executable(ForestGameLauncher
 forest_apply_common_settings(ForestGameLauncher)
 set_target_properties(ForestGameLauncher PROPERTIES OUTPUT_NAME "ForestGameLauncher")
 
-forest_copy_runtime_dlls(ForestGameLauncher)
+add_dependencies(ForestGameLauncher ForestRuntimeFiles)
 
 add_library(ForestRuntime SHARED
     ${FOREST_RUNTIME_EXPORT_SOURCES}
@@ -168,7 +167,7 @@ target_link_libraries(ForestRuntime
         ForestRuntimeCore
 )
 
-forest_copy_runtime_dlls(ForestRuntime)
+add_dependencies(ForestRuntime ForestRuntimeFiles)
 
 enable_testing()
 
@@ -185,10 +184,19 @@ target_link_libraries(ForestContractTests
 if(MSVC)
     target_compile_options(ForestContractTests PRIVATE /bigobj)
 endif()
-forest_copy_runtime_dlls(ForestContractTests)
-add_dependencies(ForestContractTests ForestEngineBuiltInAssets)
+add_dependencies(ForestContractTests ForestRuntimeFiles ForestEngineBuiltInAssets)
 include(cmake/ForestCTestRegistry.cmake)
 forest_register_contract_tests(ForestContractTests)
+include(ForestPlugins)
+add_executable(ForestPluginContractTests ${FOREST_PLUGIN_TEST_SOURCES})
+forest_apply_common_settings(ForestPluginContractTests)
+target_link_libraries(ForestPluginContractTests PRIVATE ForestRuntimeCore)
+add_dependencies(ForestPluginContractTests ForestPlugins)
+add_dependencies(ForestContractTests ForestPluginContractTests)
+add_test(NAME ForestPluginContractTests COMMAND python
+    "${CMAKE_CURRENT_SOURCE_DIR}/Source/Tests/Fixtures/Plugins/loopback.py"
+    "$<TARGET_FILE:ForestPluginContractTests>")
+set_tests_properties(ForestPluginContractTests PROPERTIES LABELS "contract;cpu;plugins" TIMEOUT 60)
 
 # 同一生产实现按关闭宏独立编译、链接；不以 enabled RuntimeCore 冒充关闭路径。
 add_executable(ForestProfilerDisabledContract

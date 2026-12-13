@@ -29,7 +29,8 @@ mat4 VansBuildCurrentSkinMatrix()
     mat4 skinMatrix = mat4(0.0);
     for (int influence = 0; influence < 4; ++influence)
     {
-		skinMatrix += weights[influence] * vansSkinningCurrentBones.boneMatrices[ids[influence]];
+		if (weights[influence] != 0.0)
+			skinMatrix += weights[influence] * vansSkinningCurrentBones.boneMatrices[ids[influence]];
     }
 
 	return skinMatrix;
@@ -43,7 +44,8 @@ mat4 VansBuildPreviousSkinMatrix()
     mat4 skinMatrix = mat4(0.0);
     for (int influence = 0; influence < 4; ++influence)
     {
-		skinMatrix += weights[influence] * vansSkinningPreviousBones.boneMatrices[ids[influence]];
+		if (weights[influence] != 0.0)
+			skinMatrix += weights[influence] * vansSkinningPreviousBones.boneMatrices[ids[influence]];
     }
 
 	return skinMatrix;

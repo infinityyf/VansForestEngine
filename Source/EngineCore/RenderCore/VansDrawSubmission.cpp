@@ -425,16 +425,6 @@ bool VansGraphics::VansDrawSubmission::Finalize(
 	return true;
 }
 
-void VansGraphics::VansDrawSubmission::Record(
-	VansVKCommandBuffer& commandBuffer,
-	const VansDrawSubmissionList& submission,
-	std::size_t batchBegin,
-	std::size_t batchEnd, const VansDrawBatchObserver* observer)
-{
-    RecordBatches(commandBuffer,submission,submission.batches,batchBegin,batchEnd,observer);
-}
-
-
 bool VansGraphics::VansDrawSubmission::IsBatchRecordable(
     const VansDrawSubmissionList& submission, const VansDrawBatch& batch)
 {
@@ -451,9 +441,9 @@ bool VansGraphics::VansDrawSubmission::IsBatchRecordable(
 namespace
 {
     // 绑定缓存保留为录制循环的局部值；避免每个 batch 经过持有可变成员的 recorder 调用。
-    template<bool Observe,bool Validate,class Batch,class Resolve>
+    template<bool Validate,class Batch,class Resolve>
     void RecordDrawBatches(VansGraphics::VansVKCommandBuffer& commandBuffer,const std::vector<Batch>& batches,
-        std::size_t begin,std::size_t end,const VansGraphics::VansDrawBatchObserver* observer,Resolve&& resolve)
+        std::size_t begin,std::size_t end,Resolve&& resolve)
     {
         VkBuffer boundVertex=VK_NULL_HANDLE,boundIndex=VK_NULL_HANDLE;
         VkDeviceSize boundVertexOffset=0,boundIndexOffset=0;
@@ -467,7 +457,6 @@ namespace
             const auto* ready=resolve(batch);
             if constexpr(Validate)if(!ready)continue;
             const auto& state=*ready;
-            if constexpr(Observe)observer->beforeBatch(observer->context,i);
             if(boundVertex!=state.geometry.vertexBuffer || boundVertexOffset!=state.geometry.vertexOffset)
             {
                 commandBuffer.BindVertexBuffers(0,1,&state.geometry.vertexBuffer,&state.geometry.vertexOffset);
@@ -495,40 +484,28 @@ namespace
     }
 }
 
-template<bool Observe,bool Validate>
-void VansGraphics::VansDrawSubmission::RecordBatchesImpl(VansVKCommandBuffer& commandBuffer,
-    const VansDrawSubmissionList& submission,const std::vector<VansDrawBatch>& batches,
-    std::size_t batchBegin,std::size_t batchEnd,const VansDrawBatchObserver* observer)
+void VansGraphics::VansDrawSubmission::Record(VansVKCommandBuffer& commandBuffer,
+    const VansDrawSubmissionList& submission, std::size_t batchBegin, std::size_t batchEnd)
 {
 #ifdef _DEBUG
     assert(g_CurrentFramePhase==VansFramePhase::GPURecord || g_CurrentFramePhase==VansFramePhase::ParallelGPURecord);
 #endif
-    const auto end=Validate?(std::min)(batchEnd,batches.size()):batchEnd;
-    RecordDrawBatches<Observe,Validate>(commandBuffer,batches,batchBegin,end,observer,[&](const auto& batch)->const VansDrawState*{
-        if constexpr(Validate)if(!IsBatchRecordable(submission,batch))return nullptr;
-        return &submission.packets[batch.packetIndex];
-    });
+    RecordDrawBatches<true>(commandBuffer, submission.batches, batchBegin, (std::min)(batchEnd, submission.batches.size()),
+        [&](const auto& batch) -> const VansDrawState* {
+            return IsBatchRecordable(submission, batch) ? &submission.packets[batch.packetIndex] : nullptr;
+        });
 }
 
 void VansGraphics::VansDrawSubmission::RecordPreparedStates(VansVKCommandBuffer& commandBuffer,
     const std::vector<VansDrawStateBatch>& batches)
 {
     VANS_ASSERT_FRAME_PHASE(VansFramePhase::GPURecord);
-    RecordDrawBatches<false,false>(commandBuffer,batches,0,batches.size(),nullptr,[](const auto& batch){return batch.state;});
+    RecordDrawBatches<false>(commandBuffer,batches,0,batches.size(),[](const auto& batch){return batch.state;});
 }
 
 void VansGraphics::VansDrawSubmission::RecordPreparedOpaque(VansVKCommandBuffer& commandBuffer,
     const VansDrawSubmissionList& submission,std::size_t batchBegin,std::size_t batchEnd)
 {
-    RecordBatchesImpl<false,false>(commandBuffer,submission,submission.batches,batchBegin,batchEnd,nullptr);
-}
-
-void VansGraphics::VansDrawSubmission::RecordBatches(VansVKCommandBuffer& commandBuffer,
-    const VansDrawSubmissionList& submission,const std::vector<VansDrawBatch>& batches,
-    std::size_t batchBegin,std::size_t batchEnd,const VansDrawBatchObserver* observer)
-{
-    if (observer && observer->beforeBatch)
-        RecordBatchesImpl<true,true>(commandBuffer,submission,batches,batchBegin,batchEnd,observer);
-    else
-        RecordBatchesImpl<false,true>(commandBuffer,submission,batches,batchBegin,batchEnd,nullptr);
+    RecordDrawBatches<false>(commandBuffer, submission.batches, batchBegin, batchEnd,
+        [&](const auto& batch) { return &submission.packets[batch.packetIndex]; });
 }

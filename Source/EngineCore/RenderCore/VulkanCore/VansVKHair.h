@@ -61,10 +61,9 @@ namespace VansGraphics
 
         void RecordVisibility(const VansHairRenderFrame& frame);
         void RecordDepthResolve(const VansHairRenderFrame& frame, const VansTransparencyResolveParamsGPU* packedRegion);
-        void RecordBaseLighting(const VansHairRenderFrame& frame, bool hasMedia, VkCommandBuffer timingCommand);
-        void RecordMediaLighting(const VansHairRenderFrame& frame, const VansTransparencyResolveParamsGPU& region,
+        void RecordLighting(const VansHairRenderFrame& frame, const VansTransparencyResolveParamsGPU* media,
             bool packed, VkCommandBuffer timingCommand);
-        void RecordComposite(const VansHairRenderFrame& frame);
+        void RecordComposite(const VansHairRenderFrame& frame, bool overflowOnly = false);
 
         void RequestDebugPreview() { m_DebugRequested.store(true, std::memory_order_release); }
         VansVKImage* DebugPreview()

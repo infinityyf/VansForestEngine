@@ -9,6 +9,7 @@
 #include "../EngineCore/RenderCore/VansShaderManager.h"
 #include "../EngineCore/RenderCore/SceneBuild/VansSceneProjectResourceBuilder.h"
 #include "../EngineCore/RenderCore/VulkanCore/VansVKDevice.h"
+#include "../EngineCore/RenderCore/VulkanCore/VansMesh.h"
 #include "../EngineCore/AnimationCore/VansAnimationNode.h"
 #include "../EngineCore/AnimationCore/VansAnimatorIO.h"
 #include "../EngineCore/AssetCore/VansAssetObjectRepository.h"
@@ -17,10 +18,12 @@
 #include "../EngineCore/RuntimeCore/VansThreadContract.h"
 #include "../EngineCore/RuntimeCore/VansFramePhase.h"
 #include "../EngineCore/AudioCore/VansAudioMixConfig.h"
+#include "../EngineCore/AudioCore/VansAudioVoice.h"
 #include "../EngineCore/ScriptCore/VansScriptContext.h"
 #include "../EngineCore/VansTimer.h"
 #include "../EngineCore/RenderCore/VansSceneRuntimeFramePort.h"
 #include "../EngineCore/RuntimeCore/VansRuntimeFrameScheduler.h"
+#include <AL/al.h>
 #include <chrono>
 #include <thread>
 
@@ -33,7 +36,9 @@
 #include <fstream>
 #include <iostream>
 #include <mutex>
+#include <sstream>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace
 {
@@ -71,6 +76,65 @@ struct SkinDescriptorObservation
     { std::lock_guard<std::mutex> lock(mutex);return writes; }
 };
 std::atomic<SkinDescriptorObservation*> activeSkinDescriptorObservation{nullptr};
+
+// 测试期记录实际 Vulkan 管线的输入；诊断必须关联程序与布局，不根据报错猜测具体网格。
+struct GraphicsPipelineObservation
+{
+    PFN_vkCreateGraphicsPipelines original = nullptr;
+    std::unordered_map<VkShaderModule, std::string> vertexPrograms;
+};
+std::atomic<GraphicsPipelineObservation*> activeGraphicsPipelineObservation{nullptr};
+
+VKAPI_ATTR VkResult VKAPI_CALL ObserveGraphicsPipelines(VkDevice device, VkPipelineCache cache,
+    std::uint32_t count, const VkGraphicsPipelineCreateInfo* infos,
+    const VkAllocationCallbacks* allocator, VkPipeline* pipelines)
+{
+    auto& observation = *activeGraphicsPipelineObservation.load(std::memory_order_acquire);
+    for (std::uint32_t i = 0; i < count; ++i)
+    {
+        std::ostringstream line;
+        line << "[NativePipeline] vertex=";
+        for (std::uint32_t j = 0; j < infos[i].stageCount; ++j)
+            if (infos[i].pStages[j].stage == VK_SHADER_STAGE_VERTEX_BIT)
+            {
+                const auto found = observation.vertexPrograms.find(infos[i].pStages[j].module);
+                line << (found == observation.vertexPrograms.end() ? "<private program>" : found->second);
+            }
+        line << " locations=";
+        if (const auto* input = infos[i].pVertexInputState)
+            for (std::uint32_t j = 0; j < input->vertexAttributeDescriptionCount; ++j)
+                line << input->pVertexAttributeDescriptions[j].location << ',';
+        std::cout << line.str() << std::endl;
+    }
+    return observation.original(device, cache, count, infos, allocator, pipelines);
+}
+
+struct ObserveScenePipelines
+{
+    ScenePreviewFixture& fixture;
+    GraphicsPipelineObservation observation;
+    explicit ObserveScenePipelines(ScenePreviewFixture& value) : fixture(value)
+    {
+        VansShaderManager::Get().ForEachShader([&](const VansShaderRecord& record)
+        {
+            if (!record.shader) return;
+            const auto found = record.shader->m_ShaderModuleDataMap.find(VK_SHADER_STAGE_VERTEX_BIT);
+            if (found != record.shader->m_ShaderModuleDataMap.end())
+                observation.vertexPrograms.emplace(found->second.m_ShaderModule,
+                    record.entry.name + ":" + found->second.m_ShaderTextResourceFileName);
+        });
+        Check(!activeGraphicsPipelineObservation.load(), "Another native pipeline observer is active");
+        observation.original = VansGraphics::vkCreateGraphicsPipelines;
+        activeGraphicsPipelineObservation.store(&observation, std::memory_order_release);
+        VansGraphics::vkCreateGraphicsPipelines = ObserveGraphicsPipelines;
+    }
+    ~ObserveScenePipelines()
+    {
+        fixture.renderer.WaitForIdle();
+        VansGraphics::vkCreateGraphicsPipelines = observation.original;
+        activeGraphicsPipelineObservation.store(nullptr, std::memory_order_release);
+    }
+};
 
 VKAPI_ATTR void VKAPI_CALL ObserveSkinDescriptorUpdates(VkDevice device,std::uint32_t count,
     const VkWriteDescriptorSet* writes,std::uint32_t copyCount,const VkCopyDescriptorSet* copies)
@@ -561,6 +625,198 @@ void TestAnimationDependencyPlanGpu(VansGraphics::VansVKDevice& device, const st
     CheckDependencyPlan(fixture, root);
 }
 
+
+void TestLocalAnimatorSceneGpu(VansGraphics::VansVKDevice& device, const std::string& projectRoot, const std::string& outputRoot, int captureFrames)
+{
+    VANS_INIT_MAIN_THREAD();
+    VANS_SET_FRAME_PHASE(VansFramePhase::GameLogic);
+    Check(captureFrames >= 2 && captureFrames <= 195, "Native facial capture frames must be in [2,195]");
+    {
+    auto owner = std::make_unique<VansTests::ScenePreviewFixture>(device);
+    auto& fixture = *owner;
+    fixture.Load(projectRoot, {}, true);
+    ObserveScenePipelines observePipelines(fixture);
+    const std::string entity = "eaee199a-55f9-52f7-9b58-d36da034a752";
+    auto* object = fixture.scene.FindObjectByGuid(entity);
+    auto* animation = object ? object->GetComponent<VansScriptAnimationComponent>() : nullptr;
+    auto* audio = object ? object->GetComponent<VansScriptAudioComponent>() : nullptr;
+    Check(animation && animation->m_AnimNode && audio, "Actual project facial animation/audio components missing");
+    auto& node = *animation->m_AnimNode;
+    Check(fixture.scene.BeginExternalAnimationEvaluation(&node), "Cannot own deterministic facial capture evaluation");
+    struct EndEvaluation
+    {
+        VansScene& scene; VansAnimationNode& node;
+        ~EndEvaluation() { scene.EndExternalAnimationEvaluation(&node); }
+    } endEvaluation{fixture.scene, node};
+    auto* face = node.GetLocalAnimators().Find("face");
+    Check(face && face->IsLocalPoseOnly(), "Scene did not assemble the independent face instance");
+    node.GetController()->SetFloat("TieDemoWeight", 1);
+    std::ifstream sequence(std::filesystem::path(projectRoot) / "Assets/Characters/OfficeMale/Face/OfficeMale_Enzo.vtimeline");
+    const std::string canonical((std::istreambuf_iterator<char>(sequence)), std::istreambuf_iterator<char>());
+    const std::string preview = "LocalAnimator.Native";
+    std::string error;
+    Check(fixture.scene.StartTimelinePreview(preview, canonical, entity, false, false, error), error);
+    struct StopPreview
+    {
+        VansScene& scene; std::string id;
+        ~StopPreview() { if (!scene.StopTimelinePreview(id)) std::cerr << "Local Animator preview stop failed\n"; }
+    } stop{fixture.scene, preview};
+    const auto evaluate = [&](std::int64_t tick, float bodyDelta)
+    {
+        Check(fixture.scene.SeekTimelinePreview(preview, tick, false), "Actual face Timeline seek failed");
+        fixture.scene.UpdateTimelinePreviewsPostScript(0);
+        node.Update({ VansAnimationEvaluationPurpose::EditorPreview, bodyDelta });
+    };
+    Check(fixture.scene.PlayTimelinePreview(preview), "Cannot play actual face/audio Timeline");
+    evaluate(120000, 0);
+    Check(audio->m_Source.GetVoice() && audio->m_Source.GetVoice()->IsPlaying(), "Audio Clip did not start its component voice");
+    Check(fixture.scene.PauseTimelinePreview(preview), "Cannot pause actual face/audio Timeline");
+    fixture.scene.UpdateTimelinePreviewsPostScript(0);
+    Check(audio->m_Source.GetVoice()->IsPaused(), "Audio Clip did not follow Timeline pause");
+    evaluate(300000, .1f);
+    Check(audio->m_Source.GetVoice()->IsPaused() &&
+        std::abs(audio->m_Source.GetVoice()->GetPlaybackOffsetSeconds() - 5.0) < .001,
+        "Paused Audio Clip did not follow the same seek as the face");
+    Check(fixture.scene.PlayTimelinePreview(preview), "Cannot resume actual dialogue Timeline");
+    fixture.scene.UpdateTimelinePreviewsPostScript(0);
+    Check(audio->m_Source.GetVoice()->IsPlaying(), "Audio Clip did not resume");
+    const float bodyTime = node.GetController()->GetCurrentPlayTime();
+    Check(fixture.scene.StopTimelinePreview(preview), "Dialogue Timeline stop failed");
+    node.Update({ VansAnimationEvaluationPurpose::EditorPreview, 0 });
+    Check(!audio->m_Source.GetVoice() && node.GetController()->GetCurrentPlayTime() == bodyTime,
+        "Dialogue stop did not restore the empty audio source or altered body playback");
+    // 同时覆盖已有来源的恢复，避免对白切换丢失原 Voice 的作者属性与传输位置。
+    Vans::VansSceneAudioResourceRequest previousAudio;
+    previousAudio.assetGuid = "ab75db55-6110-4ced-9313-53a224911fbe";
+    previousAudio.path = (std::filesystem::path(projectRoot) / "Assets/Characters/OfficeMale/Face/scene_00_enzo_face_to_face.wav").string();
+    previousAudio.volume = .37f; previousAudio.pitch = 1.3f; previousAudio.spatial = true;
+    previousAudio.loop = true; previousAudio.referenceDistance = 2; previousAudio.maxDistance = 40;
+    previousAudio.rolloff = .6f; previousAudio.attenuationMode = "inverse";
+    previousAudio.reverbSend = .2f; previousAudio.lowpassHighFrequencyGain = .6f; previousAudio.bus = "Ambient";
+    fixture.scene.GetAudioManager()->Load({ previousAudio });
+    Check(audio->m_Source.SwitchSource(previousAudio.assetGuid), "Cannot bind existing-source fixture");
+    auto* prior = audio->m_Source.GetVoice();
+    prior->SetStereoPan(.25f); prior->Play(); prior->Pause();
+    const auto buffer = fixture.scene.GetAudioManager()->Get(previousAudio.assetGuid)->GetStaticBufferId();
+    ALint bytes = 0, bits = 0, channels = 0, frequency = 0;
+    alGetBufferi(buffer, AL_SIZE, &bytes); alGetBufferi(buffer, AL_BITS, &bits);
+    alGetBufferi(buffer, AL_CHANNELS, &channels); alGetBufferi(buffer, AL_FREQUENCY, &frequency);
+    Check(bits == 16 && channels == 1 && frequency == 48000 && bytes / 2 == 311040,
+        "Resampling the 6.48-second dialogue must drain all output samples");
+    Check(prior->Seek(6.48) && std::abs(prior->GetPlaybackOffsetSeconds() -
+        (static_cast<double>(bytes / 2 - 1) / frequency)) < .000001,
+        "Audio endpoint seek must select the final complete decoded sample");
+    Check(prior->Seek(1.2), "Prior audio seek failed");
+    Check(fixture.scene.StartTimelinePreview(preview, canonical, entity, false, false, error), error);
+    Check(fixture.scene.PlayTimelinePreview(preview), "Cannot play dialogue over an existing source");
+    evaluate(120000, 0);
+    Check(fixture.scene.StopTimelinePreview(preview), "Existing-source dialogue stop failed");
+    prior = audio->m_Source.GetVoice();
+    Check(prior && audio->m_Source.GetSourceName() == previousAudio.assetGuid && prior->IsPaused() &&
+        std::abs(prior->GetPlaybackOffsetSeconds() - 1.2) < .001 &&
+        std::abs(prior->GetStereoPan() - .25f) < 1.e-6f && std::abs(prior->GetVolume() - .37f) < 1.e-6f &&
+        std::abs(prior->GetPitch() - 1.3f) < 1.e-6f && prior->GetLoop() && prior->GetSpatial() &&
+        prior->GetRefDistance() == 2 && prior->GetMaxDistance() == 40 &&
+        prior->GetAttenuationMode() == VansEngine::AudioAttenuationMode::Inverse && prior->GetBusName() == "Ambient",
+        "Audio Clip did not restore prior source properties and paused transport");
+    Check(audio->m_Source.SwitchSource(""), "Cannot restore the unassigned project source");
+    Check(fixture.scene.StartTimelinePreview(preview, canonical, entity, false, false, error), error);
+    Check(fixture.scene.PlayTimelinePreview(preview), "Cannot replay dialogue Timeline");
+    evaluate(0, 0);
+    Check(fixture.scene.PauseTimelinePreview(preview), "Cannot hold capture transport");
+    fixture.scene.UpdateTimelinePreviewsPostScript(0);
+    const auto pose = node.GetFinalPoseView();
+    const auto ownerWorld = Vans::VansTransformStore::Read(node.GetTransformID()).GetModelMatrix();
+    const auto head = glm::vec3(ownerWorld * (*pose.modelTransforms)[node.GetSkeleton().FindBoneIndex("head")][3]);
+    const auto forward = glm::normalize(glm::vec3(ownerWorld * glm::vec4(0, 0, 1, 0)));
+    const auto output = std::filesystem::path(outputRoot);
+    std::filesystem::create_directories(output / "frames");
+    nlohmann::json renderNodes = nlohmann::json::array();
+    for (auto* renderNode : fixture.scene.GetAnimationRenderNodes(&node))
+    {
+        auto* mesh = renderNode->GetDrawMesh();
+        nlohmann::json locations = nlohmann::json::array();
+        if (mesh) for (const auto& attribute : mesh->m_VertexInputAttributeDescriptions) locations.push_back(attribute.location);
+        renderNodes.push_back({{"node", renderNode->m_NodeName}, {"enabled", renderNode->IsEnabled()},
+            {"type", renderNode->GetNodeType()}, {"vertexLocations", locations}});
+    }
+    std::ofstream(output / "role_render_nodes.json") << renderNodes.dump(2);
+    auto view = fixture.camera.CaptureView();
+    const auto cameraAt = [&](const glm::vec3& position, const glm::vec3& target, float fov)
+    {
+        view.pose.position = position;
+        const auto direction = glm::normalize(target - position);
+        view.pose.rotationDegrees = { glm::degrees(std::asin(direction.y)), glm::degrees(std::atan2(direction.z, direction.x)), 0 };
+        view.lens.fieldOfView = fov; view.lens.nearClip = .03f; view.lens.farClip = 300;
+        fixture.camera.ApplyView(view);
+    };
+    cameraAt(head + forward * 3.5f - glm::vec3(0, .4f, 0), head - glm::vec3(0, .7f, 0), 42);
+    Check(node.GetLocalAnimators().SetEnabled("face", false), "Cannot disable facial contribution for body baseline");
+    node.Update({ VansAnimationEvaluationPurpose::EditorPreview, 0 });
+    std::cout << "LOCAL_ANIMATOR_BODY_ONLY_RENDER_BEGIN\n";
+    for (int frame = 0; frame < 3; ++frame) SubmitPreviewFrame(fixture, "body-without-local-face");
+    std::cout << "LOCAL_ANIMATOR_BODY_ONLY_RENDER_END\n";
+    Check(fixture.renderer.ExecuteRenderThreadTransaction(std::make_unique<VansTests::CaptureEditorFrame>(output / "body_baseline.ppm")), "Body baseline capture failed");
+    Check(node.GetLocalAnimators().SetEnabled("face", true), "Cannot enable facial contribution");
+    evaluate(120000, 0);
+    SubmitPreviewFrame(fixture, "local-body");
+    Check(fixture.renderer.ExecuteRenderThreadTransaction(std::make_unique<VansTests::CaptureEditorFrame>(output / "body_and_face.ppm")), "Body/face capture failed");
+    cameraAt(head + forward, head - glm::vec3(0, .025f, 0), 28);
+    for (int frame = 0; frame < captureFrames; ++frame)
+    {
+        evaluate(frame * 2000, frame == 0 ? 0 : 1.0f / 30);
+        Check(audio->m_Source.GetVoice() && !audio->m_Source.GetVoice()->IsPlaying(), "Paused audio capture transport advanced");
+        SubmitPreviewFrame(fixture, "local-face");
+        char name[40]; std::snprintf(name, sizeof(name), "frame_%04d.ppm", frame);
+        Check(fixture.renderer.ExecuteRenderThreadTransaction(std::make_unique<VansTests::CaptureEditorFrame>(output / "frames" / name)), "Face native capture failed");
+    }
+    std::ofstream(output / "native_result.json") << nlohmann::json({ {"status", "PASS"}, {"frames", captureFrames}, {"fps", 30},
+        {"scene", "original project default scene"}, {"body", "existing walk, unchanged asset"},
+        {"face", "independent LocalPose Animator"}, {"audioPauseSeekResumeRestore", true},
+        {"capture", "native final display at shared Timeline sample positions; original audio is muxed for review"} }).dump(2);
+    std::cout << "LOCAL_ANIMATOR_NATIVE_PASS frames=" << captureFrames << '\n';
+    }
+    // 独立重载原场景为正式 Runtime；沿 Gameplay Timeline 调度和 Scene 动画批处理验证。
+    auto runtimeOwner = std::make_unique<VansTests::ScenePreviewFixture>(device);
+    auto& runtime = *runtimeOwner;
+    runtime.Load(projectRoot, {}, true, RuntimeSceneLoadMode::Runtime);
+    runtime.services.StartSimulation();
+    auto* object = runtime.scene.FindObjectByGuid("eaee199a-55f9-52f7-9b58-d36da034a752");
+    auto* animation = object ? object->GetComponent<VansScriptAnimationComponent>() : nullptr;
+    auto* audio = object ? object->GetComponent<VansScriptAudioComponent>() : nullptr;
+    Check(animation && animation->m_AnimNode && audio, "Runtime face owner missing");
+    auto& node = *animation->m_AnimNode;
+    node.GetController()->SetFloat("TieDemoWeight", 1);
+    const std::string component = "6aefba0c-b053-5462-897a-a041d09a44f7";
+    Check(runtime.scene.PlayRuntimeTimeline(component, true), "Runtime dialogue component Play failed");
+    Vans::VansSceneRuntimeFramePort port(&runtime.scene, &runtime.scripts);
+    const Vans::VansRuntimeFramePolicy policy{true, true, true, false};
+    glm::mat4 firstJaw(1), firstPelvis(1);
+    float jawMotion = 0, bodyMotion = 0;
+    const int jaw = node.GetSkeleton().FindBoneIndex("FACIAL_C_Jaw");
+    const int pelvis = node.GetSkeleton().FindBoneIndex("pelvis");
+    for (int frame = 0; frame < 180; ++frame)
+    {
+        Vans::VansRuntimeFrameScheduler::RunGameplay(port, nullptr, policy, {1.0 / 30});
+        runtime.scene.EvaluateAnimations(1.0f / 30);
+        const auto pose = node.GetFinalPoseView();
+        Check(pose.IsValid(), "Runtime pose publication missing");
+        if (frame == 0) { firstJaw = (*pose.localTransforms)[jaw]; firstPelvis = (*pose.modelTransforms)[pelvis]; }
+        for (int column = 0; column < 4; ++column)
+            jawMotion = std::max(jawMotion, glm::length(firstJaw[column] - (*pose.localTransforms)[jaw][column]));
+        bodyMotion = std::max(bodyMotion, glm::distance(glm::vec3(firstPelvis[3]), glm::vec3((*pose.modelTransforms)[pelvis][3])));
+        Check(audio->m_Source.GetVoice() && audio->m_Source.GetVoice()->IsPlaying(), "Runtime audio did not play with the face");
+    }
+    Check(jawMotion > .001f && bodyMotion > .001f, "Runtime did not advance body and face together");
+    Check(runtime.scene.StopRuntimeTimeline(component), "Runtime dialogue Stop failed");
+    Check(!audio->m_Source.GetVoice(), "Runtime dialogue did not restore the empty audio source");
+    runtime.services.PauseSimulation();
+    const auto report = std::filesystem::path(outputRoot) / "runtime_result.json";
+    std::ofstream(report) << nlohmann::json({{"status", "PASS"}, {"frames", 180},
+        {"scope", "original default scene, Runtime load, Gameplay scheduler, Scene animation batch and component Timeline"},
+        {"jawLocalMotion", jawMotion}, {"bodyPelvisTravelMeters", bodyMotion}, {"audioPlayingAndRestore", true}}).dump(2);
+    std::cout << "LOCAL_ANIMATOR_RUNTIME_PASS frames=180\n";
+}
 
 void TestSplineIKSceneGpu(VansGraphics::VansVKDevice& device, const std::string& projectRoot, const std::string& outputRoot)
 {

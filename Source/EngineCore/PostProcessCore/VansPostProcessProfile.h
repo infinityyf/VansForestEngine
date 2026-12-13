@@ -12,6 +12,7 @@ namespace VansGraphics
 		Standard = 0,
 		Anamorphic = 1,
 		Star = 2,
+		Convolution = 3,
 	};
 
 	struct alignas(16) VansPostProcessParamsGPU
@@ -67,8 +68,15 @@ namespace VansGraphics
         float m_FilmGrainIntensity = 0.004f;
         float m_FilmGrainSeed = 0.0f;
         float m_DepthUnproject[4] = {0.0f,0.0f,0.0f,1.0f};
+        float m_GradingSettings[4] = {0.0f, 0.25f, 0.75f, 0.0f};
+        float m_GlobalGamma[4] = {1.0f,1.0f,1.0f,0.0f};
+        float m_GlobalOffset[4] = {};
+        float m_TonalGrading[3][5][4] = {};
+        float m_FilmCurve[8] = {0.88f,0.55f,0.26f,0.0f,0.04f,0.0f,0.0f,0.0f};
+        float m_LocalExposure[8] = {};
+        float m_LensFlare[8] = {};
 	};
-	static_assert(sizeof(VansPostProcessParamsGPU) == 240,
+	static_assert(sizeof(VansPostProcessParamsGPU) == 624,
 		"Post-process CPU UBO layout must match PostProcess.frag");
 
 	struct alignas(16) VansExposureAdaptParamsGPU
@@ -81,7 +89,7 @@ namespace VansGraphics
 		float   m_DeltaTime = 0.016f;
 		float   m_ExposureCompensation = 0.0f;
 		int32_t m_EnableAutoExposure = 0;
-		float   _pad1 = 0.0f;
+		int32_t m_EnableLocalExposure = 0;
         float m_LowPercentile = 0.02f;
         float m_HighPercentile = 0.98f;
         int32_t m_ResetHistory = 0;
@@ -116,8 +124,14 @@ namespace VansGraphics
 		float   m_StreakLength = 24.0f;
 		float   m_StreakAttenuation = 0.72f;
 		int32_t m_StreakCount = 4;
+        float m_PSFRadius = 32.0f;
+        float m_PSFAnamorphism = 1.0f;
+        float m_PSFDiffraction = 0.25f;
+        int32_t m_PSFBlades = 6;
+        int32_t m_PSFSamples = 32;
+        float _psfPadding[3] = {};
 	};
-	static_assert(sizeof(VansBloomShapeParamsGPU) == 32,
+	static_assert(sizeof(VansBloomShapeParamsGPU) == 64,
 		"Bloom shape CPU UBO layout must match BloomShape.comp");
 
 	struct alignas(16) VansDepthOfFieldParamsGPU
@@ -131,8 +145,12 @@ namespace VansGraphics
 		float   m_MaxCoC = 16.0f;
 		float   m_InvRenderWidth = 0.0f;
 		float   m_InvRenderHeight = 0.0f;
+        int32_t m_Samples = 32;
+        int32_t m_ApertureBlades = 6;
+        float m_ApertureRoundness = 1.0f;
+        float m_Anamorphism = 1.0f;
 	};
-	static_assert(sizeof(VansDepthOfFieldParamsGPU) == 32,
+	static_assert(sizeof(VansDepthOfFieldParamsGPU) == 48,
 		"Depth-of-field CPU UBO layout must match DepthOfField.comp");
 
 	class VansPostProcessProfile
@@ -168,6 +186,4 @@ namespace VansGraphics
     };
     const std::vector<VansPostProcessField>& VansPostProcessFields();
     bool VansValidatePostProcessProfile(const VansPostProcessProfile& profile, std::string& error);
-    VansPostProcessProfile VansBlendPostProcessProfile(const VansPostProcessProfile& base,
-        const VansPostProcessProfile& target, float weight);
 }

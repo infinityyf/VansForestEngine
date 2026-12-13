@@ -8,6 +8,8 @@
 
 #include "../Common/CameraData.glsl"
 #include "../Common/Common.glsl"
+layout(set = 1, binding = 6) uniform sampler2DArrayShadow cascadeCompare;
+#define VANS_CASCADE_COMPARE cascadeCompare
 #include "../Lights/LightsData.glsl"
 #include "ScreenSpaceContactShadow.glsl"
 
@@ -27,7 +29,6 @@ layout(std140, set = 1, binding = 4) uniform ScreenSpaceShadowParamsUBO
 } uSSS;
 
 layout(set = 1, binding = 5) uniform sampler2DArray cascadeDepth;
-layout(set = 1, binding = 6) uniform sampler2DArrayShadow cascadeCompare;
 // Cascades are packed horizontally. Mip zero stores min/max for each
 // 4x4 D32 block; every following mip conservatively reduces another 2x2.
 layout(set = 1, binding = 7) uniform sampler2D cascadeMinMax;
@@ -64,109 +65,6 @@ vec2 QueryCascadeMinMax(vec2 uv, int cascadeIdx, float radiusTexels, ivec2 shado
         depthRange.y = max(depthRange.y, sampleRange.y);
     }
     return depthRange;
-}
-
-float SampleResolvedCascadeMap(vec3 positionWS, vec3 geometricNormalWS,
-    int cascadeIdx, out float projectionValid)
-{
-    ivec2 size = textureSize(cascadeDepth, 0).xy;
-    CascadeReceiver receiver = BuildCascadeReceiver(positionWS, geometricNormalWS, cascadeIdx, size);
-    CascadeProjection p = receiver.projection;
-    projectionValid = p.valid;
-    if (projectionValid <= 0.0) return 1.0;
-    float maxRadius = max(uDirectionLight.cascadeFilterRadius[cascadeIdx], 2.0);
-    float depthRange = 1.0 / max(uDirectionLight.cascadeDepthScale[cascadeIdx], 1e-6);
-    float texelWorld = max(uDirectionLight.cascadeTexelSize[cascadeIdx], 1e-6);
-    float angularRadius = tan(CascadeSunAngularRadius());
-    float searchRadius = clamp(max(p.depth, 0.0) * depthRange * angularRadius / texelWorld, 2.0, maxRadius);
-    projectionValid *= CascadeFootprintConfidence(p.uv, size, searchRadius);
-    if (projectionValid <= 0.0) return 1.0;
-
-    // 覆盖所有可能的 PCSS 采样，并将接收平面的深度变化纳入保守分类。
-    float queryRadius = maxRadius + 1.0;
-    vec2 classifiedRange = QueryCascadeMinMax(p.uv, cascadeIdx, queryRadius, size);
-    float centerDepth = CascadeReceiverDepth(receiver, vec2(0.0));
-    float depthVariation = dot(abs(receiver.depthGradient), vec2(queryRadius));
-    if (centerDepth + depthVariation <= classifiedRange.x) return 1.0;
-    if (centerDepth - depthVariation > classifiedRange.y) return 0.0;
-
-    float separation = FindCascadeAverageBlockerSeparation(cascadeDepth, receiver,
-        cascadeIdx, searchRadius);
-    float radius = clamp(separation * depthRange * angularRadius / texelWorld, 0.75, maxRadius);
-    projectionValid *= CascadeFootprintConfidence(p.uv, size, radius);
-    return FilterCascadePCFComparison(cascadeDepth, cascadeCompare, receiver, cascadeIdx, radius, size);
-}
-
-float ResolveCascadeShadow(vec3 positionWS, vec3 normalWS, float viewDepth)
-{
-    int cascadeIdx = SelectCascade(viewDepth);
-    float currentValid = 0.0;
-    float shadow = SampleResolvedCascadeMap(positionWS, normalWS, cascadeIdx, currentValid);
-
-    if (currentValid <= 0.0)
-    {
-        int farCascade = cascadeIdx + 1;
-        if (farCascade < CASCADE_COUNT)
-        {
-            float valid = 0.0;
-            float fallbackShadow = SampleResolvedCascadeMap(positionWS, normalWS, farCascade, valid);
-            if (valid > 0.0)
-                return fallbackShadow;
-        }
-        int nearCascade = cascadeIdx - 1;
-        if (nearCascade >= 0)
-        {
-            float valid = 0.0;
-            float fallbackShadow = SampleResolvedCascadeMap(positionWS, normalWS, nearCascade, valid);
-            if (valid > 0.0)
-                return fallbackShadow;
-        }
-        return 1.0;
-    }
-
-    if (currentValid < 0.95)
-    {
-        int fallbackCascade = cascadeIdx < CASCADE_COUNT - 1 ? cascadeIdx + 1 : cascadeIdx - 1;
-        if (fallbackCascade >= 0 && fallbackCascade < CASCADE_COUNT)
-        {
-            float valid = 0.0;
-            float fallbackShadow = SampleResolvedCascadeMap(positionWS, normalWS, fallbackCascade, valid);
-            if (valid > currentValid)
-            {
-                shadow = mix(fallbackShadow, shadow, currentValid);
-                currentValid = valid;
-            }
-        }
-    }
-
-    if (cascadeIdx > 0)
-    {
-        float prevSplit = uDirectionLight.cascadeSplits[cascadeIdx - 1];
-        float currentSplit = uDirectionLight.cascadeSplits[cascadeIdx];
-        float prevPrevSplit = cascadeIdx > 1 ? uDirectionLight.cascadeSplits[cascadeIdx - 2] : 0.0;
-        float cascadeSpan = max(currentSplit - prevPrevSplit, 1.0);
-        float band = clamp(cascadeSpan * 0.08, 1.0, 25.0);
-        float blendFromPrev = 1.0 - smoothstep(prevSplit - band, prevSplit + band, viewDepth);
-        if (blendFromPrev > 0.0)
-        {
-            float prevValid = 0.0;
-            float prevShadow = SampleResolvedCascadeMap(positionWS, normalWS, cascadeIdx - 1, prevValid);
-            if (prevValid > 0.0)
-                shadow = mix(shadow, prevShadow, blendFromPrev);
-        }
-    }
-    if (cascadeIdx < CASCADE_COUNT - 1)
-    {
-        float blendFactor = ComputeCascadeBlendFactor(viewDepth, cascadeIdx);
-        if (blendFactor > 0.0)
-        {
-            float nextValid = 0.0;
-            float nextShadow = SampleResolvedCascadeMap(positionWS, normalWS, cascadeIdx + 1, nextValid);
-            if (nextValid > 0.0)
-                shadow = mix(shadow, nextShadow, blendFactor);
-        }
-    }
-    return shadow;
 }
 
 #include "DirectionalContactShadow.glsl"
@@ -221,7 +119,7 @@ void main()
         imageStore(outShadow, pix, vec4(SampleWorldShadow(cascadePositionWS, geometricNormalWS), 0.0, 0.0, 0.0));
         return;
     }
-    float cascadeVisibility = ResolveCascadeShadow(cascadePositionWS, geometricNormalWS, receiverDepth);
+    float cascadeVisibility = ResolveCascadeShadowPCSS(cascadePositionWS, geometricNormalWS, cascadeDepth, receiverDepth);
     if (cascadeVisibility > 0.0)
     {
         // Terrain relief normals affect the BRDF, while the contact ray traces geometry.

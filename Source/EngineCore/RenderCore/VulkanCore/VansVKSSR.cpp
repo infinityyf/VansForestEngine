@@ -11,7 +11,6 @@
 #include "VansTexture.h"
 #include "VansVKCommandBuffer.h"
 #include "VansVKDescriptorManager.h"
-#include <algorithm>
 
 namespace VansGraphics
 {
@@ -37,7 +36,7 @@ namespace VansGraphics
         m_TraceExtent = { VansSSRTraceExtent(extent.width), VansSSRTraceExtent(extent.height) };
         if (!Allocate(device, graphics, maintenance))
         {
-            ReleaseAtIdle(device);
+            ReleaseAtIdle();
             return;
         }
 
@@ -93,33 +92,13 @@ namespace VansGraphics
         if (!create(Target::Result, VK_FORMAT_R32G32B32A32_SFLOAT, m_Extent))
             return false;
 
-        // Each 8x8 tile stores a linear index and two 32-bit active-ray masks.
-        constexpr VkDeviceSize tileSize = 8;
-        constexpr VkDeviceSize tileRecordWords = 3;
-        const VkDeviceSize tileGridWidth = (VkDeviceSize(m_TraceExtent.width) + tileSize - 1) / tileSize;
-        const VkDeviceSize tileGridHeight = (VkDeviceSize(m_TraceExtent.height) + tileSize - 1) / tileSize;
-        const VkDeviceSize tileCapacity = (std::max)(VkDeviceSize(1), tileGridWidth * tileGridHeight);
-        const bool rayListReady = m_RayList.CreatVulkanBuffer(device,
-            tileCapacity * tileRecordWords * sizeof(std::uint32_t), VK_FORMAT_R32_UINT,
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        const bool controlReady = m_TraceControl.CreatVulkanBuffer(device, 4u * sizeof(std::uint32_t),
-            VK_FORMAT_R32_UINT, VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-            VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-        if (!rayListReady || !controlReady)
-        {
-            VANS_LOG_ERROR("[VansVKDevice] Failed to create SSR ray-list resources.");
-            return false;
-        }
-
         VANS_LOG("[SSR] Trace=" << m_TraceExtent.width << "x" << m_TraceExtent.height
             << " temporal=" << m_Extent.width << "x" << m_Extent.height);
 
         auto& shaders = VansShaderManager::Get();
-        m_ClassifyShader = shaders.FindComputeShader("SSRClassify");
-        m_PrepareIndirectShader = shaders.FindComputeShader("SSRPrepareIndirect");
         m_TraceShader = shaders.FindComputeShader("SSRTrace");
         m_TemporalShader = shaders.FindComputeShader("SSRTemporalAA");
-        if (!m_ClassifyShader || !m_PrepareIndirectShader || !m_TraceShader || !m_TemporalShader)
+        if (!m_TraceShader || !m_TemporalShader)
         {
             VANS_LOG_ERROR("[SSR] Required compute shaders are missing.");
             return false;
@@ -136,20 +115,16 @@ namespace VansGraphics
         return true;
     }
 
-    void VansVKSSR::ReleaseAtIdle(VkDevice& device)
+    void VansVKSSR::ReleaseAtIdle()
     {
         auto* descriptors = VansVKDescriptorManager::GetInstance();
         descriptors->DestroyDescriptorSet(m_TraceSets);
         descriptors->ReleaseDescriptorSetLayout(m_TraceLayout);
         descriptors->DestroyDescriptorSet(m_TemporalSets);
         descriptors->ReleaseDescriptorSetLayout(m_TemporalLayout);
-        m_RayList.DestroyVulkanBuffer(device);
-        m_TraceControl.DestroyVulkanBuffer(device);
         for (auto& texture : m_Targets)
             texture.reset();
         m_HZB = nullptr;
-        m_ClassifyShader = nullptr;
-        m_PrepareIndirectShader = nullptr;
         m_TraceShader = nullptr;
         m_TemporalShader = nullptr;
     }
@@ -166,11 +141,6 @@ namespace VansGraphics
         for (std::size_t index = 0; index < images.size(); ++index)
             images[index] = { ImageNames[index], Image(static_cast<Target>(index)) };
         return images;
-    }
-
-    VansVKSSR::BufferHandles VansVKSSR::GetBuffers() const
-    {
-        return { m_RayList.GetNativeBuffer(), m_TraceControl.GetNativeBuffer() };
     }
 
     void VansVKSSR::BindGBufferAtIdle(VansRenderPassManager& passes)
@@ -190,11 +160,6 @@ namespace VansGraphics
             descriptors->WriteImageDescriptor(set, binding, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
                 {{ VK_NULL_HANDLE, Image(target)->GetImageView(), VK_IMAGE_LAYOUT_GENERAL }});
         };
-        const auto buffer = [&](VkDescriptorSet set, std::uint32_t binding, const VansVKBuffer& value)
-        {
-            descriptors->WriteBufferDescriptor(set, binding, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-                {{ value.GetNativeBuffer(), 0, value.GetBufferSize() }});
-        };
 
         auto& color = passes.GetColor();
         descriptors->BeginDescriptorUpdate();
@@ -213,8 +178,6 @@ namespace VansGraphics
             sample(traceSet, SSR_TRACE_BINDING_HIZ, *m_HZB, VK_IMAGE_LAYOUT_GENERAL);
             storage(traceSet, SSR_TRACE_BINDING_RESULT, Target::Radiance);
             storage(traceSet, SSR_TRACE_BINDING_HIT_DISTANCE, Target::HitDistance);
-            buffer(traceSet, SSR_TRACE_BINDING_RAY_LIST, m_RayList);
-            buffer(traceSet, SSR_TRACE_BINDING_CONTROL, m_TraceControl);
             sample(traceSet, SSR_TRACE_BINDING_COLOR, color, VK_IMAGE_LAYOUT_GENERAL);
             sample(traceSet, SSR_TRACE_BINDING_MOTION, motion);
             sample(temporalSet, SSR_TAA_BINDING_COLOR, *Image(Target::Radiance), VK_IMAGE_LAYOUT_GENERAL);
@@ -241,63 +204,13 @@ namespace VansGraphics
         // Both the single-queue path and the independent SSR submission run on graphics.
         constexpr Vans::VansGpuQueueLane queueLane = Vans::VansGpuQueueLane::Graphics;
 
-        VkBuffer controlBuffer = m_TraceControl.GetNativeBuffer();
-        const std::vector<VkDescriptorSet> traceSets = {
-            globalSet, m_TraceSets[slot] };
-
-        // rayCount and VkDispatchIndirectCommand share one 16-byte GPU buffer.
-        // Resetting on the command buffer keeps the resource device-local and
-        // avoids a host readback in the asynchronous rendering path.
-        computeCmd.FillBuffer(controlBuffer, 0, m_TraceControl.GetBufferSize(), 0u);
-        VkMemoryBarrier transferToClassify = {};
-        transferToClassify.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-        transferToClassify.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
-        transferToClassify.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-        computeCmd.PipelineBarrier(
-            VK_PIPELINE_STAGE_TRANSFER_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-            { transferToClassify });
-
-        {
-            VANS_GPU_SCOPE_LANE(commandBuffer, "SSR.Classify", queueLane);
-            computeCmd.EnsureComputeShader(*m_ClassifyShader,
-                { globalLayout, m_TraceLayout });
-            computeCmd.DispatchCompute(*m_ClassifyShader,
-                (m_TraceExtent.width + 7) / 8, (m_TraceExtent.height + 7) / 8, 1, traceSets);
-        }
-        VkMemoryBarrier classifyToPrepare = {};
-        classifyToPrepare.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-        classifyToPrepare.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-        classifyToPrepare.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-        computeCmd.PipelineBarrier(
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-            { classifyToPrepare });
-
-        {
-            VANS_GPU_SCOPE_LANE(commandBuffer, "SSR.PrepareIndirect", queueLane);
-            computeCmd.EnsureComputeShader(*m_PrepareIndirectShader,
-                { globalLayout, m_TraceLayout });
-            computeCmd.DispatchCompute(*m_PrepareIndirectShader, 1, 1, 1, traceSets);
-        }
-
-        VkMemoryBarrier prepareToTrace = {};
-        prepareToTrace.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-        prepareToTrace.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-        prepareToTrace.dstAccessMask =
-            VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
-        computeCmd.PipelineBarrier(
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
-            { prepareToTrace });
-
         {
             VANS_GPU_SCOPE_LANE(commandBuffer, "SSR.Trace", queueLane);
-            computeCmd.EnsureComputeShader(*m_TraceShader,
-                { globalLayout, m_TraceLayout });
-            computeCmd.DispatchComputeIndirect(
-                *m_TraceShader, controlBuffer, sizeof(uint32_t), traceSets,
-                &jitterDelta, sizeof(jitterDelta));
+            computeCmd.EnsureComputeShader(*m_TraceShader, { globalLayout, m_TraceLayout });
+            computeCmd.DispatchCompute(*m_TraceShader,
+                (m_TraceExtent.width + SSR_TRACE_GROUP_WIDTH - 1) / SSR_TRACE_GROUP_WIDTH,
+                (m_TraceExtent.height + SSR_TRACE_GROUP_HEIGHT - 1) / SSR_TRACE_GROUP_HEIGHT, 1,
+                { globalSet, m_TraceSets[slot] }, &jitterDelta, sizeof(jitterDelta));
         }
         VkMemoryBarrier traceToTemporal{ VK_STRUCTURE_TYPE_MEMORY_BARRIER };
         traceToTemporal.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;

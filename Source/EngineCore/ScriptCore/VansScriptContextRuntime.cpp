@@ -16,6 +16,7 @@
 #include "VansLuaVectorAccess.h"
 
 #include "VansLuaUIBridge.h"
+#include "VansLuaWebSocketBridge.h"
 #include "VansLuaGameplayActionBridge.h"
 #include "../PostProcessCore/Serialization/VansPostProcessProfileJsonCodec.h"
 #include "../AssetCore/Serialization/VansSerializedValueAccess.h"
@@ -2557,6 +2558,45 @@ int LuaComponentGetCameraControlSnapshot(lua_State* L)
 }
 
 
+int LuaComponentProjectResolvedWorldToViewport(lua_State* L)
+{
+    if (!lua_istable(L, 2))
+    { lua_pushnil(L); lua_pushliteral(L, "World position must be an x/y/z table"); return 2; }
+    glm::vec3 worldPosition;
+    constexpr const char* axes[] = { "x", "y", "z" };
+    for (int axis = 0; axis < 3; ++axis)
+    {
+        lua_getfield(L, 2, axes[axis]);
+        const bool numeric = lua_type(L, -1) == LUA_TNUMBER;
+        const double value = lua_tonumber(L, -1);
+        lua_pop(L, 1);
+        if (!numeric || !std::isfinite(value) || std::abs(value) > std::numeric_limits<float>::max())
+        { lua_pushnil(L); lua_pushliteral(L, "World position requires three finite coordinates"); return 2; }
+        worldPosition[axis] = static_cast<float>(value);
+    }
+    auto* camera = dynamic_cast<VansScriptCameraComponent*>(CheckComponent(L, 1)->component);
+    auto* scene = Scene();
+    Vans::VansCameraViewSnapshot base, gameplay, resolved;
+    std::uint64_t frame = 0;
+    if (!camera || !camera->m_Camera || !scene || scene->GetCamera() != camera->m_Camera ||
+        !scene->CameraControlArbiter().GetCompletedViews(base, gameplay, resolved, frame) ||
+        frame != scene->CameraControlArbiter().WorkingFrameSerial())
+    { lua_pushnil(L); lua_pushliteral(L, "Current camera frame is not resolved"); return 2; }
+    Vans::VansCameraProjectedPoint projected;
+    if (!Vans::VansProjectCameraPoint(resolved, camera->m_Camera->GetAspectRatio(),
+        worldPosition, projected))
+    { lua_pushnil(L); lua_pushliteral(L, "Camera projection input is invalid"); return 2; }
+    lua_createtable(L, 0, 7);
+    PushVec3(L, projected.viewport); lua_setfield(L, -2, "viewport");
+    PushVec3(L, glm::vec3(projected.screenDirection, 0.0f)); lua_setfield(L, -2, "direction");
+    PushVec3(L, resolved.pose.position); lua_setfield(L, -2, "camera_position");
+    lua_pushboolean(L, projected.inFront); lua_setfield(L, -2, "in_front");
+    lua_pushboolean(L, projected.onScreen); lua_setfield(L, -2, "on_screen");
+    lua_pushinteger(L, static_cast<lua_Integer>(frame)); lua_setfield(L, -2, "frame");
+    lua_pushinteger(L, static_cast<lua_Integer>(camera->m_Camera->GetCameraCutSerial())); lua_setfield(L, -2, "cut_serial");
+    return 1;
+}
+
 int LuaComponentWorldToViewport(lua_State* L)
 {
 	auto* component = CheckComponent(L, 1)->component;
@@ -3586,6 +3626,15 @@ int LuaTimelineStop(lua_State* L)
 	VANS_PROFILE_SCOPE("Script::TimelineStop", Vans::ProfileCategory::Script);
 	auto* scene = Scene();
 	lua_pushboolean(L, scene && scene->StopRuntimeTimeline(componentGuid));
+	return 1;
+}
+
+int LuaTimelineSeek(lua_State* L)
+{
+	const char* componentGuid = luaL_checkstring(L, 1);
+	const auto tick = static_cast<std::int64_t>(luaL_checkinteger(L, 2));
+	auto* scene = Scene();
+	lua_pushboolean(L, scene && scene->SeekRuntimeTimeline(componentGuid, tick));
 	return 1;
 }
 
@@ -5094,6 +5143,9 @@ void VansScriptContext::VansScriptSetup()
 void VansScriptContext::RefreshActiveProjectRoot()
 {
 	auto& projectManager = Vans::VansProjectManager::Get();
+	if (m_Plugins.Active() && (!projectManager.IsProjectLoaded() ||
+		m_ActiveProjectRoot != projectManager.GetProjectRootPath()))
+		StopRuntimePlugins();
 	if (projectManager.IsProjectLoaded() && !projectManager.GetProjectRootPath().empty())
 		m_ActiveProjectRoot = projectManager.GetProjectRootPath();
 	else if (m_ActiveProjectRoot.empty())
@@ -5102,6 +5154,7 @@ void VansScriptContext::RefreshActiveProjectRoot()
 
 void VansScriptContext::SetActiveProjectRoot(const std::string& projectRoot)
 {
+	if (!projectRoot.empty() && projectRoot != m_ActiveProjectRoot) StopRuntimePlugins();
 	if (!projectRoot.empty())
 		m_ActiveProjectRoot = projectRoot;
 	if (m_LuaState)
@@ -5324,6 +5377,7 @@ void VansScriptContext::RegisterLuaBindings()
 		{ "notify_camera_cut", LuaComponentNotifyCameraCut },
 		{ "get_camera_control_snapshot", LuaComponentGetCameraControlSnapshot },
 		{ "world_to_viewport", LuaComponentWorldToViewport },
+		{ "project_resolved_world_to_viewport", LuaComponentProjectResolvedWorldToViewport },
 		{ "load_asset", LuaComponentLoadParticle },
 		{ "set_asset_guid", LuaComponentSetAssetGuid },
 		{ "get_asset_guid", LuaComponentGetAssetGuid },
@@ -5363,6 +5417,7 @@ void VansScriptContext::RegisterLuaBindings()
 		{ "resume", LuaTimelineResume },
 		{ "stop", LuaTimelineStop },
 		{ "state", LuaTimelineState },
+		{ "seek", LuaTimelineSeek },
 		{ nullptr, nullptr }
 	};
 	const luaL_Reg physicsQueryBindings[] = {
@@ -5446,6 +5501,31 @@ void VansScriptContext::RegisterLuaBindings()
 	lua_setglobal(L, "__vans_script_instance_methods");
 }
 
+bool VansScriptContext::StartRuntimePlugins(std::string& error)
+{
+	AssertLuaThread();
+	const auto& project = Vans::VansProjectManager::Get();
+	if (m_Plugins.Active() || !project.IsProjectLoaded() || project.GetConfig().plugins.empty()) return true;
+	if (!m_LuaState || project.GetProjectRootPath() != m_ActiveProjectRoot)
+	{
+		error = "Runtime plugin session has no matching script project";
+		return false;
+	}
+	if (!m_Plugins.Start(project.GetConfig().plugins, error)) return false;
+	if (VansRuntime::VansLuaWebSocketBridge::Bind(m_LuaState, m_Plugins)) return true;
+	error = "Incompatible WebSocket plugin interface";
+	StopRuntimePlugins();
+	return false;
+}
+
+void VansScriptContext::StopRuntimePlugins()
+{
+	if (!m_Plugins.Active()) return;
+	AssertLuaThread();
+	VansRuntime::VansLuaWebSocketBridge::Unbind(m_LuaState);
+	m_Plugins.Stop();
+}
+
 void VansScriptContext::ShutdownLua()
 {
 	if (!m_LuaState) return;
@@ -5470,18 +5550,31 @@ void VansScriptContext::ClearTrackedModules()
 		component->Teardown();
 	m_ScheduledScripts.clear();
 	m_EventSubscribers.clear();
+	StopRuntimePlugins();
 	// 全部脚本退出后释放光标，不依赖用户回调成功执行。
 	Vans::VansInputManager::Get().SetCursorMode(Vans::VansCursorMode::Visible);
 }
 
 void VansScriptContext::ReloadAllLuaScripts()
 {
-	for (const auto& scheduled : m_ScheduledScripts)
+	// Teardown unregisters each component, invalidating the live schedule.
+	const auto previous = m_ScheduledScripts;
+	for (const auto& scheduled : previous)
 		if (scheduled.component) scheduled.component->Teardown();
 
+	const bool restartPlugins = m_Plugins.Active();
+	StopRuntimePlugins();
 	RefreshActiveProjectRoot();
 	InstallLuaSearchPath(true);
-	for (const auto& scheduled : m_ScheduledScripts)
+	for (const auto& scheduled : previous)
+		RegisterScriptComponent(scheduled.owner, scheduled.component);
+	std::string pluginError;
+	if (restartPlugins && !StartRuntimePlugins(pluginError))
+	{
+		VANS_LOG_ERROR("[Plugins] " << pluginError);
+		return;
+	}
+	for (const auto& scheduled : previous)
 	{
 		if (!scheduled.component) continue;
 		scheduled.component->Instantiate();

@@ -145,8 +145,12 @@ void main()
     vec4 probeIrradiance=vec4(0);vec2 probeDistanceMoments=vec2(0);
     if(physical!=0xffffffffu)
     {
-        probeIrradiance=textureLod(irradianceAtlas,vec3(GI_AtlasUVFromTileTexel(local,oct*float(GI_IRRADIANCE_INTERIOR_RES)+1.0,irradianceSize.x/GI_IRRADIANCE_OCTA_RES,GI_IRRADIANCE_OCTA_RES,1.0/vec2(irradianceSize)),layer),0);
-        probeDistanceMoments=textureLod(visibilityAtlas,vec3(GI_AtlasUVFromTileTexel(local,oct*float(GI_VISIBILITY_INTERIOR_RES)+1.0,visibilitySize.x/GI_VISIBILITY_OCTA_RES,GI_VISIBILITY_OCTA_RES,1.0/vec2(visibilitySize)),layer),0).rg;
+        probeIrradiance=textureLod(irradianceAtlas,vec3(GI_AtlasUVFromTileIndex(
+            GI_AtlasTileIndex(local,irradianceSize.x/GI_IRRADIANCE_OCTA_RES),
+            oct*float(GI_IRRADIANCE_INTERIOR_RES)+1.0,GI_IRRADIANCE_OCTA_RES,1.0/vec2(irradianceSize)),layer),0);
+        probeDistanceMoments=textureLod(visibilityAtlas,vec3(GI_AtlasUVFromTileIndex(
+            GI_AtlasTileIndex(local,visibilitySize.x/GI_VISIBILITY_OCTA_RES),
+            oct*float(GI_VISIBILITY_INTERIOR_RES)+1.0,GI_VISIBILITY_OCTA_RES,1.0/vec2(visibilitySize)),layer),0).rg;
     }
     GIProbeState probeState = GIProbeState(vec4(0),vec4(0),uvec4(0));
     uint stateAddress=GI_ProbeStateAddress(giProbeWork.header.z,uint(probeIndex));

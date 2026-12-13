@@ -4,10 +4,12 @@
 #include "VansComponentTypeCatalog.h"
 #include "VansSceneRenderSettingsConfig.h"
 #include "VansSceneSchema.h"
+#include "VansScenePhysicsComponentReader.h"
 #include "VansSceneNavigationComponentReader.h"
 #include "VansSceneHairPhysicsConfig.h"
 #include "VansSceneClothConfig.h"
 #include "VansSceneLightComponentReader.h"
+#include "VansSceneAnimationComponentReader.h"
 
 #include "../AssetCore/Serialization/VansSerializedValueJsonAdapter.h"
 
@@ -116,6 +118,19 @@ void ValidateEntityComponentSemantics(
 
         const Json* data = component.contains("data") && component["data"].is_object()
             ? &component["data"] : nullptr;
+        if (type == "Animation")
+        {
+            const auto config = VansSceneAnimationComponentReader::ReadAuthoringAnimationComponent(DecodeSerializedValueJson(component));
+            if (!config.valid) Error(diagnostics, componentPointer + "/data", config.validationError.empty()
+                ? "Animation data is invalid" : config.validationError);
+            continue;
+        }
+        if (type == "Physics")
+        {
+            const auto config=VansScenePhysicsComponentReader::ReadAuthoringPhysicsComponent(DecodeSerializedValueJson(component));
+            if (!config.validationError.empty()) Error(diagnostics,componentPointer+"/data/hinge",config.validationError);
+            continue;
+        }
         if (type == "DirectionalLight")
         {
             VansSceneDirectionalLightComponentConfig config;

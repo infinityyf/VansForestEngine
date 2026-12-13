@@ -28,8 +28,6 @@ namespace VansGraphics
 		VegetationReady,
 		DepthReady,
 		GBufferMaterialReady,
-		GTAOReady,
-		HZBReady,
 		SSRReady,
 		GITraceReady,
 		GIDataReady,

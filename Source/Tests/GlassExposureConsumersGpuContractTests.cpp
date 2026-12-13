@@ -528,7 +528,8 @@ void RunPostProcessEffects(VansTests::ScenePreviewFixture& fixture,const std::fi
     const auto original=fixture.api.GetPostProcessSettings();
     auto base=original;
     set(base,"general.enabled",true);set(base,"exposure.enableAutoExposure",false);
-    for(const char* id:{"bloom.enable","dof.enable","motionBlur.enable","chromaticAberration.enable","vignette.enable","filmGrain.enable"})set(base,id,false);
+    for(const char* id:{"bloom.enable","dof.enable","motionBlur.enable","chromaticAberration.enable","vignette.enable","filmGrain.enable",
+        "localExposure.enable","tonalGrading.enable","lensFlare.enable"})set(base,id,false);
     set(base,"colorGrading.enable",true);set(base,"colorGrading.contrast",1.0f);set(base,"colorGrading.saturation",1.0f);
     set(base,"colorGrading.hueShift",0.0f);set(base,"colorGrading.temperatureKelvin",6500.0f);set(base,"colorGrading.tint",0.0f);
     for(const char* id:{"colorGrading.gainR","colorGrading.gainG","colorGrading.gainB"})set(base,id,1.0f);
@@ -553,7 +554,9 @@ void RunPostProcessEffects(VansTests::ScenePreviewFixture& fixture,const std::fi
         automatic=std::get<bool>(Vans::EditorAPI::FindPostProcessField(settings,"exposure.enableAutoExposure")->value);
         fixture.api.ApplyPostProcessSettings(settings);
         fixture.camera.ApplyView(view);
-        for(int i=0;i<4;++i)draw(frame);
+        // Performance upscaling has a 32-phase jitter cycle. Compare the same
+        // phase after two full cycles rather than comparing different histories.
+        for(int i=0;i<64;++i)draw(frame);
         if(moving)
         {
             auto target=view;target.pose.rotationDegrees.y+=3.0f;fixture.camera.ApplyView(target);draw(frame);
@@ -561,15 +564,26 @@ void RunPostProcessEffects(VansTests::ScenePreviewFixture& fixture,const std::fi
         capture(frame,path);
         Check(fixture.renderer.ExecuteRenderThreadTransaction(std::make_unique<ExposureReadback>(frame)),"Read native exposure state");
     };
-    struct Case { const char* name;std::function<void(Settings&)> apply;bool moving=false; };
+    struct Case { const char* name;std::function<void(Settings&)> apply;bool moving=false;bool neutral=false; };
     const Case cases[]{
+        {"neutral_local_exposure",[&](Settings& p){set(p,"localExposure.enable",true);set(p,"localExposure.highlightContrast",1.0f);set(p,"localExposure.shadowContrast",1.0f);set(p,"localExposure.detailStrength",1.0f);},false,true},
+        {"neutral_tonal_grade",[&](Settings& p){set(p,"tonalGrading.enable",true);},false,true},
+        {"zero_lens_flare",[&](Settings& p){set(p,"lensFlare.enable",true);set(p,"lensFlare.intensity",0.0f);},false,true},
         {"master_bypass",[&](Settings& p){set(p,"general.enabled",false);}},
         {"exposure",[&](Settings& p){set(p,"exposure.exposureCompensation",1.0f);}},
         {"auto_exposure",[&](Settings& p){set(p,"exposure.enableAutoExposure",true);set(p,"exposure.minOffsetStops",-3.0f);set(p,"exposure.maxOffsetStops",3.0f);set(p,"exposure.adaptationSpeedUp",20.0f);set(p,"exposure.adaptationSpeedDown",20.0f);}},
         {"color_grade",[&](Settings& p){set(p,"colorGrading.temperatureKelvin",3500.0f);set(p,"colorGrading.tint",0.15f);set(p,"colorGrading.gainR",1.2f);}},
+        {"scene_linear_grade",[&](Settings& p){set(p,"colorGrading.domain",int32_t(1));set(p,"colorGrading.gammaR",1.2f);set(p,"colorGrading.offsetB",0.02f);}},
+        {"tonal_grade",[&](Settings& p){set(p,"tonalGrading.enable",true);set(p,"shadows.gammaR",1.3f);set(p,"midtones.gainG",1.25f);set(p,"highlights.saturation",0.3f);}},
+        {"film_curve",[&](Settings& p){set(p,"filmic.slope",0.7f);set(p,"filmic.toe",0.7f);set(p,"filmic.shoulder",0.5f);}},
+        {"local_exposure_manual",[&](Settings& p){set(p,"localExposure.enable",true);set(p,"localExposure.highlightContrast",0.4f);set(p,"localExposure.shadowContrast",0.4f);set(p,"localExposure.limitStops",2.0f);}},
+        {"local_exposure_auto",[&](Settings& p){set(p,"localExposure.enable",true);set(p,"localExposure.highlightContrast",0.4f);set(p,"localExposure.shadowContrast",0.4f);set(p,"exposure.enableAutoExposure",true);set(p,"exposure.minOffsetStops",-1.0f);set(p,"exposure.maxOffsetStops",1.0f);}},
+        {"lens_flare_without_bloom",[&](Settings& p){set(p,"lensFlare.enable",true);set(p,"lensFlare.intensity",0.8f);set(p,"lensFlare.threshold",0.0f);set(p,"bloom.threshold",0.0f);}},
         {"bloom",[&](Settings& p){set(p,"bloom.enable",true);set(p,"bloom.threshold",0.0f);set(p,"bloom.intensity",0.8f);}},
         {"bloom_shape",[&](Settings& p){set(p,"bloom.enable",true);set(p,"bloom.threshold",0.2f);set(p,"bloom.intensity",0.8f);set(p,"bloom.shapeMode",int32_t(2));}},
+        {"bloom_psf",[&](Settings& p){set(p,"bloom.enable",true);set(p,"bloom.threshold",0.0f);set(p,"bloom.intensity",0.8f);set(p,"bloom.shapeMode",int32_t(3));set(p,"bloom.psfRadius",128.0f);}},
         {"depth_of_field",[&](Settings& p){set(p,"dof.enable",true);set(p,"dof.focusDistance",1.0f);set(p,"dof.focalLengthMm",85.0f);set(p,"dof.fStop",1.4f);}},
+        {"camera_lens_dof",[&](Settings& p){set(p,"dof.enable",true);set(p,"dof.useCameraLens",true);set(p,"dof.focusDistance",0.25f);set(p,"dof.fStop",1.2f);set(p,"dof.apertureRoundness",0.0f);set(p,"dof.anamorphism",2.0f);}},
         {"chromatic_aberration",[&](Settings& p){set(p,"chromaticAberration.enable",true);set(p,"chromaticAberration.edgePixels",3.0f);}},
         {"vignette",[&](Settings& p){set(p,"vignette.enable",true);set(p,"vignette.intensity",0.7f);set(p,"vignette.smoothness",0.8f);}},
         {"film_grain",[&](Settings& p){set(p,"filmGrain.enable",true);set(p,"filmGrain.intensity",0.02f);}},
@@ -600,7 +614,8 @@ void RunPostProcessEffects(VansTests::ScenePreviewFixture& fixture,const std::fi
         std::ofstream(output/"effects.json")<<Json{{"extent",{changed.display.width,changed.display.height}},{"cases",results}}.dump(2)<<'\n';
         Check(std::isfinite(changed.ev) && std::isfinite(changed.multiplier) && changed.multiplier>0,"Exposure state must be finite");
         if(std::string_view(test.name)=="auto_exposure")Check(changed.ev>=-3.01f && changed.ev<=3.01f && std::abs(changed.ev)>0.01f,"Automatic metering did not produce a bounded gain");
-        Check(difference["count"].get<unsigned>()>=32,std::string("No reversible native output for ")+test.name);
+        if(test.neutral)Check(difference["count"].get<unsigned>()==0,std::string("Neutral settings changed native output: ")+test.name);
+        else Check(difference["count"].get<unsigned>()>=32,std::string("No reversible native output for ")+test.name);
         if(std::string_view(test.name)=="bloom_shape")Check(gpu.contains("Bloom Shape"),"Shaped Bloom did not execute its native GPU pass");
         if(std::string_view(test.name)=="bloom")Check(!gpu.contains("Bloom Shape"),"Standard Bloom executed an identity Shape pass");
     }
@@ -613,6 +628,7 @@ void Run(VansVKDevice& device, const char* project, const std::filesystem::path&
     const bool fsr = mode == "--fsr-temporal";
     const bool direct = mode == "--direct-transmission";
     const bool post4k = mode == "--post-process-4k";
+    const bool native4k = mode == "--post-process-native-4k";
     VANS_INIT_MAIN_THREAD();
     VANS_SET_FRAME_PHASE(VansFramePhase::GameLogic);
     auto& profiler = Vans::VansProfiler::Get();
@@ -649,7 +665,7 @@ void Run(VansVKDevice& device, const char* project, const std::filesystem::path&
     config.upscaler.backend = post4k ? VansUpscalerBackend::DLSS : fsr ? VansUpscalerBackend::FSR : VansUpscalerBackend::Off;
     config.upscaler.quality = post4k ? VansUpscaleQualityMode::Performance : fsr ? VansUpscaleQualityMode::Quality : VansUpscaleQualityMode::NativeAA;
     config.upscaler.fsrDebugView = false;
-    config.output = post4k ? VansRenderOutputConfig{3840,2160} : fsr ? VansRenderOutputConfig{FsrInitialExtent.width, FsrInitialExtent.height} :
+    config.output = (post4k || native4k) ? VansRenderOutputConfig{3840,2160} : fsr ? VansRenderOutputConfig{FsrInitialExtent.width, FsrInitialExtent.height} :
         VansRenderOutputConfig{Width, Height};
     if (direct)
         config.transparency.enabled = false;
@@ -663,6 +679,8 @@ void Run(VansVKDevice& device, const char* project, const std::filesystem::path&
             settings.renderExtent.height < FsrInitialExtent.height, "Expected real FSR Quality at the initial output extent");
     else if(post4k)
         Check(settings.outputExtent==VansExtent2D{3840,2160} && settings.renderExtent==VansExtent2D{1920,1080},"Expected real DLSS Performance at 4K");
+    else if(native4k)
+        Check(settings.outputExtent==VansExtent2D{3840,2160} && settings.renderExtent==settings.outputExtent,"Expected native 4K");
     else
         Check(settings.renderExtent == VansExtent2D{Width, Height}, "Expected equal render and display extents for NativeAA");
     fixture.camera.DetachTransformPreservingPose();
@@ -672,7 +690,7 @@ void Run(VansVKDevice& device, const char* project, const std::filesystem::path&
     view.pose.rotationDegrees = {8.257f, -90, 0};
     view.lens.fieldOfView = 60;
     fixture.camera.ApplyView(view);
-    if(mode=="--post-process-effects" || post4k)
+    if(mode=="--post-process-effects" || post4k || native4k)
     {
         RunPostProcessEffects(fixture,output);
         return;

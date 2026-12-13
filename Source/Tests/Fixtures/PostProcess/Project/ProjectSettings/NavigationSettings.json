@@ -1,0 +1,88 @@
+{
+  "profiles": [
+    {
+      "id": "Humanoid",
+      "heightMeters": 1.8,
+      "radiusMeters": 0.35,
+      "maxClimbMeters": 0.25,
+      "maxSlopeDegrees": 45.0
+    }
+  ],
+  "maps": [
+    {
+      "id": "World",
+      "updateMode": "Baked",
+      "profiles": [
+        "Humanoid"
+      ],
+      "cellSizeMeters": 0.2,
+      "cellHeightMeters": 0.1,
+      "minimumRegionSizeCells": 2.0,
+      "mergeRegionSizeCells": 8.0,
+      "maximumEdgeLengthMeters": 12.0,
+      "maximumEdgeErrorCells": 1.3,
+      "maximumVerticesPerPolygon": 6,
+      "detailSamplingEnabled": true,
+      "detailSampleDistanceCells": 6.0,
+      "detailSampleErrorCells": 1.0,
+      "tileSizeCells": 64,
+      "originMeters": [
+        0.0,
+        0.0,
+        0.0
+      ],
+      "maximumTiles": 4096,
+      "maximumPolygonsPerTile": 1024,
+      "maximumBuildBytes": 134217728
+    }
+  ],
+  "query": {
+    "maximumSearchNodes": 2048,
+    "maximumCorridorPolygons": 256,
+    "maximumPathPoints": 256,
+    "maximumActiveAgents": 256,
+    "maximumIterationsPerFrame": 512,
+    "maximumIterationsPerSlice": 32,
+    "maximumPathStartsPerFrame": 8,
+    "maximumQueuedQueries": 512,
+    "maximumActiveQueries": 8,
+    "maximumQueryHistory": 256,
+    "maximumQueryFrames": 600
+  },
+  "queryFilters": [
+    {
+      "id": "Default",
+      "excludedAreas": [],
+      "areaCosts": {}
+    }
+  ],
+  "avoidance": {
+    "queryRangeMeters": 3.0,
+    "horizonSeconds": 2.5,
+    "maximumYieldSeconds": 8,
+    "maximumNeighbors": 8,
+    "maximumNeighborScans": 128,
+    "maximumCellsPerBody": 64,
+    "maximumGridEntries": 131072,
+    "maximumBoundaryPolygons": 32,
+    "maximumBoundarySegments": 16,
+    "adaptiveDivisions": 5,
+    "adaptiveRings": 2,
+    "adaptiveDepth": 3,
+    "maximumSamplesPerFrame": 8192
+  },
+  "areas": {
+    "default": "Walkable",
+    "definitions": [
+      {
+        "name": "Walkable",
+        "id": 0,
+        "traversalCost": 1.0,
+        "traversable": true
+      }
+    ]
+  },
+  "maximumResidentBytes": 268435456,
+  "maximumConcurrentBuildBytes": 268435456,
+  "maximumResidentTiles": 65536
+}

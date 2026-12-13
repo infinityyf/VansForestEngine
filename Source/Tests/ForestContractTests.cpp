@@ -22,6 +22,8 @@ bool RunMainCameraPublishedSourcesContractTests();
 #include "../EngineCore/Util/VansJobSystem.h"
 #include "../EngineCore/RenderCore/VansRenderProxyLookup.h"
 #include "AnimationRenderBindingContractTests.h"
+bool RunLocalAnimatorContractTests();
+bool RunOfficeMaleLocalAnimatorProjectContract(const std::string&, const std::string&);
 #include "HairPhysicsContractTests.h"
 #include "ClothEditorContractTests.h"
 #include "AnimationScenePreviewContractTests.h"
@@ -214,7 +216,6 @@ bool RunMainCameraPublishedSourcesContractTests();
 #include "../EngineCore/AnimationCore/VansAnimatorValidator.h"
 #include "../EngineCore/AnimationCore/VansAnimationSampler.h"
 #include "../EngineCore/AnimationCore/VansPoseMath.h"
-#include "../EngineCore/AnimationCore/VansPosePayloadMixer.h"
 #include "../EngineCore/AnimationCore/VansAnimationLayer.h"
 #include "../EngineCore/AnimationCore/VansSkinnedMeshLoader.h"
 #include "../EngineCore/AnimationCore/Retargeting/VansRetargetProcessor.h"
@@ -251,6 +252,9 @@ bool RunMainCameraPublishedSourcesContractTests();
 #include "../EngineCore/ProjectSystem/Storage/VansProjectConfigStorage.h"
 #include "../EngineCore/RuntimeUI/VansUIAssetResolver.h"
 #include "../EngineCore/RuntimeUI/Public/VansUIEvents.h"
+#include "../EngineCore/RuntimeUI/Public/VansUIScreen.h"
+#include "../EngineCore/RuntimeUI/Public/VansUIViewModel.h"
+#include "../EngineCore/RuntimeUI/Public/VansUIElementHandle.h"
 #include "../EngineCore/RuntimeUI/Public/VansUIRuntimeHandles.h"
 #include "../EngineCore/RuntimeUI/Private/Noesis/VansNoesisDocument.h"
 #include <NsGui/IntegrationAPI.h>
@@ -2290,7 +2294,9 @@ bool TestPunctualShadowBackendOwnershipContract()
 	// 通过真正的后台分配路径耗尽 GPU view 表：未获资源的任务不得发布，
 	// 提交成功也不能误确认它；释放一个 view 后，同一 pending 任务必须重试。
 	{
-		constexpr std::uint32_t lightCount=VANS_MAX_PUNCTUAL_SHADOW_VIEWS+1;
+		constexpr std::uint32_t residentCapacity=VANS_MAX_PUNCTUAL_SHADOW_VIEWS/6;
+		constexpr std::uint32_t lightCount=residentCapacity+1;
+		static_assert(VANS_MAX_PUNCTUAL_SHADOW_VIEWS%6==0);
 		static_assert(lightCount<=LIGHT_MAX_RECT_COUNT);
 		VansPunctualShadowFrameState capacityState; VansShadowCasterStore capacityStateCasters;
 		auto capacity=makeFrame();
@@ -2322,15 +2328,15 @@ bool TestPunctualShadowBackendOwnershipContract()
 		capacityState.NotifyRenderJobsSubmitted();
 		if(!prepareFrame(capacityState,capacityStateCasters,*capacity,2) || !capacity->punctualShadowJobs.empty() ||
 			capacity->features.hasPunctualShadowJobs ||
-			capacityState.RequestDebugSnapshot()->statistics.residentLights!=VANS_MAX_PUNCTUAL_SHADOW_VIEWS)
+			capacityState.RequestDebugSnapshot()->statistics.residentLights!=residentCapacity)
 		{
 			std::cerr<<"View exhaustion published work or acknowledged an unallocated pending light\n";
 			return false;
 		}
 		capacity->punctualShadow.lights.erase(capacity->punctualShadow.lights.begin());
-		if(!prepareFrame(capacityState,capacityStateCasters,*capacity,3) || capacity->punctualShadowJobs.size()!=1 ||
+		if(!prepareFrame(capacityState,capacityStateCasters,*capacity,3) || capacity->punctualShadowJobs.size()!=6 ||
 			!allJobsHaveViews(*capacity) || !capacity->features.hasPunctualShadowJobs ||
-			capacity->punctualShadowJobs.front().stableLightId!=1000+VANS_MAX_PUNCTUAL_SHADOW_VIEWS)
+			capacity->punctualShadowJobs.front().stableLightId!=1000+residentCapacity)
 		{
 			std::cerr<<"A deferred punctual job did not retry after a GPU view became available\n";
 			return false;
@@ -2401,13 +2407,13 @@ bool TestPunctualShadowBackendOwnershipContract()
 		backendStateCasters.FindCaster({3u, 2u})->hasBounds ||
 		backendStateCasters.FindCaster({3u, 1u}) != nullptr)
 		return false;
-	std::vector<std::uint8_t> packedLightBuffer;
+	std::vector<std::uint8_t> packedLightBuffer(VansLightManager::GetLightBufferPayloadSize(), 0xcd);
 	if (!VansLightManager::BuildRenderLightBufferPayload(
 		first->light,
 		backendState.GetGPUShadowData(),
 		backendState.GetGPUShadowViews(),
-		packedLightBuffer) ||
-		packedLightBuffer.size() != VansLightManager::GetLightBufferPayloadSize())
+		packedLightBuffer.data(), packedLightBuffer.size()) ||
+		VansLightManager::BuildRenderLightBufferPayload(first->light, {}, {}, packedLightBuffer.data(), packedLightBuffer.size() - 1))
 	{
 		return false;
 	}
@@ -4464,7 +4470,6 @@ bool TestSceneResourceArtifactPrewarmContract()
     meshRequest.name = "PrewarmProbeMesh";
     meshRequest.assetGuid = meshRecord->guid.ToString();
     meshRequest.path = "Assets/PrewarmProbe.obj";
-    meshRequest.needTangent = false;
     meshRequest.supportRayTracing = false;
     plan.meshes.push_back(meshRequest);
 
@@ -4769,6 +4774,30 @@ Vans::VansEngineTimelineCatalog TimelineCatalog()
 	return catalog;
 }
 
+bool TestCameraProjectionContract()
+{
+	Vans::VansCameraViewSnapshot view;
+	view.lens.fieldOfView = 90.0f;
+	Vans::VansCameraProjectedPoint point;
+	if (!Expect(Vans::VansProjectCameraPoint(view, 1.0f, { 5, 0, 0 }, point) &&
+		point.onScreen && point.inFront && glm::length(glm::vec2(point.viewport) - glm::vec2(.5f)) < 1e-5f,
+		"Camera projection did not place the viewing axis at screen center")) return false;
+	if (!Expect(Vans::VansProjectCameraPoint(view, 1.0f, { 5, 0, 10 }, point) &&
+		!point.onScreen && point.screenDirection.x > 0.0f,
+		"Camera off-screen direction lost the camera right axis")) return false;
+	if (!Expect(Vans::VansProjectCameraPoint(view, 1.0f, { -5, 0, 1 }, point) &&
+		!point.inFront && !point.onScreen && point.screenDirection.x > 0.0f,
+		"Camera projection mirrored a target behind the camera")) return false;
+	view.pose.rotationDegrees.z = 90.0f;
+	if (!Expect(Vans::VansProjectCameraPoint(view, 1.0f, { 5, 1, 0 }, point) &&
+		std::abs(point.screenDirection.x) > std::abs(point.screenDirection.y),
+		"Camera projection ignored resolved camera roll")) return false;
+	const auto previous = point;
+	return Expect(!Vans::VansProjectCameraPoint(view, 0.0f, { 5, 0, 0 }, point) &&
+		point.viewport == previous.viewport && point.screenDirection == previous.screenDirection,
+		"Rejected projection input modified the last valid output");
+}
+
 bool TestCameraCutArbiterContract()
 {
     using namespace VansGraphics;
@@ -4805,6 +4834,7 @@ bool TestCameraCutArbiterContract()
 
 bool TestCameraControlArbiterContract()
 {
+	if (!TestCameraProjectionContract()) return false;
 	using namespace VansGraphics;
     if (!TestCameraCutArbiterContract()) return false;
 	VansCameraControlArbiter arbiter;
@@ -6434,7 +6464,7 @@ bool TestRuntimeWorldClearInvalidatesHandlesContract()
 bool TestRuntimeComponentKeyCanonicalizationContract()
 {
 	const auto& descriptors = Vans::VansComponentTypeCatalog::All();
-	if (!Expect(descriptors.size() == 33,
+	if (!Expect(descriptors.size() == 34,
 		"Component type catalog did not retain all registered component identities"))
 		return false;
 	for (std::size_t i = 0; i < descriptors.size(); ++i)
@@ -6450,10 +6480,10 @@ bool TestRuntimeComponentKeyCanonicalizationContract()
 		}
 	}
 
-	static constexpr std::array<std::string_view, 27> expectedInspectorOrder{
+	static constexpr std::array<std::string_view, 28> expectedInspectorOrder{
 		"ModelRenderer", "LODGroup", "Physics", "Camera", "Animation",
 		"CharacterController", "DirectionalLight", "PointLight", "SpotLight", "RectLight",
-		"Audio", "AudioVolume", "AudioReverbZone", "LocalVolumetricFog", "Video", "Particle",
+		"Audio", "AudioVolume", "AudioReverbZone", "LocalVolumetricFog", "PostProcessVolume", "Video", "Particle",
 		"Cloth", "HairPhysics", "Vehicle", "ActionHost", "Script", "NavigationAgent", "NavigationSurface", "NavigationSource", "NavigationModifier", "NavigationObstacle", "NavigationLink"
 	};
 	std::vector<std::string_view> inspectorTypes;
@@ -6481,7 +6511,7 @@ bool TestRuntimeComponentKeyCanonicalizationContract()
 		expectedInspectorOrder.begin(), expectedInspectorOrder.end()),
 		"Component type catalog changed the Inspector Add Component order"))
 		return false;
-	if (!Expect(singletonCount == 11,
+	if (!Expect(singletonCount == 12,
 		"Component catalog lost existing singleton constraints or allowed duplicate NavigationAgent authoring"))
 		return false;
 	if (!Expect(defaultFactoryCount == expectedInspectorOrder.size(),
@@ -8460,8 +8490,68 @@ bool TestUIActionEventContract()
 		"UI action event name filtering or connection lifetime changed");
 }
 
+bool TestUIScreenViewModelLifetimeContract()
+{
+	struct VansUIScreenLifetimeDocument final : VansRuntime::VansUIDocument
+	{
+		std::unordered_map<VansRuntime::VansUIViewModel*, std::weak_ptr<VansRuntime::VansUIViewModel>> models;
+		VansRuntime::VansUIViewModel* bound = nullptr;
+		std::uint64_t token = 0;
+		bool valid = true, visible = true;
+		std::string path;
+		void Show() override { visible = true; }
+		void Hide() override { visible = false; }
+		void SetVisible(bool value) override { visible = value; }
+		bool IsVisible() const override { return visible; }
+		void SetSize(uint32_t, uint32_t) override {}
+		void SetDataContext(VansRuntime::VansUIViewModel* model) override
+		{
+			// 模拟仍被渲染退役队列持有的文档，明确检查解绑时旧模型仍存活。
+			if (bound)
+			{
+				if (models[bound].expired()) valid = false;
+				else bound->RemovePropertyChangedHandler(token);
+			}
+			bound = model;
+			token = model ? model->AddPropertyChangedHandler([](const std::string&) {}) : 0;
+		}
+		VansRuntime::VansUIElementHandle FindElement(const std::string&) override { return {}; }
+		const std::string& GetSourcePath() const override { return path; }
+		void Update(double) override {}
+		void RenderOffscreen() override {}
+		void Render() override {}
+	};
+	auto document = std::make_shared<VansUIScreenLifetimeDocument>();
+	auto first = std::make_shared<VansRuntime::VansUIViewModel>();
+	auto second = std::make_shared<VansRuntime::VansUIViewModel>();
+	std::weak_ptr<VansRuntime::VansUIViewModel> firstWeak = first, secondWeak = second;
+	document->models[first.get()] = first; document->models[second.get()] = second;
+	{
+		VansRuntime::VansUIScreen screen(1, {}, document, first);
+		first.reset(); screen.Hide();
+		if (!Expect(!firstWeak.expired() && document->bound != nullptr,
+			"Hiding a UI screen must retain its model binding")) return false;
+		screen.SetViewModel(second);
+		if (!Expect(firstWeak.expired() && document->valid,
+			"UI rebind must detach the old model before its last owner releases it")) return false;
+		second.reset(); screen.Close(); screen.Close();
+		if (!Expect(secondWeak.expired() && !document->bound && document->valid,
+			"Closed UI screen left a retired document bound to a released model")) return false;
+	}
+	auto third = std::make_shared<VansRuntime::VansUIViewModel>();
+	std::weak_ptr<VansRuntime::VansUIViewModel> thirdWeak = third;
+	document->models[third.get()] = third;
+	{
+		VansRuntime::VansUIScreen screen(2, {}, document, third);
+		third.reset();
+	}
+	return Expect(thirdWeak.expired() && !document->bound && document->valid,
+		"UI screen destruction did not detach its externally retained document");
+}
+
 bool TestLuaUIActionEventContract()
 {
+	if (!TestUIScreenViewModelLifetimeContract()) return false;
 	lua_State* state = luaL_newstate();
 	if (!Expect(state != nullptr, "Lua UI action contract could not create a Lua state"))
 		return false;
@@ -8489,6 +8579,16 @@ bool TestLuaUIActionEventContract()
 		vans.ui.dispatch("UI.Save", { slot = 7 })
 		assert(calls == 1)
 
+		prepare_calls, shutdown_prepare_calls = 0, 0
+		prepare_subscription = vans.ui.on_prepare(function(event)
+			assert(event.view_width == 1920 and event.view_height == 1080)
+			assert(event.delta_seconds > 0)
+			prepare_calls = prepare_calls + 1
+			prepare_subscription:unsubscribe()
+		end)
+		shutdown_prepare_subscription = vans.ui.on_prepare(function(_)
+			shutdown_prepare_calls = shutdown_prepare_calls + 1
+		end)
 		shutdown_calls = 0
 		shutdown_subscription = vans.ui.on_action("UI.Shutdown", function(_)
 			shutdown_calls = shutdown_calls + 1
@@ -8500,7 +8600,16 @@ bool TestLuaUIActionEventContract()
 	const std::string scriptError = scriptPassed || !lua_tostring(state, -1)
 		? std::string{} : lua_tostring(state, -1);
 
+	Vans::VansEventBus::Get().PublishNow(VansRuntime::VansUIPrepareEvent{ 1.0 / 60.0, 1920, 1080 });
+	Vans::VansEventBus::Get().PublishNow(VansRuntime::VansUIPrepareEvent{ 1.0 / 60.0, 1920, 1080 });
 	VansRuntime::VansLuaUIBridge::Shutdown(state);
+	Vans::VansEventBus::Get().PublishNow(VansRuntime::VansUIPrepareEvent{ 1.0 / 60.0, 1920, 1080 });
+	lua_getglobal(state, "prepare_calls");
+	const lua_Integer prepareCalls = lua_tointeger(state, -1);
+	lua_pop(state, 1);
+	lua_getglobal(state, "shutdown_prepare_calls");
+	const lua_Integer prepareShutdownCalls = lua_tointeger(state, -1);
+	lua_pop(state, 1);
 	Vans::VansEventBus::Get().PublishNow(VansRuntime::VansUIActionEvent{
 		"UI.Shutdown", {}, 0, {} });
 	lua_getglobal(state, "shutdown_calls");
@@ -8511,7 +8620,8 @@ bool TestLuaUIActionEventContract()
 	if (!Expect(scriptPassed, scriptError.empty()
 		? "Lua UI action contract failed" : scriptError.c_str()))
 		return false;
-	return Expect(shutdownCalls == 0,
+	return Expect(prepareCalls == 1 && prepareShutdownCalls == 2,
+		"Lua UI prepare subscription did not retire on unsubscribe/shutdown") && Expect(shutdownCalls == 0,
 		"Lua UI action subscription survived bridge shutdown");
 }
 
@@ -13063,13 +13173,13 @@ bool TestAnimationPayloadIntervalSamplingContract()
     VansPosePayload noCurves = middle;
     noCurves.curves.clear();
     noCurves.events.clear();
-    const VansPosePayload blended = VansPosePayloadMixer::BlendOverride(middle, noCurves, 1.0f);
+    const VansPosePayload blended = VansAnimationLayerMixer::BlendOverride(middle, noCurves, 1.0f);
     if (!Expect(blended.curves.size() == 1 && blended.curves[0].present
         && std::fabs(blended.curves[0].value - 0.5f) <= 0.0001f,
         "Missing curve input was incorrectly treated as a zero-valued curve"))
         return false;
 
-    const VansPosePayload deduplicated = VansPosePayloadMixer::BlendOverride(wrapped, wrapped, 0.5f);
+    const VansPosePayload deduplicated = VansAnimationLayerMixer::BlendOverride(wrapped, wrapped, 0.5f);
     return Expect(deduplicated.events.size() == wrapped.events.size(),
         "Shared payload event occurrences were duplicated by blending");
 }
@@ -13841,6 +13951,115 @@ bool TestALSProjectRagdollProfileContract()
         rootVelocityFollowsKinematicTarget&&sourceJointSettingsMatch&&verifiedJointCount==20&&sourceCollisionSettingsMatch&&
         sourceMassesMatch&&verifiedMassCount==21,
         "ALS initialized masses, root velocity, joint freedoms, motor channels or collision pairs differ from UE source");
+}
+
+bool TestPhysicsHingeDoorContract(const std::filesystem::path& fixturePath={})
+{
+    using namespace VansEngine;
+    auto& physics=VansPhysicsSystem::GetInstance();
+    if (!Expect(physics.Initialize(),"Hinge physics initialization failed")) return false;
+    std::vector<uint32_t> ids;
+    struct Cleanup { VansPhysicsSystem& p; std::vector<uint32_t>& ids;
+        ~Cleanup(){p.Shutdown();for(auto id:ids)Vans::VansTransformStore::Release(id);VansCollisionLayerManager::Get().ResetToDefaults();}
+    } cleanup{physics,ids};
+    const auto allocate=[&](glm::vec3 position)
+    {
+        auto id=Vans::VansTransformStore::Allocate();ids.push_back(id);
+        auto t=Vans::VansTransformStore::Read(id);t.m_Position=position;t.m_Rotation={0,0,0};t.m_Scale={1,1,1};
+        Vans::VansTransformStore::Write(id,t);return id;
+    };
+    const auto simulate=[&]()
+    {
+        std::lock_guard<std::mutex> lock(physics.GetSimulationMutex());
+        auto* scene=VansPhysicsNativeAccess::Scene(physics);scene->simulate(1.f/60);scene->fetchResults(true);
+    };
+    PhysicsNodeProperties floorProperties;floorProperties.enabled=true;floorProperties.layerName="Default";
+    floorProperties.boxExtents={10,.1f,10};
+    nlohmann::json fixture;
+    glm::vec3 pivot(0,1.1f,0); float characterX=.53f;
+    std::shared_ptr<Vans::VansTriangleMeshData> doorway;
+    if(!fixturePath.empty())
+    {
+        std::ifstream input(fixturePath);input>>fixture;
+        doorway=std::make_shared<Vans::VansTriangleMeshData>();doorway->positions=fixture.at("positions").get<std::vector<float>>();
+        doorway->indices=fixture.at("indices").get<std::vector<uint32_t>>();
+        floorProperties.colliderType=PhysicsColliderType::Mesh;floorProperties.useMeshCollider=true;
+        const auto& t=fixture.at("door").at("components").at(0).at("data").at("position");pivot={t[0].get<float>(),t[1].get<float>(),t[2].get<float>()};
+        characterX=fixture.at("characterX").get<float>();
+    }
+    VansPhysicsNode floor;floor.Initialize(floorProperties,allocate(doorway ? glm::vec3(0) : glm::vec3(0,-.1f,0)),doorway);
+    for (bool substepped:{false,true}) for (float speed:{.22f,1.3f,3.f}) for (float side:{-1.f,1.f})
+    {
+        PhysicsNodeProperties properties;properties.enabled=true;properties.bodyType=PhysicsBodyType::Dynamic;
+        properties.mass=18;properties.boxExtents={.46f,.99f,.035f};properties.shapeOffset={.465f,0,0};
+        properties.layerName="Default";properties.canCharacterStepUp=false;properties.material.restitution=0;
+        properties.hinge=VansPhysicsHingeSettings{};
+        if(doorway)
+        {
+            const auto& d=fixture.at("door").at("components").at(1).at("data");
+            const auto vec=[](const nlohmann::json& a){return glm::vec3(a[0].get<float>(),a[1].get<float>(),a[2].get<float>());};
+            properties.boxExtents=vec(d.at("boxExtents"));properties.shapeOffset=vec(d.at("shapeOffset"));properties.mass=d.at("mass").get<float>();
+            const auto& h=d.at("hinge");properties.hinge->localAnchor=vec(h.at("localAnchor"));properties.hinge->localAxis=vec(h.at("localAxis"));
+            properties.hinge->lowerAngleDegrees=h.at("lowerAngleDegrees").get<float>();properties.hinge->upperAngleDegrees=h.at("upperAngleDegrees").get<float>();
+        }
+        VansPhysicsNode door;door.SetName("ContractPushDoor");const auto doorId=allocate(pivot);door.Initialize(properties,doorId);
+        if (!Expect(door.HasActor(),"Hinged dynamic body was not created")) return false;
+        CharControllerProperties cct;cct.m_Radius=.35f;cct.m_Height=1.1f;cct.m_StepOffset=.25f;cct.m_LayerName="Default";
+        VansCharacterControllerNode character;const glm::vec3 start(characterX,doorway?1.1215f:.9215f,pivot.z+side*1.1f);
+        if(!Expect(character.Initialize(cct,allocate(start),start),"Hinge CCT initialization failed"))return false;
+        VANS_SET_FRAME_PHASE(VansFramePhase::GameLogic);
+        if(doorway) character.InitializeContactState(true);
+        character.SeedGroundedContact(true);
+        Vans::VansCharacterMotionSettings settings;settings.driveMode=Vans::VansLocomotionDriveMode::Capsule;
+        float maximumAngle=0,maximumAngularSpeed=0;
+        for(int trip=0;trip<3;++trip)
+        {
+        const float direction=trip%2 ? -side : side;
+        for(int frame=0;frame<1200 && direction*(character.GetPosition().z-pivot.z)>-.95f;++frame)
+        {
+            Vans::VansCharacterMotionIntent intent;intent.valid=true;intent.moveInputLocal={0,-direction};intent.desiredSpeed=speed;intent.gravity=9.8f;
+            if(substepped)
+            {
+                intent.accelerationModel=Vans::VansCharacterAccelerationModel{};
+                intent.accelerationModel->grounded.maxAcceleration=15;
+                intent.accelerationModel->grounded.friction=4;
+                intent.accelerationModel->grounded.brakingDeceleration=18;
+                intent.accelerationModel->airborne.maxAcceleration=4;
+            }
+            character.SetMotionIntent(intent);character.PrepareLocomotion(1.f/60,settings);
+            character.ResolveLocomotion({},glm::quat(1,0,0,0),false,{},settings,glm::vec3(1));
+            {std::lock_guard<std::mutex> lock(physics.GetSimulationMutex());character.FlushMoveAndSync();}
+            simulate();
+            const auto* body=static_cast<const physx::PxRigidActor*>(door.GetActorIdentity())->is<physx::PxRigidDynamic>();
+            const auto pose=body->getGlobalPose();
+            maximumAngle=(std::max)(maximumAngle,glm::degrees(std::abs(2*std::atan2(pose.q.y,pose.q.w))));
+            maximumAngularSpeed=(std::max)(maximumAngularSpeed,body->getAngularVelocity().magnitude());
+            if(!Expect((pose.p-physx::PxVec3(pivot.x,pivot.y,pivot.z)).magnitude()<.01f,"Hinge anchor drifted"))return false;
+        }
+        std::cout<<"HINGE_PASS substepped="<<substepped<<" speed="<<speed<<" trip="<<trip<<" side="<<direction<<" position="<<character.GetPosition().x<<","<<character.GetPosition().z
+            <<" maximumAngle="<<maximumAngle<<" angularSpeed="<<maximumAngularSpeed<<std::endl;
+        if (!Expect(direction*(character.GetPosition().z-pivot.z)<-.9f,"CCT failed to physically push through door") ||
+            !Expect(maximumAngle>40 && maximumAngle<100,"Door angle did not respect the hinge limits") ||
+            // SDK 的角速度上限在积分前生效，接触/关节解算可产生有限的后解算超调。
+            !Expect(maximumAngularSpeed<=3.5f,"Door angular speed was not bounded")) return false;
+        // 在原地释放行走输入，让已打开的门自然减速；不设置门角或重置门姿态。
+        for(int idle=0;idle<30;++idle)
+        {
+            Vans::VansCharacterMotionIntent intent;intent.valid=true;intent.gravity=9.8f;
+            character.SetMotionIntent(intent);character.PrepareLocomotion(1.f/60,settings);
+            character.ResolveLocomotion({},glm::quat(1,0,0,0),false,{},settings,glm::vec3(1));
+            {std::lock_guard<std::mutex> lock(physics.GetSimulationMutex());character.FlushMoveAndSync();}
+            simulate();
+        }
+        }
+        door.SetEnabled(false);door.SetEnabled(true);simulate();
+        if(!Expect(door.IsInScene(),"Hinge disable/enable lost actor"))return false;
+    }
+    PhysicsNodeProperties invalid;invalid.enabled=true;invalid.hinge=VansPhysicsHingeSettings{};
+    VansPhysicsNode rejected;rejected.Initialize(invalid,allocate({0,1,0}));
+    if(!Expect(!rejected.HasActor(),"Static hinged body was accepted"))return false;
+    std::cout<<"Physical hinge, bidirectional slow/normal/fast CCT contact push and lifecycle passed"<<std::endl;
+    return true;
 }
 
 bool TestPhysicsCapsuleQueryContract(bool includeRuntimeBinding=false)
@@ -16648,7 +16867,7 @@ bool TestAnimationMultiWayBlendContract()
     poses[0].rootMotion.valid = true;
     poses[0].rootMotion.translation = glm::vec3(4.0f, 0.0f, 0.0f);
     VansAnimationFrameVector<float> weights{ 0.25f, 0.25f, 0.5f };
-    const auto mixed = VansPosePayloadMixer::BlendWeighted(poses, weights);
+    const auto mixed = VansAnimationLayerMixer::BlendWeighted(poses, weights);
     const glm::quat expected = glm::normalize(q0 * 0.25f + q1 * 0.25f - q2 * 0.5f);
     VansBoneTransform attached;
     if (!Expect(mixed.nodeTransforms.size() == 1 && VansPoseMath::TryDecompose(mixed.nodeTransforms[0].modelTransform, attached),
@@ -16763,12 +16982,6 @@ bool TestLayerCurveSourceEquations(const fs::path& project,
             return Expect(count == row.at("expected").size(), "Curve blend presence differs from source equations");
         };
         if (!check(actual)) return false;
-        if (definition.curves == VansLayerCurveMode::Blend)
-        {
-            VansPosePayload curveOnly;
-            curveOnly.curves = VansPosePayloadMixer::BlendCurveSamples(base.curves, layer.curves, alpha);
-            if (!check(curveOnly)) return false;
-        }
         ++sampleCount;
     }
     std::cout << "UE_SOURCE_CURVE_BLEND " << (clips ? "authored_inputs=" : "scalar_cases=")
@@ -24315,6 +24528,24 @@ bool TestAudioSourcePoolContract()
             }
         }
         manager.Clear();
+        VansAudioNode stream;
+        VansAudioProperties properties;
+        properties.m_FilePath = glitchAudio.string();
+        properties.m_PlayMode = VansAudioPlayMode::Streaming;
+        properties.m_Loop = true; properties.m_Volume = 0;
+        const bool opened = stream.Open(properties);
+        passed = Expect(opened, "Streaming decoder did not open the real audio fixture") && passed;
+        if (opened)
+            for (int cycle = 0; cycle < 16; ++cycle)
+            {
+                stream.Play();
+                passed = Expect(stream.IsPlaying(), "Streaming replay did not publish buffered audio") && passed;
+                stream.Pause(); stream.Tick();
+                passed = Expect(stream.IsPaused(), "Streaming Tick resumed a paused source") && passed;
+                stream.Stop(); stream.Tick();
+                passed = Expect(!stream.IsPlaying(), "Streaming Tick resumed a stopped source") && passed;
+            }
+        stream.Close();
     }
     system.SetSourceLimit(1);
     passed = Expect(system.GetActiveSourceLeaseCount() == 0 &&
@@ -25339,7 +25570,7 @@ bool TestAudioReverbZoneRuntimeProjection()
 
 bool TestExposureParameterContract()
 {
-	if (!Expect(sizeof(VansGraphics::VansPostProcessParamsGPU) == 240,
+	if (!Expect(sizeof(VansGraphics::VansPostProcessParamsGPU) == 624,
 		"Post-process UBO size changed unexpectedly"))
 		return false;
 	if (!Expect(offsetof(VansGraphics::VansPostProcessParamsGPU, m_BloomIntensity) == 16,
@@ -25351,7 +25582,7 @@ bool TestExposureParameterContract()
 	if (!Expect(offsetof(VansGraphics::VansPostProcessParamsGPU, m_EnableAutoExposure) == 100,
 		"Post-process auto exposure flag is not aligned with the shader UBO"))
 		return false;
-	if (!Expect(sizeof(VansGraphics::VansBloomShapeParamsGPU) == 32,
+	if (!Expect(sizeof(VansGraphics::VansBloomShapeParamsGPU) == 64,
 		"Bloom shape UBO size changed unexpectedly"))
 		return false;
 
@@ -25860,11 +26091,13 @@ bool TestPunctualShadowPayloadCapacity()
     if (!Expect(!lights.AddRectLight(author) && !VansLightManager::BuildPreparedRectLight(author,prepared),
         "Invalid negative Rect flux was accepted")) return false;
 
-	VansCascadeCameraData camera{};
+	VansRenderPunctualShadowFrameInput shadowInput;
+	auto& camera = shadowInput.camera;
     camera.position={0,0,0}; camera.forward={0,0,-1}; camera.up={0,1,0};
     camera.verticalFovRadians=glm::radians(60.0f); camera.aspectRatio=1.0f;
     camera.nearPlane=.1f; camera.farPlane=30.0f;
-	const auto shadowInput = lights.BuildPunctualShadowFrameInput(camera);
+	const auto packedFrame = lights.BuildRenderLightFrameData(lights.PrepareDirectionalLighting(), &shadowInput);
+	if (!Expect(shadowInput.IsComplete() && packedFrame.IsComplete(), "Light frame publication failed")) return false;
 	VansPunctualShadowManager shadows(256, 128, 2);
 	shadows.PrepareFrame(shadowInput.camera, shadowInput.lights, 1);
 
@@ -25896,11 +26129,11 @@ bool TestPunctualShadowPayloadCapacity()
     }
     if (!Expect(ownerKeys[0]!=ownerKeys[1],"Rect 256/511 shadow owner keys collided")) return false;
 
-	std::vector<std::uint8_t> payload;
+	std::vector<std::uint8_t> payload(VansLightManager::GetLightBufferPayloadSize(), 0xcd);
 	return Expect(shadows.GetGPUShadowData().size() == shadowInput.lights.size() &&
-		VansLightManager::BuildRenderLightBufferPayload(lights.BuildRenderLightFrameData(lights.PrepareDirectionalLighting()),
-			shadows.GetGPUShadowData(), shadows.GetGPUShadowViews(), payload) &&
-		payload.size() == VansLightManager::GetLightBufferPayloadSize(),
+		VansLightManager::BuildRenderLightBufferPayload(packedFrame,
+			shadows.GetGPUShadowData(), shadows.GetGPUShadowViews(), payload.data(), payload.size()) &&
+		!VansLightManager::BuildRenderLightBufferPayload(packedFrame, {}, {}, nullptr, payload.size()),
 		"Supported punctual lights overflowed the shared shadow metadata payload");
 }
 
@@ -25960,6 +26193,97 @@ bool TestPunctualShadowResolutionAndPendingLifecycle()
 	return Expect(pendingManager.GetStatistics().usedAtlasPages == 6 &&
 		pendingManager.GetStatistics().allocationFailures == 0,
 		"Unselected pending point allocation leaked Atlas pages");
+}
+
+bool TestMovingPunctualShadowFramePublication()
+{
+    using namespace VansGraphics;
+    VansPunctualShadowCameraData camera;
+    for (const auto type : {VansPunctualShadowLightType::Spot, VansPunctualShadowLightType::Rect,
+        VansPunctualShadowLightType::Point})
+    {
+        VansPunctualShadowManager manager(1024, 128, 2);
+        VansPunctualShadowLightInput light;
+        light.stableLightId = 77;
+        light.type = type;
+        light.intensity = 5;
+        light.radius = 15;
+        light.direction = glm::normalize(glm::vec3(.2f, -.3f, 1));
+        light.settings.castShadows = true;
+        light.settings.policy = VansShadowPolicy::Hero;
+        light.settings.resolution = VansShadowResolution::R128;
+        light.settings.updateMode = type == VansPunctualShadowLightType::Point ?
+            VansShadowUpdateMode::EveryFrame : VansShadowUpdateMode::OnChange;
+        const uint32_t faces = type == VansPunctualShadowLightType::Spot ? 1u : 6u;
+        manager.PrepareFrame(camera, {light}, 1);
+        if (!Expect(manager.GetRenderJobs().size() == faces &&
+            (manager.GetGPUShadowData()[0].flags & VansShadowGPU_HasAtlas) == 0,
+            "New unsubmitted allocation became a resident shadow")) return false;
+        manager.NotifyRenderJobsSubmitted();
+        for (uint64_t frame = 2; frame <= 12; ++frame)
+        {
+            light.position.x += .001f;
+            light.direction = glm::normalize(light.direction + glm::vec3(.001f, .0003f, 0));
+            manager.PrepareFrame(camera, {light}, frame);
+            const auto& jobs = manager.GetRenderJobs();
+            const auto& gpu = manager.GetGPUShadowData()[0];
+            if (!Expect(jobs.size() == faces && (gpu.flags & VansShadowGPU_HasAtlas) != 0 &&
+                gpu.firstView != VANS_INVALID_SHADOW_INDEX && gpu.viewCount == faces,
+                "Moving resident light fell back despite a complete same-frame shadow update")) return false;
+            for (const auto& job : jobs)
+            {
+                const auto index = gpu.firstView + job.faceIndex;
+                if (!Expect(manager.GetGPUShadowViews()[index].worldToShadow == job.worldToShadow &&
+                    job.shadowViewIndex == index,
+                    "Moving light sampled a matrix different from its current shadow write")) return false;
+            }
+            const auto age = manager.CaptureDebugSnapshot().lights[0].lastRenderedFrame;
+            if (!Expect(age < frame, "Preparing a shadow write committed it before GPU submission")) return false;
+            // A failed submission must not become persistent cache content.
+            if (frame != 5) manager.NotifyRenderJobsSubmitted();
+            else if (!Expect(manager.CaptureDebugSnapshot().lights[0].lastRenderedFrame == age,
+                "Unsubmitted moving shadow changed persistent cache age")) return false;
+        }
+        if (type == VansPunctualShadowLightType::Point)
+        {
+            light.settings.castShadows = false;
+            manager.PrepareFrame(camera, {light}, 13);
+            if (!Expect(manager.GetRenderJobs().empty() &&
+                (manager.GetGPUShadowData()[0].flags & VansShadowGPU_HasAtlas) == 0,
+                "Disabled moving point retained its six-face handle")) return false;
+            continue;
+        }
+        auto budget = manager.GetBudget();
+        budget.maxDirtyTexelsPerFrame = 0;
+        manager.SetBudget(budget);
+        light.position.x += .02f;
+        manager.PrepareFrame(camera, {light}, 13);
+        if (!Expect(manager.GetRenderJobs().empty() &&
+            (manager.GetGPUShadowData()[0].flags & VansShadowGPU_HasAtlas) == 0,
+            "Unscheduled changed projection exposed stale depth")) return false;
+        budget.maxDirtyTexelsPerFrame = 128 * 128;
+        if (type == VansPunctualShadowLightType::Rect)
+        {
+            manager.SetBudget(budget);
+            manager.PrepareFrame(camera, {light}, 14);
+            if (!Expect(manager.GetRenderJobs().empty() &&
+                (manager.GetGPUShadowData()[0].flags & VansShadowGPU_HasAtlas) == 0,
+                "Rect cube published an incomplete one-face update")) return false;
+        }
+        budget.maxDirtyTexelsPerFrame *= faces;
+        manager.SetBudget(budget);
+        manager.PrepareFrame(camera, {light}, 15);
+        if (!Expect(manager.GetRenderJobs().size() == faces &&
+            (manager.GetGPUShadowData()[0].flags & VansShadowGPU_HasAtlas) != 0,
+            "Moving shadow did not recover when its full update fit the budget")) return false;
+        manager.NotifyRenderJobsSubmitted();
+        light.settings.castShadows = false;
+        manager.PrepareFrame(camera, {light}, 16);
+        if (!Expect(manager.GetRenderJobs().empty() &&
+            (manager.GetGPUShadowData()[0].flags & VansShadowGPU_HasAtlas) == 0,
+            "Disabled moving light retained a shadow handle")) return false;
+    }
+    return true;
 }
 
 bool TestPointShadowAtlasUpdatePolicy()
@@ -26063,6 +26387,25 @@ bool TestPointShadowAtlasUpdatePolicy()
         for (uint32_t row = 0; row < 4; ++row)
             matrixDifference = (std::max)(matrixDifference, std::abs(movedMatrix[column][row] - oldSecondaryMatrix[column][row]));
     if (!Expect(matrixDifference > 1e-4f, "Secondary point light retained its old matrix after a successful projection update")) return false;
+
+    // 缓存包含动态投射物，图集位置不能屏蔽真实旧/新范围或全局失效。
+    budget.maxDirtyTexelsPerFrame = 12u * 128u * 128u;
+    manager.SetBudget(budget);
+    uint64_t invalidationFrame = 9;
+    for (const auto reason : {VansShadowDirty_CasterGeometry, VansShadowDirty_CasterTransform,
+        VansShadowDirty_DynamicCaster, VansShadowDirty_CasterMaterial})
+    for (const bool bounded : {false, true})
+    {
+        if (bounded)
+            manager.InvalidateCastersInBounds({glm::vec3(0, -1, 1), glm::vec3(6, 1, 3)}, {}, reason);
+        else manager.InvalidateAllCasters(reason);
+        manager.PrepareFrame(camera, lights, invalidationFrame);
+        if (!Expect(manager.GetRenderJobs().size() == 12 && completeGroups(manager.GetRenderJobs()) &&
+            manager.HasRenderJobs(VANS_PUNCTUAL_SHADOW_SECONDARY_ATLAS_INDEX),
+            "Secondary point cache ignored a real caster invalidation")) return false;
+        manager.NotifyRenderJobsSubmitted();
+        invalidationFrame += 3;
+    }
 
     const auto checkBalanced = [&](bool mixedResolution)
     {
@@ -26202,7 +26545,7 @@ bool TestSSRShaderDependencyContract()
     if (sourceFile.is_relative()) sourceFile = std::filesystem::absolute(sourceFile);
     const auto shaderRoot = sourceFile.parent_path().parent_path().parent_path() / "EngineAssets/Shaders";
     const Vans::VansShaderCompiler compiler;
-    for (const char* program : {"SSR_CLASSIFY", "SSR_TRACE", "SSR_TEMPORALAA"})
+    for (const char* program : {"SSR_TRACE", "SSR_TEMPORALAA"})
     {
         Vans::VansShaderCompileRequest request;
         request.programId = program;
@@ -26215,7 +26558,7 @@ bool TestSSRShaderDependencyContract()
             [](const auto& path) { return path.filename() == "SSRRay.glsl"; }),
             "SSR production dependency scan omitted the shared SSR ray and reprojection helper")) return false;
     }
-    std::cout << "SSR_SHADER_DEPENDENCY_CPU_PASS programs=3 unresolved=0\n";
+    std::cout << "SSR_SHADER_DEPENDENCY_CPU_PASS programs=2 unresolved=0\n";
     return true;
 }
 
@@ -28000,7 +28343,7 @@ bool TestAtmosphereMathAndDataContract()
     // 系数只改变场景能量，CSM 相机与未缩放天体必须保持同一输入。
     VansLightManager directLights;
     if (!Expect(directLights.AddDirectionalLight(dayLight), "Directional source admission failed")) return false;
-    VansCascadeCameraData directCamera{};
+    VansPunctualShadowCameraData directCamera{};
     directCamera.position = {0, 2, 5}; directCamera.forward = {0, 0, -1}; directCamera.up = {0, 1, 0};
     directCamera.verticalFovRadians = glm::radians(60.0f); directCamera.aspectRatio = 16.0f / 9.0f;
     directCamera.nearPlane = 0.1f; directCamera.farPlane = 1000.0f;
@@ -28249,7 +28592,7 @@ bool TestAtmosphereMathAndDataContract()
 		localMediaInjectionShader.find("NearMediaRayDistanceFromViewDepth") != std::string::npos &&
 		nearMediaTemporalCommon.find("previousViewDepth") != std::string::npos &&
 		localMediaInjectionShader.find("length(worldPosition - previousCamera)") == std::string::npos &&
-		localMediaIntegrationShader.find("sliceStartViewDepth") != std::string::npos &&
+		localMediaIntegrationShader.find("sliceStartDistance = sliceEndDistance;") != std::string::npos &&
 		localMediaIntegrationShader.find("sliceStartDistance, sliceEndDistance") != std::string::npos &&
 		mediaComposition.find("NearMediaRayDistanceFromViewDepth") != std::string::npos &&
 		mediaComposition.find("NearMediaViewDepthFromRayDistance") != std::string::npos &&
@@ -28282,9 +28625,9 @@ bool TestAtmosphereMathAndDataContract()
 	}
 	if (!Expect(
 		localMediaInjectionShader.find("readonly buffer LocalFogVolumes") != std::string::npos &&
-		localMediaInjectionShader.find("readonly buffer LocalFogTileHeaders") != std::string::npos &&
-		localMediaInjectionShader.find("readonly buffer LocalFogTileIndices") != std::string::npos &&
-		localMediaInjectionShader.find("localFogTileOverflow") != std::string::npos &&
+		localMediaInjectionShader.find("readonly buffer LocalFogTileMasks") != std::string::npos &&
+		localMediaInjectionShader.find("LocalFogTileIndices") == std::string::npos &&
+		localMediaInjectionShader.find("findLSB(mask[word])") != std::string::npos &&
 		localMediaInjectionShader.find("distanceToFaceMeters") != std::string::npos &&
 		localMediaInjectionShader.find("IntersectLocalFogSliceSegment") != std::string::npos &&
 		localMediaInjectionShader.find("overlapDistance / sliceThickness") != std::string::npos &&
@@ -28302,7 +28645,7 @@ bool TestAtmosphereMathAndDataContract()
 			"volume.worldToLocal * vec4(worldPosition, 1.0)") == std::string::npos &&
 		localMediaInjectionShader.find("EvaluateLocalFogDensityFactor") != std::string::npos &&
 		localMediaInjectionShader.find("NearMediaSubFroxelJitter") != std::string::npos &&
-		localMediaInjectionShader.find("localFogTileGridAndLimits.w > 0.5") != std::string::npos &&
+		localMediaInjectionShader.find("sliceHistoryAndJitter.w > 0.5") != std::string::npos &&
 		localMediaInjectionShader.find("mix(overlapStartDistance") != std::string::npos &&
 		localMediaInjectionShader.find("localMediaHistory") == std::string::npos &&
 		localMediaInjectionShader.find("densityDelta") == std::string::npos &&
@@ -28350,7 +28693,7 @@ bool TestAtmosphereMathAndDataContract()
 		nearMediaSystemSource.find("RefreshLocalFogRegistry") != std::string::npos &&
 		nearMediaSystemSource.find("GetSceneObjectCollectionGeneration") != std::string::npos &&
 		nearMediaSystemHeader.find("std::array<FrameBuffers, VansCommandRecordingConfig::MaximumFramesInFlight> m_FrameBuffers") != std::string::npos &&
-		nearMediaSystemSource.find("frame.localFogTileHeaders.SetBufferData") != std::string::npos &&
+		nearMediaSystemSource.find("frame.localFogTileMasks.SetBufferData") != std::string::npos &&
 		nearMediaSystemSource.find("FindComputeShader(\"NearMediaLighting\")") != std::string::npos &&
 		nearMediaSystemSource.find("FindComputeShader(\"LocalMediaTemporalResolve\")") != std::string::npos &&
 		shaderRegistrationSource.find(
@@ -28358,11 +28701,11 @@ bool TestAtmosphereMathAndDataContract()
 		nearMediaSystemSource.find("m_RawInjectionInitialized") != std::string::npos &&
 		nearMediaSystemSource.find("m_InjectionInitialized[target]") != std::string::npos &&
 		nearMediaSystemSource.find("m_Injection[target], m_HistoryValid") == std::string::npos &&
-		nearMediaSystemSource.find("DispatchCompute(*m_InjectionShader") <
+		nearMediaSystemSource.find("DispatchCompute(injection,") <
 			nearMediaSystemSource.find("DispatchCompute(*m_LightingShader") &&
 		nearMediaSystemSource.find("DispatchCompute(*m_LightingShader") <
-			nearMediaSystemSource.find("DispatchCompute(*m_TemporalResolveShader") &&
-		nearMediaSystemSource.find("DispatchCompute(*m_TemporalResolveShader") <
+			nearMediaSystemSource.find("DispatchCompute(temporal,") &&
+		nearMediaSystemSource.find("DispatchCompute(temporal,") <
 			nearMediaSystemSource.find("DispatchCompute(*m_IntegrationShader") &&
 		nearMediaSystemSource.find("m_HistoryValid = false") != std::string::npos &&
 		nearMediaSystemSource.find("effectiveFarDistanceMeters") != std::string::npos &&
@@ -28370,7 +28713,7 @@ bool TestAtmosphereMathAndDataContract()
 		nearMediaSystemSource.find("m_PreviousEffectiveFarDistanceMeters") != std::string::npos &&
 		nearMediaSystemSource.find("VansLocalFogFieldResourceTable::RegisterScalar") != std::string::npos &&
 		nearMediaSystemSource.find("VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK") != std::string::npos &&
-		nearMediaSystemHeader.find("sizeof(VansNearMediaParamsGPU) == 64") != std::string::npos &&
+		nearMediaSystemHeader.find("sizeof(VansNearMediaParamsGPU) == 48") != std::string::npos &&
 		nearMediaSystemHeader.find("sizeof(VansLocalFogVolumeGPU) == 272") != std::string::npos &&
 		nearMediaSystemHeader.find("void InvalidateHistory()") != std::string::npos &&
 		rendererSource.find("nearMedia->InvalidateHistory()") != std::string::npos &&
@@ -29973,10 +30316,15 @@ bool TestClothAuthoringPreviewContract()
     SetSerializedObjectField(pbrRoot, "parameters", CreatePbrMaterialAuthoringParameters(1,1,1,0,1,1));
     SetSerializedObjectField(pbrRoot, "textures", VansSerializedValue::Object({{"basecolor", reference}}));
     const auto pbr = BuildRuntimeMaterialPreviewChange(path, pbrRoot);
+    const auto leafDefaults=WriteTreeLeafMaterialParameters({});
+    const auto ordinaryCount=FindObjectField(pbrRoot,"parameters")->objectFields.size();
     if (!Expect(pbr.textures.size() == 1 && pbr.textures[0].slot == "basecolor" &&
-        pbr.parameters.size() == 10 && std::count_if(pbr.parameters.begin(), pbr.parameters.end(),
-            [](const auto& edit) { return edit.parameterPath.rfind("leaf/", 0) == 0; }) == 6,
-        "Full PBR preview must preserve its four ordinary values and restore six leaf defaults")) return false;
+        pbr.parameters.size() == ordinaryCount+leafDefaults.objectFields.size() &&
+        std::count_if(pbr.parameters.begin(), pbr.parameters.end(),
+            [](const auto& edit) { return edit.parameterPath.rfind("leaf/", 0) == 0; }) == leafDefaults.objectFields.size() &&
+        std::count_if(pbr.parameters.begin(),pbr.parameters.end(),[](const auto& edit)
+            {return edit.parameterPath=="specular" && std::get<float>(edit.value)==0.5f;})==1,
+        "Full PBR preview must preserve current author values including specular and restore canonical leaf defaults")) return false;
     auto groupedRoot = pbrRoot;
     SetSerializedObjectField(groupedRoot, "customParameters", VansSerializedValue::Object({
         {"strength", VansSerializedValue::Float(.4f)}}));
@@ -29992,12 +30340,13 @@ bool TestClothAuthoringPreviewContract()
         const auto customTextures = BuildRuntimeMaterialPreviewChange(path, groupedRoot, "/asset/customTextures");
         const auto full = BuildRuntimeMaterialPreviewChange(path, groupedRoot);
         const auto missing = BuildRuntimeMaterialPreviewChange(path, groupedRoot, "/asset/parameters/missing");
-        if (!Expect(parameters.textures.empty() && parameters.parameters.size() == 10 &&
+        if (!Expect(parameters.textures.empty() && parameters.parameters.size() == ordinaryCount+leafDefaults.objectFields.size() &&
             customParameters.textures.empty() && customParameters.parameters.size() == 1 &&
             customParameters.parameters[0].parameterPath == "customParameters/strength" &&
             textures.parameters.empty() && textures.textures.size() == 1 && textures.textures[0].slot == "basecolor" &&
             customTextures.parameters.empty() && customTextures.textures.size() == 1 && customTextures.textures[0].slot == "detail" &&
-            full.parameters.size() == 11 && full.textures.size() == 2 && missing.Empty(),
+            full.parameters.size() == parameters.parameters.size()+customParameters.parameters.size() &&
+            full.textures.size() == textures.textures.size()+customTextures.textures.size() && missing.Empty(),
             "Inspector material group preview escaped its edited group or lost full restoration")) return false;
     }
     auto customRoot=pbrRoot;
@@ -32554,16 +32903,17 @@ bool TestVolumetricParticleInjectionContract()
 		"EditorCore" / "Windows" / "VansInspectorWindow.cpp");
 	const std::size_t prewarmTransform = particleBuilder.find("SetOwnerWorldTransform(");
 	const std::size_t playOnAwake = particleBuilder.find("component->Play()");
-	const std::size_t particleSignal = sceneSource.find("Particle::SignalUpdate");
-	const std::size_t materialCapture = sceneSource.find("Material::CaptureFrameData", particleSignal);
-	const std::size_t particleWait = sceneSource.find("Particle::WaitForUpdate", materialCapture);
+	const auto signal = sceneSource.find("m_ParticleManager.TickMainThread(");
+	const auto capture = sceneSource.find("RenderData::CaptureTransformsAndShadowDraws", signal);
+	const auto wait = sceneSource.find("m_ParticleManager.WaitForUpdateAndSwap()", signal);
+	const auto publish = sceneSource.find("m_ParticleManager.ForEachRuntime(", signal);
 	if (!Expect(
 		nearMedia.find("if (!featureRequested)") != std::string::npos &&
 		nearMedia.find("CreateVolumetricParticleResources()") != std::string::npos &&
 		nearMedia.find("m_VolumetricParticleFeatureRequested &&") != std::string::npos &&
 		nearMedia.find("m_NearMediaUnifiedInjectionShader") != std::string::npos &&
-		nearMedia.find("BuildNearMediaPassBindings(false)") != std::string::npos &&
-		nearMedia.find("BuildNearMediaPassBindings(true)") != std::string::npos &&
+		nearMedia.find("CreateDescriptors(false)") != std::string::npos &&
+		nearMedia.find("CreateDescriptors(true)") != std::string::npos &&
 		nearMedia.find("{ 5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE") != std::string::npos &&
 		nearMedia.find("{ 6, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE") != std::string::npos &&
 		nearMedia.find("bindings[index].binding == 10u") != std::string::npos &&
@@ -32596,9 +32946,7 @@ bool TestVolumetricParticleInjectionContract()
 		!fs::exists(shaderRoot / "VolumetricParticleInjection.comp") &&
 		prewarmTransform != std::string::npos && playOnAwake != std::string::npos &&
 		prewarmTransform < playOnAwake &&
-		particleSignal != std::string::npos && materialCapture != std::string::npos &&
-		particleWait != std::string::npos && particleSignal < materialCapture &&
-		materialCapture < particleWait &&
+		signal < capture && capture < wait && wait < publish && publish != std::string::npos &&
 		nearMedia.find("m_VolumetricParticlePassSets[target], 5") == std::string::npos &&
 		nearMedia.find("m_VolumetricParticlePassSets[target], 6") == std::string::npos &&
 		temporal.find("VANS_NEAR_MEDIA_WITH_PARTICLE_REACTIVE_HISTORY 1") !=
@@ -34046,6 +34394,7 @@ bool TestGIReceiverVisibilityGpuContract();
 bool TestGIReceiverMotionEditorContract(const std::string& projectRoot, const std::string& configPath);
 bool TestDirectionalSceneLightingVisualContract(const std::string& projectRoot, const std::string& configPath);
 bool RunGlassExposureConsumersGpuContractTests(const char* project, const char* evidence, std::string_view mode);
+bool RunPostProcessCompositionContractTests();
 bool TestTerrainRvtEditorContract(const std::string& projectRoot, const std::string& configPath,
     const std::string& outputDirectory);
 bool TestClothLightingGpuContract(const char* referenceDirectory,const char* reportPath);
@@ -34424,6 +34773,8 @@ int main(int argc, char** argv)
 	if (argc == 2 && std::string(argv[1]) == "--shader-stage-sharing") return TestShaderStageSharingContract() ? 0 : 212;
 	if (argc == 2 && std::string(argv[1]) == "--vehicle-ground") return TestVehicleRoadSupport() ? 0 : 1;
 	if(argc==2&&std::string(argv[1])=="--physics-capsule-query")return TestPhysicsCapsuleQueryContract()?0:1;
+    if(argc==2&&std::string(argv[1])=="--physics-hinge-door")return TestPhysicsHingeDoorContract()?0:1;
+    if(argc==3&&std::string(argv[1])=="--physics-hinge-door")return TestPhysicsHingeDoorContract(argv[2])?0:1;
 	if(argc==2&&std::string(argv[1])=="--als-ragdoll-profile")return TestALSProjectRagdollProfileContract()?0:1;
 	if (argc == 2 && std::string(argv[1]) == "--gameplay-frame-order")
 		return TestGameplayFrameOrder() ? 0 : 3;
@@ -34524,6 +34875,8 @@ int main(int argc, char** argv)
 		return TestMeshGeometryGpuContract(true, [&](auto& device) { TestAnimationDependencyPlanGpu(device, argv[2]); }, 512, VansGraphics::VansPresentationMode::Offscreen) ? 0 : 185;
 	if (argc == 4 && std::string(argv[1]) == "--spline-ik-scene-gpu")
 		return TestMeshGeometryGpuContract(true, [&](auto& device) { TestSplineIKSceneGpu(device, argv[2], argv[3]); }, 1024, VansGraphics::VansPresentationMode::Offscreen) ? 0 : 185;
+	if ((argc == 4 || argc == 5) && std::string(argv[1]) == "--local-animator-scene-gpu")
+		return TestMeshGeometryGpuContract(true, [&](auto& device) { TestLocalAnimatorSceneGpu(device, argv[2], argv[3], argc == 5 ? std::stoi(argv[4]) : 195); }, 1024, VansGraphics::VansPresentationMode::Offscreen) ? 0 : 185;
 	if (argc == 4 && std::string(argv[1]) == "--game-fiber-scene-gpu")
 		return TestMeshGeometryGpuContract(true, [&](auto& device) { TestGameFiberSceneGpu(device, argv[2], argv[3]); }, 1024, VansGraphics::VansPresentationMode::Offscreen) ? 0 : 185;
 	if (argc == 4 && std::string(argv[1]) == "--light-goes-on-lighting-gpu")
@@ -34534,13 +34887,16 @@ int main(int argc, char** argv)
 		return TestMeshGeometryGpuContract(true, [&](auto& device) { TestAnimationScenePreviewGpu(device, argv[2]); }, 512, VansGraphics::VansPresentationMode::Offscreen) ? 0 : 185;
     if (argc == 2 && std::string(argv[1]) == "--cascade-shadow-gpu")
         return TestMeshGeometryGpuContract(true, [&](auto& device) { VerifyCascadeShadowReceiverGpu(device); }) ? 0 : 185;
+    if (argc == 2 && std::string(argv[1]) == "--punctual-shadow-gpu")
+		return TestMeshGeometryGpuContract(true, [&](auto& device) { VerifyPunctualShadowReceiverGpu(device); VerifyRectShadowPCSSGpu(device); }) ? 0 : 185;
     if (argc == 4 && std::string(argv[1]) == "--gi-receiver-motion-editor")
         return TestGIReceiverMotionEditorContract(argv[2], argv[3]) ? 0 : 194;
 	if (argc == 4 && std::string(argv[1]) == "--directional-scene-lighting-visual")
 		return TestDirectionalSceneLightingVisualContract(argv[2], argv[3]) ? 0 : 194;
 	if ((argc == 4 || (argc == 5 &&
 		(std::string_view(argv[4]) == "--fsr-temporal" || std::string_view(argv[4]) == "--direct-transmission" ||
-		 std::string_view(argv[4]) == "--post-process-effects" || std::string_view(argv[4]) == "--post-process-4k"))) &&
+		 std::string_view(argv[4]) == "--post-process-effects" || std::string_view(argv[4]) == "--post-process-4k" ||
+         std::string_view(argv[4]) == "--post-process-native-4k"))) &&
         std::string(argv[1]) == "--glass-exposure-consumers-gpu")
 		return RunGlassExposureConsumersGpuContractTests(argv[2], argv[3], argc == 5 ? argv[4] : "") ? 0 : 194;
     if ((argc == 4 || argc == 5) && std::string(argv[1]) == "--terrain-rvt-editor")
@@ -34747,6 +35103,10 @@ int main(int argc, char** argv)
     }
 	if (argc == 2 && std::string(argv[1]) == "--navigation-ai")
 		return RunNavigationAIContractTests() ? 0 : 148;
+	if (argc == 4 && std::string(argv[1]) == "--navigation-scene-audit")
+		return RunNavigationSceneAudit(argv[2], argv[3]) ? 0 : 148;
+	if (argc == 4 && std::string(argv[1]) == "--office-physics-probe")
+		return RunNavigationSceneAudit(argv[2], argv[3], true) ? 0 : 148;
 	if (argc == 2 && std::string(argv[1]) == "--navigation-source-capture")
 		return RunNavigationSourceCaptureContractTests() ? 0 : 148;
 	if (argc == 2 && std::string(argv[1]) == "--crowd-contact")
@@ -34890,6 +35250,10 @@ int main(int argc, char** argv)
 		return TestAnimationSocketAttachmentAuthoringContract() ? 0 : 154;
 	if (argc == 2 && std::string(argv[1]) == "--spline-ik")
 		return RunSplineIKContractTests() ? 0 : 129;
+	if (argc == 2 && std::string(argv[1]) == "--local-animator")
+		return RunLocalAnimatorContractTests() ? 0 : 129;
+	if (argc == 4 && std::string(argv[1]) == "--local-animator-project")
+		return RunOfficeMaleLocalAnimatorProjectContract(argv[2], argv[3]) ? 0 : 129;
 	if (argc == 2 && std::string(argv[1]) == "--procedural-animation")
 		return RunProceduralAnimationContractTests() ? 0 : 129;
 	if (argc == 2 && std::string(argv[1]) == "--retarget-bake")
@@ -34994,9 +35358,11 @@ int main(int argc, char** argv)
 		return TestAnimationV2RetargetSceneContract() ? 0 : 115;
 	if (argc == 2 && std::string(argv[1]) == "--point-shadow-atlas-policy")
 		return TestPunctualShadowPayloadCapacity() && TestDualPunctualShadowAtlasOwnership() &&
-			TestPunctualShadowResolutionAndPendingLifecycle() && TestPointShadowAtlasUpdatePolicy() ? 0 : 128;
+			TestPunctualShadowResolutionAndPendingLifecycle() && TestPointShadowAtlasUpdatePolicy() &&
+            TestMovingPunctualShadowFramePublication() ? 0 : 128;
 	if (argc == 2 && std::string_view(argv[1]) == "--post-process")
-		return TestExposureParameterContract() && TestPostProcessSceneSettingsProjection() ? 0 : 221;
+		return TestExposureParameterContract() && TestPostProcessSceneSettingsProjection()
+            && RunPostProcessCompositionContractTests() && TestRuntimeComponentKeyCanonicalizationContract() ? 0 : 221;
 	if (argc != 1)
 	{
 		std::cerr << "[ForestContractTests] Unknown command or argument count: " << argv[1] << std::endl;
@@ -35347,7 +35713,7 @@ int main(int argc, char** argv)
 		return 21;
 	if (!TestPunctualShadowPayloadCapacity() || !TestDualPunctualShadowAtlasOwnership())
 		return 22;
-	if (!TestPunctualShadowResolutionAndPendingLifecycle())
+	if (!TestPunctualShadowResolutionAndPendingLifecycle() || !TestMovingPunctualShadowFramePublication())
 		return 76;
 	if (!TestGIProbeUpdateScheduleContract())
 		return 75;

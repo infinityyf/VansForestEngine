@@ -104,9 +104,9 @@ bool RunTreeLodGpuContractTests()
             VansDirectionalLightGPU sun{};
             sun.m_Intensity=1.0f;
             lightFrame.directionalLights.push_back(sun);
-            std::vector<std::uint8_t> lightPayload;
+            std::vector<std::uint8_t> lightPayload(VansLightManager::GetLightBufferPayloadSize(), 0xcd);
             Require(VansLightManager::BuildRenderLightBufferPayload(
-                lightFrame, {}, {}, lightPayload), "Light payload failed");
+                lightFrame, {}, {}, lightPayload.data(), lightPayload.size()), "Light payload failed");
 			const void* data[]={&camera,trees.data(),counts.data(),indices.data(),infos.data(),lightPayload.data(),lodStates.data()};
 			const size_t sizes[]={sizeof(camera),sizeof(trees),sizeof(counts),sizeof(indices),sizeof(infos),lightPayload.size(),sizeof(lodStates)};
 			for(size_t i=0;i<7;++i){
@@ -212,7 +212,7 @@ bool RunTreeLodGpuContractTests()
             sun.m_ShadowMatrix[1]=glm::orthoRH_NO(-10.f,10.f,-10.f,10.f,100.f,1200.f);
             lightFrame.directionalLights[0]=sun;
             Require(VansLightManager::BuildRenderLightBufferPayload(
-                lightFrame, {}, {}, lightPayload) &&
+                lightFrame, {}, {}, lightPayload.data(), lightPayload.size()) &&
                 r.buffers[5].SetBufferData(lightPayload.data(),0,lightPayload.size()),
                 "Cascade light upload failed");
 			lodStates.fill(TreeLodStateGPU{});
@@ -236,7 +236,7 @@ bool RunTreeLodGpuContractTests()
             sun.m_ShadowMatrix[2]=glm::orthoRH_NO(-60.f,60.f,-10.f,10.f,.1f,600.f);
             sun.m_CascadeTexelSize=glm::vec4(1.f);
             lightFrame.directionalLights[0]=sun;
-            Require(VansLightManager::BuildRenderLightBufferPayload(lightFrame, {}, {}, lightPayload) &&
+            Require(VansLightManager::BuildRenderLightBufferPayload(lightFrame, {}, {}, lightPayload.data(), lightPayload.size()) &&
                 r.buffers[5].SetBufferData(lightPayload.data(),0,lightPayload.size()),
                 "Far cascade light upload failed");
             trees[4].staticBoundsSphere.w=.25f;
@@ -345,7 +345,7 @@ bool RunTreeLodGpuContractTests()
             for (uint32_t lod = 0; lod < lods; ++lod)
                 infos[lod] = {lod * batchCapacity, batchCapacity, {0,0}};
             lodStates.fill(TreeLodStateGPU{});
-            Require(VansLightManager::BuildRenderLightBufferPayload(lightFrame, {}, {}, lightPayload) &&
+            Require(VansLightManager::BuildRenderLightBufferPayload(lightFrame, {}, {}, lightPayload.data(), lightPayload.size()) &&
                 r.buffers[5].SetBufferData(lightPayload.data(),0,lightPayload.size()) &&
                 r.buffers[1].SetBufferData(trees.data(),0,sizeof(trees)) &&
                 r.buffers[4].SetBufferData(infos.data(),0,sizeof(infos)) &&

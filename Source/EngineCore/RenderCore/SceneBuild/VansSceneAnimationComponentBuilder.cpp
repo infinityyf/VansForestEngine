@@ -148,7 +148,9 @@ namespace VansGraphics
 			bool enableRootMotion,
 			bool extractGraphRootMotion,
 			bool normalizeRootPose,
-			const std::string& logOwner)
+			const std::string& logOwner,
+			VansAnimatorRuntimeCompileMode mode = VansAnimatorRuntimeCompileMode::RetargetSource,
+			const std::string& rigOverride = {})
 		{
 			std::string animatorError;
 			const auto assetData = ResolveConfigAssetObject<AnimatorAssetData>(
@@ -159,14 +161,15 @@ namespace VansGraphics
 				animatorError);
 			if (!assetData)
 			{
-				VANS_LOG_WARN("[Retarget] source Animator is unavailable for '"
+				VANS_LOG_WARN("[LoadAnimComp] Animator is unavailable for '"
 					<< logOwner << "': " << animatorError);
 				return nullptr;
 			}
 
 			std::string compileError;
 			VansAnimatorRuntimeCompileOptions options;
-			options.mode = VansAnimatorRuntimeCompileMode::RetargetSource;
+			options.mode = mode;
+			options.animationRigGuidOverride = rigOverride;
 			options.enableRootMotion = enableRootMotion;
 			options.extractGraphRootMotion = extractGraphRootMotion;
 			options.normalizeRootPose = normalizeRootPose;
@@ -208,7 +211,7 @@ namespace VansGraphics
 				compileError);
 			if (!controller)
 			{
-				VANS_LOG_WARN("[Retarget] source Layer Stack failed for '" << logOwner
+				VANS_LOG_WARN("[LoadAnimComp] Layer Stack failed for '" << logOwner
 					<< "': " << compileError);
 				return nullptr;
 			}
@@ -224,7 +227,7 @@ namespace VansGraphics
 				}
 			}
 
-			VANS_LOG("[Retarget] loaded source controller for '" << logOwner
+			VANS_LOG("[LoadAnimComp] loaded controller for '" << logOwner
 				<< "': " << animatorGuid
 				<< " clips=" << controller->GetClipNames().size());
 			return controller;
@@ -328,73 +331,13 @@ namespace VansGraphics
 		std::unique_ptr<VansAnimationController> controller;
 		if (!animatorGuid.empty())
 		{
-			std::string resolveError;
-			const auto assetData = ResolveConfigAssetObject<AnimatorAssetData>(
-				project.repository,
-				animatorGuid,
-				Vans::VansAssetType::AnimatorController,
-				"Animator",
-				resolveError);
-			if (!assetData)
-			{
-				VANS_LOG_WARN("[LoadAnimComp] " << resolveError);
-				return nullptr;
-			}
-
-			std::string compileError;
-			VansAnimatorRuntimeCompileOptions options;
-			options.mode = retargetRequested
-				? VansAnimatorRuntimeCompileMode::ExternalPoseTarget
-				: VansAnimatorRuntimeCompileMode::FullGraph;
-			options.enableTargetPostProcess = true;
-			options.enableRootMotion = enableRootMotion && !retargetRequested;
-			options.extractGraphRootMotion = animConfig.extractGraphRootMotion;
-			options.normalizeRootPose = animConfig.normalizeRootPose;
-			options.animationRigGuidOverride = animConfig.rigGuid;
-			options.rigResolver = [&repository = project.repository](const std::string& guid, std::string& error)
-			{
-				return ResolveConfigAssetObject<VansAnimationRigAsset>(repository, guid,
-					Vans::VansAssetType::AnimationRig, "Animation Rig", error);
-			};
-			options.queryProfileResolver = [&settings = project.settings](const std::string& profile, std::uint32_t& mask, std::string& error)
-			{
-				return settings.ResolvePhysicsQueryProfile(profile, mask, error);
-			};
-			auto compiledController = VansAnimatorRuntimeCompiler::Compile(
-				*assetData,
-				meshAsset->m_AnimImportResult.skeleton,
-				[&repository = project.repository](const AnimatorClipRef& ref,
-					std::shared_ptr<const VansAnimationClipAsset>& clip,
-					std::string& error)
-				{
-					clip = ResolveConfigAssetObject<VansAnimationClipAsset>(repository, ref.assetGuid,
-						Vans::VansAssetType::AnimationClip,
-						"Animation Clip '" + ref.name + "'", error);
-					return clip != nullptr;
-				},
-				[&repository = project.repository](const VansAnimationLayerDefinition& layer,
-					std::shared_ptr<const VansBoneMaskAsset>& mask, std::string& error)
-				{
-					if (layer.maskGuid.empty() && layer.maskPathHint.empty())
-					{
-						mask.reset();
-						return true;
-					}
-					mask = ResolveConfigAssetObject<VansBoneMaskAsset>(repository, layer.maskGuid,
-						Vans::VansAssetType::BoneMask,
-						"Bone Mask for Layer '" + layer.name + "'", error);
-					return mask != nullptr;
-				},
-				options,
-				compileError);
-			if (!compiledController)
-			{
-				VANS_LOG_WARN("[LoadAnimComp] Failed to compile Animator runtime definition: " << compileError);
-				return nullptr;
-			}
-			controller = std::move(compiledController);
-
-			VANS_LOG("[LoadAnimComp] Loaded controller from memory Animator: " << animatorGuid);
+			controller = LoadAnimatorController(project, animatorGuid,
+				meshAsset->m_AnimImportResult.skeleton, nullptr,
+				enableRootMotion && !retargetRequested, animConfig.extractGraphRootMotion,
+				animConfig.normalizeRootPose, objectName,
+				retargetRequested ? VansAnimatorRuntimeCompileMode::ExternalPoseTarget
+					: VansAnimatorRuntimeCompileMode::FullGraph, animConfig.rigGuid);
+			if (!controller) return nullptr;
 		}
 		else
 		{
@@ -545,7 +488,8 @@ namespace VansGraphics
 			}
 		}
 
-		VansAnimationNode* animNode = new VansAnimationNode(nodeName);
+		auto animNodeOwner = std::make_unique<VansAnimationNode>(nodeName);
+		VansAnimationNode* animNode = animNodeOwner.get();
 		if (animConfig.motionModel)
 			animNode->SetCharacterMotionSettings(*animConfig.motionModel);
 		animNode->SetSkeleton(meshAsset->m_AnimImportResult.skeleton);
@@ -557,7 +501,6 @@ namespace VansGraphics
 		{
 			VANS_LOG_WARN("[LoadAnimComp] '" << objectName
 				<< "' failed to create animation GPU binding");
-			delete animNode;
 			return nullptr;
 		}
 		VansAnimationRenderBinding* gpuBindingView = gpuBinding.get();
@@ -566,7 +509,6 @@ namespace VansGraphics
 		{
 			VANS_LOG_WARN("[LoadAnimComp] '" << objectName
 				<< "' controller Rig is incompatible with the target model Skeleton");
-			delete animNode;
 			return nullptr;
 		}
 
@@ -575,18 +517,13 @@ namespace VansGraphics
 		if (retargetRequested)
 		{
 			const Vans::VansSceneAnimationRetargetConfig& retargetConfig = *animConfig.retarget;
-			auto failRetarget = [&]() -> VansAnimationNode*
-			{
-				delete animNode;
-				return nullptr;
-			};
 			if (retargetConfig.profileGuid.empty() ||
 				retargetConfig.sourceModelGuid.empty() ||
 				retargetConfig.sourceAnimatorGuid.empty())
 			{
 				VANS_LOG_WARN("[Retarget] '" << objectName
 					<< "' retarget is enabled but source_model/source_animator is missing");
-				return failRetarget();
+				return nullptr;
 			}
 
 			std::filesystem::path sourceModelPath;
@@ -601,7 +538,7 @@ namespace VansGraphics
 				resolveError))
 			{
 				VANS_LOG_WARN("[Retarget] '" << objectName << "' " << resolveError);
-				return failRetarget();
+				return nullptr;
 			}
 			const std::string fullSourceModelPath = sourceModelPath.string();
 
@@ -611,7 +548,7 @@ namespace VansGraphics
 			{
 				VANS_LOG_WARN("[Retarget] '" << objectName << "' failed to load source skeleton: "
 					<< fullSourceModelPath);
-				return failRetarget();
+				return nullptr;
 			}
 
 			const MotionMatchingSettings* mmSettings =
@@ -629,7 +566,7 @@ namespace VansGraphics
 			{
 				VANS_LOG_WARN("[Retarget] '" << objectName << "' failed to compile source Animator: "
 					<< retargetConfig.sourceAnimatorGuid);
-				return failRetarget();
+				return nullptr;
 			}
 
 			VansRetargetRuntimeDesc retargetDesc;
@@ -647,7 +584,7 @@ namespace VansGraphics
 			{
 				VANS_LOG_WARN("[Retarget] '" << objectName << "' has an invalid profile: "
 					<< retargetProfileError);
-				return failRetarget();
+				return nullptr;
 			}
 			retargetDesc.profileAssetGuid = retargetConfig.profileGuid;
 			retargetDesc.ApplyProfile(*retargetProfile);
@@ -661,8 +598,35 @@ namespace VansGraphics
 				VANS_LOG_WARN("[Retarget] '" << objectName
 					<< "' could not establish the required Source -> Target runtime: "
 					<< retargetBuildError);
-				return failRetarget();
+				return nullptr;
 			}
+		}
+
+		std::vector<VansLocalAnimatorSetup> localSetups;
+		for (const auto& definition : animConfig.localAnimators)
+		{
+			VansLocalAnimatorSetup setup;
+			setup.definition = definition;
+			setup.controller = LoadAnimatorController(project, definition.animatorGuid,
+				animNode->GetSkeleton(), nullptr, false, false, false, objectName,
+				VansAnimatorRuntimeCompileMode::LocalPose,
+				animNode->GetController()->GetAnimationRigAssetGuid());
+			std::string error;
+			const auto mask = ResolveConfigAssetObject<VansBoneMaskAsset>(project.repository,
+				definition.maskGuid, Vans::VansAssetType::BoneMask, "Local Animator Mask", error);
+			if (!setup.controller || !mask)
+			{
+				VANS_LOG_WARN("[LoadAnimComp] Local Animator '" << definition.id << "' failed: " << error);
+				return nullptr;
+			}
+			setup.mask = *mask;
+			localSetups.push_back(std::move(setup));
+		}
+		std::string localError;
+		if (!animNode->ConfigureLocalAnimators(std::move(localSetups), localError))
+		{
+			VANS_LOG_WARN("[LoadAnimComp] " << localError);
+			return nullptr;
 		}
 
 		if (!animatorGuid.empty())
@@ -735,9 +699,9 @@ namespace VansGraphics
 				childNode->SetVertexDeformationState(VansVertexDeformationState{});
 				childNode->MarkAnimationDescriptorDirty();
 			}
-			delete animNode;
 			return nullptr;
 		}
+		animNodeOwner.release(); // Scene 成功登记后接管 Node。
 		if (animConfig.autoPlay)
 			animNode->Play(scene.CreateAnimationFrameContext(*animNode,
 				scene.GetLoadMode() == VansSceneLoadMode::Runtime

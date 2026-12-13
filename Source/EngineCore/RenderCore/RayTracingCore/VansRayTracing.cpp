@@ -1513,6 +1513,8 @@ void VansGraphics::VansRayTracing::RecordWorldProbeInvalidation(VansVKCommandBuf
     {
         auto& region=m_State->m_GIRegions[regionIndex];
         auto& cleared=region.pendingStateClears;
+        auto& recorded=m_State->m_RecordedQueueRequests.stateClears.at(regionIndex);
+        if(!recorded.empty())throw std::logic_error("GI probe invalidation was recorded twice before submission resolution");
         if(m_State->m_AtlasResidency.IsFixedWorld())
         {
             for(uint32_t probe:cleared)
@@ -1536,6 +1538,8 @@ void VansGraphics::VansRayTracing::RecordWorldProbeInvalidation(VansVKCommandBuf
         }
         barrier.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_TRANSFER_READ_BIT;
         command.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,{barrier});
+        // 不让已录制请求在后续帧重复清空历史；提交结果仍由既有事务确认。
+        recorded.swap(cleared);
     }
 }
 
@@ -1605,6 +1609,7 @@ void VansGraphics::VansRayTracing::AcceptGIProbeUpdate(uint64_t ownerRenderFrame
     slot.work = m_State->m_RecordedGIFrameWork;
     slot.work.available = true;
     m_State->m_AcceptedProbeLightingSlot = m_State->m_AcceptedProbeLightingSlot == 1u ? 2u : 1u;
+    // 成功提交后消费本次事件与状态清理；取消路径会恢复尚未确认的请求。
     m_State->m_RecordedQueueRequests = {};
     m_State->m_GIFrameWorkComplete = false;
     m_State->m_GIRecordingFence = VK_NULL_HANDLE;
@@ -1685,6 +1690,14 @@ void VansGraphics::VansRayTracing::DiscardGIProbeUpdate(uint64_t ownerRenderFram
     m_State->m_PendingQueryRegionResets |= requests.regionResets;
     m_State->m_PendingQueueCpuEventSourceMask |= requests.sourceMask;
     m_State->m_PendingWorldResidencyRefresh |= requests.worldResidencyRefresh;
+    for(size_t index=0;index<m_State->m_GIRegions.size();++index)
+    {
+        auto& region=m_State->m_GIRegions[index];
+        // fixed-world 录制前已把逻辑 probe 换为物理 slot，重试保持同一地址域。
+        auto& pending=m_State->m_AtlasResidency.IsFixedWorld()?region.pendingSlotClears:region.pendingStateClears;
+        const auto& recorded=requests.stateClears[index];
+        pending.insert(pending.end(),recorded.begin(),recorded.end());
+    }
     requests = {};
     m_State->m_GIRecordingFence = VK_NULL_HANDLE;m_State->m_GIRecordingOwner = 0;
     m_State->m_RecordedGIFrameWork = {};m_State->m_GIFrameWorkComplete = false;
@@ -2436,22 +2449,22 @@ void VansGraphics::VansRayTracing::CreateGIRTPreviewDescriptorSets(VansVKDevice*
 bool VansGraphics::VansRayTracing::PrepareClothMaterialUpdates(const VansRenderMaterialFrameData& frame)
 {
     if (m_State->m_ClothInstanceUpdates.empty()) return true;
-    if (!frame.prepared || frame.pbr.elementStride != sizeof(VansBasePBRParam) ||
+    if (!frame.prepared || !frame.pbr.bytes || !frame.cloth.bytes || frame.pbr.elementStride != sizeof(VansBasePBRParam) ||
         frame.cloth.elementStride != sizeof(VansClothGPUParam)) return false;
     // 先检查完整批次，禁止只更新部分实例。
     for (const auto& update : m_State->m_ClothInstanceUpdates)
     {
         const size_t count = size_t(update.material.clothMaterialIndex) + 1u;
-        if (count > frame.pbr.bytes.size() / sizeof(VansBasePBRParam) ||
-            count > frame.cloth.bytes.size() / sizeof(VansClothGPUParam)) return false;
+        if (count > frame.pbr.bytes->size() / sizeof(VansBasePBRParam) ||
+            count > frame.cloth.bytes->size() / sizeof(VansClothGPUParam)) return false;
     }
     for (auto& update : m_State->m_ClothInstanceUpdates)
     {
         const uint32_t index = update.material.clothMaterialIndex;
         VansBasePBRParam pbr{};
         VansClothGPUParam cloth{};
-        std::memcpy(&pbr, frame.pbr.bytes.data() + size_t(index) * sizeof(pbr), sizeof(pbr));
-        std::memcpy(&cloth, frame.cloth.bytes.data() + size_t(index) * sizeof(cloth), sizeof(cloth));
+        std::memcpy(&pbr, frame.pbr.bytes->data() + size_t(index) * sizeof(pbr), sizeof(pbr));
+        std::memcpy(&cloth, frame.cloth.bytes->data() + size_t(index) * sizeof(cloth), sizeof(cloth));
         const glm::vec3 diffuse = pbr.m_albedo * (glm::vec3(1.0f) - glm::vec3(cloth.transmittanceRoughness));
         auto next = GIInstanceMaterialGPU::ResolveCloth(
             update.material.packedTextureIndex & GIInstanceMaterialGPU::TextureIndexMask,

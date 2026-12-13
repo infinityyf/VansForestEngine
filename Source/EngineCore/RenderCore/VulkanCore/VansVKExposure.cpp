@@ -8,6 +8,7 @@
 #include "../../PostProcessCore/VansPostProcessProfile.h"
 #include "../../Util/VansLog.h"
 #include "../../Util/VansProfiler.h"
+#include <algorithm>
 
 namespace VansGraphics
 {
@@ -16,12 +17,14 @@ namespace VansGraphics
 
     void VansVKExposure::Initialize(VkDevice& device, VkQueue& queue, VansVKCommandBuffer& maintenance,
         VansComputeShader* luminanceShader, VansComputeShader* adaptShader,
-        const VansExposureAdaptParamsGPU& initialParams)
+        const VansExposureAdaptParamsGPU& initialParams, VkExtent2D renderExtent)
     {
         m_Luminance = std::make_unique<VansTexture>();
         m_CurrentEV = std::make_unique<VansTexture>();
         m_Multiplier = std::make_unique<VansTexture>();
-        m_Luminance->InitTextureWithoutData(maintenance, 64, 64, 1,
+        m_Luminance->InitTextureWithoutData(maintenance,
+            std::clamp((renderExtent.width+3u)/4u, 16u, 512u),
+            std::clamp((renderExtent.height+3u)/4u, 16u, 512u), 1,
             VK_FORMAT_R16_SFLOAT, VK_IMAGE_VIEW_TYPE_2D, false, true, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
         m_CurrentEV->InitTextureWithoutData(maintenance, 1, 1, 1,
             VK_FORMAT_R16_SFLOAT, VK_IMAGE_VIEW_TYPE_2D, false, true, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
@@ -143,19 +146,21 @@ namespace VansGraphics
         if (params)
             m_Params[slot].SetBufferData(params, 0, sizeof(*params));
         UpdateBindings(slot, sceneColor);
-        if (autoExposure)
+        if (autoExposure || (params && params->m_EnableLocalExposure))
         {
             if (!m_LuminanceShader)
                 return;
             commands.EnsureComputeShader(*m_LuminanceShader, { globalLayout, m_LuminanceLayout });
-            commands.DispatchCompute(*m_LuminanceShader, 8, 8, 1, { globalSet, m_LuminanceSets[slot] });
+            const auto extent=Images().luminance->GetImageCreateInfo().extent;
+            commands.DispatchCompute(*m_LuminanceShader, (extent.width+7u)/8u, (extent.height+7u)/8u, 1,
+                { globalSet, m_LuminanceSets[slot] });
 
             VkMemoryBarrier luminanceToAdapt{};
             luminanceToAdapt.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
             luminanceToAdapt.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
             luminanceToAdapt.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
             commands.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, { luminanceToAdapt });
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, { luminanceToAdapt });
         }
 
         commands.EnsureComputeShader(*m_AdaptShader, { globalLayout, m_AdaptLayout });

@@ -27,6 +27,11 @@ namespace VansRuntime
 			m_Document->Show();
 	}
 
+	VansUIScreen::~VansUIScreen()
+	{
+		Close();
+	}
+
 	void VansUIScreen::Hide()
 	{
 		if (m_Document)
@@ -36,15 +41,17 @@ namespace VansRuntime
 	void VansUIScreen::Close()
 	{
 		m_Open = false;
+		// 文档可能仍在 Noesis 的延迟退役队列中，先解绑再释放其借用的模型。
+		SetViewModel(nullptr);
 		if (m_Document)
 			m_Document->Hide();
 	}
 
 	void VansUIScreen::SetViewModel(std::shared_ptr<VansUIViewModel> viewModel)
 	{
-		m_ViewModel = std::move(viewModel);
 		if (m_Document)
-			m_Document->SetDataContext(m_ViewModel.get());
+			m_Document->SetDataContext(viewModel.get());
+		m_ViewModel = std::move(viewModel);
 	}
 
 	bool VansUIScreen::IsVisible() const

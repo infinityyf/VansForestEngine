@@ -146,17 +146,6 @@ namespace VansGraphics
 		uint32_t height = 0;
 	};
 
-	struct VansShadowAABB
-	{
-		glm::vec3 min = glm::vec3((std::numeric_limits<float>::max)());
-		glm::vec3 max = glm::vec3(-(std::numeric_limits<float>::max)());
-
-		bool IsValid() const
-		{
-			return min.x <= max.x && min.y <= max.y && min.z <= max.z;
-		}
-	};
-
 	struct VansPunctualShadowCameraData
 	{
 		glm::vec3 position = glm::vec3(0.0f);
@@ -183,6 +172,8 @@ namespace VansGraphics
 		float outerConeRadians = glm::radians(45.0f);
 		float halfWidth = 0.5f;
 		float halfHeight = 0.5f;
+		glm::vec3 rectRight = glm::vec3(1.0f, 0.0f, 0.0f);
+		glm::vec3 rectUp = glm::vec3(0.0f, 1.0f, 0.0f);
 		VansPunctualShadowSettings settings;
 	};
 
@@ -209,10 +200,13 @@ namespace VansGraphics
 		glm::vec4 atlasScaleBias = glm::vec4(0.0f);
 		glm::vec4 atlasClamp = glm::vec4(0.0f);
 		glm::vec4 texelBiasParams = glm::vec4(0.0f);
+		glm::vec4 rectSourceAxes = glm::vec4(0.0f);
+		glm::vec2 depthToInverseZ = glm::vec2(0.0f);
+		glm::vec2 rectSourceDepth = glm::vec2(0.0f);
 	};
 
 	static_assert(sizeof(VansPunctualShadowGPU) == 32, "PunctualShadowGPU must match std430 layout");
-	static_assert(sizeof(VansPunctualShadowViewGPU) == 112, "PunctualShadowViewGPU must match std430 layout");
+	static_assert(sizeof(VansPunctualShadowViewGPU) == 144, "PunctualShadowViewGPU must match std430 layout");
 
 	struct VansPunctualShadowRenderJob
 	{

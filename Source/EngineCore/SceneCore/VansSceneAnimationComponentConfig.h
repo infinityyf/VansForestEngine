@@ -2,6 +2,7 @@
 
 #include "../AnimationCore/MotionMatching/VansMotionMatching.h"
 #include "../AnimationCore/Procedural/VansProceduralTypes.h"
+#include "../AnimationCore/VansLocalAnimator.h"
 
 #include <optional>
 #include <string>
@@ -28,9 +29,11 @@ namespace Vans
 	struct VansSceneAnimationComponentConfig
 	{
 		bool valid = false;
+		std::string validationError;
 		bool enabled = true;
 		std::string meshGroup;
 		std::string animatorGuid;
+		std::vector<VansGraphics::VansLocalAnimatorDefinition> localAnimators;
 		std::string rigGuid;
 		std::vector<VansGraphics::VansAnimationTargetBinding> targetBindings;
 		std::string externClips;

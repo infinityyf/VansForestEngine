@@ -1,6 +1,9 @@
 #include "../Common/Common.glsl"
 #include "LightCapacity.h"
 #include "PunctualShadowOwner.h"
+#include "PunctualShadowReceiver.glsl"
+#define PUNCTUAL_SHADOW_ATLAS_COUNT        2u
+#include "RectShadowPCSS.glsl"
 #include "RectLightData.glsl"
 #ifdef VANS_WORLD_SHADOW_RECEIVER
 #include "WorldShadowSampling.glsl"
@@ -62,13 +65,6 @@ struct PunctualShadowData
     float importance;
 };
 
-struct PunctualShadowViewData
-{
-    mat4 worldToShadow;
-    vec4 atlasScaleBias;
-    vec4 atlasClamp;
-    vec4 texelBiasParams;
-};
 
 struct LightResult
 {
@@ -91,7 +87,8 @@ struct LightResult
 #define PUNCTUAL_SHADOW_HERO               (1u << 2u)
 #define PUNCTUAL_SHADOW_AFFECTS_FOG        (1u << 3u)
 #define PUNCTUAL_SHADOW_AFFECTS_GI         (1u << 4u)
-#define PUNCTUAL_SHADOW_ATLAS_COUNT        2u
+layout(set = 0, binding = LIGHT_PUNCTUAL_SHADOW_RAW_BINDING)
+    uniform sampler2D punctualShadowRaw[PUNCTUAL_SHADOW_ATLAS_COUNT];
 
 #if !defined(LightCBBind)
     #define LightCBBind 0
@@ -119,6 +116,11 @@ layout(set=LightCBBind, binding=LightBinding, std430) readonly buffer LightsData
 #endif
 };
 
+PunctualShadowViewData GetRectShadowView(uint viewIndex)
+{
+    return uPunctualShadowViews[viewIndex];
+}
+
 #ifdef SCREEN_SPACE_PUNCTUAL_SHADOW
 layout(set = 1, binding = 17) uniform sampler2D screenSpaceShadowHZB;
 
@@ -141,7 +143,7 @@ float TraceScreenSpaceContactShadow(
     vec3 positionWS,
     vec3 normalWS,
     vec3 lightDirectionWS,
-    float maxTraceDistance)
+    float maxTraceDistance, bool contactDetail)
 {
     float ndotl = dot(normalize(normalWS), normalize(lightDirectionWS));
     float normalFade = smoothstep(-0.05, 0.20, ndotl);
@@ -152,6 +154,13 @@ float TraceScreenSpaceContactShadow(
     float thickness = uSSS.punctualRayParams.y;
     float normalBias = uSSS.punctualRayParams.z;
     int maxSteps = max(int(uSSS.punctualRayParams.w), 1);
+    if (contactDetail)
+    {
+        traceDistance = min(traceDistance, 0.5);
+        thickness = min(thickness, 0.025);
+        normalBias = min(normalBias, 0.005);
+        maxSteps = min(maxSteps, 12);
+    }
 
     vec3 rayOrigin = positionWS + normalWS * normalBias;
     vec3 rayEnd = rayOrigin + normalize(lightDirectionWS) * traceDistance;
@@ -215,7 +224,12 @@ float SamplePunctualScreenSpaceShadow(
         positionWS,
         normalWS,
         lightDirectionWS,
-        distanceToLight);
+        distanceToLight, false);
+}
+float SampleRectScreenSpaceContactShadow(vec3 positionWS, vec3 normalWS,
+    vec3 lightDirectionWS, float distanceToLight)
+{
+    return TraceScreenSpaceContactShadow(positionWS, normalWS, lightDirectionWS, distanceToLight, true);
 }
 #else
 float SamplePunctualScreenSpaceShadow(
@@ -223,6 +237,11 @@ float SamplePunctualScreenSpaceShadow(
     vec3 normalWS,
     vec3 lightDirectionWS,
     float distanceToLight)
+{
+    return 1.0;
+}
+float SampleRectScreenSpaceContactShadow(vec3 positionWS, vec3 normalWS,
+    vec3 lightDirectionWS, float distanceToLight)
 {
     return 1.0;
 }
@@ -291,15 +310,6 @@ uint GetPunctualShadowAtlasIndex(PunctualShadowData shadow)
         PUNCTUAL_SHADOW_OWNER_ATLAS_SHIFT;
 }
 
-float GetPunctualLightRange(uint lightType, int lightIndex)
-{
-    if (lightType == 0u)
-        return uPointLights[lightIndex].radius;
-    if (lightType == 1u)
-        return uSpotLights[lightIndex].radius;
-    return uRectLights[lightIndex].right_range.w;
-}
-
 bool HasPunctualShadowFlag(uint flags, uint flag)
 {
     return (flags & flag) != 0u;
@@ -316,6 +326,34 @@ int GetPunctualShadowQuality(uint metaIndex)
     if (HasPunctualShadowFlag(shadow.flags, PUNCTUAL_SHADOW_HERO))
         return 3;
     return uPunctualShadowViews[shadow.firstView].texelBiasParams.w <= 128.0 ? 1 : 2;
+}
+
+// The caller validates ownership and selects overlapping cube faces once.
+float SampleRectShadowView(uint firstView, uint face, vec3 positionWS, vec3 safeNormal,
+    vec3 safeLightDirection, float normalSlope, uint atlasIndex,
+    sampler2DShadow shadowMap[PUNCTUAL_SHADOW_ATLAS_COUNT], int quality)
+{
+    uint viewIndex = firstView + face;
+    PunctualShadowViewData view = uPunctualShadowViews[viewIndex];
+    float worldTexel = PunctualShadowWorldTexel(view.worldToShadow, positionWS, view.texelBiasParams.x);
+    vec3 biasedPosition = positionWS + safeNormal * worldTexel * max(view.texelBiasParams.z, 0.5) * (1.0 + normalSlope * 2.0);
+    vec4 clip = view.worldToShadow * vec4(biasedPosition, 1.0);
+    if (clip.w <= 1e-6) return 1.0;
+    PunctualShadowReceiver receiver = BuildPunctualShadowReceiver(view.worldToShadow,
+        positionWS, biasedPosition, safeNormal, safeLightDirection, view.texelBiasParams);
+    if (receiver.depth <= 0.0 || receiver.depth >= 1.0) return 1.0;
+    vec2 atlasUV = clamp(receiver.uv * view.atlasScaleBias.xy + view.atlasScaleBias.zw,
+        view.atlasClamp.xy, view.atlasClamp.zw);
+    float inverseAtlasSize = 1.0 / max(float(uShadowAtlasSize), 1.0);
+    vec2 receiverAtlasUV = receiver.uv * view.atlasScaleBias.xy + view.atlasScaleBias.zw;
+    vec2 projectedCenter = (receiver.uv - 0.5) * view.atlasScaleBias.xy;
+    vec4 sourceAxes = view.rectSourceAxes - vec4(projectedCenter * view.rectSourceDepth.x,
+        projectedCenter * view.rectSourceDepth.y);
+    receiver.depth += dot(receiver.depthGradient, (atlasUV - receiverAtlasUV) / inverseAtlasSize);
+    return SampleRectShadowPCSS(receiver, atlasUV, view.atlasClamp, sourceAxes,
+        view.depthToInverseZ, 1.0 / clip.w, inverseAtlasSize, worldTexel,
+        punctualShadowRaw, shadowMap, atlasIndex,
+        quality, firstView, viewIndex, view.rectSourceDepth);
 }
 
 // Unified cached-atlas sampler. qualityProfile: 0=hard, 1=4 tap,
@@ -356,21 +394,42 @@ float SamplePunctualShadowAtlas(
         shadow.viewCount > uPunctualShadowViewCount - shadow.firstView)
         return 1.0;
 
-    // All faces of one allocation share resolution/bias parameters. Compute the
-    // receiver bias first, then choose a point-light face from the biased
-    // position so a normal offset cannot project through the wrong cube face.
-    PunctualShadowViewData shadowView = uPunctualShadowViews[shadow.firstView];
-    float lightRange = max(GetPunctualLightRange(lightType, lightIndex), 0.001);
     vec3 safeNormal = normalWS * inversesqrt(max(dot(normalWS, normalWS), 1e-8));
     vec3 safeLightDirection = lightDirectionWS * inversesqrt(max(dot(lightDirectionWS, lightDirectionWS), 1e-8));
+    safeNormal *= dot(safeNormal, safeLightDirection) < 0.0 ? -1.0 : 1.0;
     float normalSlope = 1.0 - clamp(dot(safeNormal, safeLightDirection), 0.0, 1.0);
-    float worldTexel = lightRange / max(shadowView.texelBiasParams.w, 1.0);
+    if (lightType == 2u)
+    {
+        if (shadow.viewCount != 6u) return 1.0;
+        vec3 direction = positionWS - uRectLights[lightIndex].position_halfW.xyz;
+        vec3 weights = RectShadowFaceWeights(direction);
+        int rectQuality = qualityProfile;
+#if defined(PUNCTUAL_SHADOW_CONSUMER_FOG) || defined(PUNCTUAL_SHADOW_CONSUMER_GI)
+        rectQuality = 1;
+#endif
+        float visibility = 0.0;
+        for (int axis = 0; axis < 3; ++axis)
+        {
+            if (weights[axis] <= 0.0) continue;
+            uint face = uint(axis * 2) + (direction[axis] < 0.0 ? 1u : 0u);
+            visibility += weights[axis] * SampleRectShadowView(shadow.firstView, face,
+                positionWS, safeNormal, safeLightDirection, normalSlope, atlasIndex, shadowMap, rectQuality);
+        }
+        return mix(1.0, visibility, clamp(shadow.atlasWeight, 0.0, 1.0));
+    }
+    vec3 shadowOrigin = lightType == 0u ? uPointLights[lightIndex].position.xyz : vec3(0.0);
+    uint face = lightType == 0u ? uint(GetCubemapFaceIndex(positionWS - shadowOrigin)) : 0u;
+    if (face >= shadow.viewCount) return 1.0;
+    PunctualShadowViewData shadowView = uPunctualShadowViews[shadow.firstView + face];
+    float worldTexel = PunctualShadowWorldTexel(shadowView.worldToShadow,
+        positionWS, shadowView.texelBiasParams.x);
+    float normalBias = shadowView.texelBiasParams.z;
     vec3 biasedPosition = positionWS + safeNormal *
-        worldTexel * shadowView.texelBiasParams.z * (1.0 + normalSlope * 2.0);
+        worldTexel * normalBias * (1.0 + normalSlope * 2.0);
 
-    uint face = 0u;
+    // 法线偏移可能越过立方体面边界，最终投影必须重新选面。
     if (lightType == 0u)
-        face = uint(GetCubemapFaceIndex(biasedPosition - uPointLights[lightIndex].position.xyz));
+        face = uint(GetCubemapFaceIndex(biasedPosition - shadowOrigin));
     if (face >= shadow.viewCount)
         return 1.0;
     shadowView = uPunctualShadowViews[shadow.firstView + face];
@@ -378,9 +437,10 @@ float SamplePunctualShadowAtlas(
     vec4 clip = shadowView.worldToShadow * vec4(biasedPosition, 1.0);
     if (clip.w <= 1e-6)
         return 1.0;
-    vec3 ndc = clip.xyz / clip.w;
-    vec2 localUV = ndc.xy * 0.5 + 0.5;
-    float receiverDepth = ndc.z * 0.5 + 0.5;
+    PunctualShadowReceiver receiver = BuildPunctualShadowReceiver(shadowView.worldToShadow,
+        positionWS, biasedPosition, safeNormal, safeLightDirection, shadowView.texelBiasParams);
+    vec2 localUV = receiver.uv;
+    float receiverDepth = receiver.depth;
     if (receiverDepth <= 0.0 || receiverDepth >= 1.0)
         return 1.0;
 
@@ -391,19 +451,12 @@ float SamplePunctualShadowAtlas(
 
     vec2 atlasUV = localUV * shadowView.atlasScaleBias.xy + shadowView.atlasScaleBias.zw;
     atlasUV = clamp(atlasUV, shadowView.atlasClamp.xy, shadowView.atlasClamp.zw);
-    float depthReference = clamp(
-        receiverDepth - shadowView.texelBiasParams.y * shadowView.texelBiasParams.x,
-        0.0,
-        1.0);
 
     int tapCount = qualityProfile <= 0 ? 1 : (qualityProfile == 1 ? 4 : (qualityProfile == 2 ? 8 : 12));
-    float distanceToLight = lightRange;
-    if (lightType == 0u)
-        distanceToLight = length(uPointLights[lightIndex].position.xyz - positionWS);
-    else if (lightType == 1u)
-        distanceToLight = length(uSpotLights[lightIndex].position.xyz - positionWS);
-    else
-        distanceToLight = length(uRectLights[lightIndex].position_halfW.xyz - positionWS);
+    float lightRange = max(lightType == 0u ? uPointLights[lightIndex].radius :
+        uSpotLights[lightIndex].radius, 0.001);
+    float distanceToLight = length((lightType == 0u ? shadowOrigin :
+        uSpotLights[lightIndex].position.xyz) - positionWS);
 
     float penumbraTexels = clamp(
         0.75 + shadow.sourceRadius * (distanceToLight / lightRange) * 12.0,
@@ -425,15 +478,10 @@ float SamplePunctualShadowAtlas(
             atlasUV + kernel * penumbraTexels * atlasTexel,
             shadowView.atlasClamp.xy,
             shadowView.atlasClamp.zw);
-#ifdef VANS_GLASS_FIXED_LIGHTING_MIP
-        visibility += atlasIndex == 0u
-            ? textureLod(shadowMap[0], vec3(sampleUV, depthReference), 0.0)
-            : textureLod(shadowMap[1], vec3(sampleUV, depthReference), 0.0);
-#else
-        visibility += atlasIndex == 0u
-            ? texture(shadowMap[0], vec3(sampleUV, depthReference))
-            : texture(shadowMap[1], vec3(sampleUV, depthReference));
-#endif
+        float depthReference = PunctualShadowComparisonDepth(receiver,
+            (sampleUV - (receiver.uv * shadowView.atlasScaleBias.xy + shadowView.atlasScaleBias.zw)) * float(uShadowAtlasSize),
+            fract(sampleUV * float(uShadowAtlasSize) - 0.5));
+        visibility += textureLod(shadowMap[nonuniformEXT(atlasIndex)], vec3(sampleUV, depthReference), 0.0);
     }
     visibility /= float(tapCount);
     return mix(1.0, visibility, clamp(shadow.atlasWeight, 0.0, 1.0));
@@ -442,33 +490,7 @@ float SamplePunctualShadowAtlas(
 
 
 
-float SamplePointShadowMap(vec3 position_world, sampler2DShadow shadowMap[PUNCTUAL_SHADOW_ATLAS_COUNT], int lightIndex)
-{
-    return SamplePunctualShadowAtlas(position_world, normalize(uPointLights[lightIndex].position.xyz - position_world),
-        normalize(uPointLights[lightIndex].position.xyz - position_world),
-        shadowMap, 0u, lightIndex, 0);
-}
-
-float SampleSpotShadowMap(vec3 position_world, sampler2DShadow shadowMap[PUNCTUAL_SHADOW_ATLAS_COUNT], int lightIndex)
-{
-    return SamplePunctualShadowAtlas(position_world, normalize(uSpotLights[lightIndex].position.xyz - position_world),
-        normalize(uSpotLights[lightIndex].position.xyz - position_world),
-        shadowMap, 1u, lightIndex, 0);
-}
-
-// Hard rect-shadow sampling for volumetric fog (Phase 4).
-float SampleRectShadowMap(vec3 position_world, sampler2DShadow shadowMap[PUNCTUAL_SHADOW_ATLAS_COUNT], int lightIndex)
-{
-    return SamplePunctualShadowAtlas(position_world, normalize(uRectLights[lightIndex].position_halfW.xyz - position_world),
-        normalize(uRectLights[lightIndex].position_halfW.xyz - position_world),
-        shadowMap, 2u, lightIndex, 0);
-}
-
-// 计算世界空间法线偏置量（米）。
-// 使用 tan(θ) 斜率模型而非旧的 (1-NdL)² 近似：
-//   tan(θ) 在 grazing 时正确趋向无穷（被 max 限制），在正向光照时为 0。
-// 调用方在投影前将 position_world += normalWS * normalOffset 然后投影，
-// 避免 NDC 空间固定偏置因透视压缩在中等距离（2–5m）产生数十厘米的 peter-panning。
+// Surface receivers share the perspective texel scale and per-tap receiver-plane correction.
 float SamplePointShadowMapBRDF(vec3 position_world, vec3 normalWS, vec3 lightDirectionWS, sampler2DShadow shadowMap[PUNCTUAL_SHADOW_ATLAS_COUNT], int lightIndex)
 {
     uint metaIndex = uPointLights[lightIndex].shadowMetaIndex;
@@ -501,6 +523,10 @@ float BlendPunctualShadowFallback(
     uint lightType,
     int lightIndex)
 {
+    // Selected Rect lights also supply short contact detail for thin casters
+    // deliberately excluded from the Atlas; it supplements a resident shadow.
+    if (lightType == 2u)
+        return min(atlasResolved, fallbackVisibility);
     uint metaIndex = GetPunctualShadowMetaIndex(lightType, lightIndex);
     float atlasWeight = 0.0;
     if (metaIndex != INVALID_SHADOW_INDEX && metaIndex < uint(MAX_PUNCTUAL_SHADOWS))
@@ -667,9 +693,8 @@ float CascadeFootprintConfidence(vec2 uv, ivec2 size, float radiusTexels)
 
 float FindCascadeAverageBlockerSeparation(
     sampler2DArray shadowMap, CascadeReceiver receiver, int cascadeIdx,
-    float searchRadiusTexels)
+    float searchRadiusTexels, ivec2 size)
 {
-    ivec2 size = textureSize(shadowMap, 0).xy;
     vec2 center = receiver.projection.uv * vec2(size);
     float separationSum = 0.0;
     float blockerCount = 0.0;
@@ -690,9 +715,8 @@ float FindCascadeAverageBlockerSeparation(
 }
 
 float FilterCascadePCF(sampler2DArray shadowMap, CascadeReceiver receiver,
-    int cascadeIdx, float filterRadiusTexels)
+    int cascadeIdx, float filterRadiusTexels, ivec2 size)
 {
-    ivec2 size = textureSize(shadowMap, 0).xy;
     if (filterRadiusTexels <= 1.0)
         return FilterCascadeReceiverTent(shadowMap, cascadeIdx, receiver, size);
     float visibility = 0.0;
@@ -700,7 +724,11 @@ float FilterCascadePCF(sampler2DArray shadowMap, CascadeReceiver receiver,
     {
         vec2 disk = RotateCascadeDiskSample(CASCADE_FILTER_KERNEL[i], cascadeIdx);
         vec2 uv = receiver.projection.uv + disk * filterRadiusTexels / vec2(size);
+#ifdef VANS_CASCADE_COMPARE
+        visibility += texture(VANS_CASCADE_COMPARE, vec4(uv, float(cascadeIdx), CascadeComparisonDepth(receiver, uv, size)));
+#else
         visibility += CompareCascadeReceiverBilinear(shadowMap, uv, cascadeIdx, receiver, size);
+#endif
     }
     float filtered = visibility / 24.0;
     if (filterRadiusTexels < 1.25)
@@ -709,24 +737,9 @@ float FilterCascadePCF(sampler2DArray shadowMap, CascadeReceiver receiver,
     return filtered;
 }
 
-float FilterCascadePCFComparison(sampler2DArray rawShadowMap, sampler2DArrayShadow shadowMap,
-    CascadeReceiver receiver, int cascadeIdx, float filterRadiusTexels, ivec2 size)
-{
-    if (filterRadiusTexels <= 1.0)
-        return FilterCascadeReceiverTent(rawShadowMap, cascadeIdx, receiver, size);
-    float visibility = 0.0;
-    for (int i = 0; i < 24; ++i)
-    {
-        vec2 disk = RotateCascadeDiskSample(CASCADE_FILTER_KERNEL[i], cascadeIdx);
-        vec2 uv = receiver.projection.uv + disk * filterRadiusTexels / vec2(size);
-        visibility += texture(shadowMap, vec4(uv, float(cascadeIdx), CascadeComparisonDepth(receiver, uv, size)));
-    }
-    float filtered = visibility / 24.0;
-    if (filterRadiusTexels < 1.25)
-        filtered = mix(FilterCascadeReceiverTent(rawShadowMap, cascadeIdx, receiver, size), filtered,
-            smoothstep(1.0, 1.25, filterRadiusTexels));
-    return filtered;
-}
+#ifdef VANS_CASCADE_COMPARE
+vec2 QueryCascadeMinMax(vec2 uv, int cascadeIdx, float radiusTexels, ivec2 shadowSize);
+#endif
 
 float SampleCascadeShadowMap_PCSS(vec3 positionWS, vec3 normalWS,
     sampler2DArray cascadeShadowMap, int cascadeIdx, out float projectionValid)
@@ -743,12 +756,21 @@ float SampleCascadeShadowMap_PCSS(vec3 positionWS, vec3 normalWS,
     float searchRadius = clamp(max(p.depth, 0.0) * depthRange * angularRadius / texelWorld, 2.0, maxRadius);
     projectionValid *= CascadeFootprintConfidence(p.uv, size, searchRadius);
     if (projectionValid <= 0.0) return 1.0;
+#ifdef VANS_CASCADE_COMPARE
+    // 覆盖所有可能的 PCSS 采样，并将接收平面的深度变化纳入保守分类。
+    float queryRadius = maxRadius + 1.0;
+    vec2 classifiedRange = QueryCascadeMinMax(p.uv, cascadeIdx, queryRadius, size);
+    float centerDepth = CascadeReceiverDepth(receiver, vec2(0.0));
+    float depthVariation = dot(abs(receiver.depthGradient), vec2(queryRadius));
+    if (centerDepth + depthVariation <= classifiedRange.x) return 1.0;
+    if (centerDepth - depthVariation > classifiedRange.y) return 0.0;
+#endif
     float separation = FindCascadeAverageBlockerSeparation(cascadeShadowMap, receiver,
-        cascadeIdx, searchRadius);
+        cascadeIdx, searchRadius, size);
     // 稀疏搜索未命中不等于没有遮挡；小核保留中心附近的细薄投影。
     float radius = clamp(separation * depthRange * angularRadius / texelWorld, 0.75, maxRadius);
     projectionValid *= CascadeFootprintConfidence(p.uv, size, radius);
-    return FilterCascadePCF(cascadeShadowMap, receiver, cascadeIdx, radius);
+    return FilterCascadePCF(cascadeShadowMap, receiver, cascadeIdx, radius, size);
 }
 
 float ComputeCascadeBlendFactor(float viewDepth, int cascadeIdx)
@@ -766,79 +788,40 @@ float ComputeCascadeBlendFactor(float viewDepth, int cascadeIdx)
 
 float ResolveCascadeShadowPCSS(vec3 positionWS, vec3 normalWS, sampler2DArray cascadeShadowMap, float viewDepth)
 {
-    int cascadeIdx = SelectCascade(viewDepth);
-    float currentValid = 0.0;
-    float shadow = SampleCascadeShadowMap_PCSS(positionWS, normalWS, cascadeShadowMap, cascadeIdx, currentValid);
-
-    if (currentValid <= 0.0)
+    int current = SelectCascade(viewDepth);
+    float nearMix = current == 0 ? 0.0 : 1.0 - ComputeCascadeBlendFactor(viewDepth, current - 1);
+    float farMix = ComputeCascadeBlendFactor(viewDepth, current);
+    float shadow = 1.0, valid = 0.0;
+    float farther = 1.0, farValid = 0.0;
+    for (int pass = 0; pass < 3; ++pass)
     {
-        // Prefer the adjacent coarser cascade.  Searching arbitrary layers hid
-        // broken cascade matrices and could send near pixels to the farthest
-        // layer, producing metre-sized shadow texels.
-        int farCascade = cascadeIdx + 1;
-        if (farCascade < CASCADE_COUNT)
+        // Test the current split, then the coarser and finer neighbours once each.
+        int split = current + (pass == 0 ? 0 : (pass == 1 ? 1 : -1));
+        if (split < 0 || split >= CASCADE_COUNT) continue;
+        if (pass == 1 && valid >= 0.95 && farMix <= 0.0) continue;
+        if (pass == 2 && valid > 0.0 && nearMix <= 0.0 &&
+            (current < CASCADE_COUNT - 1 || valid >= 0.95)) break;
+        float confidence;
+        float value = SampleCascadeShadowMap_PCSS(positionWS, normalWS, cascadeShadowMap, split, confidence);
+        if (pass == 0)
         {
-            float valid = 0.0;
-            float fallbackShadow = SampleCascadeShadowMap_PCSS(positionWS, normalWS, cascadeShadowMap, farCascade, valid);
-            if (valid > 0.0)
-                return fallbackShadow;
+            shadow = value;
+            valid = confidence;
+            continue;
         }
-        int nearCascade = cascadeIdx - 1;
-        if (nearCascade >= 0)
+        if (confidence <= 0.0) continue;
+        if (valid <= 0.0) return value;
+        if (valid < 0.95 && confidence > valid && (pass == 1 || current == CASCADE_COUNT - 1))
+            shadow = mix(value, shadow, valid);
+        if (pass == 1)
         {
-            float valid = 0.0;
-            float fallbackShadow = SampleCascadeShadowMap_PCSS(positionWS, normalWS, cascadeShadowMap, nearCascade, valid);
-            if (valid > 0.0)
-                return fallbackShadow;
+            farther = value;
+            farValid = confidence;
         }
-        return 1.0;
+        else if (nearMix > 0.0) shadow = mix(shadow, value, nearMix);
     }
-
-    if (currentValid < 0.95)
-    {
-        int fallbackCascade = cascadeIdx < CASCADE_COUNT - 1 ? cascadeIdx + 1 : cascadeIdx - 1;
-        if (fallbackCascade >= 0 && fallbackCascade < CASCADE_COUNT)
-        {
-            float valid = 0.0;
-            float fallbackShadow = SampleCascadeShadowMap_PCSS(
-                positionWS, normalWS, cascadeShadowMap, fallbackCascade, valid);
-            if (valid > currentValid)
-            {
-                shadow = mix(fallbackShadow, shadow, currentValid);
-                currentValid = valid;
-            }
-        }
-    }
-
-    if (cascadeIdx > 0)
-    {
-        float prevSplit = uDirectionLight.cascadeSplits[cascadeIdx - 1];
-        float currentSplit = uDirectionLight.cascadeSplits[cascadeIdx];
-        float prevPrevSplit = (cascadeIdx > 1) ? uDirectionLight.cascadeSplits[cascadeIdx - 2] : 0.0;
-        float cascadeSpan = max(currentSplit - prevPrevSplit, 1.0);
-        float band = clamp(cascadeSpan * 0.08, 1.0, 25.0);
-        float blendFromPrev = 1.0 - smoothstep(prevSplit - band, prevSplit + band, viewDepth);
-        if (blendFromPrev > 0.0)
-        {
-            float prevValid = 0.0;
-            float prevShadow = SampleCascadeShadowMap_PCSS(positionWS, normalWS, cascadeShadowMap, cascadeIdx - 1, prevValid);
-            if (prevValid > 0.0)
-                shadow = mix(shadow, prevShadow, blendFromPrev);
-        }
-    }
-    if (cascadeIdx < CASCADE_COUNT - 1)
-    {
-        float blendFactor = ComputeCascadeBlendFactor(viewDepth, cascadeIdx);
-        if (blendFactor > 0.0)
-        {
-            float nextValid = 0.0;
-            float nextShadow = SampleCascadeShadowMap_PCSS(positionWS, normalWS, cascadeShadowMap, cascadeIdx + 1, nextValid);
-            if (nextValid > 0.0)
-                shadow = mix(shadow, nextShadow, blendFactor);
-        }
-    }
-
-    return shadow;
+    if (valid <= 0.0) return 1.0;
+    return farMix > 0.0 && farValid > 0.0 ? mix(shadow, farther, farMix) : shadow;
 }
 
 #ifdef VANS_WORLD_SHADOW_RECEIVER
@@ -1015,13 +998,13 @@ void CalculateDirectLight(BRDFData brdfData, float directionalShadow,
             if (shadowMetaIndex != INVALID_SHADOW_INDEX)
             {
                 vec3 lightDirRect = normalize(rl.position_halfW.xyz - brdfData.positionWS);
-                float shadowVal = SampleRectShadowMapBRDF(brdfData.positionWS, brdfData.normal, lightDirRect, punctualShadowMap, int(i));
+                float shadowVal = SampleRectShadowMapBRDF(brdfData.positionWS, brdfData.geometricNormal, lightDirRect, punctualShadowMap, int(i));
                 if (IsRectShadowFallbackSelected(_tileLightHdr, i))
                 {
                     float rectDistance = length(rl.position_halfW.xyz - brdfData.positionWS);
                     shadowVal = BlendPunctualShadowFallback(
                         shadowVal,
-                        SamplePunctualScreenSpaceShadow(brdfData.positionWS, brdfData.normal, lightDirRect, rectDistance),
+                        SampleRectScreenSpaceContactShadow(brdfData.positionWS, brdfData.normal, lightDirRect, rectDistance),
                         2u, int(i));
                 }
                 rectD *= shadowVal;
@@ -1134,7 +1117,7 @@ void CalculateDirectLight(BRDFData brdfData, float directionalShadow,
                 if (shadowMetaIndex != INVALID_SHADOW_INDEX)
                 {
                     vec3 lightDirRect = normalize(rl.position_halfW.xyz - brdfData.positionWS);
-                    float shadowVal = SampleRectShadowMapBRDF(brdfData.positionWS, brdfData.normal, lightDirRect, punctualShadowMap, int(i));
+                    float shadowVal = SampleRectShadowMapBRDF(brdfData.positionWS, brdfData.geometricNormal, lightDirRect, punctualShadowMap, int(i));
                     rectD *= shadowVal;
                     rectS *= shadowVal;
                 }

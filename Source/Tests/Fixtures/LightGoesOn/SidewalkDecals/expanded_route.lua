@@ -1,0 +1,21 @@
+return {
+ {n='large_west_reflection_walk',x=11.95,z=.52,tolerance=.12},
+ {n='large_west_puddle_existing_lamp',fixedYaw=64,fixedPitch=32,hold=5},
+ {n='large_west_approach_reverse',x=14.6,z=1.45},
+ {n='large_west_puddle_reverse',look={12.1,.001,1.25},capture=true},
+ {n='west_broken_same_walk',x=19.6,z=1.3,tolerance=.12},
+ {n='west_broken_water_current',look={16.65,.001,.82},capture=true},
+ {n='original_prints_walk',x=22.4,z=1.52},
+ {n='original_four_footprints',look={20.15,.001,.96},capture=true},
+ {n='east_small_puddle_walk',x=34.2,z=.55,tolerance=.12},
+ {n='small_east_existing_lamp',fixedYaw=45,fixedPitch=38,hold=4},
+ {n='round_original_van',x=38,z=6.1},
+ {n='far_crossing',x=37.8,z=10.6},
+ {n='new_footprints_approach',x=21.5,z=10.9},
+ {n='new_four_footprints',look={19.25,.001,11.3},capture=true},
+ {n='large_far_context',look={17,.001,11.05},capture=true},
+ {n='large_far_reverse_walk',x=18.8,z=11.8,tolerance=.12},
+ {n='large_far_puddle_close',look={17,.001,11.05},capture=true},
+ {n='large_far_west_walk',x=14.4,z=10.9},
+ {n='large_far_puddle_west',look={17,.001,11.05},capture=true}
+}

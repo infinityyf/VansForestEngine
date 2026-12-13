@@ -36,6 +36,7 @@ struct VansProjectConfig
 
 	// Logical script search paths relative to the project root.
 	std::vector<std::string> scriptSearchPaths;
+	std::vector<std::string> plugins;
 
 	std::string renderSettings;
 	std::string physicsSettings;

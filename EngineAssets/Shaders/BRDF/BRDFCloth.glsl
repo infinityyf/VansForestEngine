@@ -62,10 +62,10 @@ void AddClothRectLight(uint index, BRDFData brdf, ClothMaterialPayload cloth, Cl
     EvaluateRectLight_Cloth(light,brdf,cloth,area,d,s);
     vec3 delta = light.position_halfW.xyz-brdf.positionWS;
     float distance = max(length(delta),1e-5);
-    vec3 L = delta/distance, shadowN = ClothLightFacingNormal(brdf.normal,L);
+    vec3 L = delta/distance, shadowN = ClothLightFacingNormal(brdf.geometricNormal,L);
     float shadow = SampleRectShadowMapBRDF(brdf.positionWS,shadowN,L,shadowMap,int(index));
     if (fallbackSelected) shadow = BlendPunctualShadowFallback(shadow,
-        SamplePunctualScreenSpaceShadow(brdf.positionWS,shadowN,L,distance),2u,int(index));
+        SampleRectScreenSpaceContactShadow(brdf.positionWS,shadowN,L,distance),2u,int(index));
     result.directDiffuse += d*shadow;
     result.directSpecular += s*shadow;
 }

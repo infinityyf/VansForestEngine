@@ -441,7 +441,8 @@ namespace Vans::EditorAPI
 		result.success = database->PublishRefreshes(std::move(records), repository, candidates,
 			generations, result.message);
 		if (result.success && reloadAnimation)
-			ReloadSceneAnimationDefinitions(result.previewError);
+			ReloadSceneAnimationDefinitions(result.previewError, nullptr,
+				std::vector<VansAssetGuid>(refreshedGuids.begin(), refreshedGuids.end()));
 		return result;
 	}
 

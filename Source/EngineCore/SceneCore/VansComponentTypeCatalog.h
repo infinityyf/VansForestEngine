@@ -54,14 +54,14 @@ struct VansComponentTypeDescriptor
 	std::array<std::string_view, 3> aliases{};
 	std::string_view sceneAuthoringAlias;
 	std::array<std::string_view, 2> runtimeTypeAliases{};
-	std::array<VansComponentAssetReferenceRule, 3> assetReferenceRules{};
+	std::array<VansComponentAssetReferenceRule, 4> assetReferenceRules{};
 	std::uint8_t assetReferenceRuleCount = 0;
 };
 
 class VansComponentTypeCatalog final
 {
 public:
-	static const std::array<VansComponentTypeDescriptor, 33>& All();
+	static const std::array<VansComponentTypeDescriptor, 34>& All();
 
 	static const VansComponentTypeDescriptor* Find(std::string_view name)
 	{
@@ -123,6 +123,7 @@ public:
 	}
 
 	static VansSerializedValue CreateDefaultData(std::string_view name);
+	static VansSerializedValue CreateLocalAnimatorBinding();
 	static const VansComponentAssetReferenceRule* FindAssetReferenceRule(
 		std::string_view authoringType,
 		std::string_view parentKey,

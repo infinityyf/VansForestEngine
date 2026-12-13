@@ -42,6 +42,8 @@ public:
 		bool enabled);
     void AddHairPhysicsComponent(VansEntityHandle entity, std::string stableGuid,
         VansRuntimeHairPhysicsComponent component, bool enabled);
+    void AddPostProcessVolumeComponent(VansEntityHandle entity,std::string stableGuid,
+        VansRuntimePostProcessVolumeComponent component,bool enabled);
 	void AddCharacterControllerComponent(
 		VansEntityHandle entity,
 		std::string stableGuid,

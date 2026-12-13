@@ -58,6 +58,8 @@ public:
 	bool PauseComponent(VansComponentHandle component);
 	bool ResumeComponent(VansComponentHandle component);
 	bool StopComponent(VansComponentHandle component);
+	// Continuous sampling of an active component, preserving its playback state.
+	bool SeekComponent(VansComponentHandle component, VansTimelineTick tick);
 	bool GetComponentState(VansComponentHandle component,
 		VansTimelinePlayerState& state, VansTimelineTick& tick) const;
 	void StopAll();

@@ -65,9 +65,7 @@ namespace VansGraphics
 			constexpr const char* ShadowMaps = "ShadowMaps";
 			constexpr const char* GBuffer = "GBuffer";
 			constexpr const char* GBufferMaterial = "GBufferMaterial";
-			constexpr const char* GTAO = "GTAO";
 			constexpr const char* GraphicsSSR = "GraphicsSSR";
-			constexpr const char* AsyncHZB = "AsyncHZB";
 			constexpr const char* GIData = "GIData";
 			constexpr const char* GraphicsScreen = "GraphicsScreen";
 			constexpr const char* GraphicsMain = "GraphicsMain";
@@ -396,7 +394,6 @@ namespace VansGraphics
 		for (const auto& entry : CurrentAsyncFrameCommands().Entries())
 			entry.buffer.ResetCommandBuffer(false);
 		ResetSecondaryCommandBuffersIfNeeded(CurrentFrameSlot());
-		CurrentFrameContext().gtaoRecorded = false;
 		CurrentFrameContext().graphicsSSRRecorded = false;
 		CurrentFrameContext().graphicsScreenRecorded = false;
 		CurrentFrameContext().shadowMapsRecorded = false;
@@ -410,7 +407,6 @@ namespace VansGraphics
 		CurrentFrameContext().hairDebugPreviewWritten = false;
 		CurrentFrameContext().fsrReactiveMaskWritten = false;
 		CurrentFrameContext().fsrCompositionWrite = VansFSRCompositionWrite::None;
-		CurrentFrameContext().asyncHZBRecorded = false;
 		CurrentFrameContext().giTraceRecorded = false;
 		CurrentFrameContext().giProbeUpdateRecorded = false;
 		CurrentFrameContext().giDataRecorded = false;
@@ -849,7 +845,6 @@ namespace VansGraphics
 			imageIndex < m_SwapchainImageRenderFinishedSemaphores.size()
 			? m_SwapchainImageRenderFinishedSemaphores[imageIndex] : VK_NULL_HANDLE;
 		frame.graphicsFence = slot.graphicsCommandBuffer.m_CommandBufferFinishSubmitFence;
-		frame.gtaoFence = slot.asyncCommands.gtao.m_CommandBufferFinishSubmitFence;
 		frame.graphicsSSRFence = slot.asyncCommands.graphicsSSR.m_CommandBufferFinishSubmitFence;
 		frame.graphicsScreenFence = slot.asyncCommands.graphicsScreen.m_CommandBufferFinishSubmitFence;
 		frame.shadowMapsFence = slot.asyncCommands.shadowMaps.m_CommandBufferFinishSubmitFence;
@@ -858,11 +853,9 @@ namespace VansGraphics
 		frame.vegetationFence = slot.asyncCommands.vegetation.m_CommandBufferFinishSubmitFence;
 		frame.earlyAuxFence = slot.asyncCommands.earlyAux.m_CommandBufferFinishSubmitFence;
 		frame.asyncAtmosphereFence = slot.asyncCommands.asyncAtmosphere.m_CommandBufferFinishSubmitFence;
-		frame.asyncHZBFence = slot.asyncCommands.asyncHZB.m_CommandBufferFinishSubmitFence;
 		frame.giTraceFence = slot.asyncCommands.giTrace.m_CommandBufferFinishSubmitFence;
 		frame.giProbeUpdateFence = slot.asyncCommands.giProbeUpdate.m_CommandBufferFinishSubmitFence;
 		frame.giDataFence = slot.asyncCommands.giData.m_CommandBufferFinishSubmitFence;
-		frame.gtaoRecorded = false;
 		frame.graphicsSSRRecorded = false;
 		frame.graphicsScreenRecorded = false;
 		frame.shadowMapsRecorded = false;
@@ -876,7 +869,6 @@ namespace VansGraphics
 		frame.hairDebugPreviewWritten = false;
 		frame.fsrReactiveMaskWritten = false;
 		frame.fsrCompositionWrite = VansFSRCompositionWrite::None;
-		frame.asyncHZBRecorded = false;
 		frame.giTraceRecorded = false;
 		frame.giProbeUpdateRecorded = false;
 		frame.giDataRecorded = false;
@@ -1019,9 +1011,11 @@ namespace VansGraphics
 			slot.frameContext.frameSubmitSucceeded = false;
 			return false;
 		}
-		slot.textureReaderLeases.clear();
-		if (m_TextureStreaming)
-			m_TextureStreaming->RetireFrameSlot(slot.slotIndex);
+        {
+            VANS_PROFILE_SCOPE("Vulkan::RetireTextureReaders", Vans::ProfileCategory::RenderPrepare);
+            slot.textureReaderLeases.clear();
+            if (m_TextureStreaming) m_TextureStreaming->RetireFrameSlot(slot.slotIndex);
+        }
         if (!slot.gpuWorkPending && slot.submittedWithAsyncCompute)
         {
             if (!ResetSubmittedAsyncFrameCommands(slot.asyncCommands) || !slot.graphicsCommandBuffer.ResetCommandBuffer(false)) return false;
@@ -1042,11 +1036,17 @@ namespace VansGraphics
 
 		const VkFence fence = slot.graphicsCommandBuffer.m_CommandBufferFinishSubmitFence;
 		// 提交图已等待所有实际提交的 Fence；先发布 GI 反馈，再重置本槽。
-        RetireGIConsumerWork(slot);
-		Vans::VansGpuProfiler::Get().MarkSubmittedFrameRetired(slot.profilerFrameIndex);
+        {
+            VANS_PROFILE_SCOPE("Vulkan::RetireGIConsumers", Vans::ProfileCategory::RenderPrepare);
+            RetireGIConsumerWork(slot);
+        }
+        Vans::VansGpuProfiler::Get().MarkSubmittedFrameRetired(slot.profilerFrameIndex);
 		slot.profilerFrameIndex = UINT64_MAX;
-		rayTracingContext.CompleteGIProbeUpdate(slot.submittedWithAsyncCompute
-			? slot.asyncCommands.giProbeUpdate.m_CommandBufferFinishSubmitFence : fence);
+        {
+            VANS_PROFILE_SCOPE("Vulkan::RetireGIProbeUpdate", Vans::ProfileCategory::RenderPrepare);
+            rayTracingContext.CompleteGIProbeUpdate(slot.submittedWithAsyncCompute
+                ? slot.asyncCommands.giProbeUpdate.m_CommandBufferFinishSubmitFence : fence);
+        }
 		const VkResult resetResult = VansGraphics::vkResetFences(m_VansVKLogicDevice, 1, &fence);
 		if (resetResult != VK_SUCCESS)
 		{
@@ -1424,6 +1424,11 @@ namespace VansGraphics
         const auto frameSlot = static_cast<int>(GetFrameResourceSlot());
         const auto gbufferSlot = static_cast<int>(GetCurrentGBufferTargetSlot());
 
+        const VansHairRenderFrame hairFrame{*passes, *m_Scene, command, m_globalRenderStateData,
+            static_cast<std::uint32_t>(frameSlot)};
+        const bool hairVisible = !isolatedDebug && IsFramePassEnabled(m_CurrentFramePlan, VansRenderPassNames::HairVisibility);
+        if (hairVisible) m_Hair.RecordVisibility(hairFrame);
+
         RecordFrameStep(m_CurrentFramePlan, VansRenderPassNames::TransparencyRawCapture,
             [&]() { RecordTransparencyRawCapture(passes, command); });
         if (m_TransparencyConfig.enabled)
@@ -1443,50 +1448,33 @@ namespace VansGraphics
                 }, gbufferSlot);
         }
 
-        const VansHairRenderFrame hairFrame{*passes, *m_Scene, command, m_globalRenderStateData,
-            static_cast<std::uint32_t>(frameSlot)};
-        std::optional<VansTransparencyResolveParamsGPU> packedHairRegion;
-        if (!isolatedDebug && IsFramePassEnabled(m_CurrentFramePlan, VansRenderPassNames::HairVisibility))
+        const bool hasMedia = m_TransparencyRawCaptureRecorded && m_TransparencyCaptureRegion &&
+            m_TransparencyCaptureWorkload.RequiresHairMediaLighting();
+        const bool packed = hasMedia && hairVisible && m_Hair.LightingReady() &&
+            m_TransparencyCaptureWorkload.RequiresRadianceQueries() &&
+            IsFramePassEnabled(m_CurrentFramePlan, VansRenderPassNames::HairDepthResolve) &&
+            IsFramePassEnabled(m_CurrentFramePlan, VansRenderPassNames::HairLighting);
+        VansTransparencyResolveParamsGPU hairRegion{};
+        if (hasMedia)
         {
-            m_Hair.RecordVisibility(hairFrame);
-            static const bool packedHairRequested = [] {
-                const char* value = std::getenv("FORESTENGINE_HAIR_PACKED_LIGHTING");
-                return value && value[0] == '1' && value[1] == '\0';
-            }();
-            if (packedHairRequested && m_Hair.LightingReady() && m_TransparencyRawCaptureRecorded &&
-                m_TransparencyCaptureRegion && m_TransparencyCaptureWorkload.RequiresHairMediaLighting() &&
-                m_TransparencyCaptureWorkload.RequiresRadianceQueries() &&
-                IsFramePassEnabled(m_CurrentFramePlan, VansRenderPassNames::HairDepthResolve) &&
-                IsFramePassEnabled(m_CurrentFramePlan, VansRenderPassNames::HairLighting))
-            {
-                const auto& region = *m_TransparencyCaptureRegion;
-                packedHairRegion = VansTransparencyResolveParamsGPU{region.x, region.y, region.width, region.height, 0u, 0u, 0u, 0u};
-                RecordHairMediaPrefix(passes, command, region, *packedHairRegion, true);
-            }
+            const auto& region = *m_TransparencyCaptureRegion;
+            hairRegion = {region.x, region.y, region.width, region.height, 0u, 0u, 0u, 0u};
+            if (packed) RecordHairMediaPrefix(passes, command, region, hairRegion, true);
+        }
+        if (hairVisible)
             RecordFrameStep(m_CurrentFramePlan, VansRenderPassNames::HairDepthResolve, [&]()
             {
-                m_Hair.RecordDepthResolve(hairFrame, packedHairRegion ? &*packedHairRegion : nullptr);
+                m_Hair.RecordDepthResolve(hairFrame, packed ? &hairRegion : nullptr);
             });
-        }
         if (!isolatedDebug)
         {
             RecordFrameStep(m_CurrentFramePlan, VansRenderPassNames::HairLighting, [&]()
             {
                 VANS_GPU_SCOPE(command.GetVKCommandBuffer(), "Hair Lighting Pass");
-                const bool hasMedia = m_TransparencyRawCaptureRecorded && m_TransparencyCaptureRegion &&
-                    m_TransparencyCaptureWorkload.RequiresHairMediaLighting();
-                const auto timingCommand = Vans::VansGpuProfiler::Get().IsFrameCaptureActive()
-                    ? command.GetVKCommandBuffer() : VK_NULL_HANDLE;
-                m_Hair.RecordBaseLighting(hairFrame, hasMedia, timingCommand);
-                if (hasMedia)
-                {
-                    const auto& region = *m_TransparencyCaptureRegion;
-                    const VansTransparencyResolveParamsGPU parameters{region.x, region.y, region.width, region.height, 0u, 0u, 0u, 0u};
-                    if (!packedHairRegion)
-                        RecordHairMediaPrefix(passes, command, region, parameters, false);
-                    m_Hair.RecordMediaLighting(hairFrame, packedHairRegion ? *packedHairRegion : parameters,
-                        packedHairRegion.has_value(), timingCommand);
-                }
+                if (hasMedia && !packed)
+                    RecordHairMediaPrefix(passes, command, *m_TransparencyCaptureRegion, hairRegion, false);
+                m_Hair.RecordLighting(hairFrame, hasMedia ? &hairRegion : nullptr, packed,
+                    Vans::VansGpuProfiler::Get().IsFrameCaptureActive() ? command.GetVKCommandBuffer() : VK_NULL_HANDLE);
             });
             RecordFrameStep(m_CurrentFramePlan, VansRenderPassNames::HairDebug, [&]()
             {
@@ -2212,6 +2200,11 @@ namespace VansGraphics
 					ResetAsyncFrameCommandBuffersAfterFailure();
 					return;
 				}
+                auto& aoCommand = CurrentAsyncFrameCommands().asyncAtmosphere;
+                RecordFrameStep(m_CurrentFramePlan, VansRenderPassNames::GTAODepth,
+                    [&]() { m_GTAO.RecordDepth(aoCommand, gbufferSlot, sceneGlobalLayout, sceneGlobalSet, true); });
+                RecordFrameStep(m_CurrentFramePlan, VansRenderPassNames::GTAOMain,
+                    [&]() { m_GTAO.RecordMain(aoCommand, gbufferSlot, sceneGlobalLayout, sceneGlobalSet, true); });
 				{
 					VANS_GPU_SCOPE_LANE(CurrentAsyncFrameCommands().asyncAtmosphere.GetVKCommandBuffer(),
 						"Async Atmosphere", Vans::VansGpuQueueLane::Compute);
@@ -2305,6 +2298,14 @@ namespace VansGraphics
 				}
 				Vans::VansGpuProfiler::Get().BeginQueue(materialCmd, Vans::VansGpuQueueLane::Graphics);
 				recordSkyMotionAndDecals(CurrentAsyncFrameCommands().gbufferMaterial);
+                VkMemoryBarrier geometryToHZB{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                geometryToHZB.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
+                geometryToHZB.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+                CurrentAsyncFrameCommands().gbufferMaterial.PipelineBarrier(
+                    VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, {geometryToHZB});
+                RecordFrameGpuStep(m_CurrentFramePlan, VansRenderPassNames::HZB, "HZB", materialCmd,
+                    [&]() { m_HZB.Record(CurrentAsyncFrameCommands().gbufferMaterial, gbufferSlot, sceneGlobalLayout, sceneGlobalSet); });
 				if (!CurrentAsyncFrameCommands().gbufferMaterial.EndCommandBufferRecord())
 				{
 					CurrentFrameContext().frameSubmitSucceeded = false;
@@ -2315,45 +2316,8 @@ namespace VansGraphics
 			}
 			CurrentFrameContext().gbufferMaterialRecorded = true;
 
-			m_pActiveCommandBuffer = &CurrentAsyncFrameCommands().asyncHZB;
-			{
-				VANS_PROFILE_SCOPE("Vulkan::RecordAsyncHZB", Vans::ProfileCategory::CommandRecord);
-				if (!CurrentAsyncFrameCommands().asyncHZB.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT))
-				{
-					CurrentFrameContext().frameSubmitSucceeded = false;
-					VANS_LOG_ERROR("[VansVKDevice] Failed to begin async HZB command buffer.");
-					ResetAsyncFrameCommandBuffersAfterFailure();
-					return;
-				}
-				VkMemoryBarrier occlusionReadToWriteBarrier{};
-				occlusionReadToWriteBarrier.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
-				occlusionReadToWriteBarrier.srcAccessMask = VK_ACCESS_SHADER_READ_BIT;
-				occlusionReadToWriteBarrier.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-				CurrentAsyncFrameCommands().asyncHZB.PipelineBarrier(
-					VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-					VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-					{ occlusionReadToWriteBarrier });
-				{
-					VANS_GPU_SCOPE_LANE(
-						CurrentAsyncFrameCommands().asyncHZB.GetVKCommandBuffer(),
-						"Async HZB",
-						Vans::VansGpuQueueLane::Compute);
-					RecordFrameStep(
-						m_CurrentFramePlan,
-						VansRenderPassNames::HZB,
-						[&]() { m_HZB.Record(CurrentAsyncFrameCommands().asyncHZB, gbufferSlot, sceneGlobalLayout, sceneGlobalSet); });
-				}
-				if (!CurrentAsyncFrameCommands().asyncHZB.EndCommandBufferRecord())
-				{
-					CurrentFrameContext().frameSubmitSucceeded = false;
-					VANS_LOG_ERROR("[VansVKDevice] Failed to end async HZB command buffer.");
-					ResetAsyncFrameCommandBuffersAfterFailure();
-					return;
-				}
-			}
-			CurrentFrameContext().asyncHZBRecorded = true;
 
-			// HZB and SSR use the finished GBuffer and can run during shadow recording.
+			// SSR consumes the finished GBuffer independently of GI geometry preparation.
 			m_pActiveCommandBuffer = &CurrentAsyncFrameCommands().graphicsSSR;
 			{
 				VANS_PROFILE_SCOPE("Vulkan::RecordGraphicsSSR", Vans::ProfileCategory::CommandRecord);
@@ -2397,6 +2361,13 @@ namespace VansGraphics
                     VANS_GPU_SCOPE_LANE(stageCommand.GetVKCommandBuffer(), "Ray Tracing", Vans::VansGpuQueueLane::Compute);
                     RecordFrameStep(m_CurrentFramePlan, VansRenderPassNames::GITrace, [&]() { UpdateGITrace(stageCommand); });
                 }
+                VkMemoryBarrier geometryToSky{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+                geometryToSky.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
+                geometryToSky.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+                stageCommand.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, {geometryToSky});
+                RecordFrameStep(m_CurrentFramePlan, VansRenderPassNames::AmbientSkyCache,
+                    [&]() { UpdateAmbientSkyCache(stageCommand); });
                 if (!stageCommand.EndCommandBufferRecord())
                 {
                     CurrentFrameContext().frameSubmitSucceeded = false;
@@ -2407,35 +2378,6 @@ namespace VansGraphics
             }
             CurrentFrameContext().giTraceRecorded = true;
 
-			// Record the sky cache after the GI world geometry has been prepared.
-			auto& gtaoCommand = CurrentAsyncFrameCommands().gtao;
-			m_pActiveCommandBuffer = &gtaoCommand;
-			{
-				VANS_PROFILE_SCOPE("Vulkan::RecordGTAO", Vans::ProfileCategory::CommandRecord);
-				if (!gtaoCommand.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT))
-				{
-					CurrentFrameContext().frameSubmitSucceeded = false;
-					VANS_LOG_ERROR("[VansVKDevice] Failed to begin GTAO command buffer.");
-					ResetAsyncFrameCommandBuffersAfterFailure();
-					return;
-				}
-				RecordFrameStep(m_CurrentFramePlan, VansRenderPassNames::GTAODepth,
-					[&]() { m_GTAO.RecordDepth(gtaoCommand, gbufferSlot, sceneGlobalLayout, sceneGlobalSet, true); });
-				RecordFrameStep(m_CurrentFramePlan, VansRenderPassNames::GTAOMain,
-					[&]() { m_GTAO.RecordMain(gtaoCommand, gbufferSlot, sceneGlobalLayout, sceneGlobalSet, true); });
-				RecordFrameStep(m_CurrentFramePlan, VansRenderPassNames::GTAODenoise,
-					[&]() { m_GTAO.RecordDenoise(gtaoCommand, gbufferSlot, sceneGlobalLayout, sceneGlobalSet, true); });
-				RecordFrameStep(m_CurrentFramePlan, VansRenderPassNames::AmbientSkyCache,
-					[&]() { UpdateAmbientSkyCache(gtaoCommand); });
-				if (!gtaoCommand.EndCommandBufferRecord())
-				{
-					CurrentFrameContext().frameSubmitSucceeded = false;
-					VANS_LOG_ERROR("[VansVKDevice] Failed to end GTAO command buffer.");
-					ResetAsyncFrameCommandBuffersAfterFailure();
-					return;
-				}
-			}
-			CurrentFrameContext().gtaoRecorded = true;
 
             if (m_FrameQueueTimelines.IsReady())
             {
@@ -2601,6 +2543,9 @@ namespace VansGraphics
 					ResetAsyncFrameCommandBuffersAfterFailure();
 					return;
 				}
+                auto& screenCommand = CurrentAsyncFrameCommands().graphicsScreen;
+                RecordFrameStep(m_CurrentFramePlan, VansRenderPassNames::GTAODenoise,
+                    [&]() { m_GTAO.RecordDenoise(screenCommand, gbufferSlot, sceneGlobalLayout, sceneGlobalSet, false); });
 				cmd = CurrentAsyncFrameCommands().graphicsScreen.GetVKCommandBuffer();
 				{
 					VANS_GPU_SCOPE_LANE(cmd, "Graphics Screen Compute", Vans::VansGpuQueueLane::Graphics);
@@ -3410,8 +3355,8 @@ namespace VansGraphics
                 !CurrentFrameContext().vegetationRecorded || !CurrentFrameContext().earlyAuxRecorded ||
                 !CurrentFrameContext().asyncAtmosphereRecorded ||
                 !CurrentFrameContext().gbufferRecorded || !CurrentFrameContext().giTraceRecorded ||
-                !CurrentFrameContext().gbufferMaterialRecorded || !CurrentFrameContext().gtaoRecorded ||
-                !CurrentFrameContext().asyncHZBRecorded || !CurrentFrameContext().graphicsSSRRecorded ||
+                !CurrentFrameContext().gbufferMaterialRecorded ||
+                !CurrentFrameContext().graphicsSSRRecorded ||
                 (!geometry && !CurrentFrameContext().shadowMapsRecorded) ||
                 (!geometry && !shadows && (!CurrentFrameContext().graphicsScreenRecorded ||
                     !CurrentFrameContext().giProbeUpdateRecorded || !CurrentFrameContext().giDataRecorded)))
@@ -3615,6 +3560,18 @@ namespace VansGraphics
                 rayTracingContext.AppendFrameResources(giTrace,
                     VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR |
                         VK_PIPELINE_STAGE_TRANSFER_BIT, VansGIFrameAccess::Trace);
+				if (m_AmbientSkyCache.HasRecordedFrame())
+				{
+					rayTracingContext.GetGIWorld()->AppendFrameResources(giTrace, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+						VansGIWorldFrameAccess::Sample);
+					for (std::size_t axis = 0; axis < ambientSkyImageIdentities.size(); ++axis)
+					{
+						giTrace.resources.push_back({ AmbientSkyCacheResourceNames[axis], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+							VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+							VK_IMAGE_LAYOUT_GENERAL, true, true, true, false,
+							ambientSkyImageIdentities[axis] });
+					}
+				}
                 const bool fixedWorldGI=m_CurrentRenderSceneSnapshot.features.usesFixedWorldGI;
                 if(fixedWorldGI)
                 {
@@ -3648,6 +3605,7 @@ namespace VansGraphics
 				gbufferMaterial.queue = VansQueueRole::Graphics;
 				gbufferMaterial.commandBuffers = { CurrentAsyncFrameCommands().gbufferMaterial.GetVKCommandBuffer() };
 				gbufferMaterial.signals = { VansSyncPoint::GBufferMaterialReady };
+                gbufferMaterial.waits = {{VansSyncPoint::TileLightReady, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT}};
 				gbufferMaterial.resources = {
 					{ "MotionVector", VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
 						VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
@@ -3663,100 +3621,26 @@ namespace VansGraphics
 					VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, true);
                 appendTerrainShadowHeightOffset(gbufferMaterial, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
 					VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, true);
+                for (auto& resource : gbufferMaterial.resources)
+                    if (resource.name == "GBuffer2")
+                    {
+                        resource.stages |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+                        resource.access |= VK_ACCESS_SHADER_READ_BIT;
+                    }
+                gbufferMaterial.resources.push_back({"HZB", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_GENERAL, true, true, true, false, hzbImage});
+                gbufferMaterial.resources.push_back({"OcclusionHZB", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_GENERAL, true, true, true, false, occlusionHZBImage});
 				gbufferMaterial.fence = CurrentFrameContext().gbufferMaterialFence;
 				AppendVideoResources(gbufferMaterial, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, false, false);
                 m_Scene->AppendClothDrawResources(gbufferMaterial);
                 graph.AddNode(std::move(gbufferMaterial));
 
 
-				VansFrameSubmitNode asyncHZB;
-				asyncHZB.name = VansFrameSubmitNodeNames::AsyncHZB;
-				asyncHZB.queue = VansQueueRole::Compute;
-				asyncHZB.commandBuffers = { CurrentAsyncFrameCommands().asyncHZB.GetVKCommandBuffer() };
-				// Both seed programs read the positions published by GBufferMaterial.
-				asyncHZB.waits = {
-					{ VansSyncPoint::GBufferMaterialReady, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT }
-				};
-				asyncHZB.resources = {
-					{ "GBuffer2", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
-						VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, true, false, false, false, gbufferImages[3] },
-					{ "HZB", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
-						VK_IMAGE_LAYOUT_GENERAL, true, true, true, false, hzbImage },
-					{ "OcclusionHZB", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
-						VK_IMAGE_LAYOUT_GENERAL, true, true, true, false, occlusionHZBImage }
-				};
-				asyncHZB.signals = { VansSyncPoint::HZBReady };
-				asyncHZB.fence = CurrentFrameContext().asyncHZBFence;
-				graph.AddNode(std::move(asyncHZB));
                 // 固定世界 trace 与 HZB 只读同帧 GBuffer；先发布 HZB，让 SSR 可与 probe trace 重叠。
                 if(fixedWorldGI)graph.AddNode(std::move(giTrace));
 
-				VansFrameSubmitNode gtao;
-				gtao.name = VansFrameSubmitNodeNames::GTAO;
-				gtao.queue = VansQueueRole::Compute;
-				gtao.commandBuffers = { CurrentAsyncFrameCommands().gtao.GetVKCommandBuffer() };
-				gtao.waits = {{ VansSyncPoint::GBufferMaterialReady, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT }};
-				gtao.signals = { VansSyncPoint::GTAOReady };
-				gtao.resources = {
-					{ "GTAODepth", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-						VK_IMAGE_LAYOUT_GENERAL, true, true, true, false, gtaoDepthImage },
-					{ "GTAOEdges", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-						VK_IMAGE_LAYOUT_GENERAL, true, true, true, false, gtaoEdgesImage },
-					{ "GTAORaw", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-						VK_IMAGE_LAYOUT_GENERAL, true, true, true, false, gtaoRawImage },
-					{ "GTAO", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
-						VK_IMAGE_LAYOUT_GENERAL, true, true, true, false, gtaoResultImage },
-					{ "GBufferNormal", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
-						VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, true, false, false, false, gbufferImages[0] },
-					{ "GBuffer1", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
-						VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, true, false, false, false, gbufferImages[2] },
-					{ "GBuffer2", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
-						VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, true, false, false, false, gbufferImages[3] }
-				};
-				if (m_AmbientSkyCache.HasRecordedFrame())
-				{
-					gtao.waits.push_back({ VansSyncPoint::GITraceReady, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT });
-					rayTracingContext.GetGIWorld()->AppendFrameResources(gtao, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-						VansGIWorldFrameAccess::Sample);
-					for (std::size_t axis = 0; axis < ambientSkyImageIdentities.size(); ++axis)
-					{
-						gtao.resources.push_back({ AmbientSkyCacheResourceNames[axis], VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-							VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-							VK_IMAGE_LAYOUT_GENERAL, true, true, true, false,
-							ambientSkyImageIdentities[axis] });
-					}
-				}
-				gtao.fence = CurrentFrameContext().gtaoFence;
-				graph.AddNode(std::move(gtao));
 
-				VansFrameSubmitNode graphicsSSR;
-				graphicsSSR.name = VansFrameSubmitNodeNames::GraphicsSSR;
-				graphicsSSR.queue = VansQueueRole::Graphics;
-				graphicsSSR.commandBuffers = { CurrentAsyncFrameCommands().graphicsSSR.GetVKCommandBuffer() };
-				graphicsSSR.signals = { VansSyncPoint::SSRReady };
-				if (IsFramePassEnabled(m_CurrentFramePlan, VansRenderPassNames::SSR))
-				{
-					graphicsSSR.waits = {{ VansSyncPoint::HZBReady, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT }};
-					graphicsSSR.resources = {
-						{ "HZB", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
-							VK_IMAGE_LAYOUT_GENERAL, true, false, true, false, hzbImage },
-						{ "MotionVector", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
-							VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, true, false, false, false, motionVectorImage },
-						// Read the previous frame before GraphicsMain overwrites this physical image.
-						{ "SceneColor", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
-							VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, true, false, true, false,
-							VansPhysicalResourceIdentity::ForImage(renderPasses->GetColor().GetImage()) }
-					};
-					appendGBufferImages(graphicsSSR, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-						VK_ACCESS_SHADER_READ_BIT, false);
-					AppendSSRResources(graphicsSSR,
-						VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT |
-							VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT,
-						VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
-							VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_INDIRECT_COMMAND_READ_BIT);
-				}
-				graphicsSSR.fence = CurrentFrameContext().graphicsSSRFence;
-				graph.AddNode(std::move(graphicsSSR));
 
 
             }
@@ -3817,6 +3701,31 @@ namespace VansGraphics
 				AppendVideoResources(shadowMaps, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, false, false);
                 m_Scene->AppendClothDrawResources(shadowMaps);
                 graph.AddNode(std::move(shadowMaps));
+				VansFrameSubmitNode graphicsSSR;
+				graphicsSSR.name = VansFrameSubmitNodeNames::GraphicsSSR;
+				graphicsSSR.queue = VansQueueRole::Graphics;
+				graphicsSSR.commandBuffers = { CurrentAsyncFrameCommands().graphicsSSR.GetVKCommandBuffer() };
+				graphicsSSR.signals = { VansSyncPoint::SSRReady };
+				if (IsFramePassEnabled(m_CurrentFramePlan, VansRenderPassNames::SSR))
+				{
+					graphicsSSR.waits = {{ VansSyncPoint::GBufferMaterialReady, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT }};
+					graphicsSSR.resources = {
+						{ "HZB", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
+							VK_IMAGE_LAYOUT_GENERAL, true, false, true, false, hzbImage },
+						{ "MotionVector", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
+							VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, true, false, false, false, motionVectorImage },
+						// Read the previous frame before GraphicsMain overwrites this physical image.
+						{ "SceneColor", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
+							VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, true, false, true, false,
+							VansPhysicalResourceIdentity::ForImage(renderPasses->GetColor().GetImage()) }
+					};
+					appendGBufferImages(graphicsSSR, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+						VK_ACCESS_SHADER_READ_BIT, false);
+					AppendSSRResources(graphicsSSR, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+						VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT);
+				}
+				graphicsSSR.fence = CurrentFrameContext().graphicsSSRFence;
+				graph.AddNode(std::move(graphicsSSR));
             }
             if (shadows)
                 return submitReadyPrefix();
@@ -3858,6 +3767,17 @@ namespace VansGraphics
 					{ "CloudShadow", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
 						VK_IMAGE_LAYOUT_GENERAL, true, true, true, false, cloudShadowImage }
 				};
+                asyncAtmosphere.waits = {{VansSyncPoint::GBufferMaterialReady, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT}};
+                appendGBufferImages(asyncAtmosphere, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                    VK_ACCESS_SHADER_READ_BIT, false);
+                asyncAtmosphere.resources.insert(asyncAtmosphere.resources.end(), {
+					{ "GTAODepth", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+						VK_IMAGE_LAYOUT_GENERAL, true, true, true, false, gtaoDepthImage },
+					{ "GTAOEdges", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+						VK_IMAGE_LAYOUT_GENERAL, true, true, true, false, gtaoEdgesImage },
+					{ "GTAORaw", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
+						VK_IMAGE_LAYOUT_GENERAL, true, true, true, false, gtaoRawImage }
+                });
 				asyncAtmosphere.signals = { VansSyncPoint::AtmosphereReady };
 				asyncAtmosphere.fence = CurrentFrameContext().asyncAtmosphereFence;
 				graph.AddNode(std::move(asyncAtmosphere));
@@ -3935,7 +3855,6 @@ namespace VansGraphics
 					{ VansSyncPoint::GBufferMaterialReady, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT },
 					{ VansSyncPoint::ShadowMapsReady, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT },
 					{ VansSyncPoint::TileLightReady, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT },
-					{ VansSyncPoint::HZBReady, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT },
 					{ VansSyncPoint::AtmosphereReady, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT }
 				};
 				graphicsScreen.signals = { VansSyncPoint::ScreenLightingReady };
@@ -4001,6 +3920,14 @@ namespace VansGraphics
 					VK_ACCESS_SHADER_READ_BIT, false);
                 appendTerrainShadowHeightOffset(graphicsScreen, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
 					VK_ACCESS_SHADER_READ_BIT, false);
+                graphicsScreen.resources.insert(graphicsScreen.resources.end(), {
+                    { "GTAOEdges", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
+                        VK_IMAGE_LAYOUT_GENERAL, true, false, true, false, gtaoEdgesImage },
+                    { "GTAORaw", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
+                        VK_IMAGE_LAYOUT_GENERAL, true, false, true, false, gtaoRawImage },
+                    { "GTAO", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+                        VK_IMAGE_LAYOUT_GENERAL, true, true, true, false, gtaoResultImage }
+                });
 				graphicsScreen.fence = CurrentFrameContext().graphicsScreenFence;
 				AppendVideoResources(graphicsScreen, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, false, true);
                 graph.AddNode(std::move(graphicsScreen));
@@ -4012,8 +3939,6 @@ namespace VansGraphics
 				graphicsMain.waits = {
 					{ VansSyncPoint::ScreenLightingReady, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT },
 					{ VansSyncPoint::GIDataReady, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT },
-					// The editor can visualize GTAO through a compute pass in the same submission.
-					{ VansSyncPoint::GTAOReady, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT },
 					// The tail also overwrites SceneColor through transfer/layout operations.
 					{ VansSyncPoint::SSRReady, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT },
 				};

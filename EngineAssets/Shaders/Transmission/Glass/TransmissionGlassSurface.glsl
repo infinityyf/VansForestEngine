@@ -375,7 +375,7 @@ void EvaluateDirectLighting(BRDFData brdf, float transmission, out vec3 diffuse,
         {
             vec3 L = normalize(light.position_halfW.xyz - brdf.positionWS);
             visibility = SampleRectShadowMapBRDF(
-                brdf.positionWS, brdf.normal, L, punctualShadowMap, int(lightIndex));
+                brdf.positionWS, brdf.geometricNormal, L, punctualShadowMap, int(lightIndex));
         }
         diffuse += rectDiffuse * visibility;
         specular += rectSpecular * visibility;
@@ -448,6 +448,7 @@ void EvaluateGlassSurface(bool evaluateOptics, out GlassSurfaceEvaluation surfac
     BRDFData brdf;
     brdf.albedo = baseColor;
     brdf.normal = N;
+    brdf.geometricNormal = normalize(normalWS);
     brdf.roughness = roughness;
     brdf.metallic = 0.0;
     brdf.ao = 1.0;
@@ -474,19 +475,25 @@ void EvaluateGlassSurface(bool evaluateOptics, out GlassSurfaceEvaluation surfac
     reflection = ApplyScreenSpaceReflection(reflection, N, V, roughness);
     reflection *= localReflectionStrength;
 
-    vec3 refractedDirection;
-    GlassScreenQuery query;
-    SampleScreenTransmission(
-        positionWS, N, V, ior, roughness, thickness,
-        refractionStrength, refractionMode, refractedDirection, query);
+    // 纯 alpha 表面不透射材质内部的光，不应生成折射射线或采样无贡献的介质。
+    // 这也让无效折射方向无法污染共享的多层捕获；覆盖率仍由原纹理决定。
+    GlassScreenQuery query = GlassScreenQuery(vec4(positionWS, 0.0), vec4(-V, 0.0),
+        vec4(0.0, 0.0, float(GLASS_REFRACTION_ENVIRONMENT), 0.0), vec3(0.0));
+    vec3 mediumTransmittance = vec3(1.0);
+    vec3 inScattering = vec3(0.0);
+    if (transmission > 0.0)
+    {
+        vec3 refractedDirection;
+        SampleScreenTransmission(
+            positionWS, N, V, ior, roughness, thickness,
+            refractionStrength, refractionMode, refractedDirection, query);
 
-    float NoT = max(abs(dot(N, refractedDirection)), 0.1);
-    float opticalPath = thickness / NoT;
-    vec3 mediumTransmittance;
-    vec3 inScattering;
-    EvaluateMedium(attenuationColor, attenuationDistance, scatteringColor,
-        scatteringStrength, opticalPath, refractedDirection,
-        mediumTransmittance, inScattering);
+        float NoT = max(abs(dot(N, refractedDirection)), 0.1);
+        float opticalPath = thickness / NoT;
+        EvaluateMedium(attenuationColor, attenuationDistance, scatteringColor,
+            scatteringStrength, opticalPath, refractedDirection,
+            mediumTransmittance, inScattering);
+    }
 
     vec3 environmentDiffuse = SampleSkyDiffuseCube(PreConvDiffuseEnvironment, N) * baseColor * diffuseFraction;
     int emissiveIndex = int(round(payload.values[5].w));

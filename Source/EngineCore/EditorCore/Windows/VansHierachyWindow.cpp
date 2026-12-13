@@ -625,75 +625,20 @@ void VansHierachuWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI
                 ImGui::EndDragDropTarget();
             }
 
-            auto deleteEntity = [&runtimeSceneAPI, &sceneInteractionAPI, entities, &id]()
+            auto deleteEntity = [&runtimeSceneAPI, &id]()
             {
-                if (id.empty())
-                    return;
-
-                if (const auto* doc = VansEditorWindow::GetSceneDocument())
-                    if (Vans::VansPrefabEditService::InspectInstance(*doc, id).isInstanceRoot)
-                    { VansEditorWindow::QueuePrefabDelete(id); return; }
-                for (std::size_t i = 0; i < entities->arrayItems.size(); ++i)
-                {
-                    const Vans::VansSerializedValue& entity = entities->arrayItems[i];
-                    if (Vans::ReadSerializedStringField(entity, "id") != id)
-                        continue;
-
-                    Vans::VansSerializedValue removedEntity = entity;
-                    std::vector<Vans::VansSerializedValue> runtimeEntities;
-                    runtimeEntities.push_back(removedEntity);
-
-                    std::vector<Vans::EditorAPI::RuntimeTransformSnapshot> promotedChildren;
-                    for (const auto& child : entities->arrayItems)
-                    {
-                        const auto* parent = Vans::FindObjectField(child, "parent");
-                        if (parent && Vans::ReadSceneParentEntityGuid(*parent) == id)
-                            promotedChildren.push_back(sceneInteractionAPI.GetRuntimeTransform(
-                                Vans::ReadSerializedStringField(child, "id"), Vans::EditorAPI::RuntimeTransformSpace::World));
-                    }
-
-                    auto destroyRuntimeEntity = [&runtimeSceneAPI, entityGuid = id](const Vans::VansSceneDocument&)
-                    {
-                        Vans::EditorAPI::RuntimeEntityDestroyRequest request;
-                        request.entityGuid = entityGuid;
-                        return runtimeSceneAPI.DestroyRuntimeEntity(request).destroyed;
-                    };
-                    auto createRuntimeEntity = [&runtimeSceneAPI, &sceneInteractionAPI, runtimeEntities, entityGuid = id](const Vans::VansSceneDocument& document)
-                    {
-                        Vans::EditorAPI::RuntimeSceneEntitiesCreateRequest request;
-                        request.sceneEntities = runtimeEntities;
-                        const Vans::EditorAPI::RuntimeSceneEntitiesCreateResult createResult =
-                            runtimeSceneAPI.CreateRuntimeSceneEntities(request);
-                        if (!createResult.created)
-                        {
-                            if (!createResult.message.empty())
-                                VANS_LOG_WARN("[Hierarchy] Runtime delete undo create failed: "
-                                    << createResult.message);
-                            return false;
-                        }
-
-                        if (Vans::RestoreRuntimeChildHierarchy(sceneInteractionAPI, document.CreateSnapshot(), entityGuid))
-                            return true;
-                        runtimeSceneAPI.DestroyRuntimeEntity({entityGuid});
-                        return false;
-                    };
-
-                    Vans::SceneEditLifecycleHooks hooks;
-                    hooks.afterExecute = destroyRuntimeEntity;
-                    hooks.afterUndo = createRuntimeEntity;
-                    hooks.afterRedo = destroyRuntimeEntity;
-
-                    if (auto* editService = VansEditorWindow::GetSceneEditService())
-                    {
-                        Vans::SceneEditResult result = editService->RemoveEntity(
-                            id, promotedChildren, std::move(hooks));
-                        if (!result)
-                            VANS_LOG_ERROR("[Hierarchy] Delete failed: " << result.message);
-                        else if (!result.preparing && !result.runtimeChangeApplied)
-                            VansEditorWindow::ReloadCurrentSceneForEditing();
-                    }
-                    return;
-                }
+                if (id.empty()) return;
+                const auto* document = VansEditorWindow::GetSceneDocument();
+                auto* editService = VansEditorWindow::GetSceneEditService();
+                if (!document || !editService) return;
+                if (Vans::VansPrefabEditService::InspectInstance(*document, id).isInstanceRoot)
+                { VansEditorWindow::QueuePrefabDelete(id); return; }
+                const auto result = Vans::VansSceneHierarchyService::RemoveSubtree(
+                    *document, *editService, runtimeSceneAPI, id);
+                if (!result)
+                    VANS_LOG_ERROR("[Hierarchy] Delete failed: " << result.message);
+                else if (!result.preparing && !result.runtimeChangeApplied)
+                    VansEditorWindow::ReloadCurrentSceneForEditing();
             };
 
             auto duplicateEntity = [&runtimeSceneAPI, &document, &id]()

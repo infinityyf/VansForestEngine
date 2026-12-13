@@ -21,10 +21,12 @@
 #include "../../PhysicsCore/VansPhysicsNode.h"
 #include "../../ProjectSystem/VansProjectSettings.h"
 #include "../../SceneCore/VansSceneProjectContext.h"
+#include "../../AssetCore/VansAssetObjectRepository.h"
 #include "../../ScriptCore/VansScriptContext.h"
 #include "../../SceneRuntime/Transform/VansTransformStore.h"
 #include "../../Util/VansLog.h"
 #include "../VulkanCore/VansMesh.h"
+#include "../VansCamera.h"
 
 #include <algorithm>
 #include <array>
@@ -37,6 +39,7 @@ namespace
 {
 struct RuntimeComponentBuildResults
 {
+    std::optional<Vans::VansRuntimePostProcessVolumeComponent> postProcessVolume;
 	VansScriptRenderComponent* render = nullptr;
 	VansScriptAudioReverbZoneComponent* audioReverbZone = nullptr;
 	VansScriptParticleComponent* particle = nullptr;
@@ -890,7 +893,14 @@ VansRuntimeEntityPublishResult PublishRuntimeEntity(
 			result.entity, aiAgentComponentGuid, aiAgentConfig->runtime,
 			aiAgentConfig->enabled);
 	}
+    if(buildResults.postProcessVolume)
+        runtimeWorld.Commands().AddPostProcessVolumeComponent(result.entity,
+            FindRuntimeComponentGuid(componentGuids,"post_process_volume"),*buildResults.postProcessVolume,
+            buildResults.postProcessVolume->config.enabled);
 	runtimeWorld.CommitCommands(Vans::VansRuntimeCommandCommitPoint::SceneAssembly);
+    if(buildResults.cameraMedia.camera)
+        buildResults.cameraMedia.camera->m_Camera->SetLookSource(
+            (static_cast<std::uint64_t>(result.entity.generation)<<32u)|result.entity.index);
 	if (transformGuid != componentGuids.end() && !transformGuid->second.empty())
 	{
 		if (!IsRuntimeComponentPublishedForEntity(
@@ -1350,6 +1360,21 @@ VansGraphics::VansSceneAssembly::BuildObjectsInternal(
 				audioReverbZoneBuild.component;
 		}
 
+        if(objectConfig.postProcessVolume)
+        {
+            ensureObjectTransform();
+            Vans::VansRuntimePostProcessVolumeComponent volume;volume.config=*objectConfig.postProcessVolume;
+            if(volume.config.profile)
+            {
+                volume.source=assetObjectRepository.ResolveLatest<VansPostProcessProfile>(*volume.config.profile);
+                if(!volume.source)
+                    return failure(VansSceneObjectBuildFailure::ComponentBuildFailed,
+                        "PostProcessVolume profile memory snapshot is unavailable");
+                volume.patch.values=*volume.source;
+                volume.patch.fields=std::move(volume.config.overrideFields);
+            }
+            runtimeComponentBuildResults.postProcessVolume=std::move(volume);
+        }
 		if (objectConfig.localVolumetricFog)
 		{
 			ensureObjectTransform();

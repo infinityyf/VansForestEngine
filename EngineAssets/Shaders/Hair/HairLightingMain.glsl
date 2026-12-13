@@ -17,13 +17,16 @@ void main()
     float alpha=HairCoverage(fragUV);
     if(alpha<=0.0001) discard;
     vec3 rawRadiance=EvaluateHairSurfaceRadiance(fragUV,normalWS,tangentWS,bitangentWS,positionWS);
-    vec2 screenUV=gl_FragCoord.xy/ScreenParams.xy;
-#ifdef HAIR_MEDIA_PREFIX
     vec3 radiance;
-    if (!CompositeHairMediaRadiance(rawRadiance,radiance)) discard;
-#else
-    vec3 radiance=CompositeAtmosphereSurfaceRadiance(screenUV,positionWS,rawRadiance);
+#ifdef HAIR_MEDIA_PREFIX
+    // Deliberately unmapped tiles have no prefix. Do not invalidate other tiles.
+    if (TransparencyTilePage(uvec2(gl_FragCoord.xy),transparencyFrame.tileColumns)!=VANS_TRANSPARENCY_OVERFLOW_PAGE)
+    {
+        if (!CompositeHairMediaRadiance(rawRadiance,radiance)) discard;
+    }
+    else
 #endif
+        radiance=CompositeAtmosphereSurfaceRadiance(gl_FragCoord.xy/ScreenParams.xy,positionWS,rawRadiance);
     // ShortCut 近层加权颜色；总覆盖率由所有片元累计，不会因近层容量截断。
     outHairColor=vec4(radiance*alpha,alpha);
 }

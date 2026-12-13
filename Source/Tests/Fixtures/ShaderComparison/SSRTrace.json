@@ -1,12 +1,10 @@
 {
-  "readonly": [
-    "inputHIZ"
-  ],
   "outputs": {
     "traceRadiance": "f",
     "traceDistance": "f"
   },
   "requireNonzero": [
     "traceRadiance"
-  ]
+  ],
+  "shaderSha256": "a53054d7714de02939ce6e39c4d03f50d42c37e7ab7ec55e7393e2998b3a02e6"
 }

@@ -89,6 +89,13 @@ namespace
         if(section=="chromaticAberration")return "Chromatic Aberration";
         if(section=="vignette")return "Vignette";
         if(section=="filmGrain")return "Film Grain";
+        if(section=="localExposure")return "Local Exposure";
+        if(section=="tonalGrading")return "Tonal Range Controls";
+        if(section=="shadows")return "Shadows";
+        if(section=="midtones")return "Midtones";
+        if(section=="highlights")return "Highlights";
+        if(section=="filmic")return "Filmic Response";
+        if(section=="lensFlare")return "Lens Flare";
         return section.c_str();
     }
 

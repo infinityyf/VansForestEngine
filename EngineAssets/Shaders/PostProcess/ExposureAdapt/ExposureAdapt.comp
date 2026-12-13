@@ -9,7 +9,7 @@ layout(set=1,binding=2) uniform ExposureAdaptParams
     float minEV,maxEV,adaptSpeedUp,adaptSpeedDown;
     float deltaTime,exposureCompensation;
     int enableAutoExposure;
-    float _pad1;
+    int enableLocalExposure;
     float lowPercentile,highPercentile;
     int resetHistory;
     float _padHistogram;

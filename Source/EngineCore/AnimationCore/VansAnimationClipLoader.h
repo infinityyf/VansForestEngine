@@ -19,6 +19,9 @@ namespace VansGraphics
 	class VansAnimationClipLoader
 	{
 	public:
+		// 导入局部片段时保留原骨架布局，只发布遮罩内的骨轨道。
+		static bool PrepareLocalClip(VansAnimationClip& clip, const Skeleton& skeleton,
+			const VansCompiledBoneMask& mask, std::string& error);
 		using AnimatorClipAssetResolver = std::function<bool(
 			const AnimatorClipRef&,
 			std::shared_ptr<const VansAnimationClipAsset>&,

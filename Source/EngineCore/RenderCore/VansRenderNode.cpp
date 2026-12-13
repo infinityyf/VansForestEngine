@@ -1073,6 +1073,7 @@ void VansGraphics::VansPostProcessRenderNode::UpdateFrameInputBindings(
     if(!m_FrameInputSetDirty[slot] && m_MotionAllocations[slot]==allocations)return;
     auto* bloomResult=device.GetBloomResult();
     auto* exposureCurrent=device.GetExposureImages().currentEV;
+    auto* luminance=device.GetExposureImages().luminance;
     const auto params=device.GetPostProcessParamsBinding(slot);
 	const VkDescriptorSet passSet = frameBufferInputDescriptorSets[slot];
 	auto* descMgr = VansVKDescriptorManager::GetInstance();
@@ -1128,6 +1129,9 @@ void VansGraphics::VansPostProcessRenderNode::UpdateFrameInputBindings(
 
 	descMgr->WriteImageDescriptor(passSet,POSTPROCESS_BINDING_MOTION_INPUT,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
         {{motion.GetSampler(),motion.GetImageView(),VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}});
+    if(luminance)descMgr->WriteImageDescriptor(passSet,POSTPROCESS_BINDING_LUMINANCE_INPUT,
+        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        {{luminance->GetSampler(),luminance->GetImageView(),VK_IMAGE_LAYOUT_GENERAL}});
     descMgr->WriteImageDescriptor(passSet,POSTPROCESS_BINDING_DEPTH_INPUT,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
         {{depth.GetSampler(),depth.GetImageView(),surface?VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL}});
     descMgr->CommitDescriptorUpdates();

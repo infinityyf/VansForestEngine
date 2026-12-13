@@ -10,6 +10,7 @@ local enemy=methods{safe=true,set_attack_allowed=function(s,v)s.allowed=v end,
 local camera=methods{begin=function(s,k)s.cut=k;return{}end,
  sample=function()return{complete=true,gameplayViewRestored=true,seconds=7.3}end}
 local f=Flow.new{enemy=enemy,actor=methods{begin_reveal=yes},cinema=camera,presentation=methods{},
+ actions={reset=yes,cancel=yes,close=yes,acquire=yes,latched=yes,returned=yes},
  interactions=methods{configure_warehouse_switch=yes,reset_warehouse_switch=yes}}
 assert(f:reset())
 local o={insideWarehouse=true,playerSessionSafe=true,canControlCharacter=true,enemyRevealed=true}

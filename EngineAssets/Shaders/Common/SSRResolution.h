@@ -13,6 +13,9 @@ namespace VansGraphics
 #define VANS_SSR_INLINE
 #endif
 
+const VANS_SSR_UINT SSR_TRACE_GROUP_WIDTH = 8u;
+const VANS_SSR_UINT SSR_TRACE_GROUP_HEIGHT = 4u;
+
 VANS_SSR_INLINE VANS_SSR_UINT VansSSRTraceExtent(VANS_SSR_UINT extent)
 {
     return extent / 2u + extent % 2u;

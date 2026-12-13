@@ -11,8 +11,6 @@ vec4 GI_SampleFiniteMissCandidates(uint selected,GIProbeCandidates candidates,ve
     float total=0;
     ivec3 candidateCounts=ivec3(GI_LayoutRegionWord(selected,2u).xyz);
     vec3 candidateMinimum=GI_LayoutRegionMin(selected).xyz,candidateSize=GI_LayoutRegionSize(selected).xyz;
-    if(candidates.sourceCell==GI_INVALID_ADDRESS)
-        GI_LayoutQueryBounds(selected,candidateCounts,candidateMinimum,candidateSize);
     for(uint i=0u;i<8u;++i)
     {
         uint probe=candidates.probes[i];float weight=candidates.weights[i];

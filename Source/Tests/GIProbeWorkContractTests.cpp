@@ -43,24 +43,25 @@ namespace
         GIProbeQueueFrame frame;frame.frame={serial,0,1,0};frame.regions[0].shape.x=1;
         frame.supportViewGuard=glm::vec4(.001f,.002f,0,0);
         frame.regions[0].work.w=100;frame.regions[0].spacing=glm::vec4(.5f);
+        const std::vector<uint32_t> ids{0};
         std::vector<uint8_t> packet;std::string error;
-        Check(PackGIProbeQueueFrame(frame,{{0}},{},packet,error),"Last GI serial could not be packed");
+        Check(PackGIProbeQueueFrame(frame,{ids},{},packet,error),"Last GI serial could not be packed");
         const auto retained=packet;
         const auto validGuard=frame.supportViewGuard;
         for(glm::vec4 invalidGuard:{glm::vec4(-.001f,0,0,0),glm::vec4(0,std::numeric_limits<float>::infinity(),0,0),
             glm::vec4(std::numeric_limits<float>::quiet_NaN(),0,0,0),glm::vec4(0,0,1,0)})
         {
             frame.supportViewGuard=invalidGuard;
-            Check(!PackGIProbeQueueFrame(frame,{{0}},{},packet,error) && packet==retained,
+            Check(!PackGIProbeQueueFrame(frame,{ids},{},packet,error) && packet==retained,
                 "Invalid support guard replaced a valid queue packet");
         }
         frame.supportViewGuard=validGuard;
         Check(GIProbeQueueSerialExhausted(serial)&&!AdvanceGIProbeQueueSerial(serial)&&serial==UINT32_MAX,
             "Exhausted GI serial wrapped and aliased old request stamps");
         frame.frame.x=0;
-        Check(!PackGIProbeQueueFrame(frame,{{0}},{},packet,error)&&packet==retained,"Invalid zero serial replaced a valid packet");
+        Check(!PackGIProbeQueueFrame(frame,{ids},{},packet,error)&&packet==retained,"Invalid zero serial replaced a valid packet");
         serial=0;Check(AdvanceGIProbeQueueSerial(serial)&&serial==1,"A new resource epoch did not start at serial one");
-        frame.frame.x=serial;Check(PackGIProbeQueueFrame(frame,{{0}},{},packet,error),"New GI epoch could not be packed");
+        frame.frame.x=serial;Check(PackGIProbeQueueFrame(frame,{ids},{},packet,error),"New GI epoch could not be packed");
         GIProbeQueueFrame decoded;std::memcpy(&decoded,packet.data(),sizeof(decoded));
         Check(decoded.frame.x==1&&!GIProbeQueueSerialExhausted(serial) && decoded.supportViewGuard==frame.supportViewGuard,
             "New epoch retained exhausted frame identity or lost its support view guard");

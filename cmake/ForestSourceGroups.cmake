@@ -10,6 +10,7 @@ function(forest_collect_engine_sources)
         ${FOREST_EDITOR_CORE_SOURCES}
         ${FOREST_PACKAGING_CORE_SOURCES}
         ${FOREST_CONTRACT_TEST_SOURCES}
+        ${FOREST_PLUGIN_TEST_SOURCES}
         ${FOREST_PROFILER_DISABLED_TEST_SOURCES}
     )
     list(LENGTH manifest_sources manifest_source_count)

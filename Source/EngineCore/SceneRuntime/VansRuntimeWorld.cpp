@@ -25,6 +25,7 @@ bool VansRuntimeComponentTypeMatches(
 	case VansRuntimeComponentType_RectLight:
 		return valueType == typeid(VansRuntimeLightComponent);
 	case VansRuntimeComponentType_Camera: return valueType == typeid(VansRuntimeCameraComponent);
+    case VansRuntimeComponentType_PostProcessVolume:return valueType==typeid(VansRuntimePostProcessVolumeComponent);
 	case VansRuntimeComponentType_Audio: return valueType == typeid(VansRuntimeAudioComponent);
 	case VansRuntimeComponentType_AudioReverbZone:
 	case VansRuntimeComponentType_AudioVolume:

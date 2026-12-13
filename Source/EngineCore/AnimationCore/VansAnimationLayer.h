@@ -132,7 +132,17 @@ namespace VansGraphics
 	class VansAnimationLayerMixer
 	{
 	public:
-		static VansPosePayload ApplyLayer(const VansPosePayload& base,
+		// Weights are already normalized by the graph node. Missing curves contribute zero.
+		static VansPosePayload BlendWeighted(
+			const VansAnimationFrameVector<VansPosePayload>& poses,
+			const VansAnimationFrameVector<float>& weights);
+		static VansPosePayload BlendOverride(const VansPosePayload& first,
+		                                    const VansPosePayload& second,
+		                                    float alpha);
+		static VansPosePayload ApplyAdditive(const VansPosePayload& base,
+		                                     const VansPosePayload& additive,
+		                                     float weight);
+		static VansPosePayload ApplyLayer(VansPosePayload result,
 		                                  const VansPosePayload& layer,
 		                                  const VansAnimationLayerDefinition& definition,
 		                                  const VansCompiledBoneMask& mask,

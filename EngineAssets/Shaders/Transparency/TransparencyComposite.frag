@@ -19,7 +19,7 @@ void main()
     if((state.flags & (TRANSPARENCY_RESOLVE_ACTIVE|TRANSPARENCY_RESOLVE_COMPLETE))!=(TRANSPARENCY_RESOLVE_ACTIVE|TRANSPARENCY_RESOLVE_COMPLETE)) discard;
     bool nativeAlpha=(state.flags&TRANSPARENCY_RESOLVE_GENERAL)==0u;
     if(nativeAlpha!=(resolveRegion.compositionMode==VANS_TRANSPARENCY_COMPOSITE_NATIVE_ALPHA)) discard;
-    if(nativeAlpha) color=vec4(state.transport.radiance,1.0-state.alphaRetention);
+    if(nativeAlpha) color=vec4(state.radiance,1.0-state.alphaRetention);
     else
     {
         uint base=stateOffset+dense*VANS_TRANSPARENCY_RESOLVE_STATE_WORDS;

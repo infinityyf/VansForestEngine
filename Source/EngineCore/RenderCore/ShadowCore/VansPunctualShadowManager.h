@@ -2,6 +2,7 @@
 
 #include "VansPunctualShadowTypes.h"
 #include "VansShadowAtlasAllocator.h"
+#include "../VansRenderBounds.h"
 
 #include <array>
 #include <cstdint>
@@ -30,8 +31,8 @@ namespace VansGraphics
 		bool InvalidateLightContents(uint32_t stableLightId);
 		void InvalidateAllCasters(uint32_t dirtyReason = VansShadowDirty_CasterTransform);
 		void InvalidateCastersInBounds(
-			const VansShadowAABB& oldBounds,
-			const VansShadowAABB& newBounds,
+			const VansRenderAABB& oldBounds,
+			const VansRenderAABB& newBounds,
 			uint32_t dirtyReason = VansShadowDirty_CasterTransform);
 
 		uint32_t GetShadowMetaIndex(uint32_t stableLightId) const;
@@ -65,6 +66,8 @@ namespace VansGraphics
 			uint8_t dirtyFaceMask = 0;
 			uint8_t pendingFaceMask = 0;
 			uint8_t validFaceMask = 0;
+			// Scheduled writes are frame-local; queuedActiveFaceMask confirms published GPU views.
+			uint8_t scheduledActiveFaceMask = 0;
 			uint8_t queuedActiveFaceMask = 0;
 			uint8_t queuedPendingFaceMask = 0;
 			uint32_t dirtyReasons = VansShadowDirty_None;
@@ -96,7 +99,7 @@ namespace VansGraphics
 		static uint32_t ViewCount(VansPunctualShadowLightType type);
 		static uint32_t PageCost(uint32_t resolution, uint32_t viewCount, uint32_t basePageSize);
 		static uint16_t DownshiftResolution(uint16_t resolution);
-		static bool IntersectsSphere(const VansShadowAABB& bounds, const glm::vec3& center, float radius);
+		static bool IntersectsSphere(const VansRenderAABB& bounds, const glm::vec3& center, float radius);
 		static bool IsSecondaryPointResident(const Runtime& runtime);
 
 		float ComputeCoverage(const VansPunctualShadowLightInput& input, const VansPunctualShadowCameraData& camera) const;

@@ -13,16 +13,11 @@
 #include "../../Util/VansProfiler.h"
 #include "../../Util/VansLog.h"
 #include <algorithm>
+#include <cstdlib>
 #include <stdexcept>
 
 namespace VansGraphics
 {
-struct VansTransparencyFrozenFrame
-{
-    std::uint64_t frameNumber=0u;
-    std::uint32_t frameSlot=0u;
-    VansScene::VansTransparencyCaptureSubmission submission;
-};
 namespace
 {
     bool TemporalOutputsNeeded(const VansTransparencyConfig& config,const VansTransparencyCaptureWorkload& workload,
@@ -43,66 +38,96 @@ namespace
             throw std::runtime_error("Transparency temporal outputs exhaust the complete all-slot budget");
         return total-pixels*slots*VANS_TRANSPARENCY_TEMPORAL_OUTPUT_BYTES_PER_PIXEL;
     }
-
-    // 计数和采集使用同一份冻结提交，确保两阶段的片元输入一致。
-    auto MakeCaptureDraw(VansScene& scene,
-        VansRenderPassManager* passes,VansVKRenderPass& capturePass,VansVKCommandBuffer& command,GlobalStateData& state,
-        std::shared_ptr<const VansTransparencyFrozenFrame> submission,std::uint32_t target,bool requiresLocalRadiance)
+    std::size_t DrawCapture(VansRenderPassManager& passes, VansVKCommandBuffer& command, GlobalStateData& state,
+        const VansTransparencyFrozenFrame& frame, bool deferHair, bool profile)
     {
-        if(!submission)throw std::runtime_error("Transparency Capture has no measured frozen submission");
-        return [&scene,passes,&capturePass,&command,&state,submission=std::move(submission),target,requiresLocalRadiance]
-            (const VansTransparencyCaptureWindow& region, bool profileRawDraws)
+        const auto& meshes = frame.meshes;
+        const auto groupTiming = profile ? command.GetVKCommandBuffer() : VK_NULL_HANDLE;
+        std::size_t begin = 0;
+        const auto drawGroup = [&](VansTransparencyFrozenFrame::Group group, const char* name)
         {
-            passes->BeginRenderPass(capturePass, command, state,
-                static_cast<int>(target));
-            const VkRect2D window{{static_cast<std::int32_t>(region.x),static_cast<std::int32_t>(region.y)},{region.width,region.height}};
-            command.SetScissor(0u, {window});
-            std::string error;
-            if (!scene.RecordTransparencyCaptureSubmission(command, state, submission->submission, region,requiresLocalRadiance,error,profileRawDraws))
-            {
-                passes->EndRenderPass(command, state);
-                throw std::runtime_error(error);
-            }
-            passes->EndRenderPass(command, state);
-            VansTransparencyCaptureResources::RecordStorageDependency(command);
+            auto end = begin;
+            while (end < meshes.batches.size() && meshes.packets[meshes.batches[end].packetIndex].orderGroup == group)
+                ++end;
+            if (end == begin) return;
+            VANS_GPU_SCOPE(groupTiming, name);
+            VansDrawSubmission::Record(command, meshes, begin, end);
+            begin = end;
         };
+        drawGroup(VansTransparencyFrozenFrame::Other, "RawCapture.Run0.Other");
+        drawGroup(VansTransparencyFrozenFrame::Glass, "RawCapture.Run1.Glass");
+        if (!frame.particles.empty())
+        {
+            VANS_GPU_SCOPE(groupTiming, "RawCapture.Run2.Particle");
+            for (const auto& draw : frame.particles)
+                if (!draw.item.material->DrawCapture(command, state, frame.particleBuffer, draw.item, draw.firstToken))
+                {
+                    passes.EndRenderPass(command, state);
+                    throw std::runtime_error("Cannot record a frozen particle transparency capture draw");
+                }
+        }
+        if (!deferHair) drawGroup(VansTransparencyFrozenFrame::Hair, "RawCapture.Run3.Hair");
+        passes.EndRenderPass(command, state);
+        VansTransparencyCaptureResources::RecordStorageDependency(command);
+        return begin;
     }
-    template<class Draw>
-    void RecordCaptureWindow(VansVKDevice& device,VansScene& scene,VansTransparencyCaptureResources& capture,
-        std::uint32_t slot,VansVKCommandBuffer& command,const VansTransparencyCaptureWindow& region,
-        Draw& draw,bool timeRawCapture=false,bool profileClassesAvailable=false)
+}
+
+void VansVKDevice::RecordTransparencyWindow(VansRenderPassManager* passes, VansVKCommandBuffer& command, bool raw)
+{
+    const auto slot = GetFrameResourceSlot();
+    const auto& region = *m_TransparencyCaptureRegion;
+    auto& capture = m_TransparencyCapture;
+    static const bool profileGroups = [] {
+        const char* value = std::getenv("FORESTENGINE_PROFILE_RAW_CAPTURE_RUNS");
+        return value && value[0] == '1' && value[1] == '\0';
+    }();
+    const bool timing = raw && Vans::VansGpuProfiler::Get().IsFrameCaptureActive();
+    const auto timingCommand = timing && !profileGroups ? command.GetVKCommandBuffer() : VK_NULL_HANDLE;
     {
-        const bool profileRawDraws=timeRawCapture && profileClassesAvailable &&
-            VansScene::IsRawCaptureDrawProfilingEnabled();
-        // The four diagnostic draw spans replace the four original raw fine scopes.
-        const auto timingCommand=timeRawCapture && !profileRawDraws && Vans::VansGpuProfiler::Get().IsFrameCaptureActive()
-            ?command.GetVKCommandBuffer():VK_NULL_HANDLE;
-        {
-            VANS_GPU_SCOPE(timingCommand,"Transparency.RawCapture.Clear");
-            if (!capture.RecordClear(slot,command,true) ||
-                !capture.RecordParameters(slot,VANS_TRANSPARENCY_MODE_CAPTURE,0u,command))
-                throw std::runtime_error("Transparency packed capture initialization failed");
-        }
-
-        const auto& groupLimits = device.GetDeviceProperties().limits.maxComputeWorkGroupCount;
-        auto window = capture.GetMeasuredWindowParameters(region, groupLimits[0], groupLimits[1], true, true);
-        if (!window) throw std::runtime_error("Transparency capture window lost its measured input");
-        const auto globalLayout = scene.GetGlobalDescriptorSetLayout();
-        const auto globalSet = scene.GetGlobalDescriptorSet();
-        {
-            VANS_GPU_SCOPE(timingCommand,"Transparency.RawCapture.PrepareScan");
-            capture.RecordMeasuredWindowSetup(command, *window, globalLayout, globalSet);
-        }
-        {
-            VANS_GPU_SCOPE(timingCommand,"Transparency.RawCapture.Draw");
-            draw(region, profileRawDraws);
-        }
-        {
-            VANS_GPU_SCOPE(timingCommand,"Transparency.RawCapture.Sort");
-            capture.RecordMeasuredWindowSort(command, *window, globalLayout, globalSet);
-        }
+        VANS_GPU_SCOPE(timingCommand,"Transparency.RawCapture.Clear");
+        if (!capture.RecordClear(slot,command,true) ||
+            !capture.RecordParameters(slot,VANS_TRANSPARENCY_MODE_CAPTURE,0u,command))
+            throw std::runtime_error("Transparency packed capture initialization failed");
     }
 
+    const auto& limits = GetDeviceProperties().limits.maxComputeWorkGroupCount;
+    auto window = capture.GetMeasuredWindowParameters(region, limits[0], limits[1], true, true);
+    if (!window) throw std::runtime_error("Transparency capture window lost its measured input");
+    const auto layout = m_Scene->GetGlobalDescriptorSetLayout();
+    const auto set = m_Scene->GetGlobalDescriptorSet();
+    {
+        VANS_GPU_SCOPE(timingCommand, "Transparency.RawCapture.PrepareScan");
+        capture.RecordMeasuredWindowSetup(command, *window, layout, set);
+    }
+    {
+        VANS_GPU_SCOPE(timingCommand, "Transparency.RawCapture.Draw");
+        const auto target = static_cast<int>(GetCurrentGBufferTargetSlot());
+        const auto& frame = *m_TransparencyFrozenFrame;
+        const auto beginCapture = [&] {
+            passes->BeginRenderPass(passes->m_TransparencyCapturePass, command, m_globalRenderStateData, target);
+            command.SetScissor(0u, {{{static_cast<int>(region.x), static_cast<int>(region.y)}, {region.width, region.height}}});
+        };
+        beginCapture();
+        const auto hair = DrawCapture(*passes, command, m_globalRenderStateData, frame,
+            window->packedResidentQueries != 0u, timing && profileGroups);
+
+        // All query producers share the same payload layout, including project shaders.
+        window->operation = VANS_TRANSPARENCY_WINDOW_DISPATCH;
+        capture.RecordMeasuredWindowSetup(command, *window, layout, set);
+        if (hair < frame.meshes.batches.size())
+        {
+            VANS_GPU_SCOPE(timing && profileGroups ? command.GetVKCommandBuffer() : VK_NULL_HANDLE, "RawCapture.Run3.Hair");
+            beginCapture();
+            VansDrawSubmission::Record(command, frame.meshes, hair, frame.meshes.batches.size());
+            passes->EndRenderPass(command, m_globalRenderStateData);
+            capture.RecordStorageDependency(command);
+        }
+    }
+    {
+        VANS_GPU_SCOPE(timingCommand, "Transparency.RawCapture.Sort");
+        capture.RecordMeasuredWindowSort(command, *window, layout, set);
+    }
 }
 
 bool VansVKDevice::UsesTemporalSurfaceOutputs() const
@@ -282,7 +307,6 @@ bool VansVKDevice::PrepareTransparencyFrameResources(VansRenderPassManager* pass
 {
     error.clear();
     m_TransparencyFrameActive = false;
-    const auto previousInputs=m_TransparencyFrozenFrame ? m_TransparencyFrozenFrame->submission.workload : m_TransparencyCaptureWorkload;
     m_TransparencyFrozenFrame.reset();
     m_TransparencyRawCaptureRecorded = false;
     m_TransparencyFrameRecorded = false;
@@ -317,7 +341,7 @@ bool VansVKDevice::PrepareTransparencyFrameResources(VansRenderPassManager* pass
     VansTransparencyCaptureWorkload workload;
     try
     {
-        workload=previousInputs;
+        workload=m_TransparencyCaptureWorkload;
         if(!QueryTransparencySceneInput(m_RenderWidth,m_RenderHeight,workload,error))return false;
         if(!workload.HasRasterCoverage() && !workload.QueryCapacity().rainKernelSources)
         {
@@ -472,12 +496,7 @@ bool VansVKDevice::ConfigureBoundedTransparencyResources(VansRenderPassManager* 
     m_TransparencyCaptureRegion.reset();
     if (workload.HasRasterCoverage())
     {
-        const auto coverage = workload.Coverage();
-        const auto x = coverage.x / tile * tile;
-        const auto y = coverage.y / tile * tile;
-        const auto right = std::min(workload.Width(), (coverage.x + coverage.width + tile - 1u) / tile * tile);
-        const auto bottom = std::min(workload.Height(), (coverage.y + coverage.height + tile - 1u) / tile * tile);
-        m_TransparencyCaptureRegion = VansTransparencyCaptureWindow{x, y, right - x, bottom - y};
+        m_TransparencyCaptureRegion = workload.Coverage();
     }
     BindTransparencyWorkspace();
     BindTransparencyResolveInputs(passes, workload);
@@ -657,13 +676,17 @@ void VansVKDevice::RecordTransparencyRainPrefix(VansRenderPassManager* passes,Va
     VansTransparencyCaptureResources::RecordStorageDependency(command);
 }
 
-void VansVKDevice::RecordTransparencyMeasurement(VansRenderPassManager* passes, VansVKCommandBuffer& command,
-    VansTransparencyFrozenFrame& frozen)
+void VansVKDevice::MeasureTransparencyFrame(VansRenderPassManager* passes, VansVKCommandBuffer& command)
 {
-    const auto slot = frozen.frameSlot;
-    std::string error;
+    if (!m_TransparencyFrameActive || !m_TransparencyCaptureRegion || m_TransparencyFrozenFrame) return;
+    VANS_PROFILE_SCOPE("Transparency::MeasureFrame", Vans::ProfileCategory::RenderPrepare);
+    VANS_GPU_SCOPE(command.GetVKCommandBuffer(), "Transparency Fragment Measurement");
+    const auto slot = GetFrameResourceSlot();
+    if (m_TransparencyCaptureWorkload.RequiresRadianceQueries())
+        m_SceneColorSnapshots.Record(VansSceneColorSnapshotStage::RawSurfaceRadiance,
+            passes->GetRawOpaqueSceneColor(slot), passes->GetRawSurfaceRadianceSnapshot(slot), command);
     if (!m_TransparencyCapture.RecordMeasurementBegin(
-        slot, frozen.frameNumber, m_TransparencyCaptureWorkload.PrimitiveCount(), command))
+        slot, GetFrameRecordingSerial(), m_TransparencyCaptureWorkload.PrimitiveCount(), command))
         throw std::runtime_error("Cannot begin current transparency measurement");
     const auto measurementFrame = m_TransparencyCapture.GetMeasurementParameters();
     if (!measurementFrame || measurementFrame->width != m_RenderWidth || measurementFrame->height != m_RenderHeight)
@@ -685,44 +708,20 @@ void VansVKDevice::RecordTransparencyMeasurement(VansRenderPassManager* passes, 
             command.PipelineBarrier(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, {}, {}, {readable});
         }
     }
-    const auto region = m_TransparencyCaptureWorkload.Coverage();
-    passes->BeginRenderPass(passes->m_TransparencyCapturePass, command, m_globalRenderStateData,
-        static_cast<int>(GetCurrentGBufferTargetSlot()));
-    if (!m_Scene->BuildTransparencyCaptureSubmission(m_globalRenderStateData, m_TransparencyCaptureWorkload,
-        m_Hair.LightingBindingForCapture(frozen.frameSlot), frozen.submission, error))
-    {
-        passes->EndRenderPass(command, m_globalRenderStateData);
-        throw std::runtime_error(error);
-    }
-    const VkRect2D scissor{{static_cast<std::int32_t>(region.x), static_cast<std::int32_t>(region.y)},
-        {region.width, region.height}};
-    command.SetScissor(0u, {scissor});
-    if (!m_Scene->RecordTransparencyCaptureSubmission(command, m_globalRenderStateData, frozen.submission, region, false, error))
-    {
-        passes->EndRenderPass(command, m_globalRenderStateData);
-        throw std::runtime_error(error);
-    }
-    passes->EndRenderPass(command, m_globalRenderStateData);
-    VansTransparencyCaptureResources::RecordStorageDependency(command);
-    m_TransparencyParticleUpload = frozen.submission.particleBuffer;
-}
-
-void VansVKDevice::MeasureTransparencyFrame(VansRenderPassManager* passes, VansVKCommandBuffer& command)
-{
-    if (!m_TransparencyFrameActive || !m_TransparencyCaptureWorkload.HasRasterCoverage() ||
-        m_TransparencyFrozenFrame) return;
-    VANS_PROFILE_SCOPE("Transparency::MeasureFrame", Vans::ProfileCategory::RenderPrepare);
     auto frozen = std::make_shared<VansTransparencyFrozenFrame>();
-    frozen->frameNumber = GetFrameRecordingSerial();
-    frozen->frameSlot = GetFrameResourceSlot();
-    VANS_GPU_SCOPE(command.GetVKCommandBuffer(), "Transparency Fragment Measurement");
-    if (m_TransparencyCaptureWorkload.RequiresRadianceQueries())
+    const auto target = static_cast<int>(GetCurrentGBufferTargetSlot());
+    passes->BeginRenderPass(passes->m_TransparencyCapturePass, command, m_globalRenderStateData, target);
+    std::string error;
+    if (!m_Scene->BuildTransparencyCaptureSubmission(m_globalRenderStateData, m_TransparencyCaptureWorkload,
+        m_Hair.LightingBindingForCapture(slot), *frozen, error))
     {
-        const auto slot = frozen->frameSlot;
-        m_SceneColorSnapshots.Record(VansSceneColorSnapshotStage::RawSurfaceRadiance,
-            passes->GetRawOpaqueSceneColor(slot), passes->GetRawSurfaceRadianceSnapshot(slot), command);
+        passes->EndRenderPass(command, m_globalRenderStateData);
+        throw std::runtime_error(error);
     }
-    RecordTransparencyMeasurement(passes, command, *frozen);
+    const auto& region = *m_TransparencyCaptureRegion;
+    command.SetScissor(0u, {{{static_cast<int>(region.x), static_cast<int>(region.y)}, {region.width, region.height}}});
+    DrawCapture(*passes, command, m_globalRenderStateData, *frozen, false, false);
+    m_TransparencyParticleUpload = frozen->particleBuffer;
     m_TransparencyFrozenFrame = std::move(frozen);
 }
 
@@ -738,10 +737,7 @@ void VansVKDevice::RecordTransparencyRawCapture(VansRenderPassManager* passes,Va
     const auto slot=GetFrameResourceSlot();
     if(frame->mediaPrefixOffsetWords!=0u && !m_TransparencyCapture.RecordBeginMediaQueries(slot,command))
         throw std::runtime_error("Cannot initialize raw surface query status");
-    auto draw=MakeCaptureDraw(*m_Scene,passes,passes->m_TransparencyCapturePass,command,m_globalRenderStateData,
-        m_TransparencyFrozenFrame,GetCurrentGBufferTargetSlot(),m_TransparencyCaptureWorkload.RequiresRadianceQueries());
-    RecordCaptureWindow(*this, *m_Scene, m_TransparencyCapture, slot, command, *m_TransparencyCaptureRegion, draw,true,
-        m_TransparencyFrozenFrame->submission.HasRawProfileClasses());
+    RecordTransparencyWindow(passes, command, true);
     m_TransparencyRawCaptureRecorded=true;
     m_TransparencyFrameRecorded=true;
 }
@@ -800,7 +796,8 @@ void VansVKDevice::RecordTransparencyScene(VansRenderPassManager* passes, VansVK
         VkMemoryBarrier hairReady{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         hairReady.srcAccessMask = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
         hairReady.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        command.PipelineBarrier(VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,{hairReady});
+        command.PipelineBarrier(VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+            VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,{hairReady});
     }
     auto* resolve = m_TransparencyResolve.surface;
     if (!resolve) throw std::runtime_error("Missing transparency surface resolve program");
@@ -842,6 +839,8 @@ void VansVKDevice::RecordTransparencyScene(VansRenderPassManager* passes, VansVK
                 {parameters.width,parameters.height}}});
             command.Draw(3u,1u,0u,0u);
         }
+        if (m_TransparencyHairInput)
+            m_Hair.RecordComposite({*passes, *m_Scene, command, m_globalRenderStateData, slot}, true);
         if (radianceQueries)
         {
             VANS_GPU_SCOPE(command.GetVKCommandBuffer(), "Transparency Glass Overflow");
@@ -865,9 +864,7 @@ void VansVKDevice::RecordTransparencyScene(VansRenderPassManager* passes, VansVK
     }
     else
     {
-        auto draw = MakeCaptureDraw(*m_Scene, passes, passes->m_TransparencyCapturePass,
-            command, m_globalRenderStateData, m_TransparencyFrozenFrame, GetCurrentGBufferTargetSlot(), radianceQueries);
-        RecordCaptureWindow(*this, *m_Scene, m_TransparencyCapture, slot, command, region, draw);
+        RecordTransparencyWindow(passes, command, false);
     }
     const auto firstPhase = radianceQueries ? VANS_TRANSPARENCY_RESOLVE_BUILD_SUFFIX : VANS_TRANSPARENCY_RESOLVE_SURFACES;
     VansTransparencyResolveParamsGPU output{region.x, region.y, region.width, region.height, firstPhase, querySource, stateOffset, 0u};
@@ -980,10 +977,15 @@ void VansVKDevice::AppendTransparencyFrameResources(VansFrameSubmitNode& node)
         m_SceneColorSnapshots.AppendRawSurfaceUse(node);
     m_TemporalSurface.AppendFrameResources(node, GetFrameResourceSlot());
     if (m_TransparencyHairInput != VK_NULL_HANDLE)
-        // 同一 node 包含 Hair Lighting attachment 生产和 Resolve 采样，不能只声明最后一次读取。
-        node.resources.push_back({"HairLighting",VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT|VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-            VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT|VK_ACCESS_SHADER_READ_BIT,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            true,true,false,false,VansPhysicalResourceIdentity::ForImage(m_TransparencyHairInput)});
+    {
+        constexpr auto stages = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+        constexpr auto access = VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
+        node.resources.push_back({"HairLighting", stages | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, access,
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, true,true,false,false,VansPhysicalResourceIdentity::ForImage(m_TransparencyHairInput)});
+        auto& depth = VansRenderPassManager::GetInstance()->GetHairOpticalDepth(GetFrameResourceSlot());
+        node.resources.push_back({"HairOpticalDepth", stages, access, VK_IMAGE_LAYOUT_GENERAL,
+            true,true,false,false,VansPhysicalResourceIdentity::ForImage(depth.GetImage())});
+    }
 }
 
 void VansVKDevice::DestroyTransparencyResources()

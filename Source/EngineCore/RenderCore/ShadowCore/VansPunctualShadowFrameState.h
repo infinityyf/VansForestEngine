@@ -62,22 +62,11 @@ namespace VansGraphics
 		VansPunctualShadowManager m_Manager;
 		std::vector<std::uint32_t> m_CasterCandidates;
         void InvalidateResidentMaterialContents(std::uint64_t materialIdentity);
-        void CommitSubmittedMaterialDependencies();
-        struct PendingLightMaterials
-        {
-            std::vector<std::uint64_t> identities;
-            std::uint32_t atomicGroupId = 0;
-            std::uint8_t faceMask = 0;
-            std::uint8_t requiredFaceMask = 0;
-            bool sameAtomicGroup = true;
-            bool rendersPendingAllocation = false;
-        };
-        // Per-job scratch is written by distinct candidate-selection tasks. Only accepted
-        // submissions change the cache reverse edges; preparation/rejected frames do not.
-        std::vector<std::vector<std::uint64_t>> m_JobMaterialIdentities;
-        std::unordered_map<std::uint32_t,PendingLightMaterials> m_PendingLightMaterials;
-        std::unordered_map<std::uint32_t,std::vector<std::uint64_t>> m_ResidentLightMaterials;
-        std::unordered_map<std::uint64_t,std::vector<std::uint32_t>> m_MaterialResidentLights;
+        // Per-face candidate lists are immutable until the GPU submission is accepted.
+        using Materials = std::vector<std::uint64_t>;
+        std::vector<Materials> m_JobMaterialIdentities;
+        std::unordered_map<std::uint32_t, std::array<Materials, 6>> m_ResidentLightMaterials;
+        std::unordered_map<std::uint64_t, std::unordered_map<std::uint32_t, std::uint8_t>> m_MaterialResidentLights;
 		std::uint64_t m_SceneEpoch = 0;
 		bool m_HasSceneEpoch = false;
 

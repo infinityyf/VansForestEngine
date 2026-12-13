@@ -340,6 +340,7 @@ void PushActionView(lua_State* state, const Vans::VansActionInstanceSnapshot& vi
 	lua_pushlstring(state, actionId.data(), actionId.size()); lua_setfield(state, -2, "action_id");
 	lua_pushstring(state, Vans::VansActionInstanceStateName(view.state)); lua_setfield(state, -2, "state");
 	lua_pushinteger(state, static_cast<lua_Integer>(view.endReason)); lua_setfield(state, -2, "end_reason");
+	lua_pushstring(state, Vans::VansActionEndReasonName(view.endReason)); lua_setfield(state, -2, "end_reason_name");
 	lua_pushinteger(state, static_cast<lua_Integer>(view.error)); lua_setfield(state, -2, "error_code");
 	lua_pushnumber(state, view.elapsedSeconds); lua_setfield(state, -2, "elapsed_seconds");
 	lua_pushinteger(state, static_cast<lua_Integer>(view.taskCount)); lua_setfield(state, -2, "task_count");
@@ -449,6 +450,51 @@ int ApplyActionSet(lua_State* state)
 	const auto handle = host->ApplyActionSet(*set, error);
 	if (!handle) return Fail(state, error);
 	PushHandle(state, handle.value);
+	return 1;
+}
+
+int RevokeActionSet(lua_State* state)
+{
+	Vans::VansGameplayRuntime* runtime = nullptr;
+	std::shared_ptr<Vans::VansActionHost> host;
+	std::string error;
+	if (!ResolveHost(state, 1, runtime, host, error)) return Fail(state, error);
+	Vans::VansGenerationHandle raw;
+	if (!ReadHandle(state, 2, raw)) return Fail(state, "Action Set handle is invalid");
+	const bool success = host->RevokeActionSet({ raw }, error);
+	lua_pushboolean(state, success);
+	if (!success) { lua_pushlstring(state, error.data(), error.size()); return 2; }
+	return 1;
+}
+
+int EnqueueActionEvent(lua_State* state)
+{
+	Vans::VansGameplayRuntime* runtime = nullptr;
+	std::shared_ptr<Vans::VansActionHost> host;
+	std::string error;
+	if (!ResolveHost(state, 1, runtime, host, error)) return Fail(state, error);
+	Vans::VansGenerationHandle raw;
+	if (!ReadHandle(state, 2, raw)) return Fail(state, "Action handle is invalid");
+	std::size_t size = 0;
+	const char* name = luaL_checklstring(state, 3, &size);
+	if (size == 0 || size > runtime->Settings().performance.maximumPayloadBytes ||
+		std::string_view(name, size).find('\0') != std::string_view::npos)
+		return Fail(state, "Action event name is empty or exceeds its budget");
+	const auto view = host->Query({ raw });
+	if (!view) return Fail(state, "Action handle is stale");
+	Vans::VansActionEvent event;
+	event.stableName.assign(name, size);
+	event.type = Vans::VansMakeStableId<Vans::VansActionFieldIdTag>(event.stableName);
+	// 身份取自已取得的 Action 上下文，脚本不能在载荷外伪造 source/target。
+	event.source = view->context.Entity(Vans::VansActionContextSlots::Owner);
+	event.target = view->context.Entity(Vans::VansActionContextSlots::PrimaryTarget);
+	if (!lua_isnoneornil(state, 4) &&
+		!LuaToSerialized(state, 4, event.payload, 0, error)) return Fail(state, error);
+	if (event.payload.kind != Vans::VansSerializedValue::Kind::Object)
+		return Fail(state, "Action event payload must be an object");
+	const bool success = host->EnqueueEvent({ raw }, std::move(event), error);
+	lua_pushboolean(state, success);
+	if (!success) { lua_pushlstring(state, error.data(), error.size()); return 2; }
 	return 1;
 }
 
@@ -587,6 +633,7 @@ void DispatchLifecycle(const char* name, const Event& event)
 		if constexpr (std::is_same_v<Event, Vans::VansActionEndedEvent>)
 		{
 			lua_pushinteger(state, static_cast<lua_Integer>(event.reason)); lua_setfield(state, -2, "end_reason");
+			lua_pushstring(state, Vans::VansActionEndReasonName(event.reason)); lua_setfield(state, -2, "end_reason_name");
 			lua_pushinteger(state, static_cast<lua_Integer>(event.error)); lua_setfield(state, -2, "error_code");
 		}
 		if (lua_pcall(state, 2, 0, 0) != LUA_OK)
@@ -804,19 +851,25 @@ bool VansDecodeLuaTargetData(lua_State* state, int index,
 
 void VansLuaGameplayActionBridge::Register(lua_State* state)
 {
+	const luaL_Reg actionBindings[] = {
+		{ "read_attribute", ReadAttribute },
+		{ "give_action", GiveAction },
+		{ "revoke_action", RevokeAction },
+		{ "apply_action_set", ApplyActionSet },
+		{ "revoke_action_set", RevokeActionSet },
+		{ "enqueue_event", EnqueueActionEvent },
+		{ "can_activate", CanActivate },
+		{ "try_activate", TryActivate },
+		{ "request_cancel", RequestCancel },
+		{ "interrupt", Interrupt },
+		{ "query_actions", QueryActions },
+		{ "inspect_action", InspectAction },
+		{ "subscribe_action_event", SubscribeActionEvent },
+		{ "unsubscribe_action_event", UnsubscribeActionEvent },
+		{ nullptr, nullptr }
+	};
 	lua_newtable(state);
-	lua_pushcfunction(state, ReadAttribute); lua_setfield(state, -2, "read_attribute");
-	lua_pushcfunction(state, GiveAction); lua_setfield(state, -2, "give_action");
-	lua_pushcfunction(state, RevokeAction); lua_setfield(state, -2, "revoke_action");
-	lua_pushcfunction(state, ApplyActionSet); lua_setfield(state, -2, "apply_action_set");
-	lua_pushcfunction(state, CanActivate); lua_setfield(state, -2, "can_activate");
-	lua_pushcfunction(state, TryActivate); lua_setfield(state, -2, "try_activate");
-	lua_pushcfunction(state, RequestCancel); lua_setfield(state, -2, "request_cancel");
-	lua_pushcfunction(state, Interrupt); lua_setfield(state, -2, "interrupt");
-	lua_pushcfunction(state, QueryActions); lua_setfield(state, -2, "query_actions");
-	lua_pushcfunction(state, InspectAction); lua_setfield(state, -2, "inspect_action");
-	lua_pushcfunction(state, SubscribeActionEvent); lua_setfield(state, -2, "subscribe_action_event");
-	lua_pushcfunction(state, UnsubscribeActionEvent); lua_setfield(state, -2, "unsubscribe_action_event");
+	luaL_setfuncs(state, actionBindings, 0);
 	lua_setfield(state, -2, "action");
 
 	lua_newtable(state);

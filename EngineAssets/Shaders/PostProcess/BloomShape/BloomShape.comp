@@ -18,6 +18,14 @@ layout(set = 1, binding = 2) uniform BloomShapeParams
     float streakLength;
     float streakAttenuation;
     int   streakCount;
+    float psfRadius;
+    float psfAnamorphism;
+    float psfDiffraction;
+    int psfBlades;
+    int psfSamples;
+    float psfPadding0;
+    float psfPadding1;
+    float psfPadding2;
 } uShape;
 
 vec3 SafeColor(vec3 color)
@@ -91,6 +99,30 @@ void main()
     vec2 texel = 1.0 / vec2(textureSize(srcBloom, 0));
     vec3 base = SampleBloom(uv, texel);
 
+    if(uShape.mode==3)
+    {
+        float radius=uShape.psfRadius*float(textureSize(srcBloom,0).y)/1080.0;
+        vec2 scale=vec2(uShape.psfAnamorphism,1.0/max(uShape.psfAnamorphism,0.1));
+        vec3 sum=base;float total=1.0;
+        int pairs=clamp(uShape.psfSamples/2,4,32);
+        for(int i=0;i<32;++i)
+        {
+            if(i>=pairs)break;
+            float r=sqrt((float(i)+0.5)/float(pairs));
+            float angle=2.39996323*(float(i)+0.5)+uShape.shapeAngleRadians;
+            vec2 direction=vec2(cos(angle),sin(angle));
+            float rays=pow(abs(cos(float(uShape.psfBlades)*(angle-uShape.shapeAngleRadians))),12.0);
+            float w=exp(-4.0*r*r)*(1.0-uShape.psfDiffraction)+rays*uShape.psfDiffraction/(1.0+8.0*r*r);
+            vec2 offset=direction*scale*(r*radius)*texel;
+            vec2 a=uv+offset,b=uv-offset;
+            if(all(greaterThanEqual(a,vec2(0)))&&all(lessThanEqual(a,vec2(1))))sum+=SafeColor(texture(srcBloom,a).rgb)*w;
+            if(all(greaterThanEqual(b,vec2(0)))&&all(lessThanEqual(b,vec2(1))))sum+=SafeColor(texture(srcBloom,b).rgb)*w;
+            total+=2.0*w;
+        }
+        vec3 result=mix(base,sum/max(total,1e-6),clamp(uShape.shapeIntensity*uShape.shapeBlend,0.0,1.0));
+        imageStore(dstBloom,coord,vec4(SafeColor(result),1.0));
+        return;
+    }
     vec3 shaped = base;
     if (uShape.mode == 2)
         shaped = StarBloom(uv, texel);

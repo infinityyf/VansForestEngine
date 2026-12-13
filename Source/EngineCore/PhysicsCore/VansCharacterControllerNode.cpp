@@ -25,8 +25,22 @@ namespace VansEngine
 {
 	using namespace physx;
 
-	struct VansCharacterControllerNode::NativeState
+	struct VansCharacterControllerNode::NativeState : PxUserControllerHitReport
 	{
+        glm::vec3 pushVelocity{0};
+        float pushDt=0;
+        const void* pushedActor=nullptr;
+        void onShapeHit(const PxControllerShapeHit& nativeHit) override
+        {
+            if (pushedActor || !nativeHit.actor) return;
+            VansPhysicsQueryHit hit;
+            hit.actorIdentity=nativeHit.actor; hit.supportSimulated=true;
+            hit.position={static_cast<float>(nativeHit.worldPos.x),static_cast<float>(nativeHit.worldPos.y),static_cast<float>(nativeHit.worldPos.z)};
+            hit.normal={nativeHit.worldNormal.x,nativeHit.worldNormal.y,nativeHit.worldNormal.z};
+            if (VansPhysicsQuery::PushCharacterContactLocked(hit,pushVelocity,pushDt)) pushedActor=nativeHit.actor;
+        }
+        void onControllerHit(const PxControllersHit&) override {}
+        void onObstacleHit(const PxControllerObstacleHit&) override {}
 		PxCapsuleController* controller = nullptr;
 		PxFilterData filterData;
 		PxControllerCollisionFlags lastCollisionFlags{ 0 };
@@ -171,6 +185,7 @@ namespace VansEngine
             static_cast<double>(spawnPos.y),
             static_cast<double>(spawnPos.z));
         desc.userData = this;
+        desc.reportCallback=m_Native.get();
 
         m_Native->controller = static_cast<PxCapsuleController*>(
             manager->createController(desc));
@@ -377,6 +392,8 @@ namespace VansEngine
 			else
 			{
 				m_Native->groundState.valid=false;
+                m_Native->pushVelocity=m_PendingDt>0 ? m_PendingDisplacement/m_PendingDt : glm::vec3(0);
+                m_Native->pushDt=m_PendingDt; m_Native->pushedActor=nullptr;
 				m_Native->lastCollisionFlags = m_Native->controller->move(disp, 0.001f, m_PendingDt, filters);
 				if (IsGrounded())
 				{

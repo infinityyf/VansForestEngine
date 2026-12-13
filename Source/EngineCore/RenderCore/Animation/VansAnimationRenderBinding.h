@@ -70,7 +70,7 @@ namespace VansGraphics
         struct SkinWeightSupport
         {
             std::size_t vertexCount = 0;
-            std::vector<std::uint32_t> contributingBones, sampledBones;
+            std::vector<std::uint32_t> contributingBones;
             double minimumSum = 0.0, maximumSum = 0.0;
         };
         std::vector<SkinWeightSupport> m_SkinWeightSupport;

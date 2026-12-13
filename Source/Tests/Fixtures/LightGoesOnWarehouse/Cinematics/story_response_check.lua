@@ -22,7 +22,7 @@ local function setup()
  c.stop_all=yes;c.restore_resolved_gameplay=yes
  local cfg
  local i=stub({is_busy=none,is_pose_restoring=none,configure_warehouse_switch=function(x)cfg=x;return true end})
- local a=Flow.new({enemy=e,actor=stub(),cinema=c,interactions=i,presentation=stub({
+ local a=Flow.new({enemy=e,actor=stub(),cinema=c,interactions=i,actions=stub(),presentation=stub({
   cue=function(_,name)events[name]=(events[name] or 0)+1;error('muted device')end,
   set_lighting=function(_,phase)events.light=phase end})})
  a.epoch=1;a.state='Combat';a.entrySeen=true;a:bind_switch()

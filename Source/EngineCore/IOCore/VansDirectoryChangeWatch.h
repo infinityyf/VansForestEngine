@@ -11,8 +11,7 @@ enum class VansDirectoryChange
 	Unavailable
 };
 
-// A non-recursive directory membership notification. Read and rearm it on
-// the owning thread. A directory page can enumerate after the watch is armed.
+// Read and rearm on the owning thread, before enumerating the changed directory.
 class VansDirectoryChangeWatch final
 {
 public:

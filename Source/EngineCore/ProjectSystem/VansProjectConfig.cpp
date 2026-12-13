@@ -56,6 +56,7 @@ void VansProjectConfig::SetDefaults(const std::string& name)
 	};
 
 	scriptSearchPaths = { "Scripts" };
+	plugins.clear();
 	renderSettings = "ProjectSettings/RenderSettings.json";
 	physicsSettings = "ProjectSettings/PhysicsSettings.json";
 	navigationSettings = "ProjectSettings/NavigationSettings.json";

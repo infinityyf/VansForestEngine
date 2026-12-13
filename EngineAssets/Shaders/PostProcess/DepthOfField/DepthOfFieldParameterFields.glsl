@@ -7,3 +7,7 @@
     float maxCoC;
     float invRenderWidth;
     float invRenderHeight;
+    int sampleCount;
+    int apertureBlades;
+    float apertureRoundness;
+    float anamorphism;

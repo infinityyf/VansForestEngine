@@ -149,7 +149,7 @@ bool VansSceneProjectResourceBuilder::LoadMeshes(VansScene& scene,
 		const std::string cachePath = resolved.artifactPath.string();
 		const auto* cacheFile = &resolved.artifactFile;
 		const auto* source = sceneMesh.sourceFingerprint ? &*sceneMesh.sourceFingerprint : nullptr;
-		const bool importTangent = Vans::RequiresMeshTangentImport(sceneMesh);
+		const bool importTangent = sceneMesh.uploadGpu;
 		const bool rayTracing = sceneMesh.uploadGpu && sceneMesh.supportRayTracing;
 		VkDevice meshDevice = sceneMesh.uploadGpu ? device : VK_NULL_HANDLE;
 		VkQueue meshQueue = sceneMesh.uploadGpu ? vkDevice->GetGraphicsQueue() : VK_NULL_HANDLE;

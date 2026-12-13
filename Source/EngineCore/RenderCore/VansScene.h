@@ -30,6 +30,7 @@
 #include "VansRenderThreadTransaction.h"
 #include "VansRenderRuntimeConfig.h"
 #include "../PostProcessCore/VansPostProcessProfile.h"
+#include "../PostProcessCore/VansPostProcessCompositor.h"
 #include "SkyLightingCore/VansSkyLighting.h"
 #include "BRDFData/VansRectLightRenderResources.h"
 #include "VansProjectRenderPassState.h"
@@ -326,6 +327,15 @@ namespace VansGraphics
 	//};
 
 
+
+    struct VansTransparencyFrozenFrame
+    {
+        enum Group : std::uint64_t { Other, Glass, Hair };
+        struct ParticleDraw { VansParticleDrawItem item; std::uint32_t firstToken; };
+        VansDrawSubmissionList meshes;
+        std::vector<ParticleDraw> particles;
+        VkBuffer particleBuffer = VK_NULL_HANDLE;
+    };
 
 	class VansScene : public IVansRenderFrameSource
 
@@ -677,6 +687,7 @@ namespace VansGraphics
 		bool m_RenderSourcePublicationReady = false;
 		VansRenderSourcePreparationStats m_RenderSourcePreparationStats;
 		VansRenderMainCameraCullList m_PublishedMainCameraCull;
+		VansRenderPublishedArray<VansRenderAnimationFrameData, 1> m_PublishedAnimations;
 		VansRenderPublishedArray<VansRenderShadowCasterInput> m_PublishedShadowCasters;
 		VansRenderPublishedArray<VansRenderTransformFrameData> m_PublishedTransforms;
 		VansRenderPublishedArray<VansRenderShadowDrawInput> m_PublishedShadowDraws;
@@ -1442,6 +1453,7 @@ namespace VansGraphics
 		bool PauseRuntimeTimeline(const std::string& componentGuid);
 		bool ResumeRuntimeTimeline(const std::string& componentGuid);
 		bool StopRuntimeTimeline(const std::string& componentGuid);
+		bool SeekRuntimeTimeline(const std::string& componentGuid, std::int64_t tick);
 		bool GetRuntimeTimelineState(
 			const std::string& componentGuid,
 			std::string& state,
@@ -1692,28 +1704,8 @@ namespace VansGraphics
 
 
 		void DrawTransParentNodes();
-		struct VansTransparencyCaptureSubmission
-		{
-			struct VansParticleDraw { VansParticleDrawItem item; std::uint32_t firstToken; VansTransparencyCaptureWindow coverage; };
-			VansDrawSubmissionList meshes;
-			// 冻结 producer 是否能提供查询所需的原始局部辐射；无查询时不要求此能力。
-			bool localRadianceComplete = true;
-			std::vector<VansTransparencyCaptureWindow> meshBatchCoverage;
-            // Optional same-frame classes from the actual selected capture programs.
-            std::vector<std::uint8_t> meshBatchProfileClasses;
-            bool rawProfileClassesAvailable = false;
-            bool HasRawProfileClasses() const
-            { return rawProfileClassesAvailable && meshBatchProfileClasses.size() == meshes.batches.size(); }
-			std::vector<VansParticleDraw> particles;
-			VkBuffer particleBuffer = VK_NULL_HANDLE;
-			VansTransparencyCaptureWorkload workload;
-		};
-        static bool IsRawCaptureDrawProfilingEnabled();
 		bool BuildTransparencyCaptureSubmission(GlobalStateData globalState, const VansTransparencyCaptureWorkload& preflight,
-			const struct VansHairLightingBinding& hair, VansTransparencyCaptureSubmission& submission, std::string& error);
-		bool RecordTransparencyCaptureSubmission(VansVKCommandBuffer& command, GlobalStateData& globalState,
-			const VansTransparencyCaptureSubmission& submission, const VansTransparencyCaptureWindow& region,
-			bool requiresLocalRadiance, std::string& error, bool profileRawDraws = false);
+			const struct VansHairLightingBinding& hair, VansTransparencyFrozenFrame& submission, std::string& error);
         void ResolveParticleRenderFrame(bool accepted);
 		bool QueryTransparencyCaptureInput(std::uint32_t width, std::uint32_t height,
 			VansTransparencyCaptureWorkload& workload, std::string& error);
@@ -1763,12 +1755,12 @@ namespace VansGraphics
 
 		VansPostProcessProfile& GetPostProcessProfile() { return m_PostProcessProfile; }
 		const VansPostProcessProfile& GetPostProcessProfile() const { return m_PostProcessProfile; }
+        VansPostProcessCompositor& GetPostProcessCompositor() { return m_PostProcessCompositor; }
         bool BeginPostProcessOverride(const std::string& owner, std::uint64_t& token,
             VansPostProcessProfile& base, std::string& error);
         bool UpdatePostProcessOverride(const std::string& owner, std::uint64_t token,
             const VansPostProcessProfile& value, std::string& error);
         bool ReleasePostProcessOverride(const std::string& owner, std::uint64_t token, std::string& error);
-        void ClearPostProcessOverride();
 		const VansScreenSpacePunctualShadowSettings& GetScreenSpacePunctualShadowSettings() const
 		{ return m_ScreenSpacePunctualShadowSettings; }
 		void ApplyScreenSpacePunctualShadowSettingsAtIdle(const VansScreenSpacePunctualShadowSettings& settings,
@@ -1945,15 +1937,8 @@ namespace VansGraphics
 		bool m_GIParametersDirty = false;
 		VansPostProcessProfile m_PostProcessProfile;
 		VansScreenSpacePunctualShadowSettings m_ScreenSpacePunctualShadowSettings;
-        bool CheckPostProcessOverride(const std::string& owner, std::uint64_t token, std::string& error);
-        struct PostProcessOverride
-        {
-            bool active = false;
-            std::string owner;
-            std::uint64_t token = 0;
-            VansPostProcessProfile base, last;
-        } m_PostProcessOverride;
-        std::uint64_t m_PostProcessOverrideSerial = 0;
+        VansPostProcessCompositor m_PostProcessCompositor;
+        std::vector<VansPostProcessLayer> m_PostProcessLayerScratch;
 
 	};
 

@@ -2131,9 +2131,45 @@ Vans::VansNavigationPath QueryNavigationPath(
 	return query.FindPath(start, end);
 }
 
+bool CheckOverlappingRasterBudget()
+{
+    using namespace Vans;
+    VansSceneObjectBuildPlan plan;
+    AppendEnvironmentBox(plan,"OverlappingRasterGround",{0,-.1f,0},{2,.1f,2});
+    VansNavigationSettings settings;
+    settings.maps.front().maximumBuildBytes=32*1024*1024;
+    settings.maximumConcurrentBuildBytes=32*1024*1024;
+    VansNavigationGeometry geometry;
+    std::string error;
+    if(!Expect(CollectContractGeometry(plan,settings.areas,{},geometry,error),error)) return false;
+    // 不同共面三角形大量重叠，但合并后只有一层；矩形和超预算，体素存储不超。
+    for(int triangle=0;triangle<1000;++triangle)
+    {
+        const auto first=static_cast<int>(geometry.VertexCount());
+        const float offset=static_cast<float>(triangle)*.0001f;
+        geometry.vertices.insert(geometry.vertices.end(),{-2.f,0.f,-2.f,2.f,0.f,2.f,2.f,0.f,-2.f+offset});
+        geometry.indices.insert(geometry.indices.end(),{first,first+1,first+2});
+        geometry.areas.push_back(0);
+    }
+    auto map=std::make_shared<VansNavigationMap>();
+    if(!Expect(BuildNavigationMap(geometry,settings,map,error),
+        "Merged raster storage was rejected by triangle overlap: "+error)) return false;
+    const auto path=QueryNavigationPath(map,settings.query,{-1.f,0.f,-1.f},{1.f,0.f,1.f});
+    if(!Expect(path.status==VansNavigationPathStatus::Complete,
+        "Overlap-budget build did not publish a usable navigation surface")) return false;
+    const auto prior=map->GetAsset();
+    settings.maps.front().maximumBuildBytes=1024*1024;
+    settings.maximumConcurrentBuildBytes=1024*1024;
+    if(!Expect(!BuildNavigationMap(geometry,settings,map,error) && map->GetAsset()==prior,
+        "Raster bound bypassed an insufficient budget or replaced the prior map")) return false;
+    std::cout<<"[NavigationRasterBudget] PASS: 1000 overlapping triangles fit 32 MiB, native path Complete, 1 MiB rejected atomically\n";
+    return true;
+}
+
 bool CheckTiledNavigation()
 {
 	using namespace Vans;
+	if(!CheckOverlappingRasterBudget()) return false;
 	VansSceneObjectBuildPlan plan;
 	AppendEnvironmentBox(plan, "TileGround", { 0.0f, -0.1f, 0.0f }, { 22.0f, 0.1f, 22.0f });
 	VansNavigationSettings settings;
@@ -8259,3 +8295,5 @@ bool RunDustV3NavigationContractTests(const std::filesystem::path& root)
         <<" disconnectedTriangles="<<partial<<" disconnectedAreaXZ="<<partialArea<<" report="<<destination.string()<<'\n';
     return true;
 }
+
+#include "Fixtures/LightGoesOn/PlayRecovery/NavigationSceneAudit.inl"

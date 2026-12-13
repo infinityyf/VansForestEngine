@@ -127,6 +127,20 @@ namespace VansEngine
         }
 
         constexpr float MinFloorDistance = .019f;
+        void RecoverHingeContact(const VansPhysicsCapsuleSweepRequest& shape,
+            VansCharacterSweepResult& result,const VansCharacterPenetrationSettings& settings)
+        {
+            // 回摆的门也可能碰到停止行走的角色；仅处理真实铰链重叠，不对附近门施力。
+            for (int attempt=0;attempt<2;++attempt)
+            {
+                auto request=shape; request.origin=result.position;
+                VansCharacterMoveHit hit;
+                if (!VansPhysicsQuery::FindHingePenetrationLocked(request,hit.query)) break;
+                hit.traceStart=result.position; hit.traceEnd=result.position+hit.query.normal*.0001f;
+                if (!ResolvePenetration(request,hit,settings,result.position,result.sweepCount)) break;
+                result.depenetrated=true;
+            }
+        }
         constexpr float MaxFloorDistance = .024f;
         constexpr float EdgeRejectDistance = .0015f;
         constexpr float LengthTolerance = .000001f;
@@ -460,6 +474,8 @@ namespace VansEngine
                 applied=std::clamp(applied+hit.time*remaining,0.f,1.f);
             }
             if (!hit.blocked || hit.query.initialOverlap) return;
+            // 只消费正常前进遇到的首个阻挡；找地、滑动重试与抬阶不重复加冲量。
+            if (time>1.e-6f) VansPhysicsQuery::PushCharacterContactLocked(hit.query,delta/time,time);
             const auto beforeStep=result.position;
             if (StepUp(shape,delta*(1-applied),hit,result,floor,stepFloor,computedFloor,
                 cosine,floorSettings,penetration,ground))
@@ -549,7 +565,9 @@ namespace VansEngine
         VansCharacterSweepResult result;result.position=shape.origin;result.grounded=true;
         result.velocity=step.animationRootMotion ? step.velocity :
 			MaintainGroundVelocity(step.velocity,ground.maintainHorizontalVelocity);
+        RecoverHingeContact(shape,result,penetration);
         auto request=shape;request.computePenetration=true;
+        request.origin=result.position;
         const auto oldFloor=state.valid && !state.floor.hit.supportMovable ? state.floor :
             FindFloor(request,cosine,floorSettings,true);
         const glm::vec3 delta(result.velocity.x*step.deltaTime,0,result.velocity.z*step.deltaTime);
@@ -619,9 +637,12 @@ namespace VansEngine
     {
         VansCharacterSweepResult result;
         result.position=shape.origin;result.velocity=step.velocity;
+        RecoverHingeContact(shape,result,penetrationSettings);
         auto request=shape;
+        request.origin=result.position;
         auto hit=Move(request,step.displacement,result,penetrationSettings);
         if (!hit.blocked) return result;
+        VansPhysicsQuery::PushCharacterContactLocked(hit.query,step.velocity,step.deltaTime);
         float remaining=step.deltaTime*(1-hit.time);
         const auto land=[&]()
         {

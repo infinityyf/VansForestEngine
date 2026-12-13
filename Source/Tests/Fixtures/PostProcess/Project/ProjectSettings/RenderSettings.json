@@ -1,0 +1,77 @@
+{
+  "schemaVersion": 2,
+  "projectRenderPasses": [],
+  "cameraLensLimits": {
+    "minimumFieldOfView": 1.0,
+    "maximumFieldOfView": 179.0,
+    "minimumNearClip": 0.1,
+    "minimumClipSeparation": 0.001
+  },
+  "upscaler": {
+    "backend": "Off",
+    "quality": "NativeAA",
+    "fsrSharpness": 0.0,
+    "fsrDebugView": false
+  },
+  "commandRecording": {
+    "framesInFlight": 2,
+    "parallelEnabled": true,
+    "asyncComputeEnabled": false
+  },
+  "mainCameraHiZCulling": {
+    "enabled": true,
+    "enableOpaque": true,
+    "enableHair": true,
+    "enableTransparent": false,
+    "enableDecal": true,
+    "depthBiasMeters": 0.35,
+    "cameraMotionDisableDistance": 1,
+    "cameraMotionDisableAngleRadians": 0.13962634,
+    "forceVisibleFramesAfterChange": 1,
+    "refreshCulledEveryNFrames": 30,
+    "maxScreenCoverageForCull": 0.65,
+    "enableForwardOpaquePreAtmosphere": true
+  },
+  "atmosphereQuality": {
+    "transmittanceWidth": 256,
+    "transmittanceHeight": 64,
+    "multiScatteringWidth": 32,
+    "multiScatteringHeight": 32,
+    "skyViewWidth": 192,
+    "skyViewHeight": 108,
+    "farAerialTileSize": 12,
+    "farAerialSlices": 64,
+    "farAerialMaxDistanceMeters": 100000,
+    "transmittanceSamples": 40,
+    "multiScatteringSamples": 32,
+    "skyViewSamples": 32,
+    "farAerialSamplesPerSlice": 2
+  },
+  "nearMediaQuality": {
+    "tileSize": 8,
+    "slices": 128,
+    "nearDistanceMeters": 2,
+    "farDistanceMeters": 200,
+    "sliceDistributionPower": 2,
+    "temporalReprojection": true,
+    "historyWeight": 0.9,
+    "lightTransmittanceSamples": 12,
+    "lightTransmittanceMaxDistanceMeters": 32.0
+  },
+  "cloudShadowQuality": {
+    "clipmapCount": 2,
+    "resolution": 512,
+    "nearCoverageMeters": 10000,
+    "farCoverageMeters": 100000,
+    "rayMarchSamples": 32,
+    "clipmapCrossFadeFraction": 0.1
+  },
+  "outputResolution": {
+    "width": 1280,
+    "height": 720
+  },
+  "transparency": {
+    "enabled": true,
+    "captureBudgetMiB": 32
+  }
+}

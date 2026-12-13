@@ -21,7 +21,7 @@ namespace VansGraphics
         VansVKImage* multiplier;
     };
 
-    // Resources and descriptor sets for the fixed-size exposure passes.
+    // Shared log-luminance resources for histogram metering and local exposure.
     // The renderer supplies the writable frame slot and scene color.
     class VansVKExposure
     {
@@ -31,7 +31,7 @@ namespace VansGraphics
 
         void Initialize(VkDevice& device, VkQueue& queue, VansVKCommandBuffer& maintenance,
             VansComputeShader* luminanceShader, VansComputeShader* adaptShader,
-            const VansExposureAdaptParamsGPU& initialParams);
+            const VansExposureAdaptParamsGPU& initialParams, VkExtent2D renderExtent);
         void ReleaseAtIdle(VkDevice& device);
         void Record(VansVKCommandBuffer& commands, uint32_t slot, VansVKImage& sceneColor,
             VkDescriptorSetLayout globalLayout, VkDescriptorSet globalSet,

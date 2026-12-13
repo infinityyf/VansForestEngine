@@ -54,12 +54,7 @@ layout(set = 0, binding = 27) uniform sampler2DArray atmosphereCloudShadow;
 layout(set = 0, binding = 28) uniform sampler2D atmosphereCloudResult;
 layout(set = 0, binding = 29) uniform sampler3D atmosphereLocalMediaScattering;
 layout(set = 0, binding = 30) uniform sampler3D atmosphereLocalMediaOpticalDepth;
-layout(set = 0, binding = 32) uniform LocalMediaGlobalParams
-{
-    vec4 nearMediaDepthRangeAndGrid;
-    vec4 nearMediaSliceHistoryAndVolumeCount;
-    vec4 nearMediaLocalFogTileGridAndLimits;
-} uLocalMedia;
+#include "NearMediaParams.glsl"
 layout(set = 0, binding = 33, std140) uniform VolumetricCloudRuntimeParameters
 {
     vec4 cloudRuntimeParameters[16];

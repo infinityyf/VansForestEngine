@@ -487,6 +487,13 @@ bool BuildProfileTiles(const VansNavigationGeometry& geometry, const std::vector
             const std::uint64_t terrainBytes=heightfieldGeometry.vertices.size()*sizeof(float)+heightfieldGeometry.indices.size()*sizeof(int)+
                 heightfieldGeometry.areas.size()*2u;
             if(terrainBytes>=budget-baseBytes) { error="Navigation Tile heightfield working memory exceeds build budget"; return false; }
+            // Recast 会合并同列中相接或重叠的 span；每个保留区间至少占一格，
+            // 不同区间之间至少空一格。只累加三角形矩形会无限高估密集重叠面。
+            // 独立的体素容量上界同时预留浮点量化和 span 内存池取整余量。
+            const auto heightCells = static_cast<std::uint64_t>(std::ceil(
+                (static_cast<double>(config.bmax[1]) - config.bmin[1]) / config.ch)) + 2u;
+            const std::uint64_t rasterSpanBound = static_cast<std::uint64_t>(config.width) * config.height *
+                ((heightCells + 2u) / 2u) + RC_SPANS_PER_POOL + 2u;
             std::uint64_t spanBound = 0;
             for(std::size_t triangle=0;triangle<heightfieldGeometry.TriangleCount();++triangle)
             {
@@ -499,9 +506,7 @@ bool BuildProfileTiles(const VansNavigationGeometry& geometry, const std::vector
                 }
                 const auto spans=static_cast<std::uint64_t>(std::ceil((high.x-low.x)/config.cs)+2)*
                     static_cast<std::uint64_t>(std::ceil((high.z-low.z)/config.cs)+2);
-                if(spans>(budget-baseBytes-terrainBytes)/384u-spanBound)
-                { error="Navigation Tile heightfield raster estimate exceeds build budget"; return false; }
-                spanBound+=spans;
+                spanBound += (std::min)(spans, rasterSpanBound - spanBound);
             }
             for (const auto triangle : triangles)
             {
@@ -511,9 +516,15 @@ bool BuildProfileTiles(const VansNavigationGeometry& geometry, const std::vector
                 const double cellsZ = (std::max)(0.0, ((std::min)(static_cast<double>(box.maximumZ), static_cast<double>(config.bmax[2])) -
                     (std::max)(static_cast<double>(box.minimumZ), static_cast<double>(config.bmin[2]))) / config.cs) + 2;
                 const auto spans = static_cast<std::uint64_t>(std::ceil(cellsX)) * static_cast<std::uint64_t>(std::ceil(cellsZ));
-                if (spans > (budget - baseBytes - terrainBytes) / 384u - spanBound)
-                { error = "Navigation Tile raster/contour memory estimate exceeds the configured build byte budget"; return false; }
-                spanBound += spans;
+                spanBound += (std::min)(spans, rasterSpanBound - spanBound);
+            }
+            if (spanBound > (budget - baseBytes - terrainBytes) / 384u)
+            {
+                error = "Navigation Tile raster/contour memory estimate exceeds the configured build byte budget: Tile (" +
+                    std::to_string(x) + "," + std::to_string(z) + "), triangles=" + std::to_string(triangles.size()) +
+                    ", spans=" + std::to_string(spanBound) + ", baseBytes=" + std::to_string(baseBytes) +
+                    ", terrainBytes=" + std::to_string(terrainBytes) + ", availableBytes=" + std::to_string(budget);
+                return false;
             }
             std::vector<VansNavigationTilePayload> tiles;
             VansNavigationTileLayerData layerData;

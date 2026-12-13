@@ -3,6 +3,7 @@
 #include "../VansNode.h"
 #include "VansAnimationTypes.h"
 #include "VansAnimationController.h"
+#include "VansLocalAnimator.h"
 #include "../RuntimeCore/VansCharacterMotion.h"
 #include "../RuntimeCore/VansRagdollPose.h"
 #include "Retargeting/VansRetargetProcessor.h"
@@ -75,6 +76,9 @@ namespace VansGraphics
 			std::unique_ptr<VansAnimationController> controller,
 			std::unique_ptr<VansAnimationController>& previousController);
 		VansAnimationController* GetController() const { return m_Controller.get(); }
+		bool ConfigureLocalAnimators(std::vector<VansLocalAnimatorSetup> setups, std::string& error);
+		VansLocalAnimatorSet& GetLocalAnimators() { return m_LocalAnimators; }
+		const VansLocalAnimatorSet& GetLocalAnimators() const { return m_LocalAnimators; }
 		void SetCharacterMotionSettings(const Vans::VansCharacterMotionSettings& settings)
 		{
 			m_CharacterMotionSettings = settings;
@@ -201,6 +205,7 @@ namespace VansGraphics
 
 		// Target and optional source-proxy controllers share the node lifetime.
 		std::unique_ptr<VansAnimationController> m_Controller;
+		VansLocalAnimatorSet m_LocalAnimators;
 		std::optional<Vans::VansCharacterMotionSettings> m_CharacterMotionSettings;
 		Skeleton m_SourceSkeleton;
 		std::unique_ptr<VansAnimationController> m_SourceController;

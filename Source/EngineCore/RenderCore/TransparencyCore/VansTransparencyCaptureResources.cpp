@@ -351,15 +351,19 @@ namespace VansGraphics
             command.DispatchCompute(*shader, x, y, 1u, {globalSet}, &window, sizeof(window));
             RecordStorageDependency(command);
         };
-        dispatch(VANS_TRANSPARENCY_WINDOW_BUDGET_TILES, columns * rows);
-        dispatch(VANS_TRANSPARENCY_WINDOW_CHOOSE_TILES, 1u);
-        dispatch(VANS_TRANSPARENCY_WINDOW_PREPARE, columns * rows);
+        if (window.operation == VANS_TRANSPARENCY_WINDOW_PREPARE)
+        {
+            dispatch(VANS_TRANSPARENCY_WINDOW_BUDGET_TILES, columns * rows);
+            dispatch(VANS_TRANSPARENCY_WINDOW_CHOOSE_TILES, 1u);
+            dispatch(VANS_TRANSPARENCY_WINDOW_PREPARE, columns * rows);
+            return;
+        }
 
         VkMemoryBarrier indirectAccess{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         indirectAccess.srcAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
         indirectAccess.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
         command.PipelineBarrier(VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, {indirectAccess});
-        dispatch(VANS_TRANSPARENCY_WINDOW_DISPATCH, 1u);
+        dispatch(VANS_TRANSPARENCY_WINDOW_DISPATCH, window.packedResidentQueries ? columns * rows : 1u);
         indirectAccess.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
         indirectAccess.dstAccessMask = VK_ACCESS_INDIRECT_COMMAND_READ_BIT;
         command.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_DRAW_INDIRECT_BIT, {indirectAccess});

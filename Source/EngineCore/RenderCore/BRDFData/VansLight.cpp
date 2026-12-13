@@ -9,6 +9,7 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <type_traits>
 
 namespace
 {
@@ -75,7 +76,7 @@ namespace
 	}
 
 	std::array<glm::vec3, 8> BuildFrustumSliceCornersWS(
-		const VansGraphics::VansCascadeCameraData& camera,
+		const VansGraphics::VansPunctualShadowCameraData& camera,
 		float splitNear,
 		float splitFar)
 	{
@@ -141,7 +142,7 @@ namespace
 	};
 
 	CascadeBuildResult BuildStableCascade(
-		const VansGraphics::VansCascadeCameraData& camera,
+		const VansGraphics::VansPunctualShadowCameraData& camera,
 		const glm::vec3& lightDirection,
 		float splitNear,
 		float splitFar,
@@ -254,33 +255,7 @@ namespace
 		return std::clamp(angle, MIN_SPOT_OUTER_CUTOFF, MAX_SPOT_OUTER_CUTOFF);
 	}
 
-	void AppendFramePayloadBytes(
-		std::vector<std::uint8_t>& payload,
-		std::size_t& offset,
-		const void* source,
-		std::size_t byteCount)
-	{
-		assert(offset + byteCount <= payload.size());
-		if (byteCount > 0)
-			std::memcpy(payload.data() + offset, source, byteCount);
-		offset += byteCount;
-	}
 
-	template<typename T>
-	void AppendPaddedFramePayload(
-		std::vector<std::uint8_t>& payload,
-		std::size_t& offset,
-		uint32_t maxCount,
-		const std::vector<T>& values)
-	{
-		const std::size_t paddedByteCount = sizeof(T) * static_cast<std::size_t>(maxCount);
-		assert(offset + paddedByteCount <= payload.size());
-		assert(values.size() <= maxCount);
-		const size_t copyCount = values.size();
-		if (copyCount > 0)
-			std::memcpy(payload.data() + offset, values.data(), sizeof(T) * copyCount);
-		offset += paddedByteCount;
-	}
 }
 
 bool VansGraphics::VansLightManager::AddDirectionalLight(const VansDirectionalLight& light)
@@ -606,7 +581,7 @@ VansGraphics::VansLightManager::ComputeCelestialLightingState(
 }
 
 void VansGraphics::VansLightManager::UpdateLightShadowMatrixData(
-    const VansCascadeCameraData& cameraData, VansPreparedDirectionalLighting& prepared)
+    const VansPunctualShadowCameraData& cameraData, VansPreparedDirectionalLighting& prepared)
 {
 	const int cascadeCount = static_cast<int>(kVansRenderBootstrapSettings.cascadeCount);
 	const float* cascadeSplits = kVansRenderBootstrapSettings.cascadeSplits.data();
@@ -640,92 +615,6 @@ void VansGraphics::VansLightManager::UpdateLightShadowMatrixData(
 			splitNear = splitFar;
 		}
 	}
-
-	// Punctual shadow allocation is intentionally not prepared here. Main only
-	// resolves cascade matrices; backend consumes BuildPunctualShadowFrameInput.
-}
-
-VansGraphics::VansRenderPunctualShadowFrameInput
-VansGraphics::VansLightManager::BuildPunctualShadowFrameInput(
-	const VansCascadeCameraData& cameraData)
-{
-	VansRenderPunctualShadowFrameInput frameInput;
-	if (!ValidateCapacity()) return frameInput;
-	frameInput.lights.reserve(m_PointLights.size() + m_SpotLights.size() + m_RectLights.size());
-
-	const uint32_t pointLightCount = static_cast<uint32_t>(m_PointLights.size());
-	for (uint32_t lightIndex = 0; lightIndex < pointLightCount && lightIndex < m_PointShadowRegistrations.size(); ++lightIndex)
-	{
-		VansPointLight& light = m_PointLights[lightIndex];
-		const VansPunctualShadowRegistration& registration = m_PointShadowRegistrations[lightIndex];
-		VansPunctualShadowLightInput input;
-		input.stableLightId = registration.stableLightId;
-		input.type = VansPunctualShadowLightType::Point;
-		input.gpuLightIndex = lightIndex;
-		input.position = light.m_Position;
-		input.color = light.m_Color;
-		input.intensity = light.m_Intensity;
-		input.radius = light.m_Radius;
-		input.settings = registration.settings;
-		// 点光没有缓存更新模式：只要投影，就固定每帧刷新完整六面。
-		input.settings.updateMode = VansShadowUpdateMode::EveryFrame;
-		frameInput.lights.push_back(input);
-	}
-
-	const uint32_t spotLightCount = static_cast<uint32_t>(m_SpotLights.size());
-	for (uint32_t lightIndex = 0; lightIndex < spotLightCount && lightIndex < m_SpotShadowRegistrations.size(); ++lightIndex)
-	{
-		VansSpotLight& light = m_SpotLights[lightIndex];
-		light.m_Direction = NormalizeLightDirectionSafe(light.m_Direction, glm::vec3(0.0f, -1.0f, 0.0f));
-		light.m_OuterCutOff = ClampSpotOuterCutoff(light.m_OuterCutOff);
-		light.m_Radius = (std::max)(light.m_Radius, MIN_SPOT_RADIUS);
-
-		VansPunctualShadowLightInput input;
-		input.stableLightId = m_SpotShadowRegistrations[lightIndex].stableLightId;
-		input.type = VansPunctualShadowLightType::Spot;
-		input.gpuLightIndex = lightIndex;
-		input.position = light.m_Position;
-		input.direction = light.m_Direction;
-		input.color = light.m_Color;
-		input.intensity = light.m_Intensity;
-		input.radius = light.m_Radius;
-		input.outerConeRadians = light.m_OuterCutOff;
-		input.settings = m_SpotShadowRegistrations[lightIndex].settings;
-		frameInput.lights.push_back(input);
-	}
-
-	const uint32_t rectLightCount = static_cast<uint32_t>(m_RectLights.size());
-	for (uint32_t lightIndex = 0; lightIndex < rectLightCount && lightIndex < m_RectShadowRegistrations.size(); ++lightIndex)
-	{
-		VansRectLightGPU light{};
-		if (!BuildPreparedRectLight(m_RectLights[lightIndex], light)) return {};
-
-		VansPunctualShadowLightInput input;
-		input.stableLightId = m_RectShadowRegistrations[lightIndex].stableLightId;
-		input.type = VansPunctualShadowLightType::Rect;
-		input.gpuLightIndex = lightIndex;
-		input.position = light.m_Position;
-		input.direction = light.m_Normal;
-		input.color = light.m_Color;
-		input.intensity = light.m_Intensity;
-		input.radius = light.m_Range;
-		input.halfWidth = light.m_HalfWidth;
-		input.halfHeight = light.m_HalfHeight;
-		input.settings = m_RectShadowRegistrations[lightIndex].settings;
-		frameInput.lights.push_back(input);
-	}
-
-	frameInput.camera.position = cameraData.position;
-	frameInput.camera.forward = cameraData.forward;
-	frameInput.camera.up = cameraData.up;
-	frameInput.camera.verticalFovRadians = cameraData.verticalFovRadians;
-	frameInput.camera.aspectRatio = cameraData.aspectRatio;
-	frameInput.camera.nearPlane = cameraData.nearPlane;
-	frameInput.camera.farPlane = cameraData.farPlane;
-	frameInput.camera.viewportWidth = cameraData.viewportWidth;
-	frameInput.camera.viewportHeight = cameraData.viewportHeight;
-	frameInput.prepared = true;
-	return frameInput;
 }
 
 VansGraphics::VansPreparedDirectionalLighting
@@ -766,9 +655,9 @@ bool VansGraphics::VansLightManager::BuildRenderLightBufferPayload(
 	const VansRenderLightFrameData& frameData,
 	const std::vector<VansPunctualShadowGPU>& shadowData,
 	const std::vector<VansPunctualShadowViewGPU>& shadowViews,
-	std::vector<std::uint8_t>& outPayload)
+	void* destination, std::size_t size)
 {
-	if (!frameData.IsComplete() ||
+	if (!destination || size != GetLightBufferPayloadSize() || !frameData.IsComplete() ||
 		frameData.directionalLights.size() > VANS_MAX_DIRECTION_LIGHTS ||
 		frameData.pointLights.size() > VANS_MAX_POINT_LIGHTS ||
 		frameData.spotLights.size() > VANS_MAX_SPOT_LIGHTS ||
@@ -792,27 +681,38 @@ bool VansGraphics::VansLightManager::BuildRenderLightBufferPayload(
 		0.0f
 	};
 
-	outPayload.assign(GetLightBufferPayloadSize(), 0u);
-	std::size_t offset = 0;
-	AppendFramePayloadBytes(outPayload, offset, lightCounts.data(), sizeof(lightCounts));
-	AppendFramePayloadBytes(outPayload, offset, softShadowParams.data(), sizeof(softShadowParams));
-	AppendPaddedFramePayload(outPayload, offset, VANS_MAX_DIRECTION_LIGHTS, frameData.directionalLights);
-	AppendPaddedFramePayload(outPayload, offset, VANS_MAX_POINT_LIGHTS, frameData.pointLights);
-	AppendPaddedFramePayload(outPayload, offset, VANS_MAX_SPOT_LIGHTS, frameData.spotLights);
-	AppendPaddedFramePayload(outPayload, offset, VANS_MAX_RECT_LIGHTS, frameData.rectLights);
-	AppendPaddedFramePayload(outPayload, offset, VANS_MAX_PUNCTUAL_LIGHTS, shadowData);
-	AppendPaddedFramePayload(outPayload, offset, VANS_MAX_PUNCTUAL_SHADOW_VIEWS, shadowViews);
-	if (frameData.worldLightIndex)
-		AppendFramePayloadBytes(outPayload, offset, frameData.worldLightIndex.get(), sizeof(WorldLightIndex::Index));
-	else
-		offset += sizeof(WorldLightIndex::Index);
-	assert(offset == outPayload.size());
+	// Write each std430 region once. The tail must be cleared when lights disappear.
+	auto* cursor = static_cast<std::uint8_t*>(destination);
+	const auto append = [&](const auto* source, std::size_t count, std::size_t capacity)
+	{
+		const auto used = count * sizeof(*source);
+		const auto reserved = capacity * sizeof(*source);
+		if (used) std::memcpy(cursor, source, used);
+		if (used < reserved) std::memset(cursor + used, 0, reserved - used);
+		cursor += reserved;
+	};
+	append(lightCounts.data(), 4, 4);
+	append(softShadowParams.data(), 4, 4);
+	append(frameData.directionalLights.data(), frameData.directionalLights.size(), VANS_MAX_DIRECTION_LIGHTS);
+	append(frameData.pointLights.data(), frameData.pointLights.size(), VANS_MAX_POINT_LIGHTS);
+	append(frameData.spotLights.data(), frameData.spotLights.size(), VANS_MAX_SPOT_LIGHTS);
+	append(frameData.rectLights.data(), frameData.rectLights.size(), VANS_MAX_RECT_LIGHTS);
+	append(shadowData.data(), shadowData.size(), VANS_MAX_PUNCTUAL_LIGHTS);
+	append(shadowViews.data(), shadowViews.size(), VANS_MAX_PUNCTUAL_SHADOW_VIEWS);
+	append(frameData.worldLightIndex.get(), frameData.worldLightIndex ? 1 : 0, 1);
+	assert(cursor == static_cast<std::uint8_t*>(destination) + size);
 	return true;
 }
 
 VansGraphics::VansRenderLightFrameData
-VansGraphics::VansLightManager::BuildRenderLightFrameData(VansPreparedDirectionalLighting prepared)
+VansGraphics::VansLightManager::BuildRenderLightFrameData(VansPreparedDirectionalLighting prepared,
+	VansRenderPunctualShadowFrameInput* shadows)
 {
+	if (shadows)
+	{
+		shadows->prepared = false;
+		shadows->lights.clear();
+	}
 	VansRenderLightFrameData frameData;
 	if (!prepared.valid || !ValidateCapacity()) return frameData;
 	frameData.directionalLights = std::move(prepared.sceneLights);
@@ -827,24 +727,57 @@ VansGraphics::VansLightManager::BuildRenderLightFrameData(VansPreparedDirectiona
 	}
 	m_WorldLightIndex.Prepare({static_cast<uint32_t>(frameData.pointLights.size()),
 		static_cast<uint32_t>(frameData.spotLights.size()), static_cast<uint32_t>(frameData.rectLights.size())});
-	uint32_t index = 0;
-	for (VansPointLight& light : frameData.pointLights)
+	// GPU data and shadow scheduling share the same validated light and stable slot.
+	if (shadows)
+		shadows->lights.reserve(m_PointLights.size() + m_SpotLights.size() + m_RectLights.size());
+	const auto publish = [&](auto& light, const VansPunctualShadowRegistration& registration,
+		VansPunctualShadowLightType type, uint32_t index, uint32_t base, float radius)
 	{
 		light.m_ShadowMetaIndex = VANS_INVALID_SHADOW_INDEX;
-		m_WorldLightIndex.Record(index++, light.m_Position, std::abs(light.m_Radius));
-	}
-	index = WorldLightIndex::PointSlots;
-	for (VansSpotLight& light : frameData.spotLights)
+		m_WorldLightIndex.Record(base + index, light.m_Position, std::abs(radius));
+		if (!shadows) return;
+		auto& input = shadows->lights.emplace_back();
+		input.stableLightId = registration.stableLightId;
+		input.type = type;
+		input.gpuLightIndex = index;
+		input.settings = registration.settings;
+		input.position = light.m_Position;
+		input.color = light.m_Color;
+		input.intensity = light.m_Intensity;
+		input.radius = radius;
+		using Light = std::decay_t<decltype(light)>;
+		if constexpr (std::is_same_v<Light, VansPointLight>)
+			input.settings.updateMode = VansShadowUpdateMode::EveryFrame;
+		else if constexpr (std::is_same_v<Light, VansSpotLight>)
+		{
+			input.direction = light.m_Direction;
+			input.outerConeRadians = light.m_OuterCutOff;
+		}
+		else
+		{
+			input.direction = light.m_Normal;
+			input.halfWidth = light.m_HalfWidth;
+			input.halfHeight = light.m_HalfHeight;
+			input.rectRight = light.m_Right;
+			input.rectUp = light.m_Up;
+		}
+	};
+	for (uint32_t i = 0; i < frameData.pointLights.size(); ++i)
+		publish(frameData.pointLights[i], m_PointShadowRegistrations[i], VansPunctualShadowLightType::Point,
+			i, 0, frameData.pointLights[i].m_Radius);
+	for (uint32_t i = 0; i < frameData.spotLights.size(); ++i)
 	{
-		light.m_ShadowMetaIndex = VANS_INVALID_SHADOW_INDEX;
-		m_WorldLightIndex.Record(index++, light.m_Position, std::abs(light.m_Radius));
+		auto& light = frameData.spotLights[i];
+		light.m_Direction = NormalizeLightDirectionSafe(light.m_Direction, glm::vec3(0.0f, -1.0f, 0.0f));
+		light.m_OuterCutOff = ClampSpotOuterCutoff(light.m_OuterCutOff);
+		light.m_Radius = (std::max)(light.m_Radius, MIN_SPOT_RADIUS);
+		publish(light, m_SpotShadowRegistrations[i], VansPunctualShadowLightType::Spot,
+			i, WorldLightIndex::PointSlots, light.m_Radius);
 	}
-	index = WorldLightIndex::PointSlots + WorldLightIndex::SpotSlots;
-	for (VansRectLightGPU& light : frameData.rectLights)
-	{
-		light.m_ShadowMetaIndex = VANS_INVALID_SHADOW_INDEX;
-		m_WorldLightIndex.Record(index++, light.m_Position, std::abs(light.m_Range));
-	}
+	for (uint32_t i = 0; i < frameData.rectLights.size(); ++i)
+		publish(frameData.rectLights[i], m_RectShadowRegistrations[i], VansPunctualShadowLightType::Rect,
+			i, WorldLightIndex::PointSlots + WorldLightIndex::SpotSlots, frameData.rectLights[i].m_Range);
+	if (shadows) shadows->prepared = true;
 	frameData.worldLightIndex = m_WorldLightIndex.Finish();
 	frameData.punctualShadowMapWidth =
 		kVansRenderBootstrapSettings.punctualShadowAtlasWidth;

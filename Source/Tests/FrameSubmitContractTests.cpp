@@ -248,7 +248,7 @@ bool TestPublishedShadowFrameBoundary()
         scene->punctualShadow.camera.viewportWidth=64;scene->punctualShadow.camera.viewportHeight=64;
         scene->gi.prepared=true;scene->postProcess.prepared=true;scene->materials.prepared=true;
         scene->materials.pbr.elementStride=sizeof(VansBasePBRParam);
-        scene->materials.pbr.bytes.resize(sizeof(VansBasePBRParam));
+        scene->materials.pbr.bytes=std::make_shared<const std::vector<std::uint8_t>>(sizeof(VansBasePBRParam));
         scene->materials.cloth.elementStride=sizeof(VansClothGPUParam);
         scene->materials.treeLeaf.elementStride=sizeof(VansTreeLeafParamsGPU);
         scene->materials.skin.elementStride=sizeof(VansSkinGPUParam);
@@ -1676,7 +1676,7 @@ bool TestAsyncComputeSubmitGraphContract()
 		hzb.queue = VansQueueRole::Compute;
 		hzb.commandBuffers = { fakeComputeCmd };
 		hzb.waits = { { VansSyncPoint::GBufferMaterialReady, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT } };
-		hzb.signals = { VansSyncPoint::HZBReady };
+		hzb.signals = { VansSyncPoint::ScreenLightingReady };
 		hzb.resources = { { "ScreenHZB", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
 			VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_GENERAL, true, true, true, false,
 			VansPhysicalResourceIdentity::ForImage(reinterpret_cast<VkImage>(uintptr_t(101))) } };
@@ -1685,7 +1685,7 @@ bool TestAsyncComputeSubmitGraphContract()
 		ssr.name = "ScreenSSR";
 		ssr.commandBuffers = { fakeGraphicsCmd };
 		ssr.waits = { { VansSyncPoint::GBufferMaterialReady, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT } };
-		if (waitHZB) ssr.waits.push_back({ VansSyncPoint::HZBReady, hzbStages });
+		if (waitHZB) ssr.waits.push_back({ VansSyncPoint::ScreenLightingReady, hzbStages });
 		ssr.signals = { VansSyncPoint::SSRReady };
 		ssr.resources = {
 			{ "ScreenHZB", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
@@ -1703,7 +1703,7 @@ bool TestAsyncComputeSubmitGraphContract()
 		gi.name = "ScreenGI";
 		gi.queue = VansQueueRole::Compute;
 		gi.commandBuffers = { fakeComputeCmd };
-		gi.signals = { VansSyncPoint::ScreenLightingReady };
+		gi.signals = { VansSyncPoint::GIDataReady };
 		gi.resources = { { "ScreenGIResult", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
 			VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_GENERAL, true, true, true, false,
 			VansPhysicalResourceIdentity::ForImage(reinterpret_cast<VkImage>(uintptr_t(104))) } };
@@ -1713,7 +1713,7 @@ bool TestAsyncComputeSubmitGraphContract()
 		opaque.commandBuffers = { fakeGraphicsCmd };
 		opaque.waits = {
 			{ VansSyncPoint::SSRReady, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT },
-			{ VansSyncPoint::ScreenLightingReady, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT }
+			{ VansSyncPoint::GIDataReady, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT }
 		};
 		opaque.resources = {
 			{ "ScreenSSRResult", VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
@@ -1732,7 +1732,7 @@ bool TestAsyncComputeSubmitGraphContract()
 	buildScreenBranches(true, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 	if (!graph.Validate(&validationError)) return false;
 	const auto screenSummary = graph.BuildDebugSummary();
-	if (screenSummary.find("HZBReady") == std::string::npos ||
+	if (screenSummary.find("ScreenLightingReady") == std::string::npos ||
 		screenSummary.find("SSRReady") == std::string::npos) return false;
 	buildScreenBranches(false, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
 	if (graph.Validate(&validationError) ||

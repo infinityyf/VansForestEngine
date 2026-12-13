@@ -175,6 +175,7 @@ bool EvaluateSubsurfaceSourceAtUV(vec2 uv, int centerMaterialIndex,
     // being blurred twice while retaining wavelength-dependent color bleed.
     sampleBRDF.albedo = sampleGBuffer0.rgb;
     sampleBRDF.normal = DecalSafeNormal(sampleNormalData.xyz, vec3(0.0, 1.0, 0.0));
+    sampleBRDF.geometricNormal = sampleBRDF.normal;
     sampleBRDF.roughness = sampleGBuffer0.w;
     ApplySurfaceDecals(uv, sampleMaterialID, sampleBRDF.albedo, sampleBRDF.normal,
         sampleBRDF.roughness, sampleAO);
@@ -320,6 +321,8 @@ void main()
     //材质属性
     BRDFData brdfData;
     brdfData.normal = normal;
+    // 宽阴影核使用几何平面，不跟随法线贴图起伏；同一法线也供 GI 复用。
+    brdfData.geometricNormal = ComputeDeferredGINormal(position_world, normal);
     brdfData.albedo = color.rgb;
     brdfData.roughness = roughness;
     brdfData.metallic = metallic;
@@ -553,7 +556,7 @@ void main()
     if (deferredProbeDebug.x > 0.5)
     {
         vec3 debugColor = SampleDeferredProbeIrradiance(position_world,
-            GIReceiverNormals(ComputeDeferredGINormal(position_world, normal), normal)) * max(deferredProbeDebug.y, 0.001);
+            GIReceiverNormals(brdfData.geometricNormal, normal)) * max(deferredProbeDebug.y, 0.001);
         if (any(isnan(debugColor)) || any(isinf(debugColor))) debugColor = vec3(1.0, 0.0, 1.0);
         outColor = vec4(max(debugColor, vec3(0.0)), 1.0);
         return;

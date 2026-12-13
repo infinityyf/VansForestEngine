@@ -42,7 +42,7 @@ namespace VansGraphics
 			const VansRenderLightFrameData& frameData,
 			const std::vector<VansPunctualShadowGPU>& shadowData,
 			const std::vector<VansPunctualShadowViewGPU>& shadowViews,
-			std::vector<std::uint8_t>& outPayload);
+			void* destination, std::size_t size);
 
 		bool AddDirectionalLight(const VansDirectionalLight& light);
 
@@ -67,13 +67,11 @@ namespace VansGraphics
 		bool ReleaseRectLightTextureSlot(uint32_t lightIndex);
 
 		VansPreparedDirectionalLighting PrepareDirectionalLighting() const;
-		static void UpdateLightShadowMatrixData(const VansCascadeCameraData& cameraData,
+		static void UpdateLightShadowMatrixData(const VansPunctualShadowCameraData& cameraData,
 			VansPreparedDirectionalLighting& prepared);
-		VansRenderPunctualShadowFrameInput BuildPunctualShadowFrameInput(
-			const VansCascadeCameraData& cameraData);
-
 		// Main 只构建结构化值快照；shadow meta 与 GPU ABI 打包归 backend。
-		VansRenderLightFrameData BuildRenderLightFrameData(VansPreparedDirectionalLighting prepared);
+		VansRenderLightFrameData BuildRenderLightFrameData(VansPreparedDirectionalLighting prepared,
+			VansRenderPunctualShadowFrameInput* shadows = nullptr);
 
 		static glm::vec3 ComputeAtmosphereSunColor(
 			const glm::vec3& sunDir,

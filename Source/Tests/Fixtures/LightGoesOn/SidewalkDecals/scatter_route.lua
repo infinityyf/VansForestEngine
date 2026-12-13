@@ -1,0 +1,21 @@
+return {
+ {n='workshop_large_walk',x=11.95,z=.52,tolerance=.12},
+ {n='workshop_large_current',fixedYaw=64,fixedPitch=32,hold=4},
+ {n='loose_workshop_approach',x=14.8,z=1.6},
+ {n='loose_workshop_step',look={13.95,.001,1.48},capture=true},
+ {n='original_gate_prints_walk',x=22.4,z=1.52},
+ {n='original_gate_prints_current',look={20.15,.001,.96},capture=true},
+ {n='east_small_walk',x=34.2,z=.55,tolerance=.12},
+ {n='east_small_current',fixedYaw=45,fixedPitch=38,hold=3},
+ {n='round_original_van',x=38,z=6.1},{n='far_crossing',x=37.8,z=10.6},
+ {n='loose_stop_approach',x=37.3,z=11.0},
+ {n='loose_stop_step',look={38.65,.001,11.4},capture=true},
+ {n='loose_phone_approach',x=32.7,z=10.6},
+ {n='loose_phone_step',look={34.1,.001,11.2},capture=true},
+ {n='residential_public_walk',x=20.8,z=10.9},
+ {n='residential_exit_prints',look={19.25,.001,11.3},capture=true},
+ {n='loose_residential_approach',x=19.3,z=11.1},
+ {n='loose_residential_step',look={17.25,.001,12.18},capture=true},
+ {n='far_pool_close_walk',x=18.8,z=11.8,tolerance=.12},
+ {n='far_pool_current',look={17,.001,11.05},capture=true}
+}

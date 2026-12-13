@@ -124,9 +124,27 @@ namespace VansGraphics
 		return true;
 	}
 
-	bool VansAnimatorValidator::Validate(const AnimatorAssetData& data, std::string& error)
+	bool VansAnimatorValidator::Validate(const AnimatorAssetData& data, std::string& error, bool localPoseOnly)
 	{
 		error.clear();
+		if (localPoseOnly)
+		{
+			for (const auto& graph : data.graphs)
+			{
+				if (graph.role != AnimatorGraphAsset::Role::Pose)
+				{
+					error = "Local Animator supports Pose graphs; target post-process and final composition belong to the host";
+					return false;
+				}
+				if (graph.graph)
+					for (const auto& [id, node] : graph.graph->GetNodes())
+						if (node && node->GetType() == VansAnimGraphNodeType::MotionMatching)
+						{ error = "Local Animator cannot own character Motion Matching"; return false; }
+			}
+			for (const auto& graphSet : data.graphSets)
+				if (!graphSet.characterMotionGraphId.empty())
+				{ error = "Local Animator cannot own character motion graphs"; return false; }
+		}
 		if (data.name.empty())
 		{
 			error = "Animator name cannot be empty";

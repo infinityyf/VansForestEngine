@@ -138,6 +138,8 @@ void VansTimelineApplierRegistry::Apply(
 		context.scope = scope ? &scope : nullptr;
 		context.bindings = &bindings;
 		context.diagnostics = &diagnostics;
+		context.playbackState = output.playbackState;
+		context.playbackRate = output.playbackRate;
 		VansTimelineApplyResult result = applier->Apply(context, output.target, output.payload);
 		if (result.status == VansTimelineApplyStatus::Failed)
 		{

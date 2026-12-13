@@ -107,6 +107,7 @@ struct BRDFData
 {
     vec3 albedo;
     vec3 normal;
+    vec3 geometricNormal;
     float roughness;
     float metallic;
     float ao;

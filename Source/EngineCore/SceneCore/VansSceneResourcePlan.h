@@ -21,22 +21,16 @@ struct VansSceneMeshResourceRequest
 	std::string assetGuid;
 	std::string path;
 	std::string artifactPath;
-	bool needTangent = true;
 	bool supportRayTracing = true;
 	bool needCpuData = false;
 	float scaleFactor = 1.0f;
 	bool loadMultiMesh = false;
 	VansSkeletalMeshImportSettings skeletalImport;
 	bool cookedOnly = false;
+	// GPU surface vertices include the packed tangent frame; CPU-only geometry does not.
 	bool uploadGpu = true;
 	std::optional<VansFileFingerprint> sourceFingerprint;
 };
-
-inline bool RequiresMeshTangentImport(const VansSceneMeshResourceRequest& request)
-{
-	// 光追网格当前使用带切线的顶点布局；烘焙、打包校验和运行时必须共享同一判定。
-	return request.needTangent || request.supportRayTracing;
-}
 
 struct VansSceneTextureResourceRequest
 {

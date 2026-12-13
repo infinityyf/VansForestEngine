@@ -6,6 +6,7 @@
 #include "../AssetCore/Serialization/VansSerializedValueAccess.h"
 #include "../SceneCore/VansSceneDocument.h"
 #include "../SceneCore/VansSceneParentReference.h"
+#include "../EngineAPILayer/Public/IRuntimeSceneEditorAPI.h"
 
 #include <string>
 #include "../SceneCore/VansSceneObjectGraph.h"
@@ -13,6 +14,38 @@
 
 namespace Vans
 {
+SceneEditResult VansSceneHierarchyService::RemoveSubtree(
+	const VansSceneDocument& document, VansSceneEditService& editService,
+	EditorAPI::IRuntimeSceneEditorAPI& runtime, const std::string& entityGuid)
+{
+	const auto snapshot = document.CreateSnapshot();
+	const auto* entities = FindObjectField(snapshot.Root(), "entities");
+	VansSerializedValue subtree;
+	std::string error;
+	if (!entities || !ExtractSceneObjectSubtree(*entities, entityGuid, subtree, error))
+		return {false, entities ? std::move(error) : "Scene document has no entities array"};
+	std::vector<std::string> guids;
+	guids.reserve(subtree.arrayItems.size());
+	// 子节点先退役，保持骨骼锚点、Transform 与组件的原生命周期顺序。
+	for (auto it = subtree.arrayItems.rbegin(); it != subtree.arrayItems.rend(); ++it)
+		guids.push_back(ReadSerializedStringField(*it, "id"));
+	auto destroy = [&runtime, guids](const VansSceneDocument&)
+	{
+		return runtime.DestroyRuntimeSceneEntities(guids);
+	};
+	auto create = [&runtime, entities = std::move(subtree.arrayItems)](const VansSceneDocument&)
+	{
+		EditorAPI::RuntimeSceneEntitiesCreateRequest request;
+		request.sceneEntities = entities;
+		return runtime.CreateRuntimeSceneEntities(request).created;
+	};
+	SceneEditLifecycleHooks hooks;
+	hooks.afterExecute = destroy;
+	hooks.afterUndo = std::move(create);
+	hooks.afterRedo = std::move(destroy);
+	return editService.RemoveEntity(entityGuid, std::move(hooks));
+}
+
 SceneHierarchyEditResult VansSceneHierarchyService::ValidateReparent(
 	const VansSceneDocument& document,
 	const SceneReparentRequest& request)

@@ -74,7 +74,13 @@ double VansGraphics::VansTimer::GetPhysicsDeltaTime()
 
 void VansGraphics::VansTimer::SetTimePaused(bool paused)
 {
+    if (m_IsPaused == paused)
+        return;
     m_IsPaused = paused;
+    // 场景加载会阻塞主循环，暂停期间不保证调用 Update。
+    // 在状态边界重建计时基准，恢复后的首帧不能包含加载/暂停耗时。
+    m_LastFrameTime = Clock::now();
+    m_LastFrameDelta = 0.0;
 }
 
 bool VansGraphics::VansTimer::IsTimePaused()

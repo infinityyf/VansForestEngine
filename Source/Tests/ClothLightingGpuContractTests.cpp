@@ -505,8 +505,8 @@ bool TestClothMaterialLiveEditGpuContract(const char* projectPath,const char* re
                 cloth.m_OpacityTexture==(masked?assigned[6]:nullptr),"seven Cloth texture pointers restored");
             const auto snapshot=manager->CaptureRenderMaterialFrameData({&cloth});
             VansClothGPUParam snapshotParameters;
-            Require(snapshot.cloth.bytes.size()==sizeof(snapshotParameters),"Cloth snapshot byte count");
-            std::memcpy(&snapshotParameters,snapshot.cloth.bytes.data(),sizeof(snapshotParameters));
+            Require(snapshot.cloth.bytes && snapshot.cloth.bytes->size()==sizeof(snapshotParameters),"Cloth snapshot byte count");
+            std::memcpy(&snapshotParameters,snapshot.cloth.bytes->data(),sizeof(snapshotParameters));
             Require(snapshotParameters.flags.x==uint32_t(masked)&&
                 snapshotParameters.flags.z==uint32_t(masked),"Cloth snapshot flags restored");
             Require(std::get<VansTexture*>(scene.GetRayTracingGeometry().textureBindings[2])->GetImage().GetImageView()==
@@ -523,7 +523,7 @@ bool TestClothMaterialLiveEditGpuContract(const char* projectPath,const char* re
         {
             Require(bool(VansAssetDocumentEditService::Undo(documents->sourceDocument)),"Mask undo");apply(false);
             VansClothGPUParam savedParameters;
-            std::memcpy(&savedParameters,firstMask.cloth.bytes.data(),sizeof(savedParameters));
+            std::memcpy(&savedParameters,firstMask.cloth.bytes->data(),sizeof(savedParameters));
             Require(savedParameters.flags.x==1&&savedParameters.flags.z==1,"published snapshot was mutated");
             Require(bool(VansAssetDocumentEditService::Redo(documents->sourceDocument)),"Mask redo");apply(true);
         }
@@ -541,7 +541,7 @@ bool TestClothMaterialLiveEditGpuContract(const char* projectPath,const char* re
                 Require(api.ApplyRuntimeMaterialPreviewChange(BuildRuntimeMaterialPreviewChange(path,
                     documents->sourceDocument.SerializedRootSnapshot())),"GPU skin cache runtime preview");
                 const auto after=manager->CaptureRenderMaterialFrameData({&cloth});
-                Require(cloth.m_Params.gpuSkinning==enabled && before.cloth.bytes==after.cloth.bytes &&
+                Require(cloth.m_Params.gpuSkinning==enabled && before.cloth.bytes && after.cloth.bytes && *before.cloth.bytes==*after.cloth.bytes &&
                     before.clothLightingRevision==after.clothLightingRevision && geometryRevision==scene.GetRayTracingGeometryRevision() &&
                     materialDescriptorWrites==0,"GPU skin cache policy changed lighting or rebuilt material descriptors");
             };

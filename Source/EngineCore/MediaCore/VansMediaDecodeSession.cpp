@@ -487,67 +487,29 @@ VansMediaDecodeStatus VansMediaDecodeSession::DecodeAudioChunk(
             error);
         if (status == VansMediaDecodeStatus::Failed)
             return VansMediaDecodeStatus::Failed;
-        if (status == VansMediaDecodeStatus::EndOfStream)
+        const bool draining = status == VansMediaDecodeStatus::EndOfStream;
+        const int inputSamples = draining ? 0 : m_State->m_Frame->nb_samples;
+        const int outputCapacity = swr_get_out_samples(m_State->m_Resampler, inputSamples);
+        if (outputCapacity < 0)
         {
-            for (;;)
-            {
-                const int delayedSamples = static_cast<int>(
-                    swr_get_delay(m_State->m_Resampler, m_State->m_SampleRate));
-                if (delayedSamples <= 0)
-                    break;
-
-                const std::size_t oldSize = samples.size();
-                const int outputCapacity = delayedSamples + 64;
-                samples.resize(oldSize + static_cast<std::size_t>(outputCapacity) *
-                    m_State->m_Channels);
-                std::uint8_t* output = reinterpret_cast<std::uint8_t*>(
-                    samples.data() + oldSize);
-                const std::uint8_t* emptyInput = nullptr;
-                const int converted = swr_convert(
-                    m_State->m_Resampler,
-                    &output,
-                    outputCapacity,
-                    &emptyInput,
-                    0);
-                if (converted <= 0)
-                {
-                    samples.resize(oldSize);
-                    break;
-                }
-                samples.resize(oldSize + static_cast<std::size_t>(converted) *
-                    m_State->m_Channels);
-            }
-            return VansMediaDecodeStatus::EndOfStream;
+            error = "Audio resampler could not size its output";
+            return VansMediaDecodeStatus::Failed;
         }
-
-        const int outputCapacity = swr_get_out_samples(
-            m_State->m_Resampler,
-            m_State->m_Frame->nb_samples);
-        if (outputCapacity > 0)
-        {
-            const std::size_t oldSize = samples.size();
-            samples.resize(oldSize + static_cast<std::size_t>(outputCapacity) *
-                m_State->m_Channels);
-            std::uint8_t* output = reinterpret_cast<std::uint8_t*>(
-                samples.data() + oldSize);
-            const int converted = swr_convert(
-                m_State->m_Resampler,
-                &output,
-                outputCapacity,
-                const_cast<const std::uint8_t**>(m_State->m_Frame->data),
-                m_State->m_Frame->nb_samples);
-            if (converted > 0)
-            {
-                samples.resize(oldSize + static_cast<std::size_t>(converted) *
-                    m_State->m_Channels);
-            }
-            else
-            {
-                samples.resize(oldSize);
-            }
-        }
+        const std::size_t oldSize = samples.size();
+        samples.resize(oldSize + static_cast<std::size_t>(outputCapacity) * m_State->m_Channels);
+        std::uint8_t* output = reinterpret_cast<std::uint8_t*>(samples.data() + oldSize);
+        const int converted = swr_convert(m_State->m_Resampler, &output, outputCapacity,
+            draining ? nullptr : const_cast<const std::uint8_t**>(m_State->m_Frame->extended_data),
+            inputSamples);
         av_frame_unref(m_State->m_Frame);
-
+        if (converted < 0)
+        {
+            error = "Audio resampler conversion failed";
+            return VansMediaDecodeStatus::Failed;
+        }
+        samples.resize(oldSize + static_cast<std::size_t>(converted) * m_State->m_Channels);
+        if (draining && converted == 0)
+            return VansMediaDecodeStatus::EndOfStream;
         if (samples.size() >= targetSamples)
             return VansMediaDecodeStatus::FrameReady;
     }

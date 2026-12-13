@@ -154,8 +154,7 @@ namespace VansGraphics
     void VansRayTracing::PrepareProbeQueueInput(VkFence completionFence)
     {
         InvalidateRecordedGIQueueInput();
-        auto& device=*m_State->queueDevice;
-        m_State->m_QueueSlot=device.GetFrameResourceSlot();
+        m_State->m_QueueSlot=m_State->queueDevice->GetFrameResourceSlot();
         auto& readback=m_State->m_QueueReadbacks.at(m_State->m_QueueSlot);
         if(readback.fence!=VK_NULL_HANDLE)
             throw std::logic_error("GI statistics slot reused before its frame-context retirement");
@@ -165,42 +164,42 @@ namespace VansGraphics
         frame.frame={m_State->m_QueueSerial,m_State->m_QueueGlobalLighting,uint32_t(m_State->m_GIRegions.size()),0};
         // 几何复用只省去重新求交，光照仍然逐方向重算；同一作者预算必须约束两阶段。
         // 固定 scratch 容量保持不变，降低每帧工作量不会改变资源布局或发布语义。
-        const uint32_t lightingRays=std::min(m_State->settings.placement.maxRaysPerFrame,GI_PROBE_LIGHTING_TEXELS_PER_FRAME);
-        frame.limits={m_State->settings.placement.maxProbeUpdatesPerFrame,m_State->settings.placement.maxRaysPerFrame,
-            m_State->settings.placement.maxRaysPerFrame,lightingRays};
-        frame.worldLimits={lightingRays,lightingRays,
-            m_State->settings.world.maxTraceSteps,m_State->settings.world.maxTraceSteps};
+        const auto& settings=m_State->settings;
+        const auto rays=settings.placement.maxRaysPerFrame;
+        frame.limits={settings.placement.maxProbeUpdatesPerFrame,rays,rays,std::min(rays,GI_PROBE_LIGHTING_TEXELS_PER_FRAME)};
+        frame.worldLimits={frame.limits.w,frame.limits.w,settings.world.maxTraceSteps,settings.world.maxTraceSteps};
         frame.events.w=m_State->m_PendingQueryRegionResets;
         frame.events.z=GI_PROBE_LIGHTING_TEXELS_PER_FRAME;
-        std::vector<std::vector<uint32_t>> placements;
+        GIProbePlacements placements;
+        placements.reserve(frame.frame.z);
         uint32_t active=0;for(const auto& region:m_State->m_GIRegions)active+=uint32_t(region.placedProbes.size());
         const uint32_t effectiveJobs=std::max(1u,std::min(frame.limits.x,GI_PROBE_LIGHTING_TEXELS_PER_FRAME/GI_PROBE_REFRESH_RAYS));
         const uint32_t refresh=std::max(1u,uint32_t((uint64_t(active)*100u+effectiveJobs*16u-1u)/(effectiveJobs*16u)));
+        const bool gpuManaged=m_State->m_AtlasResidency.IsGpuManaged();
         static const bool firstSupport=[]()
         {
             const char* value=std::getenv("FORESTENGINE_GI_FIRST_SUPPORT");
             return !value || std::strcmp(value,"1")==0;
         }();
-        for(size_t index=0;index<m_State->m_GIRegions.size();++index)
+        for(size_t index=0;index<frame.frame.z;++index)
         {
             const auto& region=m_State->m_GIRegions[index];auto& info=frame.regions[index];
             placements.push_back(region.placedProbes);
             const auto dimensions=region.resolved.gridDimensions;
             info.work={0,0,region.workCapacity,region.directionStride};
-            const uint32_t candidateCount=m_State->m_AtlasResidency.IsGpuManaged()?
+            const uint32_t candidateCount=gpuManaged?
                 uint32_t(region.probeStateBuffer.GetBufferSize()/48u):region.physicalProbeCount;
             info.shape={candidateCount,(m_State->hasHardwareGeometry?GIQueueHardware:0u)|
                 (m_State->world&&region.resolved.worldOnly?GIQueueWorld:0u)|(IsAdaptiveGIRegion(region.resolved)?GIQueueSparse:0u)|
-                (m_State->settings.mode==VansGIMode::FixedWorldDDGI?GIQueueFixedWorld:0u)|
-                (firstSupport && m_State->m_AtlasResidency.IsGpuManaged()?GIQueueFirstSupport:0u)|
+                (settings.mode==VansGIMode::FixedWorldDDGI?GIQueueFixedWorld:0u)|
+                (firstSupport && gpuManaged?GIQueueFirstSupport:0u)|
                 (m_State->m_PendingWorldResidencyRefresh && region.resolved.worldOnly?GIQueueWorldResidencyRefresh:0u),0,refresh};
             info.minimum=glm::vec4(glm::vec3(region.constants.regionParams)-glm::vec3(dimensions)*glm::vec3(region.constants.gridParams)*.5f,0);
             info.spacing=glm::vec4(glm::vec3(region.constants.gridParams),0.f);
             info.dimensions=glm::uvec4(dimensions,0);
         }
         std::string error;
-        const std::vector<GIProbeQueueEvent> noEvents;
-        if(!PackGIProbeQueueFrame(frame,placements,m_State->m_AtlasResidency.IsGpuManaged()?noEvents:m_State->m_QueueEvents,
+        if(!PackGIProbeQueueFrame(frame,placements,gpuManaged?std::vector<GIProbeQueueEvent>{}:m_State->m_QueueEvents,
             m_State->m_QueueInputData,error))throw std::runtime_error(error);
         if(m_State->m_QueueInputData.size()>m_State->m_QueueInput.GetBufferSize())throw std::runtime_error("GI queue input capacity exceeded");
         auto& recorded=m_State->m_RecordedQueueRequests;

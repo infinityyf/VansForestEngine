@@ -16,7 +16,8 @@ namespace VansGraphics
 		std::string& error)
 	{
 		error.clear();
-		if (!VansAnimatorValidator::Validate(asset, error))
+		const bool localPoseOnly = options.mode == VansAnimatorRuntimeCompileMode::LocalPose;
+		if (!VansAnimatorValidator::Validate(asset, error, localPoseOnly))
 			return nullptr;
 		const std::string rigGuid = options.animationRigGuidOverride.empty()
 			? asset.animationRigGuid : options.animationRigGuidOverride;
@@ -35,6 +36,7 @@ namespace VansGraphics
 			physicalRig, skeleton, physicalSkeleton, error))
 			return nullptr;
 		auto controller = std::make_unique<VansAnimationController>();
+		controller->SetLocalPoseOnly(localPoseOnly);
 		auto runtimeSkeleton = std::make_unique<Skeleton>();
 		if (!VansAnimationRigCompiler::BuildRuntimeSkeleton(
 			*rigAsset, physicalSkeleton, *runtimeSkeleton, error))
@@ -178,10 +180,10 @@ namespace VansGraphics
 			if (!controller->SetFinalCompositionGraph(std::move(graph), error, asset.finalCompositionAfterProcedural))
 				return nullptr;
 		}
-		controller->EnableRootMotion(options.enableRootMotion);
+		controller->EnableRootMotion(!localPoseOnly && options.enableRootMotion);
 		if(!asset.externalPoseLayerGraphSetId.empty() && !controller->SetExternalPoseLayerGraphSet(asset.externalPoseLayerGraphSetId,error))return nullptr;
-		controller->SetGraphRootMotionExtraction(options.extractGraphRootMotion);
-		controller->SetNormalizeRootPose(options.normalizeRootPose.value_or(asset.normalizeRootPose));
+		controller->SetGraphRootMotionExtraction(!localPoseOnly && options.extractGraphRootMotion);
+		controller->SetNormalizeRootPose(!localPoseOnly && options.normalizeRootPose.value_or(asset.normalizeRootPose));
 		controller->EnableDebugMetrics(options.enableDebugMetrics);
 		controller->Update(0.0f, compiledSkeleton);
 		return controller;

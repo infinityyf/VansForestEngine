@@ -182,6 +182,11 @@ namespace VansEngine
 			const VansPhysicsCapsuleSweepRequest& request,
 			VansPhysicsQueryHit& hit);
 		static bool OverlapCapsuleAny(const VansPhysicsCapsuleOverlapRequest& request);
+        // 实际阻挡接触驱动可推动铰链体；调用方持有 SimulationMutex。
+        static bool PushCharacterContactLocked(const VansPhysicsQueryHit& hit,
+            const glm::vec3& intendedVelocity,float deltaTime);
+        static bool FindHingePenetrationLocked(const VansPhysicsCapsuleSweepRequest& request,
+            VansPhysicsQueryHit& hit);
 		static bool OverlapCapsuleAnyLocked(const VansPhysicsCapsuleOverlapRequest& request);
 		static void CastClosestBatch(
 			const std::vector<VansPhysicsShapeCastRequest>& requests,

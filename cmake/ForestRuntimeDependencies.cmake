@@ -1,6 +1,5 @@
 # 每条记录同时驱动本机部署与打包清单，目标文件名由源文件名派生。
 set(FOREST_RUNTIME_DEPENDENCIES
-    "dll|${FOREST_EXTERNAL_DIR}/PhysX/bin/$<IF:$<CONFIG:Debug>,debug,release>/$<IF:$<CONFIG:Debug>,freeglutd.dll,freeglut.dll>"
     "dll|${FOREST_EXTERNAL_DIR}/PhysX/bin/$<IF:$<CONFIG:Debug>,debug,release>/PhysX_64.dll"
     "dll|${FOREST_EXTERNAL_DIR}/PhysX/bin/$<IF:$<CONFIG:Debug>,debug,release>/PhysXCommon_64.dll"
     "dll|${FOREST_EXTERNAL_DIR}/PhysX/bin/$<IF:$<CONFIG:Debug>,debug,release>/PhysXCooking_64.dll"
@@ -8,8 +7,6 @@ set(FOREST_RUNTIME_DEPENDENCIES
     "dll|${FOREST_EXTERNAL_DIR}/PhysX/bin/$<IF:$<CONFIG:Debug>,debug,release>/PVDRuntime_64.dll"
     "dll|${FOREST_EXTERNAL_DIR}/NoesisGUI/Bin/windows_x86_64/Noesis.dll"
     "dll|${FOREST_EXTERNAL_DIR}/ffmpeg/bin/avcodec-61.dll"
-    "dll|${FOREST_EXTERNAL_DIR}/ffmpeg/bin/avdevice-61.dll"
-    "dll|${FOREST_EXTERNAL_DIR}/ffmpeg/bin/avfilter-10.dll"
     "dll|${FOREST_EXTERNAL_DIR}/ffmpeg/bin/avformat-61.dll"
     "dll|${FOREST_EXTERNAL_DIR}/ffmpeg/bin/avutil-59.dll"
     "dll|${FOREST_EXTERNAL_DIR}/ffmpeg/bin/swresample-5.dll"
@@ -21,7 +18,7 @@ set(FOREST_RUNTIME_DEPENDENCIES
 )
 
 if(FOREST_ENABLE_STREAMLINE_DLSS)
-    list(APPEND FOREST_RUNTIME_DEPENDENCIES
+    set(FOREST_STREAMLINE_FILES
         "dll|${FOREST_EXTERNAL_DIR}/Streamline/bin/x64/sl.interposer.dll"
         "dll|${FOREST_EXTERNAL_DIR}/Streamline/bin/x64/sl.common.dll"
         "dll|${FOREST_EXTERNAL_DIR}/Streamline/bin/x64/sl.dlss.dll"
@@ -30,62 +27,47 @@ if(FOREST_ENABLE_STREAMLINE_DLSS)
         "notice|${FOREST_EXTERNAL_DIR}/Streamline/3rd-party-licenses.md|ThirdPartyLicenses/Streamline"
         "notice|${FOREST_EXTERNAL_DIR}/Streamline/bin/x64/nvngx_dlss.license.txt|ThirdPartyLicenses/Streamline"
     )
+    list(APPEND FOREST_RUNTIME_DEPENDENCIES ${FOREST_STREAMLINE_FILES})
 endif()
 
-function(forest_decode_runtime_dependency dependency kind_out source_out destination_out)
+# All six Windows targets share one directory per configuration. Give each output one producer.
+function(forest_stage_runtime_file source destination)
+    set(output "${CMAKE_CURRENT_BINARY_DIR}/$<CONFIG>/${destination}")
+    add_custom_command(
+        OUTPUT "${output}"
+        COMMAND "${CMAKE_COMMAND}" -E copy_if_different "${source}" "${output}"
+        DEPENDS "${source}"
+        COMMENT "Deploying ${destination}"
+        VERBATIM
+    )
+    list(APPEND FOREST_RUNTIME_OUTPUTS "${output}")
+    set(FOREST_RUNTIME_OUTPUTS "${FOREST_RUNTIME_OUTPUTS}" PARENT_SCOPE)
+endfunction()
+
+set(FOREST_RUNTIME_OUTPUTS)
+set(FOREST_RUNTIME_DEPENDENCY_MANIFEST_ENTRIES)
+foreach(dependency IN LISTS FOREST_RUNTIME_DEPENDENCIES)
     string(REPLACE "|" ";" fields "${dependency}")
     list(GET fields 0 kind)
     list(GET fields 1 source)
+    if(dependency IN_LIST FOREST_STREAMLINE_FILES AND NOT EXISTS "${source}")
+        message(FATAL_ERROR "FOREST_ENABLE_STREAMLINE_DLSS=ON requires the fixed Streamline SDK file: ${source}")
+    endif()
     get_filename_component(destination "${source}" NAME)
     list(LENGTH fields field_count)
     if(field_count EQUAL 3)
         list(GET fields 2 destination_dir)
         set(destination "${destination_dir}/${destination}")
     endif()
-    set(${kind_out} "${kind}" PARENT_SCOPE)
-    set(${source_out} "${source}" PARENT_SCOPE)
-    set(${destination_out} "${destination}" PARENT_SCOPE)
-endfunction()
-
-set(FOREST_RUNTIME_DEPENDENCY_MANIFEST_ENTRIES)
-foreach(dependency IN LISTS FOREST_RUNTIME_DEPENDENCIES)
-    forest_decode_runtime_dependency("${dependency}" kind source destination)
+    forest_stage_runtime_file("${source}" "${destination}")
     list(APPEND FOREST_RUNTIME_DEPENDENCY_MANIFEST_ENTRIES "${kind}|${destination}")
 endforeach()
 
 list(JOIN FOREST_RUNTIME_DEPENDENCY_MANIFEST_ENTRIES "\n" FOREST_RUNTIME_DEPENDENCY_MANIFEST_CONTENT)
+set(FOREST_RUNTIME_MANIFEST "${CMAKE_BINARY_DIR}/ForestRuntimeDependencies-$<CONFIG>.txt")
 file(GENERATE
-    OUTPUT "${CMAKE_BINARY_DIR}/ForestRuntimeDependencies-$<CONFIG>.txt"
+    OUTPUT "${FOREST_RUNTIME_MANIFEST}"
     CONTENT "# ForestEngine runtime dependency manifest. Generated from cmake/ForestRuntimeDependencies.cmake.\n${FOREST_RUNTIME_DEPENDENCY_MANIFEST_CONTENT}\n"
 )
-
-function(forest_copy_runtime_dlls target_name)
-    set(copy_commands)
-    set(destination_dirs)
-    foreach(dependency IN LISTS FOREST_RUNTIME_DEPENDENCIES)
-        forest_decode_runtime_dependency("${dependency}" kind source destination)
-        get_filename_component(destination_dir "${destination}" DIRECTORY)
-        if(destination_dir)
-            list(APPEND destination_dirs "$<TARGET_FILE_DIR:${target_name}>/${destination_dir}")
-        endif()
-        list(APPEND copy_commands
-            COMMAND ${CMAKE_COMMAND} -E copy_if_different
-                "${source}" "$<TARGET_FILE_DIR:${target_name}>/${destination}"
-        )
-    endforeach()
-
-    list(REMOVE_DUPLICATES destination_dirs)
-    set(prepare_directories)
-    if(destination_dirs)
-        set(prepare_directories COMMAND ${CMAKE_COMMAND} -E make_directory ${destination_dirs})
-    endif()
-    add_custom_command(TARGET ${target_name} POST_BUILD
-        ${prepare_directories}
-        ${copy_commands}
-        COMMAND ${CMAKE_COMMAND} -E copy_if_different
-            "${CMAKE_BINARY_DIR}/ForestRuntimeDependencies-$<CONFIG>.txt"
-            "$<TARGET_FILE_DIR:${target_name}>/ForestRuntimeDependencies.txt"
-        COMMENT "Copying declared ForestEngine runtime dependencies"
-        VERBATIM
-    )
-endfunction()
+forest_stage_runtime_file("${FOREST_RUNTIME_MANIFEST}" "ForestRuntimeDependencies.txt")
+add_custom_target(ForestRuntimeFiles DEPENDS ${FOREST_RUNTIME_OUTPUTS})

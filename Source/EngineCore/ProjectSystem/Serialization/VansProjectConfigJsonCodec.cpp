@@ -2,6 +2,7 @@
 
 #include "../VansProjectConfig.h"
 #include "../VansProjectConfigValidator.h"
+#include "../../PluginCore/VansPluginHost.h"
 
 #include <nlohmann/json.hpp>
 
@@ -60,6 +61,9 @@ namespace Vans
 					config.assetDirectories[item.key()] = item.value().get<std::string>();
 			}
 
+			config.plugins = root.value("plugins", std::vector<std::string>{});
+			if (!VansPluginHost::ValidateIds(config.plugins, error))
+				return false;
 			config.scriptSearchPaths.clear();
 			if (root.contains("scriptSearchPaths"))
 			{
@@ -108,6 +112,7 @@ namespace Vans
 		root["assetDirectories"] = directories;
 
 		root["scriptSearchPaths"] = config.scriptSearchPaths;
+		if (!config.plugins.empty()) root["plugins"] = config.plugins;
 		return root;
 	}
 

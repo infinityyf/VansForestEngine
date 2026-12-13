@@ -48,6 +48,7 @@ vec3 EvaluateHairSurfaceRadiance(vec2 fragUV, vec3 normalWS, vec3 tangentWS,
     hair.longitudinalRoughness=clamp(hairParams.scattering.x*texture(hairRoughness,fragUV).r,0.035,1.0);
     hair.azimuthalRoughness=hairParams.scattering.y;
     hair.cuticleTilt=hairParams.scattering.z;
+    float ao=hairParams.occlusion.x>0.0?mix(1.0,texture(hairAO,fragUV).r,hairParams.occlusion.x):1.0;
     PrepareHairScattering(hair);
     vec3 L=HairSafeNormalize(uDirectionLight.direction.xyz,N);
     float viewDepth=abs((ViewMatrix*vec4(positionWS,1.0)).z);
@@ -60,61 +61,87 @@ vec3 EvaluateHairSurfaceRadiance(vec2 fragUV, vec3 normalWS, vec3 tangentWS,
     }
     // 共享列表只做保守屏幕投影裁剪，不依赖不透明深度；三类位集都覆盖完整灯光容量。
     TileLightHeader tile=GetFragTileLightHeader();
-    for (TileLightIterator item = GetTilePointLights(tile); AdvanceTileLight(item);)
+    // 保留点光、聚光、矩形灯的顺序，共用同一阴影/散射调用点。
+    for (int lightType=0;lightType<3;++lightType)
     {
-        uint i = item.lightIndex;
-        PointLightData light=GetPointLight(int(i));
-        if(light.intensity<=0.0) continue;
-        vec3 delta=light.position.xyz-positionWS; float d=length(delta);
-        if(d>=light.radius||d<1e-5) continue;
-        L=delta/d;
-        float attenuation=pow(1.0-d/max(light.radius,1e-5),2.0);
-        if(light.iesProfileIndex>=0.0) attenuation*=SampleIESProfile(int(light.iesProfileIndex),L,vec3(0,-1,0));
-        float shadow=SamplePointShadowMapBRDF(positionWS,N,L,punctualShadowMap,int(i));
-        if(shadow<=0.0||attenuation<=0.0) continue;
-        direct+=EvaluateHairScattering(hair,L)*light.color.rgb*light.intensity*attenuation*shadow*SampleSurfaceLightCookie(1+int(i),positionWS);
-    }
-    for (TileLightIterator item = GetTileSpotLights(tile); AdvanceTileLight(item);)
-    {
-        uint i = item.lightIndex;
-        SpotLightData light=GetSpotLight(int(i));
-        if(light.intensity<=0.0) continue;
-        vec3 delta=light.position.xyz-positionWS; float d=length(delta);
-        if(d>=light.radius||d<1e-5) continue;
-        L=delta/d;
-        float cone=smoothstep(cos(light.outerConeAngle),cos(light.innerConeAngle),dot(normalize(light.direction.xyz),L));
-        if(cone<=0.0) continue;
-        float attenuation=pow(1.0-d/max(light.radius,1e-5),2.0)*cone;
-        if(light.iesProfileIndex>=0.0) attenuation*=SampleIESProfile(int(light.iesProfileIndex),L,light.direction.xyz)*max(light.iesIntensityScale,0.0);
-        float shadow=SampleSpotShadowMapBRDF(positionWS,N,L,punctualShadowMap,int(i));
-        if(shadow<=0.0||attenuation<=0.0) continue;
-        direct+=EvaluateHairScattering(hair,L)*light.color.rgb*light.intensity*attenuation*shadow*SampleSurfaceLightCookie(LIGHT_COOKIE_SPOT_OFFSET +int(i),positionWS);
-    }
-    for (TileLightIterator item = GetTileRectLights(tile); AdvanceTileLight(item);)
-    {
-        uint i = item.lightIndex;
-        RectLightData light=GetRectLight(int(i));
-        if(light.up_intensity.w<=0.0) continue;
-        float centerDistance=length(light.position_halfW.xyz-positionWS);
-        if(centerDistance>=light.right_range.w) continue;
-        float area=4.0*light.position_halfW.w*light.normal_halfH.w;
-        for(int q=0;q<4;++q)
+        TileLightIterator item=lightType==0?GetTilePointLights(tile):
+            (lightType==1?GetTileSpotLights(tile):GetTileRectLights(tile));
+        while(AdvanceTileLight(item))
         {
-            vec2 offset=vec2((q&1)==0?-0.577350269:0.577350269,(q&2)==0?-0.577350269:0.577350269);
-            vec3 P=light.position_halfW.xyz+light.right_range.xyz*offset.x*light.position_halfW.w+light.up_intensity.xyz*offset.y*light.normal_halfH.w;
-            vec3 delta=P-positionWS; float d=max(length(delta),1e-4); L=delta/d;
-            float emitterCos=dot(light.normal_halfH.xyz,-L);
-            emitterCos=light.color_twoSided.w>0.5?abs(emitterCos):max(emitterCos,0.0);
-            float weight=area*0.25*emitterCos/(d*d)*RectLightRangeWindow(centerDistance*centerDistance,light.right_range.w);
-            if(weight<=0.0) continue;
-            float shadow=SampleRectShadowMapBRDF(positionWS,N,L,punctualShadowMap,int(i));
+            int i=int(item.lightIndex);
+            vec3 center,color,iesDirection=vec3(0,-1,0);
+            float intensity,range,iesIndex=-1.0,iesScale=1.0;
+            vec2 coneAngles=vec2(0.0);
+            uint shadowMetaIndex;
+            RectLightData rect;
+            if(lightType==0)
+            {
+                PointLightData light=GetPointLight(i);
+                center=light.position.xyz; color=light.color.rgb;
+                intensity=light.intensity; range=light.radius;
+                iesIndex=light.iesProfileIndex; shadowMetaIndex=light.shadowMetaIndex;
+            }
+            else if(lightType==1)
+            {
+                SpotLightData light=GetSpotLight(i);
+                center=light.position.xyz; color=light.color.rgb;
+                intensity=light.intensity; range=light.radius;
+                iesIndex=light.iesProfileIndex; iesScale=light.iesIntensityScale;
+                iesDirection=light.direction.xyz; coneAngles=vec2(light.innerConeAngle,light.outerConeAngle);
+                shadowMetaIndex=light.shadowMetaIndex;
+            }
+            else
+            {
+                rect=GetRectLight(i);
+                center=rect.position_halfW.xyz; color=rect.color_twoSided.rgb;
+                intensity=rect.up_intensity.w; range=rect.right_range.w;
+                shadowMetaIndex=rect.shadowMetaIndex;
+            }
+            if(intensity<=0.0) continue;
+            vec3 centerDelta=center-positionWS;
+            float centerDistance=length(centerDelta);
+            if(centerDistance>=range||centerDistance<1e-5) continue;
+            L=centerDelta/centerDistance;
+            float cone=1.0;
+            if(lightType==1)
+            {
+                cone=smoothstep(cos(coneAngles.y),cos(coneAngles.x),dot(normalize(iesDirection),L));
+                if(cone<=0.0) continue;
+            }
+            // Rect PCSS already filters the full emitter. Keep four scattering directions.
+            float shadow=SamplePunctualShadowAtlas(positionWS,N,L,punctualShadowMap,uint(lightType),i,GetPunctualShadowQuality(shadowMetaIndex));
             if(shadow<=0.0) continue;
-            direct+=EvaluateHairScattering(hair,L)*light.color_twoSided.rgb*light.up_intensity.w*weight*shadow*SampleSurfaceLightCookie(LIGHT_COOKIE_RECT_OFFSET +int(i),positionWS);
+            int cookieSlot=(lightType==0?1:(lightType==1?LIGHT_COOKIE_SPOT_OFFSET:LIGHT_COOKIE_RECT_OFFSET))+i;
+            shadow*=SampleSurfaceLightCookie(cookieSlot,positionWS);
+            for(int q=0;q<(lightType==2?4:1);++q)
+            {
+                float attenuation;
+                if(lightType==2)
+                {
+                    vec2 offset=vec2((q&1)==0?-0.577350269:0.577350269,(q&2)==0?-0.577350269:0.577350269);
+                    vec3 P=rect.position_halfW.xyz+rect.right_range.xyz*offset.x*rect.position_halfW.w+rect.up_intensity.xyz*offset.y*rect.normal_halfH.w;
+                    vec3 delta=P-positionWS; float d=max(length(delta),1e-4); L=delta/d;
+                    float emitterCos=dot(rect.normal_halfH.xyz,-L);
+                    emitterCos=rect.color_twoSided.w>0.5?abs(emitterCos):max(emitterCos,0.0);
+                    attenuation=rect.position_halfW.w*rect.normal_halfH.w*emitterCos/(d*d)*RectLightRangeWindow(centerDistance*centerDistance,range);
+                }
+                else
+                {
+                    attenuation=pow(1.0-centerDistance/max(range,1e-5),2.0);
+                    if(lightType==1) attenuation*=cone;
+                    if(iesIndex>=0.0)
+                    {
+                        float ies=SampleIESProfile(int(iesIndex),L,iesDirection);
+                        if(lightType==1) ies*=max(iesScale,0.0);
+                        attenuation*=ies;
+                    }
+                }
+                if(attenuation<=0.0) continue;
+                direct+=EvaluateHairScattering(hair,L)*color*intensity*attenuation*shadow;
+            }
         }
     }
-    float ao=hairParams.occlusion.x>0.0?mix(1.0,texture(hairAO,fragUV).r,hairParams.occlusion.x):1.0;
-    vec3 environment=EvaluateHairEnvironment(hair, positionWS, N);
-    return max(direct+environment*ao,vec3(0.0));
+    return max(direct+EvaluateHairEnvironment(hair,positionWS,N)*ao,vec3(0.0));
 }
 
 #endif

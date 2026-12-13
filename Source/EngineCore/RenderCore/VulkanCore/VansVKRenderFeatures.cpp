@@ -232,7 +232,7 @@ namespace VansGraphics
         const auto extent=output->GetImageDimension();
         command.EnsureComputeShader(*m_SSGI.clipmapFilterShader,
             {m_Scene->GetGlobalDescriptorSetLayout(),m_SSGI.clipmapFilterLayout});
-        command.DispatchCompute(*m_SSGI.clipmapFilterShader,extent.width,extent.height,1u,
+        command.DispatchCompute(*m_SSGI.clipmapFilterShader,(extent.width+1u)/2u,extent.height,1u,
             {m_Scene->GetGlobalDescriptorSet(),m_SSGI.clipmapFilterSets.at(2u*GetFrameResourceSlot()+m_SSGI.history.WriteIndex())});
     }
 

@@ -36,23 +36,10 @@ uint GI_ProbeAtlasLinearIndex(ivec3 probeIndex, ivec3 probeCounts)
         probeIndex.y * probeCounts.x + probeIndex.x);
 }
 
-ivec2 GI_AtlasTileIndex(uint probeLinearIndex, int probesPerRow)
+ivec2 GI_AtlasTileIndex(uint probe, int probesPerRow)
 {
-    uint safeProbesPerRow = uint(max(probesPerRow, 1));
-    return ivec2(
-        int(probeLinearIndex % safeProbesPerRow),
-        int(probeLinearIndex / safeProbesPerRow));
-}
-
-vec2 GI_AtlasUVFromTileTexel(
-    uint probeLinearIndex,
-    vec2 tileTexel,
-    int probesPerRow,
-    int tileResolution,
-    vec2 inverseAtlasSize)
-{
-    ivec2 tileIndex = GI_AtlasTileIndex(probeLinearIndex, probesPerRow);
-    return (vec2(tileIndex * tileResolution) + tileTexel) * inverseAtlasSize;
+    uint width = uint(max(probesPerRow, 1));
+    return ivec2(probe % width, probe / width);
 }
 
 vec2 GI_AtlasUVFromTileIndex(
@@ -65,26 +52,6 @@ vec2 GI_AtlasUVFromTileIndex(
 }
 
 #include "GIOctahedral.glsl"
-
-vec2 GI_VisibilityAtlasUV(ivec3 probeIndex, vec3 direction, ivec3 probeCounts, ivec2 atlasSize)
-{
-    int probesPerRow = max(atlasSize.x / GI_VISIBILITY_OCTA_RES, 1);
-    uint probeLinearIndex = GI_ProbeAtlasLinearIndex(probeIndex, probeCounts);
-    vec2 tile = GI_OctahedralEncode(normalize(direction)) * float(GI_VISIBILITY_INTERIOR_RES) +
-        float(GI_ATLAS_BORDER);
-    return GI_AtlasUVFromTileTexel(probeLinearIndex, tile, probesPerRow,
-        GI_VISIBILITY_OCTA_RES, 1.0 / vec2(atlasSize));
-}
-
-vec2 GI_IrradianceAtlasUV(ivec3 probeIndex, vec3 direction, ivec3 probeCounts, ivec2 atlasSize)
-{
-    int probesPerRow = max(atlasSize.x / GI_IRRADIANCE_OCTA_RES, 1);
-    uint probeLinearIndex = GI_ProbeAtlasLinearIndex(probeIndex, probeCounts);
-    vec2 tile = GI_OctahedralEncode(normalize(direction)) * float(GI_IRRADIANCE_INTERIOR_RES) +
-        float(GI_ATLAS_BORDER);
-    return GI_AtlasUVFromTileTexel(probeLinearIndex, tile, probesPerRow,
-        GI_IRRADIANCE_OCTA_RES, 1.0 / vec2(atlasSize));
-}
 
 // 接收点已在寻址前沿法线偏移一次；距离矩与距离比较必须使用同一原点。
 float GI_EvaluateProbeVisibilityMoments(vec2 moments, float receiverDistance)

@@ -5,7 +5,6 @@
 #include "VansAnimationSampler.h"
 #include "VansAnimationLayer.h"
 #include "VansPoseMath.h"
-#include "VansPosePayloadMixer.h"
 #include "MotionMatching/VansMotionMatching.h"
 #include <../../GLM/gtc/constants.hpp>
 #include <../../GLM/gtc/quaternion.hpp>
@@ -383,8 +382,8 @@ namespace VansGraphics
 		if (!poseA.valid) return poseB;
 		if (!poseB.valid) return poseA;
 		if (m_LinearRotationBlend)
-			return VansPosePayloadMixer::BlendWeighted({poseA, poseB}, {1-alpha, alpha});
-		return VansPosePayloadMixer::BlendOverride(poseA, poseB, alpha);
+			return VansAnimationLayerMixer::BlendWeighted({poseA, poseB}, {1-alpha, alpha});
+		return VansAnimationLayerMixer::BlendOverride(poseA, poseB, alpha);
 	}
 
 	// ═════════════════════════════════════════════════════════════
@@ -462,7 +461,7 @@ namespace VansGraphics
 				if (!poseA.valid) return poseB;
 				if (!poseB.valid) return poseA;
 
-				return VansPosePayloadMixer::BlendOverride(poseA, poseB, alpha);
+				return VansAnimationLayerMixer::BlendOverride(poseA, poseB, alpha);
 			}
 		}
 
@@ -733,7 +732,7 @@ namespace VansGraphics
 				}
 				poses.push_back(std::move(pose)); weights.push_back(weight);
 			}
-			return ctx.preparePlayback ? PlaybackPlaceholder() : VansPosePayloadMixer::BlendWeighted(poses, weights);
+			return ctx.preparePlayback ? PlaybackPlaceholder() : VansAnimationLayerMixer::BlendWeighted(poses, weights);
 		}
 
 		std::vector<float> weights(static_cast<size_t>(count), 0.0f);
@@ -881,7 +880,7 @@ namespace VansGraphics
 				continue;
 			}
 			const float alpha = normalizedWeight / std::max(accumulated + normalizedWeight, epsilon);
-			result = VansPosePayloadMixer::BlendOverride(result, pose, alpha);
+			result = VansAnimationLayerMixer::BlendOverride(result, pose, alpha);
 			accumulated += normalizedWeight;
 		}
 		return result;
@@ -1056,7 +1055,7 @@ namespace VansGraphics
 			if (!pose.valid) return {};
 			poses.push_back(std::move(pose)); weights.push_back(weight);
 		}
-		return ctx.preparePlayback ? PlaybackPlaceholder() : VansPosePayloadMixer::BlendWeighted(poses, weights);
+		return ctx.preparePlayback ? PlaybackPlaceholder() : VansAnimationLayerMixer::BlendWeighted(poses, weights);
 	}
 
 	AnimGraphIfConditionNode::AnimGraphIfConditionNode()
@@ -1256,9 +1255,9 @@ namespace VansGraphics
 		if (poses.empty()) return {};
 		if (poses.size() == 1) return std::move(poses.front());
 		if (poses.size() == 2 && count == 2)
-			return VansPosePayloadMixer::BlendOverride(poses[0], poses[1],
+			return VansAnimationLayerMixer::BlendOverride(poses[0], poses[1],
 				weights[1] / (weights[0] + weights[1]));
-		return VansPosePayloadMixer::BlendWeighted(poses, weights);
+		return VansAnimationLayerMixer::BlendWeighted(poses, weights);
 	}
 
 	// ═════════════════════════════════════════════════════════════
@@ -1296,7 +1295,7 @@ namespace VansGraphics
 		AnimGraphPose additivePose = EvaluateInputPose(instance, m_NodeId, 1, ctx, std::clamp(weight, 0.0f, 1.0f));
 		if (ctx.preparePlayback) return PlaybackPlaceholder();
 		if (!basePose.valid || !additivePose.valid) return basePose;
-		auto result = VansPosePayloadMixer::ApplyAdditive(basePose, additivePose, weight);
+		auto result = VansAnimationLayerMixer::ApplyAdditive(basePose, additivePose, weight);
 		if(m_UseBoneMask)
 		{
 			if(!ctx.skeleton || m_AdditiveMode!=VansAdditivePoseMode::LocalSphericalLeft)return {};
@@ -1749,8 +1748,8 @@ namespace VansGraphics
 			if (alpha >= .99999f) { accumulated = incomingPose; continue; }
 			// UE在整个过渡栈完成后才归一化旋转；中间四元数保持加权累积结果。
 			auto blended = active.linearRotationBlend
-				? VansPosePayloadMixer::BlendWeighted({ accumulated, incomingPose }, { 1.0f - alpha, alpha })
-				: VansPosePayloadMixer::BlendOverride(accumulated, incomingPose, alpha);
+				? VansAnimationLayerMixer::BlendWeighted({ accumulated, incomingPose }, { 1.0f - alpha, alpha })
+				: VansAnimationLayerMixer::BlendOverride(accumulated, incomingPose, alpha);
 			if (!blended.valid || !ctx.skeleton) return blended;
 			for (size_t bone = 0; active.linearRotationBlend && bone < blended.localPose.size(); ++bone)
 			{
@@ -2615,7 +2614,7 @@ namespace VansGraphics
 		definition.curves = m_CurveBlendMode;
 		definition.rootMotion = VansLayerRootMotionMode::Ignore;
 		AnimGraphPose result = VansAnimationLayerMixer::ApplyLayer(
-			base, overlay, definition, runtime.mask, *ctx.skeleton, runtime.bindPose, weight);
+			std::move(base), overlay, definition, runtime.mask, *ctx.skeleton, runtime.bindPose, weight);
 		if (m_ApplyAdditiveInput)
 		{
 			AnimGraphPose additive = EvaluateInputPose(instance, GetNodeId(), 2, ctx);
@@ -2625,7 +2624,7 @@ namespace VansGraphics
 				additiveDefinition.blendMode = VansLayerBlendMode::Additive;
 				additiveDefinition.rotationSpace = VansRotationBlendSpace::Mesh;
 				result = VansAnimationLayerMixer::ApplyLayer(
-					result, additive, additiveDefinition, runtime.mask,
+					std::move(result), additive, additiveDefinition, runtime.mask,
 					*ctx.skeleton, runtime.bindPose, weight);
 			}
 		}
@@ -2699,7 +2698,7 @@ namespace VansGraphics
 			{
 				poses.push_back(fallback); weights.push_back(fallbackWeight);
 			}
-			auto result = VansPosePayloadMixer::BlendWeighted(poses, weights);
+			auto result = VansAnimationLayerMixer::BlendWeighted(poses, weights);
 			result.sourceWeight = fallback.valid ? fallback.sourceWeight : std::clamp(totalWeight, 0.0f, 1.0f);
 			return result;
 		}
@@ -2709,7 +2708,7 @@ namespace VansGraphics
 		for (const auto& pose : inputs->poses) if (pose.valid)
 		{
 			const float sum = accumulatedWeight+pose.sourceWeight;
-			combined = combined.valid ? VansPosePayloadMixer::BlendOverride(combined, pose,
+			combined = combined.valid ? VansAnimationLayerMixer::BlendOverride(combined, pose,
 				sum > 0 ? pose.sourceWeight/sum : 1) : pose;
 			accumulatedWeight = sum;
 		}
@@ -2741,7 +2740,7 @@ namespace VansGraphics
 			result.sourceWeight = fallback.sourceWeight;
 			return result;
 		}
-		auto result = VansPosePayloadMixer::BlendOverride(fallback, combined, combined.sourceWeight);
+		auto result = VansAnimationLayerMixer::BlendOverride(fallback, combined, combined.sourceWeight);
 		result.sourceWeight = fallback.sourceWeight;
 		return result;
 	}

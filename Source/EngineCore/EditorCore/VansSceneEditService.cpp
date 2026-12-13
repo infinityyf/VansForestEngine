@@ -15,6 +15,7 @@
 #include <memory>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 #include <vector>
 
@@ -1158,32 +1159,26 @@ SceneEditResult VansSceneEditService::ExecuteStructure(std::unique_ptr<VansScene
     return PrepareEdit(EditDirection::Execute, std::move(command));
 }
 
-SceneEditResult VansSceneEditService::RemoveEntity(const std::string& entityGuid,
-    const std::vector<EditorAPI::RuntimeTransformSnapshot>& promotedChildren, SceneEditLifecycleHooks hooks)
+SceneEditResult VansSceneEditService::RemoveEntity(const std::string& entityGuid, SceneEditLifecycleHooks hooks)
 {
     auto candidate = m_Document.SerializedRootSnapshot();
     auto* entities = FindObjectField(candidate, "entities");
     if (!entities || entities->kind != VansSerializedValue::Kind::Array)
         return {false, "Scene document has no entities array"};
-    const auto removed = std::find_if(entities->arrayItems.begin(), entities->arrayItems.end(),
-        [&](const auto& entity) { return ReadSerializedStringField(entity, "id") == entityGuid; });
-    if (removed == entities->arrayItems.end()) return {false, "Scene entity does not exist"};
-    for (auto& entity : entities->arrayItems)
+    VansSerializedValue subtree;
+    std::string error;
+    if (!ExtractSceneObjectSubtree(*entities, entityGuid, subtree, error)) return {false, std::move(error)};
+    // 删除策略由文档编辑事务拥有；子树查询复用 SceneCore 的稳定身份与锚点语义。
+    std::unordered_set<std::string> removed;
+    bool affectsRenderResources = false;
+    for (const auto& entity : subtree.arrayItems)
     {
-        const auto* parent = FindObjectField(entity, "parent");
-        if (!parent || ReadSceneParentEntityGuid(*parent) != entityGuid) continue;
-        const auto childGuid = ReadSerializedStringField(entity, "id");
-        const auto world = std::find_if(promotedChildren.begin(), promotedChildren.end(),
-            [&](const auto& transform) { return transform.entityGuid == childGuid; });
-        if (world == promotedChildren.end() || !world->available || world->space != EditorAPI::RuntimeTransformSpace::World)
-            return {false, "Child world transform is unavailable; parent was not removed"};
-        auto local = *world;
-        local.space = EditorAPI::RuntimeTransformSpace::Local;
-        if (auto result = ApplyEntityTransform(candidate, childGuid, local); !result) return result;
-        SetSerializedObjectField(entity, "parent", VansSerializedValue::Null());
+        removed.insert(ReadSerializedStringField(entity, "id"));
+        affectsRenderResources = affectsRenderResources || HasModelRenderer(entity);
     }
-    const bool affectsRenderResources = HasModelRenderer(*removed);
-    entities->arrayItems.erase(removed);
+    entities->arrayItems.erase(std::remove_if(entities->arrayItems.begin(), entities->arrayItems.end(),
+        [&](const auto& entity) { return removed.count(ReadSerializedStringField(entity, "id")) != 0; }),
+        entities->arrayItems.end());
     return ExecuteStructure(std::make_unique<VansReplaceSceneRootCommand>(
         std::move(candidate), std::move(hooks)), affectsRenderResources);
 }

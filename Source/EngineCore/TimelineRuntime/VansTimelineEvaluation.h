@@ -67,6 +67,8 @@ struct VansTimelineEvaluationOutput
 	VansTimelineSessionHandle session;
 	VansTimelineSessionHandle root;
 	bool editorPreview = false;
+	VansTimelinePlayerState playbackState = VansTimelinePlayerState::Stopped;
+	double playbackRate = 1.0;
 	VansTimelineEvaluationPhase phase = VansTimelineEvaluationPhase::PostScript;
 	VansTimelineSeekPolicy seekPolicy = VansTimelineSeekPolicy::ContinuousOnly;
 	std::uint32_t trackIndex = UINT32_MAX;

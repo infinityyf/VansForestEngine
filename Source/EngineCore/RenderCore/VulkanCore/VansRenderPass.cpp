@@ -2122,11 +2122,6 @@ void VansGraphics::VansRenderPassManager::SetupVansHairLightingPass(
 	};
 
 	m_VansHairLightingPass.CreateRenderPass(logic_device, attachments, subpassParams, dependencies, renderResolution);
-    // 同一统计目标先整体清零，再按互不重叠窗口着色；LOAD 保留已完成窗口。
-    attachments[0].loadOp=VK_ATTACHMENT_LOAD_OP_LOAD;
-    attachments[0].initialLayout=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-    dependencies[0].dstAccessMask|=VK_ACCESS_COLOR_ATTACHMENT_READ_BIT;
-    m_VansHairLightingLoadPass.CreateRenderPass(logic_device,attachments,subpassParams,dependencies,renderResolution);
 	if (!SetHairFrameTargetCount(frameTargetCount))
 		throw std::runtime_error("Cannot allocate Hair frame targets");
 }
@@ -2137,8 +2132,7 @@ bool VansGraphics::VansRenderPassManager::SetHairFrameTargetCount(std::uint32_t 
 		m_LogicDevice == VK_NULL_HANDLE || m_HairExtent.width == 0 || m_HairExtent.height == 0 ||
 		m_VansHairVisibilityPass.m_RenderPass == VK_NULL_HANDLE ||
 		m_VansHairDepthResolvePass.m_RenderPass == VK_NULL_HANDLE ||
-		m_VansHairLightingPass.m_RenderPass == VK_NULL_HANDLE ||
-        m_VansHairLightingLoadPass.m_RenderPass == VK_NULL_HANDLE)
+		m_VansHairLightingPass.m_RenderPass == VK_NULL_HANDLE)
 		return false;
 
 	auto destroySlot = [&](std::uint32_t slot)
@@ -2149,8 +2143,6 @@ bool VansGraphics::VansRenderPassManager::SetHairFrameTargetCount(std::uint32_t 
 			m_VansHairDepthResolvePass.m_FrameBuffers[slot].DestroyFrameBuffer(m_LogicDevice);
 		if (slot < m_VansHairLightingPass.m_FrameBuffers.size())
 			m_VansHairLightingPass.m_FrameBuffers[slot].DestroyFrameBuffer(m_LogicDevice);
-        if (slot < m_VansHairLightingLoadPass.m_FrameBuffers.size())
-            m_VansHairLightingLoadPass.m_FrameBuffers[slot].DestroyFrameBuffer(m_LogicDevice);
 		HairFrameTargets& targets = m_HairFrameTargets[slot];
 		targets.opticalDepth.DestroyVulkanImage(m_LogicDevice);
 		targets.layerDepth.DestroyVulkanImage(m_LogicDevice);
@@ -2164,7 +2156,6 @@ bool VansGraphics::VansRenderPassManager::SetHairFrameTargetCount(std::uint32_t 
 		m_VansHairVisibilityPass.m_FrameBuffers.resize(count);
 		m_VansHairDepthResolvePass.m_FrameBuffers.resize(count);
 		m_VansHairLightingPass.m_FrameBuffers.resize(count);
-        m_VansHairLightingLoadPass.m_FrameBuffers.resize(count);
 	};
 	if (m_HairFrameTargetCount >= frameTargetCount)
 	{
@@ -2219,7 +2210,6 @@ bool VansGraphics::VansRenderPassManager::SetHairFrameTargetCount(std::uint32_t 
 		m_VansHairVisibilityPass.m_FrameBuffers.resize(slot + 1u);
 		m_VansHairDepthResolvePass.m_FrameBuffers.resize(slot + 1u);
 		m_VansHairLightingPass.m_FrameBuffers.resize(slot + 1u);
-        m_VansHairLightingLoadPass.m_FrameBuffers.resize(slot + 1u);
 		m_VansHairVisibilityPass.m_FrameBuffers[slot].CreateFrameBuffer(m_LogicDevice,
 			m_VansHairVisibilityPass.m_RenderPass,
 			{targets.opticalDepth.GetImageView(), GetDepth(slot).GetDepthStencilView()},
@@ -2231,19 +2221,14 @@ bool VansGraphics::VansRenderPassManager::SetHairFrameTargetCount(std::uint32_t 
 			m_VansHairLightingPass.m_RenderPass,
 			{targets.color.GetImageView(), targets.layerDepth.GetImageView()},
 			{passExtent.width, passExtent.height, 1});
-        m_VansHairLightingLoadPass.m_FrameBuffers[slot].CreateFrameBuffer(m_LogicDevice,
-            m_VansHairLightingLoadPass.m_RenderPass,{targets.color.GetImageView(),targets.layerDepth.GetImageView()},
-            {passExtent.width,passExtent.height,1});
 		if (m_VansHairVisibilityPass.m_FrameBuffers[slot].GetFrameBuffer() == VK_NULL_HANDLE ||
 			m_VansHairDepthResolvePass.m_FrameBuffers[slot].GetFrameBuffer() == VK_NULL_HANDLE ||
-			m_VansHairLightingPass.m_FrameBuffers[slot].GetFrameBuffer() == VK_NULL_HANDLE ||
-            m_VansHairLightingLoadPass.m_FrameBuffers[slot].GetFrameBuffer() == VK_NULL_HANDLE)
+			m_VansHairLightingPass.m_FrameBuffers[slot].GetFrameBuffer() == VK_NULL_HANDLE)
 		{
 			destroySlot(slot);
 			m_VansHairVisibilityPass.m_FrameBuffers.resize(slot);
 			m_VansHairDepthResolvePass.m_FrameBuffers.resize(slot);
 			m_VansHairLightingPass.m_FrameBuffers.resize(slot);
-            m_VansHairLightingLoadPass.m_FrameBuffers.resize(slot);
 			shrinkTo(originalCount);
 			return false;
 		}
@@ -2469,11 +2454,9 @@ void VansGraphics::VansRenderPassManager::DestroySceneResolutionRenderPasses()
 	m_VansHairVisibilityPass.DestroyRenderPass(m_LogicDevice);
 	m_VansHairDepthResolvePass.DestroyRenderPass(m_LogicDevice);
 	m_VansHairLightingPass.DestroyRenderPass(m_LogicDevice);
-    m_VansHairLightingLoadPass.DestroyRenderPass(m_LogicDevice);
 	m_VansHairVisibilityPass.m_FrameBuffers.clear();
 	m_VansHairDepthResolvePass.m_FrameBuffers.clear();
 	m_VansHairLightingPass.m_FrameBuffers.clear();
-    m_VansHairLightingLoadPass.m_FrameBuffers.clear();
 	m_VansWaterGBufferPass.DestroyRenderPass(m_LogicDevice);
 	m_VansSkyMotionVectorPass.DestroyRenderPass(m_LogicDevice);
 	m_VansDecalPass.DestroyRenderPass(m_LogicDevice);

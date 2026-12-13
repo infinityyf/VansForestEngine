@@ -3,12 +3,12 @@
 #include "../../Common/Common.glsl"
 #include "../../Common/CameraData.glsl"
 
-// 采样 SceneColorHDR，输出 64x64 亮度图（用于自动曝光）
+// Shared spatial log-luminance map for global and local exposure.
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 // set = 1: 本 pass 专属绑定（与 ExposureLuminancePassBinding 一致）
 layout(set = 1, binding = 0) uniform sampler2D srcColor;        // SceneColorHDR
-layout(set = 1, binding = 1, r16f) uniform image2D lumOut;      // 64x64 亮度输出
+layout(set = 1, binding = 1, r16f) uniform image2D lumOut;
 
 void main()
 {

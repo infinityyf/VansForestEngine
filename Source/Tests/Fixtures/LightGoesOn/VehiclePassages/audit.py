@@ -1,0 +1,26 @@
+"""Audit actual final differential, receiver bounds, PBR, and shoe texel aspect."""
+from pathlib import Path
+import json,hashlib,importlib.util,sys
+import numpy as np
+from PIL import Image
+sys.dont_write_bytecode=True
+W=Path('D:/WorkSpace/ForestEngine');P=W/'LightGoesOnSliceDemoProject';E=W/'EngineDoc/07_Evidence/Projects/LightGoesOnVehiclePassages_20261207';read=lambda p:json.loads(p.read_text('utf-8-sig'));sha=lambda p:hashlib.sha256(p.read_bytes()).hexdigest()
+def main():
+ base=read(E/'baseline.json');pub=read(E/'publication.json');before=read(E/'scene_before.json');scene=P/'Scenes/LightGoesOn.json';assert sha(scene)==pub['sceneSha256'];doc=read(scene);old={e['id']:e for e in before['entities']};new={e['id']:e for e in doc['entities']};oldIds={e['id']for e in pub['removedOldWheelEntities']};newIds={e['id']for e in pub['newPassageEntities']};feet={r['entityId']:r for r in pub['footprintAspectChanges']};assert oldIds==old.keys()-new.keys() and newIds==new.keys()-old.keys()
+ changed={i for i in old.keys()&new.keys()if old[i]!=new[i]};assert changed==set(feet)
+ for i,r in feet.items():
+  assert new[i]['name']==old[i]['name']and new[i]['parent']==old[i]['parent'];assert[c for c in old[i]['components']if c['type']!='Transform']==[c for c in new[i]['components']if c['type']!='Transform'];t=next(c['data']for c in new[i]['components']if c['type']=='Transform');assert t==r['after'];assert t['rotation']==r['before']['rotation'];width,height=r['sourcePixelSize'];assert abs((2*t['scale'][0]/width)/(2*t['scale'][2]/height)-1)<1e-8
+  yaw=2*np.arctan2(t['rotation'][1],t['rotation'][3]);R=np.array([[np.cos(yaw),0,np.sin(yaw)],[0,1,0],[-np.sin(yaw),0,np.cos(yaw)]]);anchor=np.array(r['soleCentreWorldPreserved']);local=R.T@(anchor-np.array(r['before']['position']));local[0]*=t['scale'][0]/r['before']['scale'][0];local[2]*=t['scale'][2]/r['before']['scale'][2];assert np.linalg.norm(np.array(t['position'])+R@local-anchor)<1e-8
+ assert{k:v for k,v in before.items()if k!='entities'}=={k:v for k,v in doc.items()if k!='entities'}
+ for e in pub['newPassageEntities']:assert new[e['id']]==e and sorted(c['type']for c in e['components'])==['ModelRenderer','Transform']
+ current={p.relative_to(P).as_posix():sha(p)for root in['Assets','Scripts','Scenes','ProjectSettings']for p in(P/root).rglob('*')if p.is_file()}|{'ForestProject.json':sha(P/'ForestProject.json')};b=base['files'];removed=sorted(b.keys()-current.keys());added=sorted(current.keys()-b.keys());modified=sorted(k for k in b.keys()&current.keys()if b[k]!=current[k]);assert removed==pub['removedRuntimeFiles']and added==pub['newRuntimeFiles'];assert modified==sorted(['Scenes/LightGoesOn.json',*pub['footprintNormalFiles']]);assert all(current[k]==v for k,v in(pub['runtimeFiles']|pub['footprintNormalFiles']).items())
+ sp=importlib.util.spec_from_file_location('audit_passage_ground',P/'SourceAssets/Refinement/StreetAccumulation20261207/Ground/build.py');g=importlib.util.module_from_spec(sp);sp.loader.exec_module(g);receivers=[]
+ for e in pub['newPassageEntities']:
+  m=g.matrix(e,new);corners=np.array([(m@np.array([x,y,z,1]))[:3]for x in[-1,1]for y in[-1,1]for z in[-1,1]]);bounds=[corners.min(axis=0).tolist(),corners.max(axis=0).tolist()];near='/Near'in e['name'];lo,hi=(0,2.4)if near else(9.6,13.4);assert bounds[0][2]>=lo and bounds[1][2]<=hi,(e['name'],bounds);receivers.append({'name':e['name'],'wholeProjectorWorldBounds':bounds,'mainRoadOutside':True,'fenceOutside':True})
+ for path in [k for k in pub['runtimeFiles']if k.endswith('.png')]+list(pub['footprintNormalFiles']):
+  p=P/path;a=np.asarray(Image.open(p));assert a.shape[2]==4 and np.all(a[:,:,3]==255);meta=read(Path(str(p)+'.meta'));suffix=p.stem.split('_')[-1];settings=meta['settings'];assert settings['colorSpace']==('srgb'if suffix=='Color'else'linear');assert settings['normalMap']==(suffix=='Normal')
+  if suffix=='Normal':n=a[:,:,:3]/127.5-1;assert np.percentile(abs(np.linalg.norm(n,axis=2)-1),99)<.015
+ assert not list((P/'Scripts').glob('_StreetDetailNative*'))
+ carry=read(E/'transfer_causality.json');assert carry['status']=='PASS_SOURCE_TO_TRAIL_CARRY_PROPERTIES';clear=read(E/'clearance.json');assert not any(r['possibleStaticBoundsIntersections']for r in clear['routes'])
+ j={'date':'2026-12-07','status':'PASS_SCOPED_GEOMETRY_CAUSALITY_PBR_AND_FOOT_ASPECT_NATIVE_ART_SEPARATE','baselineSceneSha256':base['sceneSha256'],'sceneSha256':pub['sceneSha256'],'entities':len(new),'allOldWheelEntitiesRemoved':len(oldIds),'newContinuousReceiverPieces':len(newIds),'footprintsCorrected':len(feet),'allOtherEntitiesExact':len(old)-len(oldIds)-len(feet),'removedRejectedRuntimeFiles':removed,'newRuntimeFiles':added,'modifiedOriginalAuthorFiles':modified,'unchangedOtherOriginalAuthorFiles':len(b)-len(removed)-len(modified),'roadPuddlesPavingGeometryLightingControllerOpeningWarehouseAndAnimationExact':True,'shoeTexelAspectIsotropic':True,'shoeCentresAndYawPreserved':True,'sourceFedWaterAndMudCarryVerified':True,'noMudInventedOnNearRoute':True,'bodySweepsClearOriginalStaticTriangles':True,'receiverBounds':receivers,'temporaryDriverAbsent':True};(E/'scope_audit.json').write_text(json.dumps(j,ensure_ascii=False,indent=2)+'\n','utf-8');print(json.dumps({k:v for k,v in j.items()if not isinstance(v,list)},ensure_ascii=False))
+if __name__=='__main__':main()

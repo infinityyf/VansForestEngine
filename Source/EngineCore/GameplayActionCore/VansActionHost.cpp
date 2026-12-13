@@ -944,6 +944,12 @@ bool VansActionHost::EnqueueEvent(
 		error = "Action event target or type is invalid";
 		return false;
 	}
+	// 新的脚本业务回执与原生事件共用 Host 的载荷预算，在发布观察通知前拒绝。
+	if (!SerializedValueFitsBudget(event.payload, m_Dependencies.performance.maximumPayloadBytes))
+	{
+		error = "Action event payload exceeds the Host byte or nesting budget";
+		return false;
+	}
 	const auto sequence = instance->nextEventSequence++;
 	RecordEvent(*instance, { sequence, event.type, event.stableName });
 	VansEventBus::Get().Enqueue(VansActionEventNotification{

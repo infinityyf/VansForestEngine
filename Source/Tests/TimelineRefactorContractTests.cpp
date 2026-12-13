@@ -1853,6 +1853,16 @@ bool TestTimelineSessionFailureTransactionContract()
 	if (!ExpectTimeline(attempts == 3 && runtime.Diagnostics().empty() &&
 		runtime.GetComponentState(handle, state, tick) && state == Vans::VansTimelinePlayerState::Stopped,
 		"a new asset revision did not recover the failed Timeline component")) return false;
+	if (!ExpectTimeline(!runtime.SeekComponent(handle, 200) && !runtime.SeekComponent({}, 200) &&
+		runtime.GetComponentState(handle, state, tick) && state == Vans::VansTimelinePlayerState::Stopped && tick == 0,
+		"Runtime seek activated a stopped or missing component")) return false;
+	if (!ExpectTimeline(runtime.PlayComponent(handle, true) && runtime.PauseComponent(handle) &&
+		runtime.SeekComponent(handle, 200) && runtime.GetComponentState(handle, state, tick) &&
+		state == Vans::VansTimelinePlayerState::Paused && tick == 200 &&
+		runtime.SeekComponent(handle, 100) && runtime.GetComponentState(handle, state, tick) &&
+		state == Vans::VansTimelinePlayerState::Paused && tick == 100 &&
+		runtime.StopComponent(handle) && !runtime.SeekComponent(handle, 50),
+		"Runtime component continuous seek failed forward/reverse, pause, or stop ownership")) return false;
 	generation = 3;
 	runtime.SyncTimelineComponents();
 	if (!ExpectTimeline(attempts == 4 && runtime.Diagnostics().size() == 1 &&

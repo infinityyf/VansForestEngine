@@ -2,6 +2,7 @@
 #include "../SceneCore/VansComponentTypeCatalog.h"
 #include "../SceneCore/VansSceneHairPhysicsConfig.h"
 #include "../SceneCore/VansSceneClothConfig.h"
+#include "../SceneCore/VansScenePostProcessComponentConfig.h"
 #include "../RuntimeCore/VansStableIdentity.h"
 
 #include "VansRuntimeHandle.h"
@@ -207,6 +208,13 @@ struct VansRuntimeParticleComponent
 struct VansRuntimeCameraComponent
 {
 	VansGraphics::VansCamera* camera = nullptr;
+};
+struct VansRuntimePostProcessVolumeComponent
+{
+    VansScenePostProcessVolumeConfig config;
+    VansGraphics::VansPostProcessPatch patch;
+    std::shared_ptr<const VansGraphics::VansPostProcessProfile> source;
+    bool focusTargetMissing=false;
 };
 
 struct VansRuntimeActionHostComponent

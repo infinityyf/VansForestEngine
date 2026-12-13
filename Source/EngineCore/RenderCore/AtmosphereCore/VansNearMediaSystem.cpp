@@ -44,14 +44,12 @@ namespace
 		std::vector<VkDescriptorSetLayoutBinding> bindings = {
 			{ 0, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
 			{ 1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
-			{ 2, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
 			{ 3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
 			{ 4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VANS_PUNCTUAL_SHADOW_ATLAS_COUNT, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
 			{ 5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
 			{ 6, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
 			{ 7, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
 			{ 8, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
-			{ 9, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
 			{ 10, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
 				MaxLocalFogFieldTextureDescriptors, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
 			{ 11, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
@@ -439,7 +437,7 @@ bool VansLocalFogFieldResourceTable::EndBuild(std::uint32_t slot)
 		m_NeutralTexture->GetImage().GetImageView(),
 		VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
 	};
-	m_DescriptorInfos.assign(MaxLocalFogFieldTextureDescriptors, neutralInfo);
+	m_DescriptorInfos.resize(m_BuildDescriptors.size(), neutralInfo);
 	for (std::uint32_t index = 1u; index < m_BuildDescriptors.size(); ++index)
 	{
 		const DescriptorEntry& entry = m_BuildDescriptors[index];
@@ -448,10 +446,6 @@ bool VansLocalFogFieldResourceTable::EndBuild(std::uint32_t slot)
 			VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
 		};
 	}
-	std::vector<VansLocalFogFieldSampleMetadataGPU> upload(
-		MaxLocalFogFieldSampleHandles, m_BuildMetadata.front());
-	std::copy(m_BuildMetadata.begin(), m_BuildMetadata.end(), upload.begin());
-
 	std::uint64_t signature = 1469598103934665603ull;
 	for (const VkDescriptorImageInfo& info : m_DescriptorInfos)
 	{
@@ -459,12 +453,13 @@ bool VansLocalFogFieldResourceTable::EndBuild(std::uint32_t slot)
 		HashBytes(signature, &info.imageView, sizeof(info.imageView));
 		HashBytes(signature, &info.imageLayout, sizeof(info.imageLayout));
 	}
-	HashBytes(signature, upload.data(), upload.size() * sizeof(upload.front()));
+	m_DescriptorInfos.resize(MaxLocalFogFieldTextureDescriptors, neutralInfo);
+	HashBytes(signature, m_BuildMetadata.data(), m_BuildMetadata.size() * sizeof(m_BuildMetadata.front()));
 	const bool changed = !m_HasSignature[slot] || signature != m_Signatures[slot];
 	if (changed)
 	{
-		m_MetadataBuffers[slot].SetBufferData(upload.data(), 0,
-			upload.size() * sizeof(upload.front()));
+		m_MetadataBuffers[slot].SetBufferData(m_BuildMetadata.data(), 0,
+			m_BuildMetadata.size() * sizeof(m_BuildMetadata.front()));
 		m_Signatures[slot] = signature;
 		m_HasSignature[slot] = true;
 		VANS_LOG("[LocalFogField] active descriptors="
@@ -534,7 +529,7 @@ bool VansNearMediaSystem::Initialize(VansVKDevice& device, VansScene& scene,
 	if (!m_InjectionShader || !m_LightingShader || !m_TemporalResolveShader ||
 		!m_IntegrationShader ||
 		!ValidateLocalFogFieldDescriptorSupport() ||
-		!CreateResources() || !CreateDescriptors())
+		!CreateResources() || !CreateDescriptors(false))
 	{
 		VANS_LOG_ERROR("[NearMedia] Initialization failed");
 		Shutdown();
@@ -552,9 +547,7 @@ bool VansNearMediaSystem::CreateResources()
 	m_GridHeight = DivideRoundUp(m_RenderHeight, m_Quality.tileSize);
 	const std::size_t tileCount = static_cast<std::size_t>(m_GridWidth) * m_GridHeight;
 	m_LocalFogVolumeScratch.reserve(MaxLocalFogVolumes);
-	m_LocalFogTileHeaderScratch.reserve(tileCount);
-	m_LocalFogTileIndexScratch.reserve(
-		tileCount * MaxLocalFogCandidatesPerTile);
+	m_LocalFogTileMasks.reserve(tileCount);
 	VkDevice device = m_Device->GetLogicDevice();
 	for (FrameBuffers& frame : m_FrameBuffers)
 	{
@@ -567,17 +560,12 @@ bool VansNearMediaSystem::CreateResources()
 			VK_FORMAT_R32_SFLOAT,
 			VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
 			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-		frame.localFogTileHeadersCreated = frame.localFogTileHeaders.CreatVulkanBuffer(
+		frame.localFogTileMasksCreated = frame.localFogTileMasks.CreatVulkanBuffer(
 			device, sizeof(glm::uvec2) * tileCount, VK_FORMAT_R32_UINT,
 			VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
 			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
-		frame.localFogTileIndicesCreated = frame.localFogTileIndices.CreatVulkanBuffer(
-			device, sizeof(std::uint32_t) * tileCount * MaxLocalFogCandidatesPerTile,
-			VK_FORMAT_R32_UINT,
-			VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT);
 		if (!frame.paramsCreated || !frame.localFogVolumesCreated ||
-			!frame.localFogTileHeadersCreated || !frame.localFogTileIndicesCreated)
+			!frame.localFogTileMasksCreated)
 			return false;
 	}
 	if (!m_LocalFogFieldResources.Initialize(*m_Device, *m_Scene))
@@ -685,7 +673,7 @@ bool VansNearMediaSystem::CreateVolumetricParticleResources()
 			VK_IMAGE_TYPE_3D, NearMediaUsage, VK_SAMPLE_COUNT_1_BIT,
 			false, false, true, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
 	if (!buffersCreated || !imagesCreated ||
-		!CreateVolumetricParticleDescriptors())
+		!CreateDescriptors(true))
 	{
 		DestroyVolumetricParticleDescriptors();
 		DestroyVolumetricParticleResources();
@@ -747,33 +735,33 @@ bool VansNearMediaSystem::ValidateLocalFogFieldDescriptorSupport() const
 	return true;
 }
 
-bool VansNearMediaSystem::CreateDescriptors()
+bool VansNearMediaSystem::CreateDescriptors(bool withParticles)
 {
+	auto& passLayout = withParticles ? m_VolumetricParticlePassLayout : m_PassLayout;
+	auto& passSets = withParticles ? m_VolumetricParticlePassSets : m_PassSets;
 	auto* descriptors = VansVKDescriptorManager::GetInstance();
 	const std::vector<VkDescriptorSetLayoutBinding> bindings =
-		BuildNearMediaPassBindings(false);
+		BuildNearMediaPassBindings(withParticles);
 	const std::vector<VkDescriptorBindingFlags> bindingFlags =
 		BuildNearMediaPassBindingFlags(bindings);
 	if (!descriptors->CreateDesciptorSetLayoutWithFlags(
 		bindings, bindingFlags,
 		VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
-		m_PassLayout))
+		passLayout))
 		return false;
 	std::vector<VkDescriptorSet> sets;
 	const std::vector<VkDescriptorSetLayout> layouts(
-		m_PassSets.size() * 2, m_PassLayout);
+		passSets.size() * 2, passLayout);
 	if (!descriptors->AllocateDescriptorSet(layouts, sets,
 		VansDescriptorLifetimeRole::ScenePersistent) || sets.size() != layouts.size())
 		return false;
-	for (std::size_t slot = 0; slot < m_PassSets.size(); ++slot)
-	for (std::uint32_t target = 0; target < 2; ++target)
-		m_PassSets[slot][target] = sets[slot * 2 + target];
 	auto* renderPasses = VansRenderPassManager::GetInstance();
-	for (std::uint32_t slot = 0; slot < m_PassSets.size(); ++slot)
+	for (std::uint32_t slot = 0; slot < passSets.size(); ++slot)
 	for (std::uint32_t target = 0; target < 2; ++target)
 	{
 		const FrameBuffers& frame = m_FrameBuffers[slot];
-		const VkDescriptorSet passSet = m_PassSets[slot][target];
+		const VkDescriptorSet passSet = sets[slot * 2 + target];
+		passSets[slot][target] = passSet;
 		descriptors->BeginDescriptorUpdate();
 		descriptors->WriteImageDescriptor(passSet, 0,
 			VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
@@ -781,9 +769,6 @@ bool VansNearMediaSystem::CreateDescriptors()
 		descriptors->WriteImageDescriptor(passSet, 1,
 			VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
 			{{ m_Injection[target ^ 1u].GetSampler(), m_Injection[target ^ 1u].GetImageView(), VK_IMAGE_LAYOUT_GENERAL }});
-		descriptors->WriteBufferDescriptor(passSet, 2,
-			VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-			{{ frame.params.GetNativeBuffer(), 0, sizeof(VansNearMediaParamsGPU) }});
 		descriptors->WriteImageDescriptor(passSet, 3,
 			VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
 			{{ renderPasses->GetCascadeShadowSampler(), renderPasses->GetCascadeShadowArrayView(),
@@ -804,12 +789,8 @@ bool VansNearMediaSystem::CreateDescriptors()
 		const VkDeviceSize tileCount = static_cast<VkDeviceSize>(m_GridWidth) * m_GridHeight;
 		descriptors->WriteBufferDescriptor(passSet, 8,
 			VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-			{{ frame.localFogTileHeaders.GetNativeBuffer(), 0,
+			{{ frame.localFogTileMasks.GetNativeBuffer(), 0,
 			   sizeof(glm::uvec2) * tileCount }});
-		descriptors->WriteBufferDescriptor(passSet, 9,
-			VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-			{{ frame.localFogTileIndices.GetNativeBuffer(), 0,
-			   sizeof(std::uint32_t) * tileCount * MaxLocalFogCandidatesPerTile }});
 		descriptors->WriteImageDescriptor(passSet, 10,
 			VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
 			m_LocalFogFieldResources.GetDescriptorInfos());
@@ -819,6 +800,36 @@ bool VansNearMediaSystem::CreateDescriptors()
 		descriptors->WriteImageDescriptor(passSet, 12,
 			VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
 			{{ m_Injection[target].GetSampler(), m_Injection[target].GetImageView(), VK_IMAGE_LAYOUT_GENERAL }});
+		if (withParticles)
+		{
+			descriptors->WriteBufferDescriptor(passSet, 13,
+				VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+				{{ frame.volumetricParticles.GetNativeBuffer(), 0,
+				   sizeof(VansVolumetricParticleInstanceData) * MaxVolumetricParticles }});
+			descriptors->WriteBufferDescriptor(passSet, 14,
+				VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+				{{ frame.volumetricParticleTileHeaders.GetNativeBuffer(), 0,
+				   sizeof(glm::uvec2) * tileCount }});
+			descriptors->WriteBufferDescriptor(passSet, 15,
+				VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+				{{ frame.volumetricParticleTileIndices.GetNativeBuffer(), 0,
+				   sizeof(std::uint32_t) * tileCount *
+					MaxVolumetricParticleCandidatesPerTile }});
+			descriptors->WriteBufferDescriptor(passSet, 16,
+				VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+				{{ frame.volumetricParticleParams.GetNativeBuffer(), 0,
+				   sizeof(VansVolumetricParticleParamsGPU) }});
+			descriptors->WriteImageDescriptor(passSet, 17,
+				VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+				{{ m_VolumetricParticleActivity[target].GetSampler(),
+				   m_VolumetricParticleActivity[target].GetImageView(),
+				   VK_IMAGE_LAYOUT_GENERAL }});
+			descriptors->WriteImageDescriptor(passSet, 18,
+				VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+				{{ m_VolumetricParticleActivity[target ^ 1u].GetSampler(),
+				   m_VolumetricParticleActivity[target ^ 1u].GetImageView(),
+				   VK_IMAGE_LAYOUT_GENERAL }});
+		}
 		descriptors->WriteImageDescriptor(passSet, 19,
 			VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
 			{{ m_MaterialScatteringExtinction.GetSampler(),
@@ -837,127 +848,8 @@ bool VansNearMediaSystem::CreateDescriptors()
 			   m_MaterialScatteringExtinction.GetImageView(), VK_IMAGE_LAYOUT_GENERAL }});
 		descriptors->CommitDescriptorUpdates();
 	}
-	m_LocalFogFieldDescriptorsDirty.fill(false);
-	return true;
-}
-
-bool VansNearMediaSystem::CreateVolumetricParticleDescriptors()
-{
-	auto* descriptors = VansVKDescriptorManager::GetInstance();
-	const std::vector<VkDescriptorSetLayoutBinding> bindings =
-		BuildNearMediaPassBindings(true);
-	const std::vector<VkDescriptorBindingFlags> bindingFlags =
-		BuildNearMediaPassBindingFlags(bindings);
-	if (!descriptors->CreateDesciptorSetLayoutWithFlags(
-		bindings, bindingFlags,
-		VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT,
-		m_VolumetricParticlePassLayout))
-		return false;
-	std::vector<VkDescriptorSet> sets;
-	const std::vector<VkDescriptorSetLayout> layouts(
-		m_VolumetricParticlePassSets.size() * 2, m_VolumetricParticlePassLayout);
-	if (!descriptors->AllocateDescriptorSet(layouts,
-		sets, VansDescriptorLifetimeRole::ScenePersistent) || sets.size() != layouts.size())
-		return false;
-	for (std::size_t slot = 0; slot < m_VolumetricParticlePassSets.size(); ++slot)
-	for (std::uint32_t target = 0; target < 2; ++target)
-		m_VolumetricParticlePassSets[slot][target] = sets[slot * 2 + target];
-
-	auto* renderPasses = VansRenderPassManager::GetInstance();
-	const VkDeviceSize tileCount =
-		static_cast<VkDeviceSize>(m_GridWidth) * m_GridHeight;
-	for (std::uint32_t slot = 0; slot < m_VolumetricParticlePassSets.size(); ++slot)
-	for (std::uint32_t target = 0; target < 2; ++target)
-	{
-		const FrameBuffers& frame = m_FrameBuffers[slot];
-		const VkDescriptorSet passSet = m_VolumetricParticlePassSets[slot][target];
-		descriptors->BeginDescriptorUpdate();
-		descriptors->WriteImageDescriptor(passSet, 0,
-			VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-			{{ m_RawInjection.GetSampler(), m_RawInjection.GetImageView(),
-			   VK_IMAGE_LAYOUT_GENERAL }});
-		descriptors->WriteImageDescriptor(passSet, 1,
-			VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-			{{ m_Injection[target ^ 1u].GetSampler(),
-			   m_Injection[target ^ 1u].GetImageView(), VK_IMAGE_LAYOUT_GENERAL }});
-		descriptors->WriteBufferDescriptor(passSet, 2,
-			VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-			{{ frame.params.GetNativeBuffer(), 0, sizeof(VansNearMediaParamsGPU) }});
-		descriptors->WriteImageDescriptor(passSet, 3,
-			VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-			{{ renderPasses->GetCascadeShadowSampler(),
-			   renderPasses->GetCascadeShadowArrayView(),
-			   VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL }});
-		descriptors->WriteImageDescriptor(passSet, 4,
-			VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-			renderPasses->GetPunctualShadowDescriptorInfos());
-		descriptors->WriteBufferDescriptor(passSet, 7,
-			VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-			{{ frame.localFogVolumes.GetNativeBuffer(), 0,
-			   sizeof(VansLocalFogVolumeGPU) * MaxLocalFogVolumes }});
-		descriptors->WriteBufferDescriptor(passSet, 8,
-			VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-			{{ frame.localFogTileHeaders.GetNativeBuffer(), 0,
-			   sizeof(glm::uvec2) * tileCount }});
-		descriptors->WriteBufferDescriptor(passSet, 9,
-			VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-			{{ frame.localFogTileIndices.GetNativeBuffer(), 0,
-			   sizeof(std::uint32_t) * tileCount * MaxLocalFogCandidatesPerTile }});
-		descriptors->WriteImageDescriptor(passSet, 10,
-			VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-			m_LocalFogFieldResources.GetDescriptorInfos());
-		descriptors->WriteBufferDescriptor(passSet, 11,
-			VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-			{ m_LocalFogFieldResources.GetMetadataDescriptor(slot) });
-		descriptors->WriteImageDescriptor(passSet, 12,
-			VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-			{{ m_Injection[target].GetSampler(), m_Injection[target].GetImageView(),
-			   VK_IMAGE_LAYOUT_GENERAL }});
-		descriptors->WriteBufferDescriptor(passSet, 13,
-			VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-			{{ frame.volumetricParticles.GetNativeBuffer(), 0,
-			   sizeof(VansVolumetricParticleInstanceData) * MaxVolumetricParticles }});
-		descriptors->WriteBufferDescriptor(passSet, 14,
-			VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-			{{ frame.volumetricParticleTileHeaders.GetNativeBuffer(), 0,
-			   sizeof(glm::uvec2) * tileCount }});
-		descriptors->WriteBufferDescriptor(passSet, 15,
-			VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-			{{ frame.volumetricParticleTileIndices.GetNativeBuffer(), 0,
-			   sizeof(std::uint32_t) * tileCount *
-				MaxVolumetricParticleCandidatesPerTile }});
-		descriptors->WriteBufferDescriptor(passSet, 16,
-			VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-			{{ frame.volumetricParticleParams.GetNativeBuffer(), 0,
-			   sizeof(VansVolumetricParticleParamsGPU) }});
-		descriptors->WriteImageDescriptor(passSet, 17,
-			VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-			{{ m_VolumetricParticleActivity[target].GetSampler(),
-			   m_VolumetricParticleActivity[target].GetImageView(),
-			   VK_IMAGE_LAYOUT_GENERAL }});
-		descriptors->WriteImageDescriptor(passSet, 18,
-			VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-			{{ m_VolumetricParticleActivity[target ^ 1u].GetSampler(),
-			   m_VolumetricParticleActivity[target ^ 1u].GetImageView(),
-			   VK_IMAGE_LAYOUT_GENERAL }});
-		descriptors->WriteImageDescriptor(passSet, 19,
-			VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-			{{ m_MaterialScatteringExtinction.GetSampler(),
-			   m_MaterialScatteringExtinction.GetImageView(), VK_IMAGE_LAYOUT_GENERAL }});
-		descriptors->WriteImageDescriptor(passSet, 20,
-			VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-			{{ m_MaterialLightingPhaseCloud.GetSampler(),
-			   m_MaterialLightingPhaseCloud.GetImageView(), VK_IMAGE_LAYOUT_GENERAL }});
-		descriptors->WriteImageDescriptor(passSet, 21,
-			VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-			{{ m_MaterialEmissiveWeight.GetSampler(),
-			   m_MaterialEmissiveWeight.GetImageView(), VK_IMAGE_LAYOUT_GENERAL }});
-		descriptors->WriteImageDescriptor(passSet, 22,
-			VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-			{{ m_MaterialScatteringExtinction.GetSampler(),
-			   m_MaterialScatteringExtinction.GetImageView(), VK_IMAGE_LAYOUT_GENERAL }});
-		descriptors->CommitDescriptorUpdates();
-	}
+	// Lazily allocated particle sets need each slot's own field bindings before use.
+	m_LocalFogFieldDescriptorsDirty.fill(withParticles);
 	return true;
 }
 
@@ -966,19 +858,8 @@ void VansNearMediaSystem::UpdateLocalFogFieldDescriptors(std::uint32_t slot)
 	if (!m_LocalFogFieldDescriptorsDirty.at(slot))
 		return;
 	auto* descriptors = VansVKDescriptorManager::GetInstance();
-	for (VkDescriptorSet passSet : m_PassSets[slot])
-	{
-		if (passSet == VK_NULL_HANDLE)
-			continue;
-		descriptors->BeginDescriptorUpdate();
-		descriptors->WriteImageDescriptor(passSet, 10,
-			VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-			m_LocalFogFieldResources.GetDescriptorInfos());
-		descriptors->CommitDescriptorUpdates();
-	}
-	// 可选集合属于 NearMedia 的统一消费者；更新 Local Fog 字段不触碰
-	// 粒子候选表，粒子功能在零 Local Fog 组件时仍可独立工作。
-	for (VkDescriptorSet passSet : m_VolumetricParticlePassSets[slot])
+	for (const auto* sets : { &m_PassSets, &m_VolumetricParticlePassSets })
+	for (VkDescriptorSet passSet : (*sets)[slot])
 	{
 		if (passSet == VK_NULL_HANDLE)
 			continue;
@@ -1014,25 +895,11 @@ void VansNearMediaSystem::RefreshLocalFogRegistry()
 	m_LocalFogRegistryGeneration = generation;
 }
 
-void VansNearMediaSystem::CollectLocalFogVolumes(
-	std::vector<VansLocalFogVolumeGPU>& outVolumes,
-	std::vector<glm::uvec2>& outTileHeaders,
-	std::vector<std::uint32_t>& outTileIndices,
-	std::uint32_t slot)
+void VansNearMediaSystem::CollectLocalFogVolumes(std::uint32_t slot)
 {
 	m_LocalFogFieldResources.BeginBuild();
-	outVolumes.clear();
-	const std::size_t tileCount =
-		static_cast<std::size_t>(m_GridWidth) * m_GridHeight;
-	outTileHeaders.resize(tileCount);
-	outTileIndices.assign(tileCount * MaxLocalFogCandidatesPerTile, 0u);
-	for (std::size_t tileIndex = 0; tileIndex < tileCount; ++tileIndex)
-	{
-		outTileHeaders[tileIndex] = glm::uvec2(
-			static_cast<std::uint32_t>(tileIndex) *
-				MaxLocalFogCandidatesPerTile,
-			0u);
-	}
+	m_LocalFogVolumeScratch.clear();
+	m_LocalFogTileMasks.assign(static_cast<std::size_t>(m_GridWidth) * m_GridHeight, glm::uvec2(0u));
 	if (!m_Scene)
 	{
 		m_LocalFogFieldDescriptorsDirty[slot] |= m_LocalFogFieldResources.EndBuild(slot);
@@ -1052,7 +919,7 @@ void VansNearMediaSystem::CollectLocalFogVolumes(
 		VansScriptObject* object = entry.object;
 		auto* component = entry.component;
 		if (!object || !component || !object->IsActive() ||
-			outVolumes.size() >= MaxLocalFogVolumes ||
+			m_LocalFogVolumeScratch.size() >= MaxLocalFogVolumes ||
 			!component->IsEffectivelyEnabled() ||
 			!Vans::VansTransformStore::IsAllocated(object->m_TransformID))
 			continue;
@@ -1213,24 +1080,14 @@ void VansNearMediaSystem::CollectLocalFogVolumes(
 			settings.flow.fallbackDirectionLocalXZ[0],
 			settings.flow.fallbackDirectionLocalXZ[1], 0.0f, 0.0f);
 		const std::uint32_t volumeIndex =
-			static_cast<std::uint32_t>(outVolumes.size());
-		outVolumes.push_back(volume);
+			static_cast<std::uint32_t>(m_LocalFogVolumeScratch.size());
+		m_LocalFogVolumeScratch.push_back(volume);
 
 		for (std::uint32_t tileY = minimumTileY; tileY <= maximumTileY; ++tileY)
 		for (std::uint32_t tileX = minimumTileX; tileX <= maximumTileX; ++tileX)
 		{
-			glm::uvec2& header = outTileHeaders[
-				static_cast<std::size_t>(tileY) * m_GridWidth + tileX];
-			if (header.y == std::numeric_limits<std::uint32_t>::max())
-				continue;
-			if (header.y >= MaxLocalFogCandidatesPerTile)
-			{
-				// 极端重叠时让 shader 回退遍历全部可见雾体，保证结果正确。
-				header.y = std::numeric_limits<std::uint32_t>::max();
-				continue;
-			}
-			outTileIndices[header.x + header.y] = volumeIndex;
-			++header.y;
+			auto& mask = m_LocalFogTileMasks[static_cast<std::size_t>(tileY) * m_GridWidth + tileX];
+			mask[volumeIndex >> 5u] |= 1u << (volumeIndex & 31u);
 		}
 	}
 	m_LocalFogFieldDescriptorsDirty[slot] |= m_LocalFogFieldResources.EndBuild(slot);
@@ -1435,15 +1292,9 @@ void VansNearMediaSystem::PrepareVolumetricParticles(
 void VansNearMediaSystem::UploadParameters(std::uint32_t slot)
 {
 	FrameBuffers& frame = m_FrameBuffers.at(slot);
-	CollectLocalFogVolumes(
-		m_LocalFogVolumeScratch,
-		m_LocalFogTileHeaderScratch,
-		m_LocalFogTileIndexScratch,
-		slot);
+	CollectLocalFogVolumes(slot);
 	UpdateLocalFogFieldDescriptors(slot);
 	const auto& volumes = m_LocalFogVolumeScratch;
-	const auto& tileHeaders = m_LocalFogTileHeaderScratch;
-	const auto& tileIndices = m_LocalFogTileIndexScratch;
 	const auto& environment = m_Scene->GetEnvironmentSettings();
 	const float effectiveFarDistanceMeters = environment.heightFog.enabled
 		? (std::max)(m_Quality.farDistanceMeters,
@@ -1456,17 +1307,14 @@ void VansNearMediaSystem::UploadParameters(std::uint32_t slot)
 		m_PreviousEffectiveFarDistanceMeters) > 0.001f;
 	if (volumesChanged || depthRangeChanged)
 		m_HistoryValid = false;
-	m_PreviousVolumes = volumes;
+	if (volumesChanged)
+		m_PreviousVolumes = volumes;
 	m_PreviousEffectiveFarDistanceMeters = effectiveFarDistanceMeters;
 
-	std::array<VansLocalFogVolumeGPU, MaxLocalFogVolumes> upload{};
-	std::copy(volumes.begin(), volumes.end(), upload.begin());
-	frame.localFogVolumes.SetBufferData(
-		upload.data(), 0, sizeof(upload));
-	frame.localFogTileHeaders.SetBufferData(tileHeaders.data(), 0,
-		tileHeaders.size() * sizeof(glm::uvec2));
-	frame.localFogTileIndices.SetBufferData(tileIndices.data(), 0,
-		tileIndices.size() * sizeof(std::uint32_t));
+	if (!volumes.empty())
+		frame.localFogVolumes.SetBufferData(volumes.data(), 0, volumes.size() * sizeof(volumes.front()));
+	frame.localFogTileMasks.SetBufferData(m_LocalFogTileMasks.data(), 0,
+		m_LocalFogTileMasks.size() * sizeof(glm::uvec2));
 
 	VansNearMediaParamsGPU params{};
 	params.depthRangeAndGrid = glm::vec4(
@@ -1474,15 +1322,10 @@ void VansNearMediaSystem::UploadParameters(std::uint32_t slot)
 		effectiveFarDistanceMeters,
 		static_cast<float>(m_GridWidth),
 		static_cast<float>(m_GridHeight));
-	params.sliceHistoryAndVolumeCount = glm::vec4(
+	params.sliceHistoryAndJitter = glm::vec4(
 		m_Quality.sliceDistributionPower,
 		(m_HistoryValid && m_Quality.temporalReprojection) ? 1.0f : 0.0f,
 		m_Quality.historyWeight,
-		static_cast<float>(volumes.size()));
-	params.localFogTileGridAndLimits = glm::vec4(
-		static_cast<float>(m_GridWidth),
-		static_cast<float>(m_GridHeight),
-		static_cast<float>(MaxLocalFogCandidatesPerTile),
 		m_Quality.temporalReprojection ? 1.0f : 0.0f);
 	params.lightTransmittance = glm::vec4(
 		static_cast<float>(m_Quality.lightTransmittanceSamples),
@@ -1580,28 +1423,25 @@ void VansNearMediaSystem::Record(VansVKCommandBuffer& commandBuffer)
 		TransitionForWrite(commandBuffer,
 			m_VolumetricParticleActivity[target],
 			m_VolumetricParticleActivityInitialized[target]);
-		// Local Fog 与粒子是独立提供者，只向公共材质 V-Buffer 注入
-		// sigmaS、sigmaT、emissive 与 phase/lighting 权重。
-		commandBuffer.EnsureComputeShader(*m_NearMediaUnifiedInjectionShader,
-			{ m_Scene->GetGlobalDescriptorSetLayout(),
-			  m_VolumetricParticlePassLayout });
-		commandBuffer.DispatchCompute(*m_NearMediaUnifiedInjectionShader,
-			DivideRoundUp(m_GridWidth, 4u), DivideRoundUp(m_GridHeight, 4u),
-			DivideRoundUp(m_Quality.slices, 4u),
-			{ m_Scene->GetGlobalDescriptorSet(),
-			  m_VolumetricParticlePassSets[slot][target] });
+	}
+
+	const auto layout = withVolumetricParticles ? m_VolumetricParticlePassLayout : m_PassLayout;
+	const auto passSet = withVolumetricParticles ?
+		m_VolumetricParticlePassSets[slot][target] : m_PassSets[slot][target];
+	auto& injection = withVolumetricParticles ? *m_NearMediaUnifiedInjectionShader : *m_InjectionShader;
+	auto& temporal = withVolumetricParticles ? *m_VolumetricParticleTemporalResolveShader : *m_TemporalResolveShader;
+	const auto globalLayout = m_Scene->GetGlobalDescriptorSetLayout();
+	const auto globalSet = m_Scene->GetGlobalDescriptorSet();
+	const auto groupsX = DivideRoundUp(m_GridWidth, 4u);
+	const auto groupsY = DivideRoundUp(m_GridHeight, 4u);
+	const auto groupsZ = DivideRoundUp(m_Quality.slices, 4u);
+	commandBuffer.EnsureComputeShader(injection, { globalLayout, layout });
+	commandBuffer.DispatchCompute(injection, groupsX, groupsY, groupsZ, { globalSet, passSet });
+	if (withVolumetricParticles)
+	{
 		BarrierForSampling(commandBuffer,
 			m_VolumetricParticleActivity[target]);
 		m_VolumetricParticleActivityInitialized[target] = true;
-	}
-	else
-	{
-		commandBuffer.EnsureComputeShader(*m_InjectionShader,
-			{ m_Scene->GetGlobalDescriptorSetLayout(), m_PassLayout });
-		commandBuffer.DispatchCompute(*m_InjectionShader,
-			DivideRoundUp(m_GridWidth, 4u), DivideRoundUp(m_GridHeight, 4u),
-			DivideRoundUp(m_Quality.slices, 4u),
-			{ m_Scene->GetGlobalDescriptorSet(), m_PassSets[slot][target] });
 	}
 	BarrierForSampling(commandBuffer, m_MaterialScatteringExtinction);
 	BarrierForSampling(commandBuffer, m_MaterialLightingPhaseCloud);
@@ -1612,48 +1452,23 @@ void VansNearMediaSystem::Record(VansVKCommandBuffer& commandBuffer)
 	// light-to-froxel 介质透射相乘。它不读取任何具体介质提供者数据。
 	TransitionForWrite(commandBuffer, m_RawInjection,
 		m_RawInjectionInitialized);
-	commandBuffer.EnsureComputeShader(*m_LightingShader,
-		{ m_Scene->GetGlobalDescriptorSetLayout(),
-		  withVolumetricParticles ? m_VolumetricParticlePassLayout : m_PassLayout });
+	commandBuffer.EnsureComputeShader(*m_LightingShader, { globalLayout, layout });
 	commandBuffer.DispatchCompute(*m_LightingShader,
-		DivideRoundUp(m_GridWidth, 4u), DivideRoundUp(m_GridHeight, 4u),
-		DivideRoundUp(m_Quality.slices, 4u),
-		{ m_Scene->GetGlobalDescriptorSet(),
-		  withVolumetricParticles ?
-			m_VolumetricParticlePassSets[slot][target] : m_PassSets[slot][target] });
+		DivideRoundUp(m_GridWidth, 8u), groupsY, DivideRoundUp(m_Quality.slices, 2u),
+		{ globalSet, passSet });
 	BarrierForSampling(commandBuffer, m_RawInjection);
 	m_RawInjectionInitialized = true;
 
 	TransitionForWrite(commandBuffer, m_Injection[target],
 		m_InjectionInitialized[target]);
-	if (withVolumetricParticles)
+	commandBuffer.EnsureComputeShader(temporal, { globalLayout, layout });
+	commandBuffer.DispatchCompute(temporal, groupsX, groupsY, groupsZ, { globalSet, passSet });
+	if (withVolumetricParticles && !m_VolumetricParticleFirstDispatchLogged &&
+		!m_VolumetricParticleScratch.empty())
 	{
-		commandBuffer.EnsureComputeShader(
-			*m_VolumetricParticleTemporalResolveShader,
-			{ m_Scene->GetGlobalDescriptorSetLayout(),
-			  m_VolumetricParticlePassLayout });
-		commandBuffer.DispatchCompute(
-			*m_VolumetricParticleTemporalResolveShader,
-			DivideRoundUp(m_GridWidth, 4u), DivideRoundUp(m_GridHeight, 4u),
-			DivideRoundUp(m_Quality.slices, 4u),
-			{ m_Scene->GetGlobalDescriptorSet(),
-			  m_VolumetricParticlePassSets[slot][target] });
-		if (!m_VolumetricParticleFirstDispatchLogged &&
-			!m_VolumetricParticleScratch.empty())
-		{
-			VANS_LOG("[NearMedia] Particle material injection and unified light transmittance active: visibleParticles="
-				<< m_VolumetricParticleScratch.size());
-			m_VolumetricParticleFirstDispatchLogged = true;
-		}
-	}
-	else
-	{
-		commandBuffer.EnsureComputeShader(*m_TemporalResolveShader,
-			{ m_Scene->GetGlobalDescriptorSetLayout(), m_PassLayout });
-		commandBuffer.DispatchCompute(*m_TemporalResolveShader,
-			DivideRoundUp(m_GridWidth, 4u), DivideRoundUp(m_GridHeight, 4u),
-			DivideRoundUp(m_Quality.slices, 4u),
-			{ m_Scene->GetGlobalDescriptorSet(), m_PassSets[slot][target] });
+		VANS_LOG("[NearMedia] Particle material injection and unified light transmittance active: visibleParticles="
+			<< m_VolumetricParticleScratch.size());
+		m_VolumetricParticleFirstDispatchLogged = true;
 	}
 	BarrierForSampling(commandBuffer, m_Injection[target]);
 	m_InjectionInitialized[target] = true;
@@ -1661,10 +1476,10 @@ void VansNearMediaSystem::Record(VansVKCommandBuffer& commandBuffer)
 	TransitionForWrite(commandBuffer, m_Scattering, m_OutputInitialized);
 	TransitionForWrite(commandBuffer, m_OpticalDepth, m_OutputInitialized);
 	commandBuffer.EnsureComputeShader(*m_IntegrationShader,
-		{ m_Scene->GetGlobalDescriptorSetLayout(), m_PassLayout });
+		{ globalLayout, m_PassLayout });
 	commandBuffer.DispatchCompute(*m_IntegrationShader,
 		DivideRoundUp(m_GridWidth, 8u), DivideRoundUp(m_GridHeight, 8u), 1u,
-		{ m_Scene->GetGlobalDescriptorSet(), m_PassSets[slot][target] });
+		{ globalSet, m_PassSets[slot][target] });
 	BarrierForSampling(commandBuffer, m_Scattering);
 	BarrierForSampling(commandBuffer, m_OpticalDepth);
 	m_HistoryValid = true;
@@ -1780,14 +1595,11 @@ void VansNearMediaSystem::DestroyResources()
 			frame.params.DestroyVulkanBuffer(device);
 		if (frame.localFogVolumesCreated)
 			frame.localFogVolumes.DestroyVulkanBuffer(device);
-		if (frame.localFogTileHeadersCreated)
-			frame.localFogTileHeaders.DestroyVulkanBuffer(device);
-		if (frame.localFogTileIndicesCreated)
-			frame.localFogTileIndices.DestroyVulkanBuffer(device);
+		if (frame.localFogTileMasksCreated)
+			frame.localFogTileMasks.DestroyVulkanBuffer(device);
 		frame.paramsCreated = false;
 		frame.localFogVolumesCreated = false;
-		frame.localFogTileHeadersCreated = false;
-		frame.localFogTileIndicesCreated = false;
+		frame.localFogTileMasksCreated = false;
 	}
 	m_LocalFogFieldDescriptorsDirty.fill(false);
 }
@@ -1830,8 +1642,7 @@ void VansNearMediaSystem::Shutdown()
 	m_Scene = nullptr;
 	m_LocalFogRegistry.clear();
 	m_LocalFogVolumeScratch.clear();
-	m_LocalFogTileHeaderScratch.clear();
-	m_LocalFogTileIndexScratch.clear();
+	m_LocalFogTileMasks.clear();
 	m_LocalFogRegistryGeneration = UINT64_MAX;
 	m_PreviousVolumes.clear();
 	m_VolumetricParticleScratch.clear();

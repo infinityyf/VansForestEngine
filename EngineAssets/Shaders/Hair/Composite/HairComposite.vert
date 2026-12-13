@@ -1,17 +1,13 @@
 #version 450
-
-layout(location = 0) out vec2 fragUV;
-
-vec2 positions[3] = vec2[](
-    vec2(-1.0, -1.0),
-    vec2( 3.0, -1.0),
-    vec2(-1.0,  3.0)
-);
-
+#extension GL_GOOGLE_include_directive : require
+#include "../../Transparency/TransparencyFrame.glsl"
+#include "../../Transparency/TransparencyMetadata.glsl"
+layout(push_constant) uniform HairCompositeParams { uint overflowOnly; };
 void main()
 {
-    vec2 p = positions[gl_VertexIndex];
-    fragUV = p * 0.5 + 0.5;
-    fragUV.y = 1.0 - fragUV.y;
-    gl_Position = vec4(p, 0.0, 1.0);
+    vec2 corner = vec2((gl_VertexIndex << 1) & 2, gl_VertexIndex & 2);
+    gl_Position = vec4(corner * 2.0 - 1.0, 0.0, 1.0);
+    if (overflowOnly != 0u &&
+        transparencyMetadata[transparencyFrame.metadataStatsOffset + VANS_TRANSPARENCY_STAT_OVERFLOW_PAGES] == 0u)
+        gl_Position.z = 2.0;
 }

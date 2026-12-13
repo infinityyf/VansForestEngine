@@ -1,15 +1,9 @@
 {
-  "readonly": [
-    "rawInput",
-    "edgeInput",
-    "normalInput",
-    "materialInput",
-    "positionInput"
-  ],
   "outputs": {
     "result": "e"
   },
   "requireNonzero": [
     "result"
-  ]
+  ],
+  "shaderSha256": "d9dc4150d715cfe9fe3348875af9146453612b3f6d35bcdefa138a81a04f50e1"
 }

@@ -2294,8 +2294,8 @@ namespace
             const bool applied=liveEdit.ApplyMaterialParameter(&scene,materialId.ToString(),"leaf/alphaClip",.75f);
             const auto nativeLeafFrame=previewManager->CaptureRenderMaterialFrameData({&material});
             VansTreeLeafParamsGPU nativeLeafPayload;
-            Check(nativeLeafFrame.treeLeaf.bytes.size()==sizeof(nativeLeafPayload),"Leaf frame payload size");
-            std::memcpy(&nativeLeafPayload,nativeLeafFrame.treeLeaf.bytes.data(),sizeof(nativeLeafPayload));
+            Check(nativeLeafFrame.treeLeaf.bytes && nativeLeafFrame.treeLeaf.bytes->size()==sizeof(nativeLeafPayload),"Leaf frame payload size");
+            std::memcpy(&nativeLeafPayload,nativeLeafFrame.treeLeaf.bytes->data(),sizeof(nativeLeafPayload));
             std::cout<<"[GILeafEditDiagnostic] projected="<<projected<<" applied="<<applied
                 <<" nativeCutoff="<<nativeLeafPayload.scattering.w<<std::endl;
             Check(projected && applied && nativeLeafPayload.scattering.w==.75f,
@@ -2324,7 +2324,7 @@ namespace
                         "Leaf live-edit service rejected the authoring projection");
                 const auto frame=previewManager->CaptureRenderMaterialFrameData({&material});
                 VansTreeLeafParamsGPU payload;
-                std::memcpy(&payload,frame.treeLeaf.bytes.data(),sizeof(payload));
+                std::memcpy(&payload,frame.treeLeaf.bytes->data(),sizeof(payload));
                 Check(payload.scattering.w==cutoff && frame.voxelMaterials->at(&material).leafAlphaCutoff==cutoff,
                     "Native and GI snapshots disagree after a leaf edit");
             };
@@ -2391,7 +2391,7 @@ namespace
             Check(defaults.parameters.size()==6 && defaults.textures.empty(),"Leaf removal did not project canonical defaults");
             for(const auto& edit:defaults.parameters)
                 Check(liveEdit.ApplyMaterialParameter(&scene,materialId.ToString(),edit.parameterPath,edit.value),"Leaf default restoration failed");
-            std::memcpy(&nativeLeafPayload,nativeLeafFrame.treeLeaf.bytes.data(),sizeof(nativeLeafPayload));
+            std::memcpy(&nativeLeafPayload,nativeLeafFrame.treeLeaf.bytes->data(),sizeof(nativeLeafPayload));
             Check(material.m_TreeLeafParams.scattering.w==.5f && nativeLeafPayload.scattering.w==.75f,
                 "Leaf default restoration changed a published frame");
             Check(!liveEdit.ApplyMaterialParameter(&scene,materialId.ToString(),"leaf/alphaClip",std::numeric_limits<float>::quiet_NaN()) &&
@@ -2868,8 +2868,8 @@ namespace
         VansRenderLightFrameData lights;lights.prepared=true;lights.punctualShadowMapWidth=32;
         lights.directionalLights.resize(1);
         auto& sun=lights.directionalLights[0];sun={};sun.m_Direction={1,0,0};sun.m_Color={2,3,4};sun.m_Intensity=1;
-        std::vector<uint8_t> lightData;
-        Check(VansLightManager::BuildRenderLightBufferPayload(lights,{},{},lightData),"Sun fixture light payload failed");
+        std::vector<uint8_t> lightData(VansLightManager::GetLightBufferPayloadSize(), 0xcd);
+        Check(VansLightManager::BuildRenderLightBufferPayload(lights,{},{},lightData.data(), lightData.size()),"Sun fixture light payload failed");
         std::array<VansLightCookieGPU,VANS_LIGHT_COOKIE_COUNT> cookies{};
         std::array<uint32_t,384> lightingMeta{};
         std::array<uint32_t,rays*2> lightingOrder{};
@@ -2976,7 +2976,7 @@ namespace
             for(size_t i=0;i<scatter.size();++i)scatter[i]={0,0,0,-1};
             sun.m_Intensity=test==5?0.0f:1.0f;
             for(auto& matrix:sun.m_ShadowMatrix){matrix=glm::mat4(0);matrix[3]=test==6?glm::vec4(0,0,.5f,1):glm::vec4(4,0,0,1);}
-            Check(VansLightManager::BuildRenderLightBufferPayload(lights,{},{},lightData),"Sun payload update failed");
+            Check(VansLightManager::BuildRenderLightBufferPayload(lights,{},{},lightData.data(), lightData.size()),"Sun payload update failed");
             for(size_t i:{size_t(0),size_t(3),size_t(4),size_t(7),size_t(9),size_t(10),size_t(12),size_t(16)})
                 Check(buffers[i].SetBufferData(i==16?lightData.data():initial[i],0,sizes[i]),"Sun case upload failed");
             Check(command.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT),"Sun lighting begin failed");
@@ -3112,7 +3112,7 @@ namespace
             const float untintedRadiance = kind == 3 ? expectedRect : (kind == 0 ? .5f : .32f) * .31830988618f;
             const glm::vec3 expected = tint * (untintedRadiance * cookieFactor);
             radiance.fill(half({0,0,0,1}));
-            Check(VansLightManager::BuildRenderLightBufferPayload(lights,{},{},lightData),"Probe light payload update failed");
+            Check(VansLightManager::BuildRenderLightBufferPayload(lights,{},{},lightData.data(), lightData.size()),"Probe light payload update failed");
             for(size_t i:{size_t(0),size_t(3),size_t(4),size_t(9),size_t(10),size_t(18)})
                 Check(buffers[i].SetBufferData(initial[i],0,sizes[i]),"Probe light input upload failed");
             Check(buffers[16].SetBufferData(lightData.data(),0,sizes[16]),"Probe light payload upload failed");
@@ -3146,7 +3146,7 @@ namespace
         distances.fill(0);emission.fill(half({2,1,.5f,1}));albedo.fill(half({0,0,0,1}));
         scatter.fill(glm::vec4(0));
         for(size_t i=0;i<scatter.size();++i)scatter[i].w=-1;
-        Check(VansLightManager::BuildRenderLightBufferPayload(lights,{},{},lightData),"Hit provenance light payload failed");
+        Check(VansLightManager::BuildRenderLightBufferPayload(lights,{},{},lightData.data(), lightData.size()),"Hit provenance light payload failed");
         Check(buffers[16].SetBufferData(lightData.data(),0,sizes[16]),"Hit provenance light upload failed");
         for(bool useWorld:{false,true})for(float facing:{1.0f,-1.0f,2.0f,-2.0f,3.0f,-3.0f,0.0f})
         {

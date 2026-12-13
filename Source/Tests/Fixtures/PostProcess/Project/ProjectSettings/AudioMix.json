@@ -1,0 +1,13 @@
+{
+  "displayName": "Post-process contract",
+  "device": {
+    "hrtf": "disabled",
+    "outputDevice": "",
+    "masterGain": 1,
+    "sourceLimit": 32
+  },
+  "defaultSnapshot": "",
+  "buses": {},
+  "snapshots": {},
+  "ducking": []
+}

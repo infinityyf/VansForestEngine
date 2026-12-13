@@ -1,7 +1,7 @@
 #pragma once
 
 #include "../VansAnimationSampler.h"
-#include "../VansPosePayloadMixer.h"
+#include "../VansAnimationLayer.h"
 
 #include <cstdint>
 #include <deque>

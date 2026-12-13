@@ -1,0 +1,14 @@
+{
+  "schemaVersion": 1,
+  "materialType": "emissive",
+  "parameters": {
+    "albedo": [
+      1,
+      1,
+      1
+    ],
+    "intensity": 16
+  },
+  "textures": {},
+  "guid": "dacf7c3b-20dd-575f-89c4-2adecc961dba"
+}

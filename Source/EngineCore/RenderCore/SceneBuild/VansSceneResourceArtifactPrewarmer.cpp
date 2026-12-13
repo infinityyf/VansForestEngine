@@ -87,7 +87,7 @@ VansSceneResourceArtifactPrewarmResult VansSceneResourceArtifactPrewarmer::Prewa
         const fs::path cachePath = request.artifactPath.empty()
             ? defaultArtifact.path
             : ResolveProjectPath(projectRoot, request.artifactPath);
-        const bool importTangents = Vans::RequiresMeshTangentImport(request);
+        const bool importTangents = request.uploadGpu;
         std::string error;
         const Vans::VansMeshCacheBuildStatus status = Vans::BuildMeshCache(
             record->sourcePath.string(),

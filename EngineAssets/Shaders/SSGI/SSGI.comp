@@ -18,8 +18,8 @@
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 
 const int SSGI_PROBE_CACHE_TILE_SIZE = SSGI_CLIPMAP_TILE_SIZE;
-// 8线程组、至多半分辨率步长2，加两侧halo。
-const int SSGI_PROBE_CACHE_SHARED_DIM = 16 / SSGI_PROBE_CACHE_TILE_SIZE + 2;
+// 每轴8线程，半分辨率步长至多2。锚点坐标为[-0.25,1.625]，最近邻加一圈覆盖[-1,3]。
+const int SSGI_PROBE_CACHE_SHARED_DIM = 16 / SSGI_PROBE_CACHE_TILE_SIZE + 3;
 ivec2 reconstructionStep = ivec2(1);
 const int SSGI_PROBE_CACHE_SHARED_TEXELS =
     SSGI_PROBE_CACHE_SHARED_DIM * SSGI_PROBE_CACHE_SHARED_DIM;
@@ -33,7 +33,7 @@ shared vec4 sharedScreenDirections[SSGI_PROBE_CACHE_SHARED_TEXELS * int(SSGI_CLI
 layout(set = 1, binding = 0) uniform sampler2D inputNormal;
 layout(set = 1, binding = 2) uniform sampler2DArray filteredScreenDirections;
 layout(set = 1, binding = 3) uniform sampler2D inputPosition;
-layout(set = 1, binding = 4) uniform samplerCube inputSkydiffuse;
+layout(set = 1, binding = 4) uniform samplerCube inputSkyDiffuse;
 
 // 最终 Scene Color 本身是 RGBA16F；SSGI 中间辐射度保持同等精度即可，
 // 避免全分辨率 Raw/Temporal/A-Trous 链路承担双倍带宽。
@@ -63,21 +63,9 @@ layout(set = 1, binding = 24) uniform sampler2D probeCacheSurface;
 
 #define GI_LAYOUT_SET 1
 #define GI_LAYOUT_BINDING 25
-#include "../GI/GIProbeLayoutData.glsl"
-GIProbeState LoadFullResolutionProbeState(
-    uint regionIndex, uint address)
-{
-    if(address==GI_INVALID_ADDRESS)return GIProbeState(vec4(0),vec4(0),uvec4(0));
-    return probeStateBuffers[nonuniformEXT(regionIndex)].states[address];
-}
-
-#define GI_LOAD_PROBE_STATE_AT_ADDRESS(regionIndex, probeLinearIndex) \
-    LoadFullResolutionProbeState(regionIndex, probeLinearIndex)
 #define GI_RECEIVER_BINDING 26
 #define GI_RECEIVER_BIAS_BINDING 27
-#include "../GIReceiverBias/GIReceiverBiasCommon.glsl"
-#include "../GI/GIReceiverVisibilityRead.glsl"
-#include "../GI/GIProbeCommon.glsl"
+#include "SSGIFallback.glsl"
 
 float GetVegetationTranslucency(ivec2 pixelCoord, float normalAlpha)
 {
@@ -135,28 +123,7 @@ vec4 LoadSurfacePosition(ivec2 pixelCoord)
 int GetSharedProbeCacheIndex(ivec2 cacheCoord)
 {
     ivec2 localCoord = cacheCoord - GetSharedProbeCacheOrigin();
-    if (any(lessThan(localCoord, ivec2(0))) ||
-        any(greaterThanEqual(localCoord, ivec2(SSGI_PROBE_CACHE_SHARED_DIM))))
-    {
-        return -1;
-    }
     return localCoord.y * SSGI_PROBE_CACHE_SHARED_DIM + localCoord.x;
-}
-
-vec4 LoadProbeCacheBaseline(ivec2 cacheCoord)
-{
-    int sharedIndex = GetSharedProbeCacheIndex(cacheCoord);
-    return sharedIndex >= 0
-        ? sharedProbeCacheRadiance[sharedIndex]
-        : texelFetch(probeCacheBaseline, cacheCoord, 0);
-}
-
-vec4 LoadProbeCacheSurface(ivec2 cacheCoord)
-{
-    int sharedIndex = GetSharedProbeCacheIndex(cacheCoord);
-    return sharedIndex >= 0
-        ? sharedProbeCacheSurface[sharedIndex]
-        : texelFetch(probeCacheSurface, cacheCoord, 0);
 }
 
 vec3 ComputeSSGIGINormal(ivec2 pixelCoord, ivec2 imgSize, vec3 centerPosition, vec3 shadingNormal, out float footprint)
@@ -181,38 +148,12 @@ vec3 ComputeSSGIGINormal(ivec2 pixelCoord, ivec2 imgSize, vec3 centerPosition, v
     return SSGI_NormalFromDerivatives(dx, dy, fallback);
 }
 
-vec3 EvaluateDynamicSkyDiffuse(vec3 direction)
-{
-    return SampleSkyDiffuseCube(inputSkydiffuse, direction);
-}
-
-vec4 SampleFullResolutionRegionDDGI(uint regionIndex, vec3 worldPosition, GIReceiverNormals normal, float normalBiasScale)
-{
-    GIRegionParams region = regions[regionIndex];
-    GIProbeLighting value = GI_SampleProbeIrradianceAtlas(regionIndex, ivec3(region.gridDimensionsAndPriority.xyz),
-        irradianceAtlas[nonuniformEXT(regionIndex)], visibilityAtlas[nonuniformEXT(regionIndex)],
-        worldPosition, normal, region.volumeMin.xyz, region.volumeSizeAndBias.xyz,
-        region.volumeSizeAndBias.w * normalBiasScale, 1.0);
-    receiverLightingCorrection = value.visibilityCorrection;
-    return vec4(value.irradiance, value.published);
-}
-#define GI_SAMPLE_REGION SampleFullResolutionRegionDDGI
-#define GI_SAMPLE_SKY(N) EvaluateDynamicSkyDiffuse(N)
-#include "../GI/GIRegionBlend.glsl"
-#undef GI_SAMPLE_REGION
-#undef GI_SAMPLE_SKY
-
-#include "SSGIFallback.glsl"
-
 // 缓存与像素使用同一世界空间平面误差，避免斜面仅因 view-Z 不同而断开。
-float ProbeCacheSurfaceWeight(ivec2 cacheCoord, vec4 position, GIReceiverNormals normals, float vegetationTranslucency)
+float ProbeCacheSurfaceWeight(int index, vec4 position, GIReceiverNormals normals, float vegetationTranslucency)
 {
-    vec4 surface = LoadProbeCacheSurface(cacheCoord);
-    int sharedIndex = GetSharedProbeCacheIndex(cacheCoord);
-    ivec2 anchor = min(cacheCoord * SSGI_PROBE_CACHE_TILE_SIZE + ivec2(SSGI_CLIPMAP_ANCHOR_OFFSET), ivec2(screenSize.xy) - 1);
-    vec4 cachePosition = sharedIndex >= 0 ? sharedProbeCachePosition[sharedIndex] : texelFetch(inputPosition, anchor, 0);
+    vec4 cachePosition = sharedProbeCachePosition[index];
     if (cachePosition.w <= 0.0) return 0.0;
-    vec4 shading = sharedIndex >= 0 ? sharedProbeCacheShading[sharedIndex] : LoadProbeCacheShading(anchor);
+    vec4 surface = sharedProbeCacheSurface[index], shading = sharedProbeCacheShading[index];
     vec3 delta = cachePosition.xyz - position.xyz;
     float tolerance = SSGI_PlaneTolerance(position);
     // 已积分颜色只有在材质半球及薄叶混合接近时才可插值；几何判据独立保留。
@@ -222,12 +163,9 @@ float ProbeCacheSurfaceWeight(ivec2 cacheCoord, vec4 position, GIReceiverNormals
         min(SSGI_PlaneWeight(delta, normals.geometric, tolerance), SSGI_PlaneWeight(delta, surface.xyz, tolerance));
 }
 
-vec4 IntegrateClipmapDirections(ivec2 cache,vec3 receiverNormal,vec3 baseline)
+vec4 IntegrateClipmapDirections(int index, vec3 receiverNormal, vec3 baseline)
 {
-    int sharedIndex=GetSharedProbeCacheIndex(cache);
-    ivec2 anchor=min(cache*SSGI_CLIPMAP_TILE_SIZE+ivec2(SSGI_CLIPMAP_ANCHOR_OFFSET),ivec2(screenSize.xy)-1);
-    vec3 shading=sharedIndex>=0?sharedProbeCacheShading[sharedIndex].xyz:LoadProbeCacheShading(anchor).xyz;
-    vec3 sourceNormal=SSGI_ClipmapFrameNormal(LoadProbeCacheSurface(cache).xyz,shading);
+    vec3 sourceNormal=SSGI_ClipmapFrameNormal(sharedProbeCacheSurface[index].xyz, sharedProbeCacheShading[index].xyz);
     vec3 tangent,bitangent;
     BuildTBN(sourceNormal,tangent,bitangent);
     vec3 target=vec3(dot(receiverNormal,tangent),dot(receiverNormal,bitangent),dot(receiverNormal,sourceNormal));
@@ -235,9 +173,7 @@ vec4 IntegrateClipmapDirections(ivec2 cache,vec3 receiverNormal,vec3 baseline)
     for(uint bin=0u;bin<SSGI_CLIPMAP_DIRECTION_COUNT;++bin)
     {
         float weight=SSGI_ProbeCosineMeasureRatio(target,bin)/float(SSGI_CLIPMAP_DIRECTION_COUNT);
-        vec4 contribution=sharedIndex>=0?
-            sharedScreenDirections[uint(sharedIndex)*SSGI_CLIPMAP_DIRECTION_COUNT+bin]:
-            texelFetch(filteredScreenDirections,ivec3(cache,int(bin)),0);
+        vec4 contribution=sharedScreenDirections[uint(index)*SSGI_CLIPMAP_DIRECTION_COUNT+bin];
         integral+=contribution*weight;measure+=weight;
     }
     // 目标余弦测度落在源半球的精确质量。仅对确定性角域求积校准，
@@ -271,15 +207,16 @@ bool TrySampleProbeCache(ivec2 pixelCoord, ivec2 cacheSize, vec4 position, GIRec
         for (int x = 0; x < width; ++x)
         {
             ivec2 coord = clamp(origin + ivec2(x, y), ivec2(0), cacheSize - 1);
-            vec4 sampleValue = LoadProbeCacheBaseline(coord);
-            float match = abs(sampleValue.a) >= 0.5 ? ProbeCacheSurfaceWeight(coord, position, normals, vegetationTranslucency) : 0.0;
+            int index = GetSharedProbeCacheIndex(coord);
+            vec4 sampleValue = sharedProbeCacheRadiance[index];
+            float match = abs(sampleValue.a) >= 0.5 ? ProbeCacheSurfaceWeight(index, position, normals, vegetationTranslucency) : 0.0;
             vec2 bilinear = mix(1.0 - fraction, fraction, vec2(x, y));
             vec2 delta = vec2(coord) - cachePosition;
             float spatial = search == 0 ? bilinear.x * bilinear.y : 1.0 / (1.0 + dot(delta, delta));
             float weight = match * spatial;
             if(!(weight>0.0))continue;
             totalWeight += weight;
-            vec4 lighting=IntegrateClipmapDirections(coord,normals.shading,sampleValue.rgb);
+            vec4 lighting=IntegrateClipmapDirections(index,normals.shading,sampleValue.rgb);
             sum += lighting.rgb * weight;
             vec2 signal = SSGI_DecodeLightingSignal(sampleValue.a, true);
             confidence += lighting.a * weight;

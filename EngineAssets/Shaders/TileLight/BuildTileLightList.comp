@@ -35,213 +35,168 @@ struct ProjectedTileLight
 {
     vec4 bounds;
     float fallbackScore;
-    uint visible;
+    uint contributes;
     uvec2 fallbackTileSpan;
 };
 
 layout(set = 1, binding = 3, std430) buffer TileLightProjections
 {
-    ProjectedTileLight point[MAX_POINT_LIGHTS];
-    ProjectedTileLight spot[MAX_SPOT_LIGHTS];
-    ProjectedTileLight rect[MAX_RECT_LIGHTS];
+    ProjectedTileLight lights[MAX_POINT_LIGHTS + MAX_SPOT_LIGHTS + MAX_RECT_LIGHTS];
 } projected;
 layout(push_constant) uniform TileLightStage
 {
     uint projectLights;
 } stage;
 
-bool IsFallbackCandidate(uint metaIndex)
+float FallbackImportance(uint metaIndex, bool rect)
 {
-    if (metaIndex == INVALID_SHADOW_INDEX || metaIndex >= uint(MAX_PUNCTUAL_SHADOWS))
-        return false;
+    if (metaIndex >= uint(MAX_PUNCTUAL_SHADOWS)) return -1.0;
     PunctualShadowData shadow = uPunctualShadows[metaIndex];
-    bool hasAtlas = HasPunctualShadowFlag(shadow.flags, PUNCTUAL_SHADOW_HAS_ATLAS);
-    return HasPunctualShadowFlag(shadow.flags, PUNCTUAL_SHADOW_FALLBACK_ELIGIBLE) &&
-        (!hasAtlas || shadow.atlasWeight < 0.999);
+    if (!HasPunctualShadowFlag(shadow.flags, PUNCTUAL_SHADOW_FALLBACK_ELIGIBLE)) return -1.0;
+    return rect || !HasPunctualShadowFlag(shadow.flags, PUNCTUAL_SHADOW_HAS_ATLAS) ||
+        shadow.atlasWeight < 0.999 ? shadow.importance : -1.0;
 }
 
-float FallbackImportance(uint metaIndex)
-{
-    return IsFallbackCandidate(metaIndex) ? uPunctualShadows[metaIndex].importance : -1.0;
-}
+const uvec3 capacities = uvec3(MAX_POINT_LIGHTS, MAX_SPOT_LIGHTS, MAX_RECT_LIGHTS);
+const uvec3 bases = uvec3(0, MAX_POINT_LIGHTS, MAX_POINT_LIGHTS + MAX_SPOT_LIGHTS);
+const uvec3 words = uvec3(0, TILE_LIGHT_POINT_WORDS, TILE_LIGHT_POINT_WORDS + TILE_LIGHT_SPOT_WORDS);
 
-bool TileLightHasPackedFallbackSpan()
+ProjectedTileLight PrepareTileLight(uint type, int i, bool packed, vec2 tileSize)
 {
-    return max(uBuildParams.tileGridX, uBuildParams.tileGridY) <= 65535u;
-}
+    vec3 center;
+    float radius, intensity;
+    uint meta;
+    vec3 shift = vec3(0.0);
+    float scale = 1.0;
+    if (type == 0u)
+    {
+        PointLightData light = GetPointLight(i);
+        center = light.position.xyz;
+        radius = light.radius;
+        intensity = light.intensity;
+        meta = light.shadowMetaIndex;
+    }
+    else if (type == 1u)
+    {
+        SpotLightData light = GetSpotLight(i);
+        center = light.position.xyz;
+        radius = light.radius;
+        intensity = light.intensity;
+        meta = light.shadowMetaIndex;
+        // Enclose both the apex and the spherical cap. Light directions point toward the source.
+        float c = max(0.0, cos(light.outerConeAngle) - 1e-5);
+        if (c > 0.0 && dot(light.direction.xyz, light.direction.xyz) > 0.0)
+        {
+            float d = min(c, 0.5 / c);
+            shift = -normalize(light.direction.xyz) * (radius * d);
+            scale = max(d, sqrt(max(0.0, 1.0 + d * (d - 2.0 * c))));
+        }
+    }
+    else
+    {
+        RectLightData light = GetRectLight(i);
+        center = GetRectSphereCenter(light);
+        radius = GetRectSphereRadius(light);
+        intensity = light.up_intensity.w;
+        meta = light.shadowMetaIndex;
+    }
 
-ProjectedTileLight PrepareTileLight(vec3 position, float radius, uint shadowMetaIndex)
-{
-    ProjectedTileLight light;
-    vec3 centerVS = (ViewMatrix * vec4(position, 1.0)).xyz;
-    light.visible = ProjectTileLightSphere(ProjectionMatrix, centerVS, radius,
-        NearPlane, FarPlane, light.bounds) ? 1u : 0u;
-    light.fallbackScore = light.visible != 0u ? FallbackImportance(shadowMetaIndex) : -1.0;
-    light.fallbackTileSpan = uvec2(0u);
-    return light;
-}
-
-ProjectedTileLight PrepareRectTileLight(RectLightData source)
-{
-    vec3 center = GetRectSphereCenter(source);
-    float radius = GetRectSphereRadius(source);
-    if (!TileLightHasPackedFallbackSpan())
-        return PrepareTileLight(center, radius, source.shadowMetaIndex);
-    ProjectedTileLight light;
     vec3 centerVS = (ViewMatrix * vec4(center, 1.0)).xyz;
-    float projectionPadding = 8e-7 * dot(abs(center) + abs(cameraPosition.xyz), vec3(1.0));
-    light.visible = radius > 0.0 && ProjectTileLightSphereTight(ProjectionMatrix, centerVS, radius + projectionPadding,
-        NearPlane, FarPlane, light.bounds) ? 1u : 0u;
-    if (light.visible == 0u) light.bounds = vec4(0.0);
-    light.fallbackScore = light.visible != 0u ? FallbackImportance(source.shadowMetaIndex) : -1.0;
-    light.fallbackTileSpan = uvec2(0u);
-    if (light.fallbackScore > -1.0)
+    ProjectedTileLight result = ProjectedTileLight(vec4(0), -1.0, 0u, uvec2(0));
+    vec4 broad;
+    bool visible = ProjectTileLightSphere(ProjectionMatrix, centerVS, radius, NearPlane, FarPlane, broad);
+    if (visible) result.fallbackScore = FallbackImportance(meta, packed && type == 2u);
+    if (!packed)
     {
-        vec4 fallbackBounds;
-        if (ProjectTileLightSphere(ProjectionMatrix, centerVS, radius, NearPlane, FarPlane, fallbackBounds))
-            light.fallbackTileSpan = TileLightPackFallbackSpan(fallbackBounds,
-                uvec2(uBuildParams.tileGridX, uBuildParams.tileGridY), 2.0 * float(TILE_LIGHT_TILE_SIZE) / ScreenParams.xy);
+        result.bounds = broad;
+        result.contributes = visible && intensity != 0.0 ? 1u : 0u;
+        return result;
     }
-    return light;
-}
+    // The ranking domain is independent of intensity and of the narrower lighting bounds.
+    if (result.fallbackScore > -1.0)
+        result.fallbackTileSpan = TileLightPackFallbackSpan(broad,
+            uvec2(uBuildParams.tileGridX, uBuildParams.tileGridY), tileSize);
+    if (intensity == 0.0 || radius <= 0.0 || (!visible && type != 2u)) return result;
 
-void ProjectLights()
-{
-    uint index = gl_WorkGroupID.x * uint(TILE_LIGHT_PROJECTION_GROUP_SIZE) + gl_LocalInvocationIndex;
-    if (index < min(uPointLightCount, uint(MAX_POINT_LIGHTS)))
+    float padding = 8e-7 * dot(abs(center) + abs(cameraPosition.xyz), vec3(1.0));
+    // Volume samples have their own depth range. Test the full forward hemisphere.
+    bool rect = type == 2u;
+    if (!rect) padding += 1e-5 * max(radius, 1.0);
+    if (!ProjectTileLightSphereTight(ProjectionMatrix, centerVS + mat3(ViewMatrix) * shift,
+            radius * scale + padding, rect ? NearPlane : min(NearPlane, 1e-6),
+            rect ? FarPlane : max(FarPlane, 2.0 * radius - centerVS.z + padding), result.bounds)) return result;
+    if (type != 2u)
     {
-        PointLightData light = GetPointLight(int(index));
-        projected.point[index] = PrepareTileLight(light.position.xyz, light.radius, light.shadowMetaIndex);
+        // Cover partial edge tiles and keep the original projected box as an upper bound.
+        result.bounds.xz = max(broad.xz, result.bounds.xz - tileSize);
+        result.bounds.yw = min(broad.yw, result.bounds.yw + tileSize);
     }
-    if (index < min(uSpotLightCount, uint(MAX_SPOT_LIGHTS)))
-    {
-        SpotLightData light = GetSpotLight(int(index));
-        projected.spot[index] = PrepareTileLight(light.position.xyz, light.radius, light.shadowMetaIndex);
-    }
-    if (index < min(GetRectLightCount(), uint(MAX_RECT_LIGHTS)))
-    {
-        RectLightData light = GetRectLight(int(index));
-        projected.rect[index] = PrepareRectTileLight(light);
-    }
+    result.contributes = 1u;
+    return result;
 }
 
 void main()
 {
+    uvec3 counts = min(uvec3(uPointLightCount, uSpotLightCount, GetRectLightCount()), capacities);
+    bool packed = max(uBuildParams.tileGridX, uBuildParams.tileGridY) <= 65535u;
+    vec2 tileSize = 2.0 * float(TILE_LIGHT_TILE_SIZE) / ScreenParams.xy;
     if (stage.projectLights != 0u)
     {
-        ProjectLights();
+        uint i = gl_WorkGroupID.x * uint(TILE_LIGHT_PROJECTION_GROUP_SIZE) + gl_LocalInvocationIndex;
+        for (uint type = 0u; type < 3u; ++type)
+            if (i < counts[type])
+                projected.lights[bases[type] + i] = PrepareTileLight(type, int(i), packed, tileSize);
         return;
     }
-
-    // 每个 invocation 处理一个 tile
-    uint tileX   = gl_GlobalInvocationID.x;
-    uint tileY   = gl_GlobalInvocationID.y;
-
-    if (tileX >= uBuildParams.tileGridX || tileY >= uBuildParams.tileGridY)
-        return;
-
-    uint tileIdx = tileY * uBuildParams.tileGridX + tileX;
-    uvec2 tile = uvec2(tileX, tileY);
-    vec4 tileBounds = TileLightTileBounds(tile, 2.0 * float(TILE_LIGHT_TILE_SIZE) / ScreenParams.xy);
-    bool testPackedFallback = TileLightHasPackedFallbackSpan();
-
+    uvec2 tile = gl_GlobalInvocationID.xy;
+    if (tile.x >= uBuildParams.tileGridX || tile.y >= uBuildParams.tileGridY) return;
+    uint tileIdx = tile.y * uBuildParams.tileGridX + tile.x;
+    vec4 tileBounds = TileLightTileBounds(tile, tileSize);
     uint ptOffset = tileIdx * uint(TILE_LIGHT_WORDS_PER_TILE);
-    uint spOffset = ptOffset + uint(TILE_LIGHT_POINT_WORDS);
-    uint rcOffset = spOffset + uint(TILE_LIGHT_SPOT_WORDS);
-    uint pointMask[TILE_LIGHT_POINT_WORDS];
-    uint spotMask[TILE_LIGHT_SPOT_WORDS];
-    uint rectMask[TILE_LIGHT_RECT_WORDS];
-    for (uint w = 0u; w < uint(TILE_LIGHT_POINT_WORDS); ++w) pointMask[w] = 0u;
-    for (uint w = 0u; w < uint(TILE_LIGHT_SPOT_WORDS); ++w) spotMask[w] = 0u;
-    for (uint w = 0u; w < uint(TILE_LIGHT_RECT_WORDS); ++w) rectMask[w] = 0u;
-
-    uint ptCount = 0u;
-    uint spCount = 0u;
-    uint rcCount = 0u;
-    uint fallbackPoint0 = INVALID_SHADOW_INDEX;
-    uint fallbackPoint1 = INVALID_SHADOW_INDEX;
-    uint fallbackSpot = INVALID_SHADOW_INDEX;
-    uint fallbackRect = INVALID_SHADOW_INDEX;
-    float fallbackPointScore0 = -1.0;
-    float fallbackPointScore1 = -1.0;
-    float fallbackSpotScore = -1.0;
-    float fallbackRectScore = -1.0;
-
-    // --- 点光源 ---
-    for (uint i = 0u; i < uPointLightCount && i < uint(MAX_POINT_LIGHTS); ++i)
+    uint masks[TILE_LIGHT_WORDS_PER_TILE];
+    for (uint w = 0u; w < uint(TILE_LIGHT_WORDS_PER_TILE); ++w) masks[w] = 0u;
+    uvec3 members = uvec3(0u);
+    uvec3 fallback = uvec3(INVALID_SHADOW_INDEX);
+    uint secondPoint = INVALID_SHADOW_INDEX;
+    float secondScore = -1.0;
+    for (uint type = 0u; type < 3u; ++type)
     {
-        ProjectedTileLight light = projected.point[i];
-        if (light.visible != 0u && TileLightBoundsIntersect(light.bounds, tileBounds))
+        float bestScore = -1.0;
+        for (uint i = 0u; i < counts[type]; ++i)
         {
-            pointMask[i >> 5u] |= 1u << (i & 31u);
-            ptCount++;
-            float fallbackScore = light.fallbackScore;
-            if (fallbackScore > fallbackPointScore0)
+            ProjectedTileLight light = projected.lights[bases[type] + i];
+            bool member = TileLightBoundsIntersect(light.bounds, tileBounds);
+            if (light.contributes != 0u && member)
             {
-                fallbackPointScore1 = fallbackPointScore0;
-                fallbackPoint1 = fallbackPoint0;
-                fallbackPointScore0 = fallbackScore;
-                fallbackPoint0 = i;
+                masks[words[type] + (i >> 5u)] |= 1u << (i & 31u);
+                ++members[type];
             }
-            else if (fallbackScore > fallbackPointScore1)
+            float score = light.fallbackScore;
+            if (score <= (type == 0u ? secondScore : bestScore)) continue;
+            if (!(packed ? TileLightFallbackSpanContains(light.fallbackTileSpan, tile) : member)) continue;
+            if (score > bestScore)
             {
-                fallbackPointScore1 = fallbackScore;
-                fallbackPoint1 = i;
+                if (type == 0u)
+                {
+                    secondPoint = fallback.x;
+                    secondScore = bestScore;
+                }
+                bestScore = score;
+                fallback[type] = i;
             }
-        }
-    }
-
-    // --- 聚光灯（保守测试：用包围球近似锥体）---
-    for (uint i = 0u; i < uSpotLightCount && i < uint(MAX_SPOT_LIGHTS); ++i)
-    {
-        ProjectedTileLight light = projected.spot[i];
-        if (light.visible != 0u && TileLightBoundsIntersect(light.bounds, tileBounds))
-        {
-            spotMask[i >> 5u] |= 1u << (i & 31u);
-            spCount++;
-            float fallbackScore = light.fallbackScore;
-            if (fallbackScore > fallbackSpotScore)
+            else if (type == 0u)
             {
-                fallbackSpotScore = fallbackScore;
-                fallbackSpot = i;
+                secondScore = score;
+                secondPoint = i;
             }
-        }
-    }
-
-    // 光照遍历使用紧投影，接触阴影继续依据原瓦片评分域选灯。
-    uint rectLightCount = GetRectLightCount();
-    for (uint i = 0u; i < rectLightCount && i < uint(MAX_RECT_LIGHTS); ++i)
-    {
-        ProjectedTileLight light = projected.rect[i];
-        if (light.visible == 0u) continue;
-        bool member = TileLightBoundsIntersect(light.bounds, tileBounds);
-        if (member)
-        {
-            rectMask[i >> 5u] |= 1u << (i & 31u);
-            rcCount++;
-        }
-        if (light.fallbackScore > fallbackRectScore &&
-            (testPackedFallback ? TileLightFallbackSpanContains(light.fallbackTileSpan, tile) : member))
-        {
-            fallbackRectScore = light.fallbackScore;
-            fallbackRect = i;
         }
     }
 
     // Rewrite every word, including empty tiles and unused high light slots.
-    for (uint w = 0u; w < uint(TILE_LIGHT_POINT_WORDS); ++w) outTileLightIndices[ptOffset + w] = pointMask[w];
-    for (uint w = 0u; w < uint(TILE_LIGHT_SPOT_WORDS); ++w) outTileLightIndices[spOffset + w] = spotMask[w];
-    for (uint w = 0u; w < uint(TILE_LIGHT_RECT_WORDS); ++w) outTileLightIndices[rcOffset + w] = rectMask[w];
+    for (uint w = 0u; w < uint(TILE_LIGHT_WORDS_PER_TILE); ++w)
+        outTileLightIndices[ptOffset + w] = masks[w];
 
-    // --- 写入 Header ---
-    outTileLightHeaders[tileIdx].pointOffset = ptOffset;
-    outTileLightHeaders[tileIdx].pointCount  = ptCount;
-    outTileLightHeaders[tileIdx].spotOffset  = spOffset;
-    outTileLightHeaders[tileIdx].spotCount   = spCount;
-    outTileLightHeaders[tileIdx].rectOffset  = rcOffset;
-    outTileLightHeaders[tileIdx].rectCount   = rcCount;
-    outTileLightHeaders[tileIdx].fallbackPoint0 = fallbackPoint0;
-    outTileLightHeaders[tileIdx].fallbackPoint1 = fallbackPoint1;
-    outTileLightHeaders[tileIdx].fallbackSpot   = fallbackSpot;
-    outTileLightHeaders[tileIdx].fallbackRect   = fallbackRect;
+    outTileLightHeaders[tileIdx] = TileLightHeader(ptOffset, members.x,
+        ptOffset + words.y, members.y, ptOffset + words.z, members.z,
+        fallback.x, secondPoint, fallback.y, fallback.z);
 }

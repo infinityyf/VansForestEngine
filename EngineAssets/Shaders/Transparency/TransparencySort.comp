@@ -11,8 +11,8 @@ uint RecordSlot(uint pixel, uint protectedOffset, uint index)
     return index < VANS_TRANSPARENCY_FRONT_LAYER_COUNT ? pixel * VANS_TRANSPARENCY_FRONT_LAYER_COUNT + index :
         params.frame.frontKeyCapacity + protectedOffset + index - VANS_TRANSPARENCY_FRONT_LAYER_COUNT;
 }
-// 每个 invocation 独占自己的列；只缓存堆顶 16 项的 key/置换，完整记录数不受限制。
-const uint SortCacheRanks = 16u;
+// 每个线程独占一列，每组 32 列共用 15 KiB。缓存之外的记录在原位排序。
+const uint SortCacheRanks = 40u;
 shared uvec2 sortKeyCache[VANS_TRANSPARENCY_SORT_GROUP_SIZE * SortCacheRanks];
 shared uint sortOrderCache[VANS_TRANSPARENCY_SORT_GROUP_SIZE * SortCacheRanks];
 uint OrderCacheSlot(uint index)
@@ -59,7 +59,6 @@ void SwapOrder(uint pixel, uint offset, uint a, uint b)
 void Sift(uint pixel, uint offset, uint root, uint count)
 {
     if (root >= count/2u) return;
-    uint destination = root;
     uvec2 key = LoadKey(pixel,offset,root);
     uint order = LoadOrder(pixel,offset,root);
     bool moved = false;
@@ -74,14 +73,13 @@ void Sift(uint pixel, uint offset, uint root, uint count)
             { ++child; childKey = nextKey; }
         }
         if (!TransparencyKeyLess(key,childKey)) break;
-        StoreKeyOrder(pixel,offset,destination,childKey,LoadOrder(pixel,offset,child));
-        root = child; destination = child; moved = true;
+        StoreKeyOrder(pixel,offset,root,childKey,LoadOrder(pixel,offset,child));
+        root = child; moved = true;
     }
-    if (moved) StoreKeyOrder(pixel,offset,destination,key,order);
+    if (moved) StoreKeyOrder(pixel,offset,root,key,order);
 }
-bool RecordMatches(uint slot)
+bool RecordMatches(uint slot, uvec2 key)
 {
-    uvec2 key = transparencyFrontKeys[slot];
     return all(notEqual(key, uvec2(VANS_TRANSPARENCY_EMPTY_KEY))) &&
         key.x == transparencyRecords[slot].orderedDepth && key.y == transparencyRecords[slot].stableToken;
 }
@@ -128,53 +126,38 @@ void main()
     for (uint rank = 0u; !packedRecords && rank < VANS_TRANSPARENCY_FRONT_LAYER_COUNT; ++rank)
     {
         uint slot = pixel * VANS_TRANSPARENCY_FRONT_LAYER_COUNT + rank;
-        if (all(equal(transparencyFrontKeys[slot],uvec2(VANS_TRANSPARENCY_EMPTY_KEY)))) continue;
-        if (rank != frontCount || !RecordMatches(slot)) { ReportInvalid(); return; }
+        uvec2 key = transparencyFrontKeys[slot];
+        if (all(equal(key,uvec2(VANS_TRANSPARENCY_EMPTY_KEY)))) continue;
+        if (rank != frontCount || !RecordMatches(slot,key)) { ReportInvalid(); return; }
         ++frontCount;
     }
     if ((!packedRecords && count != 0u && frontCount != VANS_TRANSPARENCY_FRONT_LAYER_COUNT) || count > 0xffffffffu-frontCount)
     { ReportInvalid(); return; }
     uint total = frontCount+count;
-    for (uint index = frontCount; index < total; ++index)
-        if (!RecordMatches(RecordSlot(pixel,offset,index))) { ReportInvalid(); return; }
-    if (total == 0u) return;
-    if (total == 1u)
-    {
-        transparencyRecords[RecordSlot(pixel,offset,0u)].mediaPrefixIndex = 0u;
-        return;
-    }
-    // Prefix 尚未发布；借用该字段保存置换，排序阶段不反复搬运 48 B record。
+    // 前层已在计数时核对。填充缓存时核对其余记录，借用未发布的 mediaPrefixIndex 暂存超出缓存的置换。
     for (uint index = 0u; index < total; ++index)
     {
         uint slot = RecordSlot(pixel,offset,index);
-        if (index < SortCacheRanks)
+        uvec2 key = transparencyFrontKeys[slot];
+        if (index >= frontCount && !RecordMatches(slot,key)) { ReportInvalid(); return; }
+        if (total == 1u) { transparencyRecords[slot].mediaPrefixIndex = 0u; return; }
+        // 短列表在读入时直接插入，长列表使用同一缓存构建堆。
+        uint destination = index;
+        if (total <= SortCacheRanks)
         {
-            uint cacheSlot = OrderCacheSlot(index);
-            sortKeyCache[cacheSlot] = transparencyFrontKeys[slot];
-            sortOrderCache[cacheSlot] = index;
-        }
-        else transparencyRecords[slot].mediaPrefixIndex = index;
-    }
-    // 短数组只移动 key/置换；16 是算法分界，不是记录数量或质量上限。
-    if (total <= 16u)
-    {
-        for (uint index = 1u; index < total; ++index)
-        {
-            uvec2 key = LoadKey(pixel,offset,index);
-            uint order = LoadOrder(pixel,offset,index);
-            uint destination = index;
             while (destination > 0u)
             {
-                uint previous = destination-1u;
-                uvec2 previousKey = LoadKey(pixel,offset,previous);
+                uint previous = OrderCacheSlot(destination-1u);
+                uvec2 previousKey = sortKeyCache[previous];
                 if (!TransparencyKeyLess(key,previousKey)) break;
-                StoreKeyOrder(pixel,offset,destination,previousKey,LoadOrder(pixel,offset,previous));
+                StoreKeyOrder(pixel,offset,destination,previousKey,sortOrderCache[previous]);
                 --destination;
             }
-            StoreKeyOrder(pixel,offset,destination,key,order);
         }
+        if (index < SortCacheRanks) StoreKeyOrder(pixel,offset,destination,key,index);
+        else transparencyRecords[slot].mediaPrefixIndex = index;
     }
-    else
+    if (total > SortCacheRanks)
     {
         for (uint index = total/2u; index > 0u; --index) Sift(pixel,offset,index-1u,total);
         for (uint end = total-1u; end > 0u; --end)
@@ -212,14 +195,15 @@ void main()
         }
         if (!complete) { ReportInvalid(); return; }
     }
+    uvec2 previous;
     for (uint index = 0u; index < total; ++index)
     {
         uint slot = RecordSlot(pixel,offset,index);
-        if (index < SortCacheRanks) transparencyFrontKeys[slot] = LoadKey(pixel,offset,index);
+        uvec2 key = LoadKey(pixel,offset,index);
+        if (index < SortCacheRanks) transparencyFrontKeys[slot] = key;
         transparencyRecords[slot].mediaPrefixIndex = 0u;
-        if (!RecordMatches(slot)) { ReportInvalid(); return; }
+        if (!RecordMatches(slot,key) || (index != 0u && !TransparencyKeyLess(previous,key)))
+        { ReportInvalid(); return; }
+        previous = key;
     }
-    for (uint index = 1u; index < total; ++index)
-        if (!TransparencyKeyLess(transparencyFrontKeys[RecordSlot(pixel,offset,index-1u)],
-            transparencyFrontKeys[RecordSlot(pixel,offset,index)])) { ReportInvalid(); return; }
 }

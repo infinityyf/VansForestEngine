@@ -205,6 +205,8 @@ VansGraphics::VansScenePhysicsComponentBuilder::CreatePhysicsNode(
     using namespace VansEngine;
 
     PhysicsNodeProperties properties;
+    if (!config.validationError.empty()) { error=config.validationError; return {}; }
+    properties.hinge=config.hinge;
 
     if (config.enabled)
         properties.enabled = *config.enabled;
@@ -389,6 +391,8 @@ void VansGraphics::VansScene::UpdatePhysicsTransforms()
                 if (transformID != 0) // Invalid ID check
                 {
 					Vans::VansTransformStore::MarkDirty(transformID);
+					// Physics publishes world space; import it before resolving a parented body and its children.
+					m_TransformGraph.MarkWorldDirty(transformID);
                 }
             }
         }

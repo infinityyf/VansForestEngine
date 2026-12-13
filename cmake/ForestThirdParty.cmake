@@ -91,13 +91,6 @@ if(FOREST_ENABLE_STREAMLINE_DLSS)
         "${FOREST_EXTERNAL_DIR}/Streamline/include/sl.h"
         "${FOREST_EXTERNAL_DIR}/Streamline/include/sl_dlss.h"
         "${FOREST_EXTERNAL_DIR}/Streamline/include/sl_security.h"
-        "${FOREST_EXTERNAL_DIR}/Streamline/bin/x64/sl.interposer.dll"
-        "${FOREST_EXTERNAL_DIR}/Streamline/bin/x64/sl.common.dll"
-        "${FOREST_EXTERNAL_DIR}/Streamline/bin/x64/sl.dlss.dll"
-        "${FOREST_EXTERNAL_DIR}/Streamline/bin/x64/nvngx_dlss.dll"
-        "${FOREST_EXTERNAL_DIR}/Streamline/license.txt"
-        "${FOREST_EXTERNAL_DIR}/Streamline/3rd-party-licenses.md"
-        "${FOREST_EXTERNAL_DIR}/Streamline/bin/x64/nvngx_dlss.license.txt"
     )
     foreach(streamline_file IN LISTS FOREST_STREAMLINE_REQUIRED_FILES)
         if(NOT EXISTS "${streamline_file}")

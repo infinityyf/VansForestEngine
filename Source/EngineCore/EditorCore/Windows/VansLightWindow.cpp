@@ -183,7 +183,7 @@ namespace
 
         bool EditPunctualShadow(
             Vans::EditorAPI::PointLightSettings::PunctualShadowSettings& shadow,
-            bool forceEveryFrame = false)
+            bool forceEveryFrame = false, bool areaSource = false)
         {
             bool changed = false;
             changed |= CheckboxTracked("Cast Shadows", &shadow.castShadows);
@@ -203,6 +203,8 @@ namespace
                 shadow.resolution = values[resolutionIndex];
                 changed = true;
             }
+            if (areaSource)
+                WrappedHint("Rect shadows use six cube faces at half resolution (minimum 128 per face).");
             const char* updateModes[] = { "Every Frame", "On Change", "Budgeted" };
             if (forceEveryFrame)
             {
@@ -217,12 +219,17 @@ namespace
                 changed |= ComboTracked("Shadow Update", &shadow.updateMode, updateModes, 3);
             }
             const char* fallbacks[] = { "None", "Screen Space" };
-            changed |= ComboTracked("Shadow Fallback", &shadow.fallback, fallbacks, 2);
+            changed |= ComboTracked(areaSource ? "Contact / Fallback" : "Shadow Fallback", &shadow.fallback, fallbacks, 2);
+            if (areaSource)
+                WrappedHint("Screen Space adds short contact detail for thin geometry; one Rect light per tile.");
             changed |= DragFloatTracked("Shadow Max Distance", &shadow.maxDistance, 0.25f, 0.01f, 10000.0f, "%.2f");
             changed |= DragFloatTracked("Shadow Near Plane", &shadow.nearPlane, 0.005f, 0.0f, 10.0f, "%.3f");
             changed |= DragFloatTracked("Depth Bias (texels)", &shadow.depthBiasTexels, 0.02f, 0.0f, 16.0f, "%.2f");
             changed |= DragFloatTracked("Normal Bias (texels)", &shadow.normalBiasTexels, 0.02f, 0.0f, 16.0f, "%.2f");
-            changed |= DragFloatTracked("Source Radius", &shadow.sourceRadius, 0.002f, 0.0f, 10.0f, "%.3f");
+            if (areaSource)
+                WrappedHint("Softness follows Width and Height. Effective Normal Bias is at least 0.5 texel.");
+            else
+                changed |= DragFloatTracked("Source Radius", &shadow.sourceRadius, 0.002f, 0.0f, 10.0f, "%.3f");
             changed |= CheckboxTracked("Affects Volumetric Fog", &shadow.affectsFog);
             changed |= CheckboxTracked("Affects GI", &shadow.affectsGI);
             changed |= VansGraphics::VansEditorWidgets::PropertyRow("Shadow Caster Mask", [&] { return ImGui::InputScalar("Shadow Caster Mask", ImGuiDataType_U32, &shadow.shadowCasterMask, nullptr, nullptr, "%08X", ImGuiInputTextFlags_CharsHexadecimal); });
@@ -450,7 +457,7 @@ namespace
                     changed |= DragFloatTracked("Height", &light.height, 0.02f, 0.01f, 10000.0f, "%.2f");
                     changed |= DragFloatTracked("Range", &light.range, 0.1f, 0.01f, 10000.0f, "%.2f");
                     changed |= CheckboxTracked("Two Sided", &light.twoSided);
-                    changed |= EditPunctualShadow(light.shadow);
+                    changed |= EditPunctualShadow(light.shadow, false, true);
                     ImGui::TreePop();
                 }
                 ImGui::PopID();

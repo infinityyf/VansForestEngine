@@ -1,6 +1,6 @@
 #pragma once
 
-#include "VansVKBuffer.h"
+#include <vulkan/vulkan.h>
 #include <glm/glm.hpp>
 #include <array>
 #include <cstddef>
@@ -30,12 +30,6 @@ namespace VansGraphics
             VansVKImage* image;
         };
 
-        struct BufferHandles
-        {
-            VkBuffer rayList;
-            VkBuffer traceControl;
-        };
-
         static constexpr std::size_t TargetCount = static_cast<std::size_t>(Target::Count);
 
         VansVKSSR();
@@ -44,13 +38,12 @@ namespace VansGraphics
         void Initialize(VkDevice& device, VkQueue graphics, VansVKCommandBuffer& maintenance,
             VkExtent2D extent, VansRenderPassManager& passes, VansVKImage* hzb);
         void BindGBufferAtIdle(VansRenderPassManager& passes);
-        void ReleaseAtIdle(VkDevice& device);
+        void ReleaseAtIdle();
         void Record(VansVKCommandBuffer& commands, std::uint32_t slot,
             VkDescriptorSetLayout globalLayout, VkDescriptorSet globalSet, const glm::vec2& jitterDelta);
 
         VansVKImage* Image(Target target) const;
         std::array<NamedImage, TargetCount> Images() const;
-        BufferHandles GetBuffers() const;
 
     private:
         bool Allocate(VkDevice& device, VkQueue graphics, VansVKCommandBuffer& maintenance);
@@ -59,14 +52,10 @@ namespace VansGraphics
         VansVKImage* m_HZB = nullptr;
         VkExtent2D m_Extent{};
         VkExtent2D m_TraceExtent{};
-        VansVKBuffer m_RayList;
-        VansVKBuffer m_TraceControl;
         VkDescriptorSetLayout m_TraceLayout = VK_NULL_HANDLE;
         VkDescriptorSetLayout m_TemporalLayout = VK_NULL_HANDLE;
         std::vector<VkDescriptorSet> m_TraceSets;
         std::vector<VkDescriptorSet> m_TemporalSets;
-        VansComputeShader* m_ClassifyShader = nullptr;
-        VansComputeShader* m_PrepareIndirectShader = nullptr;
         VansComputeShader* m_TraceShader = nullptr;
         VansComputeShader* m_TemporalShader = nullptr;
     };

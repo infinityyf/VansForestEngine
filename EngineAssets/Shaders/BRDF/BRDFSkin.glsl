@@ -706,13 +706,13 @@ void CalculateDirectLight_Skin(BRDFData brdfData, float curvature,
         if (shadowMetaIndex != INVALID_SHADOW_INDEX)
         {
             vec3 lightDirection = normalize(rectLight.position_halfW.xyz - brdfData.positionWS);
-            float rectShadow = SampleRectShadowMapBRDF(brdfData.positionWS, brdfData.normal, lightDirection, punctualShadowMap, int(i));
+            float rectShadow = SampleRectShadowMapBRDF(brdfData.positionWS, brdfData.geometricNormal, lightDirection, punctualShadowMap, int(i));
             if (IsRectShadowFallbackSelected(tileLightHdr, i))
             {
                 float distance = length(rectLight.position_halfW.xyz - brdfData.positionWS);
                 rectShadow = BlendPunctualShadowFallback(
                     rectShadow,
-                    SamplePunctualScreenSpaceShadow(brdfData.positionWS, brdfData.normal, lightDirection, distance),
+                    SampleRectScreenSpaceContactShadow(brdfData.positionWS, brdfData.normal, lightDirection, distance),
                     2u, int(i));
             }
             rectD *= rectShadow;
@@ -818,7 +818,7 @@ void CalculateDirectLight_Skin(BRDFData brdfData, float curvature,
         if (shadowMetaIndex != INVALID_SHADOW_INDEX)
         {
             vec3 lightDirection = normalize(rectLight.position_halfW.xyz - brdfData.positionWS);
-            float rectShadow = SampleRectShadowMapBRDF(brdfData.positionWS, brdfData.normal, lightDirection, punctualShadowMap, int(i));
+            float rectShadow = SampleRectShadowMapBRDF(brdfData.positionWS, brdfData.geometricNormal, lightDirection, punctualShadowMap, int(i));
             rectD *= rectShadow;
             rectS *= rectShadow;
         }

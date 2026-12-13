@@ -2876,12 +2876,32 @@ namespace Vans::EditorAPI
     }
 
 	bool EngineAPIImpl::ReloadSceneAnimationDefinitions(std::string& error,
-		VansGraphics::VansAnimationNode* onlyNode)
+		VansGraphics::VansAnimationNode* onlyNode, const std::vector<VansAssetGuid>& changedAssets)
 	{
 		error.clear();
 		auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
 		if (!scene)
 			return true;
+
+		const auto& repository = VansProjectManager::Get().GetAssetObjectRepository();
+		auto isAffected = [&](const std::string& guidText)
+		{
+			if (changedAssets.empty()) return true;
+			VansAssetGuid guid;
+			if (!VansAssetGuid::TryParse(guidText, guid)) return false;
+			std::vector<VansAssetGuid> pending{ guid };
+			std::unordered_set<VansAssetGuid> visited;
+			while (!pending.empty())
+			{
+				const auto current = pending.back(); pending.pop_back();
+				if (!visited.insert(current).second) continue;
+				if (std::find(changedAssets.begin(), changedAssets.end(), current) != changedAssets.end()) return true;
+				VansAssetObjectSnapshotInfo info;
+				if (repository.FindInfo(current, info))
+					pending.insert(pending.end(), info.dependencies.begin(), info.dependencies.end());
+			}
+			return false;
+		};
 
 		struct PendingReload
 		{
@@ -2901,6 +2921,12 @@ namespace Vans::EditorAPI
 			}
 		}
 
+		struct PendingLocalReload
+		{
+			VansGraphics::VansAnimationNode* node;
+			std::vector<VansGraphics::VansLocalAnimatorSetup> setups;
+		};
+		std::vector<PendingLocalReload> localPending;
 		std::vector<PendingReload> pending;
 		for (VansGraphics::VansAnimationNode* node : scene->GetAnimationNodes())
 		{
@@ -2911,9 +2937,24 @@ namespace Vans::EditorAPI
 				preview->second->reloadAnimationOnStop = true;
 				continue;
 			}
+			PendingLocalReload localReload{ node, {} };
+			for (const auto& definition : node->GetLocalAnimators().GetDefinitions())
+			{
+				VansGraphics::VansLocalAnimatorSetup setup;
+				setup.definition = definition;
+				setup.controller = CompileProjectAnimator(definition.animatorGuid, node->GetSkeleton(),
+					VansGraphics::VansAnimatorRuntimeCompileMode::LocalPose, false,
+					node->GetController()->GetAnimationRigAssetGuid(), error);
+				const auto mask = ResolveProjectAnimationObject<VansGraphics::VansBoneMaskAsset>(
+					definition.maskGuid, Vans::VansAssetType::BoneMask, error);
+				if (!setup.controller || !mask) return false;
+				setup.mask = *mask;
+				localReload.setups.push_back(std::move(setup));
+			}
+			if (!localReload.setups.empty()) localPending.push_back(std::move(localReload));
 			if (VansGraphics::VansAnimationController* previous = node->GetController())
 			{
-				if (!node->GetAnimatorAssetGuid().empty())
+				if (!node->GetAnimatorAssetGuid().empty() && (isAffected(node->GetAnimatorAssetGuid()) || isAffected(previous->GetAnimationRigAssetGuid())))
 				{
 					std::string compileError;
 					const auto mode = node->IsRetargetEnabled()
@@ -2942,7 +2983,7 @@ namespace Vans::EditorAPI
 			{
 				const std::string& sourceAnimatorGuid =
 					node->GetRetargetRuntimeDesc().sourceAnimatorAssetGuid;
-				if (!sourceAnimatorGuid.empty())
+				if (!sourceAnimatorGuid.empty() && (isAffected(sourceAnimatorGuid) || isAffected(node->GetRetargetSourceController()->GetAnimationRigAssetGuid())))
 				{
 					VansGraphics::VansAnimationController* previous = node->GetRetargetSourceController();
 					std::string compileError;
@@ -2983,6 +3024,9 @@ namespace Vans::EditorAPI
 				return false;
 			}
 		}
+		for (auto& reload : localPending)
+			if (!reload.node->ConfigureLocalAnimators(std::move(reload.setups), error))
+				return false;
 		return true;
 	}
 
@@ -9293,7 +9337,9 @@ namespace Vans::EditorAPI
 
 	void EngineAPIImpl::SetPlayState(EnginePlayState state)
 	{
-		if (m_PlayState == state)
+		// A runtime scene switch can unload the script/plugin session while
+		// the editor stays in Play. Reacquire it before the next script update.
+		if (m_PlayState == state && state != EnginePlayState::Play)
 			return;
 
 		const EnginePlayState previousState = m_PlayState;
@@ -9320,6 +9366,19 @@ namespace Vans::EditorAPI
             if(scene && scene->GetNavigationWorld() && !scene->SynchronizeNavigation(navigationError))
             { VANS_LOG_ERROR("[Navigation] Cannot enter Gameplay: "<<navigationError); return; }
         }
+		if (m_ScriptContext && state == EnginePlayState::Edit)
+			m_ScriptContext->StopRuntimePlugins();
+		if (m_ScriptContext && state != EnginePlayState::Edit)
+		{
+			std::string error;
+			if (!m_ScriptContext->StartRuntimePlugins(error))
+			{
+				VANS_LOG_ERROR("[Plugins] Cannot enter Gameplay: " << error);
+				if (previousState == EnginePlayState::Play) m_PlayState = EnginePlayState::Pause;
+				return;
+			}
+		}
+		if (m_PlayState == state) return;
 		m_PlayState = state;
         UpdateGameCursorViewport(false);
         if (state == EnginePlayState::Edit)

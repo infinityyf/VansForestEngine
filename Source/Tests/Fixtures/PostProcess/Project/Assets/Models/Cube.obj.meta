@@ -1,0 +1,14 @@
+{
+  "guid": "671a671e-56f5-55d1-b093-de8cdf19457d",
+  "importer": "ModelImporter",
+  "version": 1,
+  "settings": {
+    "generateNormals": "ifMissing",
+    "generateTangents": true,
+    "importMaterials": false,
+    "importAnimations": false,
+    "buildRayTracingData": true,
+    "collision": "none"
+  },
+  "subAssets": {}
+}

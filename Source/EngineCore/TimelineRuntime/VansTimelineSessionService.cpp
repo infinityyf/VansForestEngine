@@ -231,6 +231,7 @@ void VansTimelineSessionService::ReconcileChildSessions(Session& session)
 					output.seekPolicy,
 					child->clock->Sample(child->clockHandle).discontinuitySerial, false);
 				if (child->traversal.empty()) QueueStationaryEvaluation(*child);
+				child->effectivePlaybackRate = session.effectivePlaybackRate * section.playRate * (section.reverse ? -1.0 : 1.0);
 				Evaluate(childIt->second, VansTimelineEvaluationPhase::PostScript);
 				if (HasNewSessionError(childIt->second, firstDiagnostic))
 				{
@@ -329,6 +330,7 @@ VansTimelineSessionResult VansTimelineSessionService::Create(const VansTimelineS
 	session.root = desc.root;
 	session.timeline = desc.timeline;
 	session.playRate = std::abs(desc.playRate);
+	session.effectivePlaybackRate = desc.playRate;
 	session.direction = desc.playRate < 0.0 ? -1 : 1;
 	session.loopMode = desc.loopMode;
 	session.loopCount = std::max(1, desc.loopCount);
@@ -639,11 +641,13 @@ void VansTimelineSessionService::Advance(VansTimelineSessionHandle handle, doubl
 			"A Timeline clock-rate extension returned an invalid rate");
 		return;
 	}
+	// 保留实际时钟倍率供有独立传输的输出消费，不在 Audio 等领域重算。
 	const long double scaled = static_cast<long double>(deltaSeconds) *
 		session->timeline->Timebase().ticksPerSecond * session->playRate * localClockRate +
 		session->subTickRemainder;
 	const VansTimelineTick delta = static_cast<VansTimelineTick>(std::trunc(scaled));
 	session->subTickRemainder = static_cast<double>(scaled - delta);
+	session->effectivePlaybackRate = session->playRate * localClockRate * session->direction;
 	if (session->drivesClock)
 		session->clock->Advance(session->clockHandle, delta * session->direction);
 	const VansTimelineClockSample sample = session->clock->Sample(session->clockHandle);
@@ -724,6 +728,9 @@ void VansTimelineSessionService::Evaluate(
 	for (VansTimelineEvaluationOutput& output : session->outputs)
 	{
 		output.editorPreview = editorPreview;
+		const Session* transportOwner = session->kind == VansTimelineSessionKind::SubTimeline ? Resolve(session->root) : session;
+		output.playbackState = transportOwner ? transportOwner->state : session->state;
+		output.playbackRate = session->effectivePlaybackRate;
 		const VansCompiledTimelineTrack* track = output.trackIndex < session->timeline->Tracks(output.phase).size()
 			? &session->timeline->Tracks(output.phase)[output.trackIndex] : nullptr;
 		output.applierSlot = m_Appliers.SlotOf(output.typeId);

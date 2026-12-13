@@ -17,6 +17,7 @@ layout(set=1, binding=7, std430) readonly buffer HairGIProbeStateBuffer
 #include "../GI/GIProbeLayoutData.glsl"
 // Transparent receivers query world-space probe moments. Opaque screen receiver
 // records and SSGI history describe a different surface and cannot be reused.
+#define GI_TETRAHEDRAL_FILTER
 #include "../GI/GIProbeCommon.glsl"
 vec4 SampleHairGIRegion(uint region, vec3 position, GIReceiverNormals normal, float biasScale)
 {

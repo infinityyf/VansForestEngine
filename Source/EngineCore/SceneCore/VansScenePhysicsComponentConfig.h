@@ -1,4 +1,5 @@
 #pragma once
+#include "../PhysicsCore/VansPhysicsHingeSettings.h"
 
 #include <array>
 #include <cstdint>
@@ -17,6 +18,8 @@ struct VansScenePhysicsMaterialConfig
 
 struct VansScenePhysicsNodeConfig
 {
+    std::optional<VansEngine::VansPhysicsHingeSettings> hinge;
+    std::string validationError;
 	std::optional<bool> enabled;
 	std::optional<std::string> bodyType;
 	std::optional<std::string> colliderType;

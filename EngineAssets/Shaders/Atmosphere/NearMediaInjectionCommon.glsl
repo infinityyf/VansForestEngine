@@ -34,15 +34,10 @@ layout(set = 1, binding = 7, std430) readonly buffer LocalFogVolumes
     LocalFogVolume volumes[];
 } uLocalFogVolumes;
 
-layout(set = 1, binding = 8, std430) readonly buffer LocalFogTileHeaders
+layout(set = 1, binding = 8, std430) readonly buffer LocalFogTileMasks
 {
-    uvec2 headers[];
-} uLocalFogTileHeaders;
-
-layout(set = 1, binding = 9, std430) readonly buffer LocalFogTileIndices
-{
-    uint indices[];
-} uLocalFogTileIndices;
+    uvec2 masks[];
+} uLocalFogTileMasks;
 
 #include "LocalFogFieldSampling.glsl"
 #include "LocalFogFlowAdvection.glsl"
@@ -146,9 +141,9 @@ void main()
     if (any(greaterThanEqual(voxel, gridSize)))
         return;
 
-    float nearViewDepth = uLocal.depthRangeAndGrid.x;
-    float farViewDepth = uLocal.depthRangeAndGrid.y;
-    float slicePower = uLocal.sliceHistoryAndVolumeCount.x;
+    float nearViewDepth = uLocalMedia.depthRangeAndGrid.x;
+    float farViewDepth = uLocalMedia.depthRangeAndGrid.y;
+    float slicePower = uLocalMedia.sliceHistoryAndJitter.x;
     vec2 uv = (vec2(voxel.xy) + 0.5) / vec2(gridSize.xy);
     vec3 rayDirection = AtmosphereWorldDirectionFromUv(uv);
     float sliceStartViewDepth = NearMediaSliceViewDepth(float(voxel.z),
@@ -182,7 +177,7 @@ void main()
         length((cornerRay3 - rayDirection) * sliceEndDistance)));
 #endif
 
-    float subFroxelJitter = uLocal.localFogTileGridAndLimits.w > 0.5
+    float subFroxelJitter = uLocalMedia.sliceHistoryAndJitter.w > 0.5
         ? NearMediaSubFroxelJitter(
             uvec2(voxel.xy), uint(max(FrameIndex, 0.0)))
         : 0.5;
@@ -192,19 +187,13 @@ void main()
     current.emissiveWeight = vec4(0.0);
     float particleActivity = 0.0;
 
-    uint volumeCount = min(uint(uLocal.sliceHistoryAndVolumeCount.w + 0.5), 64u);
-    uint localFogTileIndex = uint(voxel.y) * uint(gridSize.x) + uint(voxel.x);
-    uvec2 localFogHeader = uLocalFogTileHeaders.headers[localFogTileIndex];
-    bool localFogTileOverflow = localFogHeader.y == 0xffffffffu;
-    uint candidateCount = localFogTileOverflow
-        ? volumeCount : min(localFogHeader.y, volumeCount);
-    for (uint candidateIndex = 0u; candidateIndex < candidateCount; ++candidateIndex)
+    // Visit the two 32-bit words in upload order, including tiles with all 64 volumes.
+    uvec2 mask = uLocalFogTileMasks.masks[voxel.y * gridSize.x + voxel.x];
+    while (any(notEqual(mask, uvec2(0u))))
     {
-        uint volumeIndex = localFogTileOverflow
-            ? candidateIndex
-            : uLocalFogTileIndices.indices[localFogHeader.x + candidateIndex];
-        if (volumeIndex >= volumeCount)
-            continue;
+        uint word = mask.x != 0u ? 0u : 1u;
+        uint volumeIndex = word * 32u + uint(findLSB(mask[word]));
+        mask[word] &= mask[word] - 1u;
         LocalFogVolume volume = uLocalFogVolumes.volumes[volumeIndex];
 
         float overlapStartDistance;

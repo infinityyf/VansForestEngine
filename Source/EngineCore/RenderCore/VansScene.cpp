@@ -1020,6 +1020,10 @@ void VansGraphics::VansScene::UpdateGlobalDescriptorSetFor(VkDescriptorSet globa
 
     auto* passes = VansRenderPassManager::GetInstance();
     auto& worldShadow = passes->GetWorldShadowImage();
+    // 同一深度图的非比较读取；矩形 PCSS 搜索 blocker，不新增图像或绘制。
+    descManager->WriteImageDescriptor(globalSet, GLOBAL_BINDING_PUNCTUAL_SHADOW_RAW,
+        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        passes->GetPunctualShadowRawDescriptorInfos(passes->GetCascadeShadowSampler()));
     descManager->WriteImageDescriptor(globalSet, GLOBAL_BINDING_WORLD_SHADOW_DEPTH,
         VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, {{worldShadow.GetSampler(), worldShadow.GetImageView(),
             VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL}});
@@ -1486,7 +1490,6 @@ void VansGraphics::VansScene::UnloadScene(VansVKDevice* device)
     m_ParticleManager.WaitForUpdateAndSwap();
     VANS_ASSERT_MAIN_THREAD();
 	m_SceneState = VansSceneState::Unloading;
-    ClearPostProcessOverride();
     ResetRenderSourcePublication();
 	m_GIVoxelSourceManager.Clear();
 	++m_RenderSceneEpoch;
@@ -1494,6 +1497,9 @@ void VansGraphics::VansScene::UnloadScene(VansVKDevice* device)
 	m_TerrainInteraction = {};
 
 	VANS_LOG("[VansScene] UnloadScene started");
+	// 脚本先释放其 GAF、演出与 UI 资源；所属 runtime 必须仍可查询和撤销。
+	if (auto* scripts = VansScriptContext::GetInstance(); scripts && scripts->GetScene() == this)
+		scripts->ClearTrackedModules();
 	// Scene CPU 对象销毁前只发布稳定句柄 destroy；RT 不得接收即将悬空的 node 指针。
 	for (const auto& [node, binding] : m_MainRenderProxyBindings)
 	{
@@ -1515,6 +1521,8 @@ void VansGraphics::VansScene::UnloadScene(VansVKDevice* device)
 	m_CombatSurfaces.reset();
 	if (m_TimelineRuntime)
 		m_TimelineRuntime->Clear();
+    m_PostProcessCompositor.Clear();
+    m_PostProcessLayerScratch.clear();
 	if (m_VirtualCameraParameters)
 		m_VirtualCameraParameters->Clear();
 	if (m_RuntimeWorld)
@@ -1574,11 +1582,6 @@ void VansGraphics::VansScene::UnloadScene(VansVKDevice* device)
     m_ParticleManager.Shutdown();
     m_ParticleSources.clear();
 
-	// ScriptContext 中的 tracked modules 也一并清理。
-	if (VansScriptContext::GetInstance())
-	{
-		VansScriptContext::GetInstance()->ClearTrackedModules();
-	}
 	VANS_LOG("[VansScene] Step 2b: script modules and particles cleared");
 
 	// ── 3-5. 清理物理节点 / 载具 / 布料（需要持有物理线程锁）─────────────
@@ -2057,24 +2060,20 @@ void VansGraphics::VansScene::SyncLightTransforms()
             if (!runtimeLight->lightManager || runtimeLight->lightIndex < 0)
                 continue;
 
-            glm::mat4 cookieWorld = glm::translate(glm::mat4(1.0f), t.m_Position);
-            cookieWorld = glm::rotate(cookieWorld, glm::radians(t.m_Rotation.z), glm::vec3(0,0,1));
-            cookieWorld = glm::rotate(cookieWorld, glm::radians(t.m_Rotation.y), glm::vec3(0,1,0));
-            cookieWorld = glm::rotate(cookieWorld, glm::radians(t.m_Rotation.x), glm::vec3(1,0,0));
+            glm::mat4 rigidWorld = glm::translate(glm::mat4(1.0f), t.m_Position);
+            rigidWorld = glm::rotate(rigidWorld, glm::radians(t.m_Rotation.z), glm::vec3(0,0,1));
+            rigidWorld = glm::rotate(rigidWorld, glm::radians(t.m_Rotation.y), glm::vec3(0,1,0));
+            rigidWorld = glm::rotate(rigidWorld, glm::radians(t.m_Rotation.x), glm::vec3(1,0,0));
             const unsigned cookieKind = static_cast<unsigned>(runtimeLight->kind);
             if (VansLightCookieOffset(cookieKind) + runtimeLight->lightIndex < VANS_LIGHT_COOKIE_COUNT)
-                runtimeLight->lightManager->SetCookieTransform(cookieKind, runtimeLight->lightIndex, cookieWorld);
+                runtimeLight->lightManager->SetCookieTransform(cookieKind, runtimeLight->lightIndex, rigidWorld);
 
             if (type == Vans::VansRuntimeComponentType_DirectionalLight)
             {
                 auto& lights = runtimeLight->lightManager->GetDirectionLights();
                 if (runtimeLight->lightIndex >= (int)lights.size())
                     continue;
-                glm::mat4 rotMat = glm::mat4(1.0f);
-                rotMat = glm::rotate(rotMat, glm::radians(t.m_Rotation.z), glm::vec3(0.0f, 0.0f, 1.0f));
-                rotMat = glm::rotate(rotMat, glm::radians(t.m_Rotation.y), glm::vec3(0.0f, 1.0f, 0.0f));
-                rotMat = glm::rotate(rotMat, glm::radians(t.m_Rotation.x), glm::vec3(1.0f, 0.0f, 0.0f));
-                glm::vec3 forward = glm::normalize(glm::vec3(rotMat[2]));
+                glm::vec3 forward = glm::normalize(glm::vec3(rigidWorld[2]));
                 // m_Direction = 朝向光源方向（与光线传播方向相反）
                 lights[runtimeLight->lightIndex].m_Direction = -forward;
                 continue;
@@ -2095,14 +2094,10 @@ void VansGraphics::VansScene::SyncLightTransforms()
                     continue;
                 lights[runtimeLight->lightIndex].m_Position = t.m_Position;
 
-                glm::mat4 rotMat = glm::mat4(1.0f);
-                rotMat = glm::rotate(rotMat, glm::radians(t.m_Rotation.z), glm::vec3(0.0f, 0.0f, 1.0f));
-                rotMat = glm::rotate(rotMat, glm::radians(t.m_Rotation.y), glm::vec3(0.0f, 1.0f, 0.0f));
-                rotMat = glm::rotate(rotMat, glm::radians(t.m_Rotation.x), glm::vec3(1.0f, 0.0f, 0.0f));
                 // 聚光灯 shader 使用“受光点指向灯”的方向做比较。
                 // Unity 中的聚光灯沿本地 -Z 发光，因此本地 +Z 是 GPU 侧用于
                 // 光照、阴影、体积雾和 IES 的锥体轴方向。
-                glm::vec3 towardLight = glm::normalize(glm::vec3(rotMat[2]));
+                glm::vec3 towardLight = glm::normalize(glm::vec3(rigidWorld[2]));
                 lights[runtimeLight->lightIndex].m_Direction = towardLight;
                 continue;
             }
@@ -2112,13 +2107,9 @@ void VansGraphics::VansScene::SyncLightTransforms()
                 auto& lights = runtimeLight->lightManager->GetRectLights();
                 if (runtimeLight->lightIndex >= (int)lights.size())
                     continue;
-                glm::mat4 rotMat = glm::mat4(1.0f);
-                rotMat = glm::rotate(rotMat, glm::radians(t.m_Rotation.z), glm::vec3(0.0f, 0.0f, 1.0f));
-                rotMat = glm::rotate(rotMat, glm::radians(t.m_Rotation.y), glm::vec3(0.0f, 1.0f, 0.0f));
-                rotMat = glm::rotate(rotMat, glm::radians(t.m_Rotation.x), glm::vec3(1.0f, 0.0f, 0.0f));
-                glm::vec3 right   = glm::normalize(glm::vec3(rotMat[0]));   // local +X
-                glm::vec3 up      = glm::normalize(glm::vec3(rotMat[1]));   // local +Y
-                glm::vec3 forward = glm::normalize(glm::vec3(rotMat[2]));   // local +Z
+                glm::vec3 right   = glm::normalize(glm::vec3(rigidWorld[0]));   // local +X
+                glm::vec3 up      = glm::normalize(glm::vec3(rigidWorld[1]));   // local +Y
+                glm::vec3 forward = glm::normalize(glm::vec3(rigidWorld[2]));   // local +Z
                 lights[runtimeLight->lightIndex].m_Position = t.m_Position;
                 lights[runtimeLight->lightIndex].m_Right    = right;
                 lights[runtimeLight->lightIndex].m_Up       = up;
@@ -4385,76 +4376,19 @@ void VansGraphics::VansScene::DestroyEntityAfterGeometryRetired(
         << "' active=" << m_TransformSlotAllocator.GetActiveCount());
 }
 
-namespace
-{
-bool SameScopedPostProcess(const VansGraphics::VansPostProcessProfile& a,
-    const VansGraphics::VansPostProcessProfile& b)
-{
-    for (const auto& field : VansGraphics::VansPostProcessFields())
-        if (field.Read(a) != field.Read(b)) return false;
-    return true;
-}
-}
 bool VansGraphics::VansScene::BeginPostProcessOverride(const std::string& owner,
     std::uint64_t& token, VansPostProcessProfile& base, std::string& error)
 {
-    error.clear();
-    if (owner.empty() || m_PostProcessOverride.active)
-    { error = "Post-process owner unavailable or already active"; return false; }
-    m_PostProcessOverride.active = true;
-    m_PostProcessOverride.owner = owner;
-    m_PostProcessOverride.token = ++m_PostProcessOverrideSerial;
-    m_PostProcessOverride.base = m_PostProcessProfile;
-    m_PostProcessOverride.last = m_PostProcessProfile;
-    token = m_PostProcessOverride.token; base = m_PostProcessProfile;
-    return true;
-}
-bool VansGraphics::VansScene::CheckPostProcessOverride(const std::string& owner,
-    std::uint64_t token, std::string& error)
-{
-    if (!m_PostProcessOverride.active || owner != m_PostProcessOverride.owner ||
-        token != m_PostProcessOverride.token)
-    { error = "Stale or foreign post-process token"; return false; }
-    if (!SameScopedPostProcess(m_PostProcessProfile, m_PostProcessOverride.last))
-    {
-        // Preserve externally changed author fields, remove only our untouched transient fields.
-        auto rebased = m_PostProcessProfile;
-        for (const auto& field : VansPostProcessFields())
-            if (field.Read(m_PostProcessProfile) == field.Read(m_PostProcessOverride.last))
-                field.Write(rebased, field.Read(m_PostProcessOverride.base));
-        m_PostProcessProfile = rebased;
-        m_PostProcessOverride = {};
-        error = "Post-process owner invalidated by external profile change";
-        return false;
-    }
-    return true;
+    base=m_PostProcessProfile;
+    return m_PostProcessCompositor.Begin(owner,0,token,error);
 }
 bool VansGraphics::VansScene::UpdatePostProcessOverride(const std::string& owner,
-    std::uint64_t token, const VansPostProcessProfile& value, std::string& error)
+    std::uint64_t token,const VansPostProcessProfile& value,std::string& error)
 {
-    if (!CheckPostProcessOverride(owner, token, error) || !VansValidatePostProcessProfile(value, error)) return false;
-    auto output = m_PostProcessProfile;
-    for (const auto& field : VansPostProcessFields())
-        field.Write(output, field.Read(value));
-    m_PostProcessProfile = output; m_PostProcessOverride.last = output;
-    return true;
+    return m_PostProcessCompositor.Update(owner,token,VansFullPostProcessPatch(value),1.0f,error);
 }
 bool VansGraphics::VansScene::ReleasePostProcessOverride(const std::string& owner,
-    std::uint64_t token, std::string& error)
+    std::uint64_t token,std::string& error)
 {
-    if (!CheckPostProcessOverride(owner, token, error)) return false;
-    for (const auto& field : VansPostProcessFields())
-        field.Write(m_PostProcessProfile, field.Read(m_PostProcessOverride.base));
-    m_PostProcessOverride = {};
-    return true;
+    return m_PostProcessCompositor.Release(owner,token,error);
 }
-void VansGraphics::VansScene::ClearPostProcessOverride()
-{
-    if (m_PostProcessOverride.active)
-    {
-        std::string error;
-        ReleasePostProcessOverride(m_PostProcessOverride.owner, m_PostProcessOverride.token, error);
-    }
-    m_PostProcessOverride = {};
-}
-

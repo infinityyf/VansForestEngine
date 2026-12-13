@@ -2896,6 +2896,14 @@ bool TestGAFActionHostLifecycleContract()
 		oversizedPayloadRequest.context).error == Vans::VansActionError::Budget,
 		"Action Host accepted a Context payload above the project budget")) return false;
 	const Vans::VansActionResult limitedFirst = limitedHost.Activate(limitedRequest);
+	Vans::VansActionEvent oversizedEvent;
+	oversizedEvent.stableName = "Event.Test.PayloadBudget";
+	oversizedEvent.type = Vans::VansMakeStableId<Vans::VansActionFieldIdTag>(oversizedEvent.stableName);
+	oversizedEvent.payload = Vans::VansSerializedValue::Object({
+		{ "data", Vans::VansSerializedValue::String(std::string(64, 'x')) } });
+	if (!ExpectGAF(limitedFirst && !limitedHost.EnqueueEvent(limitedFirst.action, oversizedEvent, error) &&
+		limitedHost.Query(limitedFirst.action)->recentEvents.empty(),
+		"Oversized Action event was published before its payload budget check")) return false;
 	const Vans::VansActionResult limitedBlocked = limitedHost.Activate(limitedRequest);
 	if (!ExpectGAF(limitedFirst && !limitedBlocked &&
 		limitedBlocked.error == Vans::VansActionError::Budget,

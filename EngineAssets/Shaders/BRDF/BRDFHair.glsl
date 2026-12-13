@@ -85,30 +85,31 @@ float HairFresnel(float cosine)
 vec3 EvaluateHairScattering(HairData hair,vec3 L)
 {
     float si=clamp(dot(hair.tangentWS,L),-1.0,1.0);
-    float so=hair.sinView;
-    float ci=sqrt(max(0.0,1.0-si*si)), co=hair.cosView;
+    float so=hair.sinView, co=hair.cosView, ci=sqrt(max(0.0,1.0-si*si));
     vec3 lp=L-si*hair.tangentWS, vp=hair.viewDirWS-so*hair.tangentWS;
     float phi=atan(dot(hair.tangentWS,cross(vp,lp)),dot(vp,lp)+1e-10);
     float scale=hair.azimuthalScale;
     vec4 m;
     for(int p=0;p<4;++p)
         m[p]=HairM(si,ci,hair.sinOutgoing[p],hair.cosOutgoing[p],hair.variance[p]);
-    vec3 sigmaA=hair.absorption;
     float cosT=sqrt(max(1e-6,1.0-so*so/(1.55*1.55)));
     vec3 result=vec3(0.0);
-    const float offsets[3]=float[3](-0.7745966692,0.0,0.7745966692);
-    const float weights[3]=float[3](0.2777777778,0.4444444444,0.2777777778);
-    for(int q=0;q<3;++q)
+    for(int q=0;q<2;++q)
     {
-        float h=offsets[q], go=asin(h), gt=asin(h*co/sqrt(1.55*1.55-so*so));
+        float h=q==0?0.0:0.7745966692;
+        float go=asin(h), gt=asin(h*co/sqrt(1.55*1.55-so*so));
         float f=HairFresnel(co*sqrt(1.0-h*h));
-        vec3 tr=exp(-sigmaA*(2.0*cos(gt)/cosT));
-        vec3 a0=vec3(f), a1=(1.0-f)*(1.0-f)*tr, a2=a1*tr*f;
+        vec3 tr=exp(-hair.absorption*(2.0*cos(gt)/cosT));
+        vec3 a1=(1.0-f)*(1.0-f)*tr, a2=a1*tr*f;
         vec3 residual=a2*tr*f/max(vec3(1e-6),vec3(1.0)-tr*f);
-        result+=weights[q]*(m.x*a0*HairN(phi+2.0*go,scale)
-            +m.y*a1*HairN(phi-2.0*gt+2.0*go-HAIR_PI,scale)
-            +m.z*a2*HairN(phi-4.0*gt+2.0*go-2.0*HAIR_PI,scale)
-            +m.w*residual/(2.0*HAIR_PI));
+        for(int j=0;j<=q;++j)
+        {
+            result+=(q==0?0.4444444444:0.2777777778)*(m.x*f*HairN(phi+2.0*go,scale)
+                +m.y*a1*HairN(phi-2.0*gt+2.0*go-HAIR_PI,scale)
+                +m.z*a2*HairN(phi-4.0*gt+2.0*go-2.0*HAIR_PI,scale)
+                +m.w*residual/(2.0*HAIR_PI));
+            go=-go; gt=-gt;
+        }
     }
     return result;
 }
@@ -123,17 +124,18 @@ vec3 EvaluateHairEnvironment(HairData hair,vec3 position,vec3 normal)
     vec3 radial=hair.viewDirWS-T*so;
     radial=dot(radial,radial)>1e-10?normalize(radial):normal;
     vec3 ortho=normalize(cross(T,radial));
-    vec3 lowFrequency=0.5*(SampleHairLowFrequency(position,normal)+
-        SampleHairLowFrequency(position,-normal));
+    vec3 lowFrequency = vec3(0.0);
+    for (int side = 0; side < 2; ++side)
+        lowFrequency += SampleHairLowFrequency(position, side == 0 ? normal : -normal);
+    lowFrequency *= 0.5;
     vec3 result=vec3(0.0);
     const float offsets[3]=float[3](-0.7745966692,0.0,0.7745966692);
     const float weights[3]=float[3](0.2777777778,0.4444444444,0.2777777778);
     for(int q=0;q<3;++q)
     {
-        float h=offsets[q], go=asin(h);
+        float h=offsets[q], phi=-2.0*asin(h);
         float f=HairFresnel(co*sqrt(1.0-h*h));
         float si=clamp(-hair.sinOutgoing.x,-1.0,1.0);
-        float phi=-2.0*go;
         vec3 L=T*si+sqrt(max(0.0,1.0-si*si))*(radial*cos(phi)+ortho*sin(phi));
         float rough=max(hair.longitudinalRoughness,hair.azimuthalRoughness);
         result+=weights[q]*(f*SampleHairEnvironmentRadiance(position,normal,L,rough)

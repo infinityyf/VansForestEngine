@@ -68,6 +68,7 @@ vec3 RainDirectSpecular(
     BRDFData brdf;
     brdf.albedo = vec3(0.0);
     brdf.normal = normalWS;
+    brdf.geometricNormal = normalWS;
     brdf.roughness = RainOpticalRoughness;
     brdf.metallic = 0.0;
     brdf.ao = 1.0;

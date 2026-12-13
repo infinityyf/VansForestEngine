@@ -82,6 +82,67 @@ namespace
         p.m_EnableFilmGrain = m_EnablePostProcess && m_EnableFilmGrain;
         p.m_FilmGrainIntensity = m_FilmGrainIntensity;
         PrepareWhiteBalance(m_TemperatureKelvin, m_Tint, p);
+        p.m_GradingSettings[0]=static_cast<float>(m_ColorGradingDomain);
+        p.m_GradingSettings[1]=m_ShadowsMax; p.m_GradingSettings[2]=m_HighlightsMin;
+        p.m_GradingSettings[3]=m_EnablePostProcess && m_EnableColorGrading && m_EnableTonalGrading ? 1.0f : 0.0f;
+        p.m_GlobalGamma[0]=m_ColorGammaR; p.m_GlobalOffset[0]=m_ColorOffsetR;
+        p.m_GlobalGamma[1]=m_ColorGammaG; p.m_GlobalOffset[1]=m_ColorOffsetG;
+        p.m_GlobalGamma[2]=m_ColorGammaB; p.m_GlobalOffset[2]=m_ColorOffsetB;
+        p.m_TonalGrading[0][0][0]=m_ShadowsSaturation;
+        p.m_TonalGrading[0][0][1]=m_ShadowsSaturation;
+        p.m_TonalGrading[0][0][2]=m_ShadowsSaturation;
+        p.m_TonalGrading[0][1][0]=m_ShadowsContrastR;
+        p.m_TonalGrading[0][1][1]=m_ShadowsContrastG;
+        p.m_TonalGrading[0][1][2]=m_ShadowsContrastB;
+        p.m_TonalGrading[0][2][0]=m_ShadowsGammaR;
+        p.m_TonalGrading[0][2][1]=m_ShadowsGammaG;
+        p.m_TonalGrading[0][2][2]=m_ShadowsGammaB;
+        p.m_TonalGrading[0][3][0]=m_ShadowsGainR;
+        p.m_TonalGrading[0][3][1]=m_ShadowsGainG;
+        p.m_TonalGrading[0][3][2]=m_ShadowsGainB;
+        p.m_TonalGrading[0][4][0]=m_ShadowsOffsetR;
+        p.m_TonalGrading[0][4][1]=m_ShadowsOffsetG;
+        p.m_TonalGrading[0][4][2]=m_ShadowsOffsetB;
+        p.m_TonalGrading[1][0][0]=m_MidtonesSaturation;
+        p.m_TonalGrading[1][0][1]=m_MidtonesSaturation;
+        p.m_TonalGrading[1][0][2]=m_MidtonesSaturation;
+        p.m_TonalGrading[1][1][0]=m_MidtonesContrastR;
+        p.m_TonalGrading[1][1][1]=m_MidtonesContrastG;
+        p.m_TonalGrading[1][1][2]=m_MidtonesContrastB;
+        p.m_TonalGrading[1][2][0]=m_MidtonesGammaR;
+        p.m_TonalGrading[1][2][1]=m_MidtonesGammaG;
+        p.m_TonalGrading[1][2][2]=m_MidtonesGammaB;
+        p.m_TonalGrading[1][3][0]=m_MidtonesGainR;
+        p.m_TonalGrading[1][3][1]=m_MidtonesGainG;
+        p.m_TonalGrading[1][3][2]=m_MidtonesGainB;
+        p.m_TonalGrading[1][4][0]=m_MidtonesOffsetR;
+        p.m_TonalGrading[1][4][1]=m_MidtonesOffsetG;
+        p.m_TonalGrading[1][4][2]=m_MidtonesOffsetB;
+        p.m_TonalGrading[2][0][0]=m_HighlightsSaturation;
+        p.m_TonalGrading[2][0][1]=m_HighlightsSaturation;
+        p.m_TonalGrading[2][0][2]=m_HighlightsSaturation;
+        p.m_TonalGrading[2][1][0]=m_HighlightsContrastR;
+        p.m_TonalGrading[2][1][1]=m_HighlightsContrastG;
+        p.m_TonalGrading[2][1][2]=m_HighlightsContrastB;
+        p.m_TonalGrading[2][2][0]=m_HighlightsGammaR;
+        p.m_TonalGrading[2][2][1]=m_HighlightsGammaG;
+        p.m_TonalGrading[2][2][2]=m_HighlightsGammaB;
+        p.m_TonalGrading[2][3][0]=m_HighlightsGainR;
+        p.m_TonalGrading[2][3][1]=m_HighlightsGainG;
+        p.m_TonalGrading[2][3][2]=m_HighlightsGainB;
+        p.m_TonalGrading[2][4][0]=m_HighlightsOffsetR;
+        p.m_TonalGrading[2][4][1]=m_HighlightsOffsetG;
+        p.m_TonalGrading[2][4][2]=m_HighlightsOffsetB;
+        p.m_FilmCurve[0]=m_FilmSlope; p.m_FilmCurve[1]=m_FilmToe; p.m_FilmCurve[2]=m_FilmShoulder;
+        p.m_FilmCurve[3]=m_FilmBlackClip; p.m_FilmCurve[4]=m_FilmWhiteClip;
+        p.m_LocalExposure[0]=m_EnablePostProcess && m_EnableLocalExposure ? 1.0f : 0.0f;
+        p.m_LocalExposure[1]=m_LocalHighlightContrast; p.m_LocalExposure[2]=m_LocalShadowContrast;
+        p.m_LocalExposure[3]=m_LocalDetailStrength; p.m_LocalExposure[4]=m_LocalExposureRadius;
+        p.m_LocalExposure[5]=m_LocalExposureLimitStops; p.m_LocalExposure[6]=m_LocalExposureEdgeStopping;
+        p.m_LensFlare[0]=m_EnablePostProcess && m_EnableLensFlare ? 1.0f : 0.0f;
+        p.m_LensFlare[1]=m_LensFlareIntensity; p.m_LensFlare[2]=m_LensFlareThreshold;
+        p.m_LensFlare[3]=static_cast<float>(m_LensFlareGhostCount); p.m_LensFlare[4]=m_LensFlareGhostSpacing;
+        p.m_LensFlare[5]=m_LensFlareHaloRadius; p.m_LensFlare[6]=m_LensFlareHaloWidth; p.m_LensFlare[7]=m_LensFlareDispersion;
 		p.m_TimelineFadeColorR   = m_TimelineFadeColorR;
 		p.m_TimelineFadeColorG   = m_TimelineFadeColorG;
 		p.m_TimelineFadeColorB   = m_TimelineFadeColorB;
@@ -101,6 +162,7 @@ namespace
 		p.m_DeltaTime = std::clamp(deltaTime, 0.0f, 0.25f);
 		p.m_ExposureCompensation = m_EnablePostProcess ? m_ExposureCompensation : 0.0f;
 		p.m_EnableAutoExposure = m_EnablePostProcess && m_EnableAutoExposure;
+        p.m_EnableLocalExposure = m_EnablePostProcess && m_EnableLocalExposure;
         p.m_LowPercentile = m_MeteringLowPercentile;
         p.m_HighPercentile = m_MeteringHighPercentile;
 		return p;
@@ -131,6 +193,9 @@ namespace
 		p.m_StreakLength = m_BloomStreakLength;
 		p.m_StreakAttenuation = m_BloomStreakAttenuation;
 		p.m_StreakCount = m_BloomStreakCount;
+        p.m_PSFRadius=m_BloomPSFRadius; p.m_PSFAnamorphism=m_BloomPSFAnamorphism;
+        p.m_PSFDiffraction=m_BloomPSFDiffraction; p.m_PSFBlades=m_BloomPSFBlades;
+        p.m_PSFSamples=m_BloomPSFSamples;
 		return p;
 	}
 
@@ -142,7 +207,9 @@ namespace
 		p.m_FocalLengthMm = m_FocalLengthMm;
 		p.m_FStop = m_FStop;
 		p.m_SensorHeightMm = m_SensorHeightMm;
-		p.m_MaxCoC = m_MaxCoC;
+		p.m_MaxCoC = m_MaxCoC*static_cast<float>(renderHeight)/1080.0f;
+        p.m_Samples=m_DOFSamples;p.m_ApertureBlades=m_DOFApertureBlades;
+        p.m_ApertureRoundness=m_DOFApertureRoundness;p.m_Anamorphism=m_DOFAnamorphism;
 		p.m_InvRenderWidth = renderWidth > 0 ? 1.0f / static_cast<float>(renderWidth) : 0.0f;
 		p.m_InvRenderHeight = renderHeight > 0 ? 1.0f / static_cast<float>(renderHeight) : 0.0f;
 		return p;
@@ -191,20 +258,8 @@ namespace VansGraphics
         {error="exposure/minOffsetStops must not exceed maxOffsetStops";return false;}
         if(profile.m_MeteringLowPercentile>=profile.m_MeteringHighPercentile)
         {error="exposure/lowPercentile must be below highPercentile";return false;}
+        if(profile.m_ShadowsMax>=profile.m_HighlightsMin)
+        {error="tonalGrading/shadowsMax must be below highlightsMin";return false;}
         return true;
-    }
-    VansPostProcessProfile VansBlendPostProcessProfile(const VansPostProcessProfile& base,
-        const VansPostProcessProfile& target,float weight)
-    {
-        const float alpha=std::clamp(weight,0.0f,1.0f);
-        VansPostProcessProfile result=base;
-        for(const auto& field:VansPostProcessFields())
-            std::visit([&](auto pointer)
-            {
-                using Type=std::decay_t<decltype(result.*pointer)>;
-                if constexpr(std::is_same_v<Type,float>)result.*pointer=(base.*pointer)+((target.*pointer)-(base.*pointer))*alpha;
-                else result.*pointer=alpha<0.5f?base.*pointer:target.*pointer;
-            },field.member);
-        return result;
     }
 }

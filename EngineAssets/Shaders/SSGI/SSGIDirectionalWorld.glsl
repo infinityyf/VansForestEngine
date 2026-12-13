@@ -27,7 +27,6 @@ SSGIDirectionalWorldStencil SSGI_BuildDirectionalWorldStencil(vec3 receivingPosi
     vec3 candidateMinimum=GI_LayoutRegionMin(0u).xyz,candidateSize=GI_LayoutRegionSize(0u).xyz;
     GIProbeCandidateLayers layers=GI_GatherProbeCandidateLayers(0u,candidateCounts,
         receivingPosition,geometricNormal,candidateMinimum,candidateSize,GI_LayoutRegionSize(0u).w);
-    GI_LayoutQueryBounds(0u,candidateCounts,candidateMinimum,candidateSize);
     ivec2 tileGrid=textureSize(giRadianceAtlas[0],0).xy/GI_RADIANCE_OCTA_RES;
     uint pageCapacity=uint(tileGrid.x*tileGrid.y);
     for(uint layerIndex=0u;layerIndex<(layers.coarseWeight>0.0?2u:1u);++layerIndex)

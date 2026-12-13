@@ -673,7 +673,12 @@ HiZTraceResult TraceHiZ_UV_BoundedTraversal(
                 // 当前像素内没有有效前向交点，跳过该 cell。
                 t = tExit + tEpsilon;
                 rayInvZAtT = max(invZ0 + invZDelta * t, 1e-8);
+#ifdef HIZ_STAY_AT_LEAF_ON_MISS
+                // Charge the usual parent/child round trip without sampling the parent.
+                ++iter;
+#else
                 mipLevel = min(mipLevel + 1, maxMip);
+#endif
             }
             else
             {
@@ -703,32 +708,7 @@ HiZTraceResult TraceHiZ_UV_BoundedHierarchy(
         stride,thickness,iterations,boundaryAdvance,maximumMip,true,false,hiz);
 }
 
-// Compatibility entry point for SSR/SSGI/Water. Punctual contact shadows use
-// the bounded variant so their per-tile Top-K cost remains deterministic.
-HiZTraceResult TraceHiZ_UV(
-    sampler2D hiz,
-    mat4 lastView,
-    mat4 lastProj,
-    vec3 startWS,
-    vec3 dirWS,
-    float maxDistWorld,
-    float traceStride,
-    float thicknessThreshold
-) {
-    return TraceHiZ_UV_Bounded(
-        hiz,
-        lastView,
-        lastProj,
-        startWS,
-        dirWS,
-        maxDistWorld,
-        traceStride,
-        thicknessThreshold,
-        512,
-        0.05);
-}
 
-// --- 新增：ReSTIR 蓄水池 Buffer ---
 struct ReservoirData 
 {
     vec4 state;   // x: w_sum (权重和), y: M (样本数), z: W (最终权重), w: sampleIndex (选中的索引)

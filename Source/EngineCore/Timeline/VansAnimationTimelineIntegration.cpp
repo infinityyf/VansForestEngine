@@ -169,11 +169,17 @@ struct VansAnimationRestoreState
 	VansComponentHandle component;
 	VansSlotPlaybackHandle playback;
 	bool sourceController = false;
+	std::string animatorInstanceId;
+	std::uint64_t localGeneration = 0;
 };
 
 VansAnimationController* PlaybackController(VansAnimationNode* node, const VansAnimationRestoreState& state)
 {
-	return node ? (state.sourceController ? node->GetRetargetSourceController() : node->GetController()) : nullptr;
+	if (!node) return nullptr;
+	if (!state.animatorInstanceId.empty())
+		return state.localGeneration == node->GetLocalAnimators().GetGeneration()
+			? node->GetLocalAnimators().Find(state.animatorInstanceId) : nullptr;
+	return state.sourceController ? node->GetRetargetSourceController() : node->GetController();
 }
 
 class VansAnimationTimelineApplier final : public IVansTimelineOutputApplier
@@ -206,10 +212,13 @@ public:
 		const VansTimelineCompiledDataReader reader(context.timeline.CompiledBytes(), context.timeline.CompiledValues());
 		const std::string slot = String(reader, context.section->extensionData, 0);
 		const std::string layer = String(reader, context.section->extensionData, 1);
+		const std::string animatorInstanceId = String(reader, context.section->extensionData, 8);
 		if (slot.empty()) return { VansTimelineApplyStatus::Failed, {}, "Animation slot is missing" };
 		// 首次播放沿 AnimationNode 的唯一槽路由；后续驱动/恢复使用同一个控制器。
 		const auto* existing = m_State.ResolveWriter(context.writer);
-		auto* controller = existing ? PlaybackController(node, *existing) : node->ResolveSlotPlaybackController(slot);
+		auto* controller = existing ? PlaybackController(node, *existing)
+			: animatorInstanceId.empty() ? node->ResolveSlotPlaybackController(slot)
+				: node->GetLocalAnimators().Find(animatorInstanceId);
 		if (!controller) return { VansTimelineApplyStatus::Failed, {}, "Animation slot is unavailable" };
 		const bool sourceController = controller == node->GetRetargetSourceController();
 		const VansAnimationSlotDefinition* slotDefinition = controller->FindSlotDefinition(slot);
@@ -271,7 +280,8 @@ public:
 			}
 			request.tag = context.track.id + ":" + context.section->id;
 			return VansAnimationRestoreState{ context.writer, component,
-				controller->PlaySlot(slot, request), sourceController };
+				controller->PlaySlot(slot, request), sourceController, animatorInstanceId,
+				node->GetLocalAnimators().GetGeneration() };
 		});
 		if (!state || !state->playback)
 			return { VansTimelineApplyStatus::Failed, {}, "Animation controller rejected the Timeline slot" };
@@ -287,7 +297,7 @@ public:
 		if (!controller->DriveSlot(state->playback, seconds, weight))
 			return { VansTimelineApplyStatus::Failed, {}, "Animation Timeline slot drive failed" };
 		const VansTimelineResourceId resource{ VansStableHash64("Animation.Slot"),
-			VansStableHash64(std::to_string(target.entity.index) + "#" + slot) };
+			VansStableHash64(std::to_string(target.entity.index) + "#" + animatorInstanceId + "#" + slot) };
 		return { VansTimelineApplyStatus::Applied, { restore, {}, {}, resource } };
 	}
 	bool Restore(VansTimelineRestoreToken token) override
@@ -313,6 +323,8 @@ struct VansParameterRestoreState
 	VansComponentHandle component;
 	std::string name;
 	AnimatorParameter previous;
+	std::string animatorInstanceId;
+	std::uint64_t localGeneration = 0;
 };
 
 class VansAnimatorParameterTimelineApplier final : public IVansTimelineOutputApplier
@@ -331,8 +343,11 @@ public:
 		if (!sample || !sample->active || !context.section || context.section->channels.empty())
 			return { VansTimelineApplyStatus::Ignored };
 		VansComponentHandle component; auto* runtime = ResolveAnimation(m_World, target, &component);
-		auto* controller = runtime && runtime->animationNode ? runtime->animationNode->GetController() : nullptr;
 		const VansTimelineCompiledDataReader reader(context.timeline.CompiledBytes(), context.timeline.CompiledValues());
+		const std::string animatorInstanceId = String(reader, context.section->extensionData, 5);
+		auto* node = runtime ? runtime->animationNode : nullptr;
+		auto* controller = !node ? nullptr : animatorInstanceId.empty() ? node->GetController()
+			: node->GetLocalAnimators().Find(animatorInstanceId);
 		const std::string name = String(reader, context.section->extensionData, 0);
 		const std::string type = String(reader, context.section->extensionData, 1);
 		const std::string missing = String(reader, context.section->extensionData, 4);
@@ -346,7 +361,8 @@ public:
 			return { VansTimelineApplyStatus::Applied };
 		}
 		auto [restore, state] = m_State.Acquire(context.writer, [&]
-		{ return VansParameterRestoreState{ context.writer, component, name, found->second }; });
+		{ return VansParameterRestoreState{ context.writer, component, name, found->second, animatorInstanceId,
+			node->GetLocalAnimators().GetGeneration() }; });
 		(void)state;
 		const auto value = VansTimelineEvaluator::SampleChannel(context.section->channels.front(), sample->localTick);
 		if (!value) return { VansTimelineApplyStatus::Ignored };
@@ -357,14 +373,19 @@ public:
 		else controller->SetFloat(name, static_cast<float>(Number(&*value, 0)));
 		return { VansTimelineApplyStatus::Applied,
 			{ restore, {}, {}, { VansStableHash64("Animation.Parameter"),
-				VansStableHash64(std::to_string(target.entity.index) + "#" + name) } } };
+				VansStableHash64(std::to_string(target.entity.index) + "#" + animatorInstanceId + "#" + name) } } };
 	}
 	bool Restore(VansTimelineRestoreToken token) override
 	{
 		VansParameterRestoreState* state = m_State.Resolve(token.handle);
 		if (!state) return false;
 		if (auto* runtime = ResolveAnimation(m_World, state->component))
-			if (auto* controller = runtime->animationNode ? runtime->animationNode->GetController() : nullptr)
+		{
+			auto* node = runtime->animationNode;
+			auto* controller = !node ? nullptr : state->animatorInstanceId.empty() ? node->GetController()
+				: state->localGeneration == node->GetLocalAnimators().GetGeneration()
+					? node->GetLocalAnimators().Find(state->animatorInstanceId) : nullptr;
+			if (controller)
 				switch (state->previous.type)
 				{
 				case AnimatorParamType::Bool: controller->SetBool(state->name, state->previous.boolVal); break;
@@ -374,6 +395,7 @@ public:
 				case AnimatorParamType::Quaternion: controller->SetQuaternion(state->name, state->previous.quatVal); break;
 				default: controller->SetFloat(state->name, state->previous.floatVal); break;
 				}
+		}
 		return m_State.Release(token.handle);
 	}
 	void ReleaseWriter(VansTimelineWriterHandle writer) override { m_State.ReleaseWriter(writer); }
@@ -536,7 +558,8 @@ bool VansRegisterAnimationTimelineExtensions(VansTimelineTrackExtensionRegistry&
 			VansMakeTimelineSourceField("syncGroup", F::String, std::string()),
 			VansMakeTimelineSourceField("markerSync", F::Bool, false),
 			// Animator 预编译的 Clip 名称；填写后 Timeline 只驱动 Slot，运行时不再动态 AddClip。
-			VansMakeTimelineSourceField("controllerClip", F::String, std::string()) },
+			VansMakeTimelineSourceField("controllerClip", F::String, std::string()),
+			VansMakeTimelineSourceField("animatorInstanceId", F::String, std::string()) },
 			{ VansMakeTimelineChannelSchema("weight", F::Float) }, false, false },
 		CollectAnimationDependencies);
 	animationClip.sectionAssetKind = "AnimationClip";
@@ -552,7 +575,8 @@ bool VansRegisterAnimationTimelineExtensions(VansTimelineTrackExtensionRegistry&
 			VansMakeTimelineSourceField("seekPolicy", F::Enum, std::string("Never"), false,
 				{ "Never", "Crossed", "Exact" }),
 			VansMakeTimelineSourceField("missingParameterPolicy", F::Enum, std::string("Error"), false,
-				{ "Error", "WarningAndSkip" }) },
+				{ "Error", "WarningAndSkip" }),
+			VansMakeTimelineSourceField("animatorInstanceId", F::String, std::string()) },
 			{ VansMakeTimelineChannelSchema("value", F::Float, true, "parameterType",
 				{ { "Float", F::Float }, { "Bool", F::Bool }, { "Int", F::Int32 },
 					{ "Trigger", F::Bool }, { "Vector3", F::Vec3 }, { "Quaternion", F::Quaternion } }) },

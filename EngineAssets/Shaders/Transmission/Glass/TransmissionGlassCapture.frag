@@ -26,6 +26,8 @@ void main()
     GlassSurfaceEvaluation surface;
     EvaluateGlassSurface(admitted, surface);
     if (!admitted) return;
+    // 计数保持保守上界；实际颜色、混合和时域记录复用已求出的完整覆盖率。
+    coverage = surface.coverage;
     TransparencyRadianceQueryPayload payload = TransparencyRadianceQueryPayload(surface.query.positionAndMinimumDistance,
         surface.query.directionAndMaximumDistance, vec4(surface.query.environmentRadiance, SceneColorLod(surface.roughness)),
         surface.query.policy);

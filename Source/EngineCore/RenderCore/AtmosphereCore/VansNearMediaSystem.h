@@ -113,13 +113,12 @@ namespace VansGraphics
 	struct alignas(16) VansNearMediaParamsGPU final
 	{
 		glm::vec4 depthRangeAndGrid{ 0.0f };
-		glm::vec4 sliceHistoryAndVolumeCount{ 0.0f };
-		// xy: 局部雾候选表网格，z: 每格容量，w: 启用时间超采样。
-		glm::vec4 localFogTileGridAndLimits{ 0.0f };
+		// Slice power, valid history, history weight, sub-froxel jitter.
+		glm::vec4 sliceHistoryAndJitter{ 0.0f };
 		// x: 光源方向透射采样数，y: 最大追踪距离（米）。
 		glm::vec4 lightTransmittance{ 0.0f };
 	};
-	static_assert(sizeof(VansNearMediaParamsGPU) == 64);
+	static_assert(sizeof(VansNearMediaParamsGPU) == 48);
 
 	struct alignas(16) VansLocalFogVolumeGPU final
 	{
@@ -201,8 +200,7 @@ namespace VansGraphics
 		}
 
 	private:
-		static constexpr std::uint32_t MaxLocalFogVolumes = 64;
-		static constexpr std::uint32_t MaxLocalFogCandidatesPerTile = 16;
+		static constexpr std::uint32_t MaxLocalFogVolumes = 2u * 32u;
 		static constexpr std::uint32_t MaxVolumetricParticles = 4096;
 		static constexpr std::uint32_t MaxVolumetricParticleCandidatesPerTile = 32;
 
@@ -213,9 +211,8 @@ namespace VansGraphics
 		};
 
 		bool CreateResources();
-		bool CreateDescriptors();
+		bool CreateDescriptors(bool withParticles);
 		bool CreateVolumetricParticleResources();
-		bool CreateVolumetricParticleDescriptors();
 		bool ValidateLocalFogFieldDescriptorSupport() const;
 		void UpdateLocalFogFieldDescriptors(std::uint32_t slot);
 		void DestroyResources();
@@ -224,11 +221,7 @@ namespace VansGraphics
 		void DestroyVolumetricParticleDescriptors();
 		void UploadParameters(std::uint32_t slot);
 		void RefreshLocalFogRegistry();
-		void CollectLocalFogVolumes(
-			std::vector<VansLocalFogVolumeGPU>& outVolumes,
-			std::vector<glm::uvec2>& outTileHeaders,
-			std::vector<std::uint32_t>& outTileIndices,
-			std::uint32_t slot);
+		void CollectLocalFogVolumes(std::uint32_t slot);
 		void TransitionForWrite(VansVKCommandBuffer& commandBuffer,
 			VansVKImage& image, bool initialized);
 		void BarrierForSampling(VansVKCommandBuffer& commandBuffer, VansVKImage& image);
@@ -245,16 +238,14 @@ namespace VansGraphics
 		{
 			VansVKBuffer params;
 			VansVKBuffer localFogVolumes;
-			VansVKBuffer localFogTileHeaders;
-			VansVKBuffer localFogTileIndices;
+			VansVKBuffer localFogTileMasks;
 			VansVKBuffer volumetricParticles;
 			VansVKBuffer volumetricParticleTileHeaders;
 			VansVKBuffer volumetricParticleTileIndices;
 			VansVKBuffer volumetricParticleParams;
 			bool paramsCreated = false;
 			bool localFogVolumesCreated = false;
-			bool localFogTileHeadersCreated = false;
-			bool localFogTileIndicesCreated = false;
+			bool localFogTileMasksCreated = false;
 			bool volumetricParticlesCreated = false;
 			bool volumetricParticleTileHeadersCreated = false;
 			bool volumetricParticleTileIndicesCreated = false;
@@ -267,8 +258,7 @@ namespace VansGraphics
 		std::vector<LocalFogRegistryEntry> m_LocalFogRegistry;
 		// 每帧重写内容但复用容量，避免候选表造成瞬时分配。
 		std::vector<VansLocalFogVolumeGPU> m_LocalFogVolumeScratch;
-		std::vector<glm::uvec2> m_LocalFogTileHeaderScratch;
-		std::vector<std::uint32_t> m_LocalFogTileIndexScratch;
+		std::vector<glm::uvec2> m_LocalFogTileMasks;
 		std::vector<VansLocalFogVolumeGPU> m_PreviousVolumes;
 		std::vector<VansVolumetricParticleInstanceData> m_VolumetricParticleScratch;
 		std::vector<glm::uvec2> m_VolumetricParticleTileHeaderScratch;

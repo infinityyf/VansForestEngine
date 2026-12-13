@@ -1,4 +1,5 @@
 set(FOREST_CONTRACT_TEST_REGISTRY
+    "ForestLocalAnimatorContract|--local-animator|contract,cpu,animation|120"
     "ForestSplineIKContract|--spline-ik|contract,cpu,animation|120"
     "ForestIOCoreContract|--io-core|contract,cpu,threading,package|30"
     "ForestProfilerContract|--profiler|contract,cpu,threading,editor|120"
@@ -11,6 +12,7 @@ set(FOREST_CONTRACT_TEST_REGISTRY
     "ForestCharacterSubstepsContract|--character-substeps|contract,cpu,physics|120"
     "ForestCharacterFallingContract|--character-falling|contract,cpu,physics|120"
     "ForestPhysicsCapsuleQueryContract|--physics-capsule-query|contract,cpu,physics,script|120"
+    "ForestPhysicsHingeDoorContract|--physics-hinge-door|contract,cpu,physics|120"
     "ForestAnimationSamplingContract|--animation-sampling|contract,cpu,animation|120"
     "ForestPrefabContract|--prefab|contract,cpu|120"
     "ForestParticleCoreContract|--particle-core|contract,cpu|120"
@@ -55,6 +57,7 @@ set(FOREST_CONTRACT_TEST_REGISTRY
     "ForestTransparencyGpuContract|--transparency-gpu|contract,gpu,render|60"
     "ForestGIFixedWorldLayoutCacheGpuContract|--gi-fixed-world-layout-cache-gpu|contract,gpu,render,editor|120"
     "ForestCascadeShadowGpuContract|--cascade-shadow-gpu|contract,gpu,render|120"
+    "ForestPunctualShadowGpuContract|--punctual-shadow-gpu|contract,gpu,render|120"
     "ForestUpscalerContract|--upscaler|architecture,contract,cpu,render|120"
     "ForestFrameSubmitContract|--frame-submit|contract,cpu|120"
     "ForestPublishedGBufferContract|--published-gbuffer|contract,cpu,rendering|120"
@@ -73,7 +76,7 @@ function(forest_register_contract_tests target_name)
         string(REPLACE "," ";" test_labels "${labels_csv}")
 
         set(test_configurations)
-        if(selector STREQUAL "--cascade-shadow-gpu")
+        if(selector STREQUAL "--cascade-shadow-gpu" OR selector STREQUAL "--punctual-shadow-gpu")
             set(test_configurations CONFIGURATIONS Debug)
         endif()
         add_test(NAME ${test_name} COMMAND ${target_name} ${selector} ${test_configurations})
@@ -82,7 +85,7 @@ function(forest_register_contract_tests target_name)
             TIMEOUT ${timeout_seconds}
             WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
         )
-        if(selector STREQUAL "--cascade-shadow-gpu" OR selector STREQUAL "--gi-fixed-world-layout-cache-gpu")
+        if(selector STREQUAL "--cascade-shadow-gpu" OR selector STREQUAL "--punctual-shadow-gpu" OR selector STREQUAL "--gi-fixed-world-layout-cache-gpu")
             set_tests_properties(${test_name} PROPERTIES ENVIRONMENT "VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation")
         endif()
     endforeach()

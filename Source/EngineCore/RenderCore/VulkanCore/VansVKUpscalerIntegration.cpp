@@ -845,7 +845,7 @@ namespace VansGraphics
 		m_GTAO.ReleaseAtIdle();
 		m_GIReceiverVisibility.Destroy(m_VansVKLogicDevice);
 		m_SSGI.Destroy(m_VansVKLogicDevice);
-		m_SSR.ReleaseAtIdle(m_VansVKLogicDevice);
+		m_SSR.ReleaseAtIdle();
 		m_ScreenSpaceShadow.ReleaseAtIdle(m_VansVKLogicDevice);
 		m_HZB.ReleaseAtIdle();
 		m_TileLightLists.ReleaseAtIdle(m_VansVKLogicDevice);

@@ -20,7 +20,6 @@
 #include "../RuntimeCore/VansFramePhase.h"
 #include <algorithm>
 #include <cmath>
-#include <cstdlib>
 #include <cstring>
 #include <sstream>
 #include <utility>
@@ -29,58 +28,6 @@
 namespace
 {
 
-    enum class RawCaptureClass : std::uint8_t { Other, Glass, Hair, Particle, Mixed };
-
-    RawCaptureClass ClassifyRawCaptureProgram(const VansGraphics::VansGraphicsShader* shader)
-    {
-        if (!shader) return RawCaptureClass::Other;
-        const auto& name = shader->m_AssetName;
-        if (name == "TransmissionGlassCapture" || name == "AssetsvilleGlassTwoSidedCapture")
-            return RawCaptureClass::Glass;
-        if (name == "HairCapture" || name == "HairQueryCapture" || name == "HairQueryCaptureSky")
-            return RawCaptureClass::Hair;
-        return RawCaptureClass::Other;
-    }
-
-    std::uint8_t RawCaptureProfileClassIndex(std::uint8_t kind)
-    {
-        return kind <= static_cast<std::uint8_t>(RawCaptureClass::Mixed) ?
-            kind : static_cast<std::uint8_t>(RawCaptureClass::Other);
-    }
-
-    struct RawCaptureRunTiming
-    {
-        VkCommandBuffer command = VK_NULL_HANDLE;
-        const std::vector<std::uint8_t>* batchClasses = nullptr;
-        std::uint32_t plannedRuns = 0, observedRuns = 0;
-        std::uint8_t lastClass = 255u;
-        std::optional<Vans::VansGpuScopeQuery> scope;
-
-        void BeforeDraw(std::uint8_t kind)
-        {
-            kind = RawCaptureProfileClassIndex(kind);
-            if (kind == lastClass) return;
-            lastClass = kind;
-            ++observedRuns;
-            if (observedRuns > 4u) return; // The fourth bounded tail remains open.
-            scope.reset();
-            static constexpr const char* names[4][5] = {
-                {"RawCapture.Run0.Other", "RawCapture.Run0.Glass", "RawCapture.Run0.Hair", "RawCapture.Run0.Particle", "RawCapture.Run0.Mixed"},
-                {"RawCapture.Run1.Other", "RawCapture.Run1.Glass", "RawCapture.Run1.Hair", "RawCapture.Run1.Particle", "RawCapture.Run1.Mixed"},
-                {"RawCapture.Run2.Other", "RawCapture.Run2.Glass", "RawCapture.Run2.Hair", "RawCapture.Run2.Particle", "RawCapture.Run2.Mixed"},
-                {"RawCapture.Run3.Other", "RawCapture.Run3.Glass", "RawCapture.Run3.Hair", "RawCapture.Run3.Particle", "RawCapture.Run3.Mixed"}
-            };
-            const char* name = observedRuns == 4u && plannedRuns > 4u ?
-                "RawCapture.Run3.TailMixed" : names[observedRuns - 1u][kind];
-            scope.emplace(static_cast<void*>(command), name);
-        }
-
-        static void BeforeBatch(void* context, std::size_t index)
-        {
-            auto& timing = *static_cast<RawCaptureRunTiming*>(context);
-            timing.BeforeDraw(timing.batchClasses->at(index));
-        }
-    };
     bool CaptureParticleTriangleCount(const VansGraphics::VansParticleDrawItem& item,
         std::uint32_t& count, std::string& error)
     {
@@ -523,27 +470,14 @@ std::string VansGraphics::VansScene::DescribeTransparencyCaptureInput(const Vans
     return description.str();
 }
 
-bool VansGraphics::VansScene::IsRawCaptureDrawProfilingEnabled()
-{
-    static const bool enabled = []
-    {
-        const char* value = std::getenv("FORESTENGINE_PROFILE_RAW_CAPTURE_RUNS");
-        return value && value[0] == '1' && value[1] == '\0';
-    }();
-    return enabled && Vans::VansGpuProfiler::Get().IsFrameCaptureActive();
-}
-
 bool VansGraphics::VansScene::BuildTransparencyCaptureSubmission(GlobalStateData globalState, const VansTransparencyCaptureWorkload& preflight,
-    const VansHairLightingBinding& hair, VansTransparencyCaptureSubmission& submission, std::string& error)
+    const VansHairLightingBinding& hair, VansTransparencyFrozenFrame& submission, std::string& error)
 {
     error.clear();
     auto* device = dynamic_cast<VansVKDevice*>(m_GraphicsDevice);
     if (!device) { error = "Transparency capture requires the Vulkan scene backend"; return false; }
-    VansTransparencyCaptureSubmission candidate;
-    // 覆盖、主视图可见性和粒子输入已从当前渲染帧准备完成，录制只读取这份证明。
-    candidate.workload = preflight;
-    candidate.rawProfileClassesAvailable = IsRawCaptureDrawProfilingEnabled();
-    std::vector<std::uint8_t> packetProfileClasses;
+    VansTransparencyFrozenFrame candidate;
+    // 计数与正式采集使用同一覆盖全集。剔除空投影仍保留其全局 token 区间。
     std::uint64_t nextToken = 0;
     std::uint64_t stableOrder = 0;
     for (const auto* nodes : {&m_TransParentRenderNodes, &m_HairRenderNodes})
@@ -559,11 +493,17 @@ bool VansGraphics::VansScene::BuildTransparencyCaptureSubmission(GlobalStateData
             return false;
         }
         const auto unsignedToken = static_cast<std::uint32_t>(nextToken);
+        nextToken += triangles;
+        const auto bounds = preflight.PrimitiveCoverage(unsignedToken, triangles);
+        if (!bounds) { error = "Mesh capture identity has no current coverage proof"; return false; }
+        if (!bounds->width) continue;
         std::int32_t tokenBits;
         std::memcpy(&tokenBits, &unsignedToken, sizeof(tokenBits));
         const char* capturePass = VansPass::TRANSPARENCY_CAPTURE;
+        auto group = VansTransparencyFrozenFrame::Other;
         if (nodes == &m_HairRenderNodes)
         {
+            group = VansTransparencyFrozenFrame::Hair;
             // 查询使用原 Hair BSDF；直接画面的相机域均值仍由原 Lighting pass 生产。
             const auto* localPass = hair.usesGI ? VansPass::HAIR_QUERY_CAPTURE : VansPass::HAIR_QUERY_CAPTURE_SKY;
             const auto* expectedShader = hair.usesGI ? "HairQueryCapture" : "HairQueryCaptureSky";
@@ -573,20 +513,22 @@ bool VansGraphics::VansScene::BuildTransparencyCaptureSubmission(GlobalStateData
                 capturePass = localPass;
                 node->OverridePassDescriptorSet(1u, hair.layout, hair.set);
             }
-            else candidate.localRadianceComplete = false;
+            else if (preflight.RequiresRadianceQueries())
+            { error = "Hair capture cannot provide local radiance for this frame"; return false; }
+        }
+        else if (const auto* shader = node->m_Material->GetPassShader(capturePass))
+        {
+            if (shader->m_AssetName == "TransmissionGlassCapture" || shader->m_AssetName == "AssetsvilleGlassTwoSidedCapture")
+                group = VansTransparencyFrozenFrame::Glass;
         }
         VansDrawPacket packet;
         if (!node->BuildPrimaryDrawPacket(device->GetLogicDevice(), globalState,
-            capturePass, tokenBits, 0, stableOrder++, 0.0f, packet))
+            capturePass, tokenBits, group, stableOrder++, 0.0f, packet))
         {
             error = "Cannot build transparency capture draw for node '" + node->m_NodeName + "'";
             return false;
         }
-        if (candidate.rawProfileClassesAvailable)
-            packetProfileClasses.push_back(static_cast<std::uint8_t>(
-                ClassifyRawCaptureProgram(node->m_Material->GetPassShader(capturePass))));
         candidate.meshes.packets.push_back(std::move(packet));
-        nextToken += triangles;
     }
     for (const auto& item : m_ParticleRenderSystem.DrawItems())
     {
@@ -598,9 +540,9 @@ bool VansGraphics::VansScene::BuildTransparencyCaptureSubmission(GlobalStateData
             error = "Transparency primitive identities exceed the full 32-bit key range";
             return false;
         }
-        const auto bounds=candidate.workload.PrimitiveCoverage(static_cast<std::uint32_t>(nextToken),triangles);
+        const auto bounds=preflight.PrimitiveCoverage(static_cast<std::uint32_t>(nextToken),triangles);
         if (!bounds) { error="Particle capture identity has no current coverage proof";return false; }
-        candidate.particles.push_back({item, static_cast<std::uint32_t>(nextToken),*bounds});
+        if (bounds->width) candidate.particles.push_back({item, static_cast<std::uint32_t>(nextToken)});
         nextToken += triangles;
     }
     candidate.particleBuffer = m_ParticleRenderSystem.UploadBuffer();
@@ -611,99 +553,9 @@ bool VansGraphics::VansScene::BuildTransparencyCaptureSubmission(GlobalStateData
         error = "Cannot publish transparency capture draw instances";
         return false;
     }
-    if (candidate.workload.PrimitiveCount() != nextToken)
+    if (preflight.PrimitiveCount() != nextToken)
     { error = "Transparency frozen submission does not match its coverage inputs"; return false; }
-    // Finalize 后的 packet/instance 顺序一致；批次只保存全部实例覆盖的保守并集。
-    // 每个连续索引段保留原始 token 偏移，窗口外批次可以整批省略。
-    std::size_t packetIndex=0u;
-    for (const auto& batch:candidate.meshes.batches)
-    {
-        if (!batch.instanceCount || batch.instanceCount>candidate.meshes.packets.size()-packetIndex)
-        { error="Transparency batch instance range is invalid";return false; }
-        VansTransparencyCaptureWindow combined{};
-        std::uint8_t profileClass = 255u;
-        for (std::uint32_t instance=0u;instance<batch.instanceCount;++instance)
-        {
-            const auto& packet=candidate.meshes.packets[packetIndex++];
-            if (candidate.rawProfileClassesAvailable)
-            {
-                const auto kind = packetProfileClasses.at(packet.stableOrder);
-                if (profileClass == 255u) profileClass = kind;
-                else if (profileClass != kind) profileClass = static_cast<std::uint8_t>(RawCaptureClass::Mixed);
-            }
-            const auto bounds=candidate.workload.PrimitiveCoverage(
-                static_cast<std::uint32_t>(packet.instanceData.passUser0),packet.geometry.indexCount/3u);
-            if (!bounds) { error="Mesh capture identity has no current coverage proof";return false; }
-            if (!bounds->width) continue;
-            if (!combined.width) combined=*bounds;
-            else
-            {
-                const auto x0=std::min(combined.x,bounds->x),y0=std::min(combined.y,bounds->y);
-                const auto x1=std::max(combined.x+combined.width,bounds->x+bounds->width);
-                const auto y1=std::max(combined.y+combined.height,bounds->y+bounds->height);
-                combined={x0,y0,x1-x0,y1-y0};
-            }
-        }
-        candidate.meshBatchCoverage.push_back(combined);
-        if (candidate.rawProfileClassesAvailable)
-            candidate.meshBatchProfileClasses.push_back(profileClass);
-    }
-    if (packetIndex!=candidate.meshes.packets.size())
-    { error="Transparency batch coverage omitted submitted instances";return false; }
     submission = std::move(candidate);
-    return true;
-}
-
-bool VansGraphics::VansScene::RecordTransparencyCaptureSubmission(VansVKCommandBuffer& command, GlobalStateData& globalState,
-    const VansTransparencyCaptureSubmission& submission, const VansTransparencyCaptureWindow& region,
-    bool requiresLocalRadiance, std::string& error, bool profileRawDraws)
-{
-    if (requiresLocalRadiance && !submission.localRadianceComplete)
-    { error="A frozen surface producer cannot provide the local radiance required by this frame's queries";return false; }
-    if (submission.meshBatchCoverage.size()!=submission.meshes.batches.size())
-    { error="Transparency batch coverage is incomplete";return false; }
-    const auto overlaps=[&](const VansTransparencyCaptureWindow& bounds)
-    { return bounds.width && bounds.height && bounds.x<region.x+region.width && region.x<bounds.x+bounds.width &&
-        bounds.y<region.y+region.height && region.y<bounds.y+bounds.height; };
-    RawCaptureRunTiming timing;
-    VansDrawBatchObserver observer;
-    profileRawDraws = profileRawDraws && submission.HasRawProfileClasses();
-    if (profileRawDraws)
-    {
-        timing.command = command.GetVKCommandBuffer();
-        timing.batchClasses = &submission.meshBatchProfileClasses;
-        std::uint8_t last = 255u;
-        const auto planDraw = [&](std::uint8_t kind)
-        {
-            kind = RawCaptureProfileClassIndex(kind);
-            if (last != kind) { ++timing.plannedRuns; last = kind; }
-        };
-        for (std::size_t index=0u;index<submission.meshes.batches.size();++index)
-            if (overlaps(submission.meshBatchCoverage[index]) &&
-                VansDrawSubmission::IsBatchRecordable(submission.meshes, submission.meshes.batches[index]))
-                planDraw(submission.meshBatchProfileClasses[index]);
-        for (const auto& draw : submission.particles)
-            if (overlaps(draw.coverage))
-                planDraw(static_cast<std::uint8_t>(RawCaptureClass::Particle));
-        observer = {&timing, &RawCaptureRunTiming::BeforeBatch};
-    }
-    for (std::size_t begin=0u;begin<submission.meshes.batches.size();)
-    {
-        while (begin<submission.meshes.batches.size() && !overlaps(submission.meshBatchCoverage[begin])) ++begin;
-        auto end=begin;
-        while (end<submission.meshes.batches.size() && overlaps(submission.meshBatchCoverage[end])) ++end;
-        if (begin<end) VansDrawSubmission::Record(command,submission.meshes,begin,end,
-            profileRawDraws ? &observer : nullptr);
-        begin=end;
-    }
-    for (const auto& draw : submission.particles)
-        if (overlaps(draw.coverage))
-        {
-            if (profileRawDraws) timing.BeforeDraw(static_cast<std::uint8_t>(RawCaptureClass::Particle));
-            if (!draw.item.material->DrawCapture(command, globalState, submission.particleBuffer, draw.item, draw.firstToken))
-            { error = "Cannot record a frozen particle transparency capture draw"; return false; }
-        }
-    timing.scope.reset();
     return true;
 }
 

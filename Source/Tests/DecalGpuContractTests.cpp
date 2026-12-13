@@ -209,7 +209,7 @@ bool TestDecalGpuContract()
         for (int id=0; id<12; ++id)
         {
             const bool full = id==1 || id==2 || id==3 || id==5 || id==7;
-            const bool colorOnly = id==8 || id==10;
+            const bool colorOnly = id==8 || id==10 || id==11; // Grass, tree and static leaf.
             expect(id*2, full ? std::array<float,4>{0.4f,0.25f,0.4f,0.7f} :
                 colorOnly ? std::array<float,4>{0.4f,0.25f,0.4f,0.8f} : std::array<float,4>{0.2f,0.4f,0.6f,0.8f});
             expect(id*2+1, full ? std::array<float,4>{0,0.70710678f,0.70710678f,float(id)} : std::array<float,4>{0,1,0,float(id)});

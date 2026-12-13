@@ -129,16 +129,16 @@ CloudViewInterval IntegrateCloudViewRay(vec2 uv, float terminalDistance)
 				cloudSourceRadiance * cloudMedium.sigmaTView,
 				vec3(cloudMedium.sigmaTView));
 		}
-		float localNear = uLocalMedia.nearMediaDepthRangeAndGrid.x;
-		float localFar = uLocalMedia.nearMediaDepthRangeAndGrid.y;
+		float localNear = uLocalMedia.depthRangeAndGrid.x;
+		float localFar = uLocalMedia.depthRangeAndGrid.y;
 		float localViewDepth = NearMediaViewDepthFromRayDistance(rayDir, t);
 		if (localViewDepth >= localNear && localViewDepth <= localFar)
 		{
 			vec4 localFroxel = SampleParticipatingMediaFroxel(
 				localMediaInjection, uv, localViewDepth,
 				vec4(0.0, 0.0, localNear, localFar),
-				vec4(uLocalMedia.nearMediaDepthRangeAndGrid.zw,
-					uLocalMedia.nearMediaSliceHistoryAndVolumeCount.x, 0.0));
+				vec4(uLocalMedia.depthRangeAndGrid.zw,
+					uLocalMedia.sliceHistoryAndJitter.x, 0.0));
 			AddParticipatingMediaSample(medium,
 				localFroxel.rgb, vec3(localFroxel.a));
 		}

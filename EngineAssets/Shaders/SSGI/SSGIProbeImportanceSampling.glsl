@@ -121,21 +121,14 @@ void SSGI_ProbeGuideStrata(float probabilities[SSGI_CLIPMAP_DIRECTION_COUNT],
 vec2 SSGI_ProbeStratumUV(vec2 randomUV, uint stratum)
 {
     float index = randomUV.x * float(bitCount(stratum));
-    uint rank = uint(index);
-    for (uint bin = 0u; bin < SSGI_CLIPMAP_DIRECTION_COUNT; ++bin)
-    {
-        if ((stratum & (1u << bin)) == 0u) continue;
-        if (rank == 0u)
-        {
-            vec2 within = vec2(fract(index), randomUV.y);
-            // cell+within的float加法可能把末格端点舍入为1；保持开区间，
-            // 避免生成精确地平线后无法与余弦域反变换一致。
-            return min((vec2(bin % SSGI_CLIPMAP_DIRECTION_RESOLUTION, bin / SSGI_CLIPMAP_DIRECTION_RESOLUTION) + within) /
-                float(SSGI_CLIPMAP_DIRECTION_RESOLUTION),vec2(uintBitsToFloat(0x3f7fffffu)));
-        }
-        --rank;
-    }
-    return randomUV;
+    // 每次清除最低有效位，按原来的升序选择第 rank 个方向。
+    for (uint rank=uint(index);rank>0u;--rank) stratum&=stratum-1u;
+    if (stratum==0u) return randomUV;
+    uint bin=uint(findLSB(stratum));
+    vec2 within=vec2(fract(index),randomUV.y);
+    // Keep the rounded cell endpoint strictly below the horizon.
+    return min((vec2(bin % SSGI_CLIPMAP_DIRECTION_RESOLUTION, bin / SSGI_CLIPMAP_DIRECTION_RESOLUTION) + within) /
+        float(SSGI_CLIPMAP_DIRECTION_RESOLUTION),vec2(uintBitsToFloat(0x3f7fffffu)));
 }
 
 #endif

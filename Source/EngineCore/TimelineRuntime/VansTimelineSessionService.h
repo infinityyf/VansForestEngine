@@ -119,6 +119,7 @@ private:
 		VansTimelineTick currentTick = 0;
 		double subTickRemainder = 0.0;
 		double playRate = 1.0;
+		double effectivePlaybackRate = 1.0;
 		int direction = 1;
 		VansTimelineLoopMode loopMode = VansTimelineLoopMode::None;
 		std::int32_t loopCount = 1;

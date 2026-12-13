@@ -6,6 +6,7 @@
 #include "VansSceneCameraMediaComponentConfig.h"
 #include "VansSceneLightComponentConfig.h"
 #include "VansSceneLocalVolumetricFogComponentConfig.h"
+#include "VansScenePostProcessComponentConfig.h"
 #include "VansSceneParticleComponentConfig.h"
 #include "VansSceneParentReference.h"
 #include "VansScenePhysicsComponentConfig.h"
@@ -52,6 +53,7 @@ struct VansSceneObjectBuildConfig
 	VansSceneCameraMediaComponentConfig cameraMediaComponents;
 	std::optional<VansSceneAudioReverbZoneConfig> audioReverbZone;
 	std::optional<VansSceneLocalVolumetricFogComponentConfig> localVolumetricFog;
+    std::optional<VansScenePostProcessVolumeConfig> postProcessVolume;
 	std::optional<VansSceneAnimationComponentConfig> animation;
 	std::optional<VansSceneParticleComponentConfig> particle;
 	std::optional<VansSceneTimelineComponentConfig> timeline;

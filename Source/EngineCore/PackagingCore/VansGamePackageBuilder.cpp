@@ -5,7 +5,6 @@
 #include "VansGameplayAssetPackageCooker.h"
 #include "ForestEngineRuntimeAssets.h"
 
-#include "../AnimationCore/VansAnimationClip.h"
 #include "../AssetCore/VansAssetDatabase.h"
 #include "../AssetCore/VansBuiltInAssetCatalog.h"
 #include "../AssetCore/VansDerivedArtifactLayout.h"
@@ -15,6 +14,7 @@
 #include "../GameplayActionSchema/VansGAFProjectConfiguration.h"
 #include "../GameplayActionSchema/VansGameplayAssetSchema.h"
 #include "../ProjectSystem/VansProjectConfig.h"
+#include "../PluginCore/VansPluginHost.h"
 #include "../ProjectSystem/VansProjectConfigValidator.h"
 #include "../ProjectSystem/Storage/VansProjectConfigStorage.h"
 #include "../AssetCore/Storage/VansJsonFileStorage.h"
@@ -28,7 +28,6 @@
 #include "../RenderCore/VansShaderManager.h"
 #include "../RenderCore/VansShaderPrograms.h"
 #include "../AssetCore/Importers/VansMeshCacheWriter.h"
-#include "../RenderCore/VulkanCore/VansPipelineDescriptor.h"
 #include "../RuntimeCore/VansPackageManifest.h"
 #include "../AssetCore/VansAssetObjectRepository.h"
 #include "../PcgCore/Storage/VansPcgSplineFieldStorage.h"
@@ -51,6 +50,7 @@
 #include <filesystem>
 #include <functional>
 #include <fstream>
+#include <iterator>
 #include <nlohmann/json.hpp>
 #include <optional>
 #include <set>
@@ -469,8 +469,8 @@ namespace
 	{
 		for (const MissingCookedResource& missing : missingResources)
 		{
-			VANS_LOG_WARN("[PackageResourcePlan] Missing cooked " << missing.type
-				<< " artifact, keeping source fallback: " << missing.sourcePath
+			VANS_LOG_ERROR("[PackageResourcePlan] Missing required " << missing.type
+				<< " '" << missing.name << "' source=" << missing.sourcePath
 				<< " artifact=" << missing.artifactPath);
 		}
 	}
@@ -596,13 +596,15 @@ namespace
 			return false;
 		}
 		Vans::VansAssetObjectRepository objectRepository;
-		std::vector<Vans::VansAssetRecord> memoryRecords = database.All();
-		const std::vector<Vans::VansAssetRecord> builtInMemoryRecords = builtInDatabase.All();
-		memoryRecords.insert(
-			memoryRecords.end(), builtInMemoryRecords.begin(), builtInMemoryRecords.end());
+		const auto collectAssets = [&]()
+		{
+			auto records = database.All();
+			const auto builtIns = builtInDatabase.All();
+			records.insert(records.end(), builtIns.begin(), builtIns.end());
+			return records;
+		};
 		const Vans::VansAssetObjectBootstrapResult memoryBootstrap =
-			Vans::VansAssetObjectBootstrapper::Publish(memoryRecords, objectRepository, {},
-				navigationSettings);
+			Vans::VansAssetObjectBootstrapper::Publish(collectAssets(), objectRepository, {}, navigationSettings);
 		if (!memoryBootstrap)
 		{
 			for (const std::string& bootstrapError : memoryBootstrap.errors)
@@ -640,6 +642,15 @@ namespace
 			return false;
 		}
 
+		const auto findAsset = [&](const std::string& text) -> std::optional<Vans::VansAssetRecord>
+		{
+			Vans::VansAssetGuid guid;
+			if (!Vans::VansAssetGuid::TryParse(text, guid))
+				return std::nullopt;
+			if (auto record = database.Find(guid))
+				return record;
+			return builtInDatabase.Find(guid);
+		};
 		// Shader definitions and resource dependencies come from the initial indexed snapshot.
 		const auto& shaderRequests = dependencyResult.resourcePlan.shaders;
 		if (!shaderRequests.empty())
@@ -648,13 +659,7 @@ namespace
 			shaderRecords.reserve(shaderRequests.size());
 			for (const auto& request : shaderRequests)
 			{
-				Vans::VansAssetGuid guid;
-				if (!Vans::VansAssetGuid::TryParse(request.assetGuid, guid))
-					continue;
-				auto record = database.Find(guid);
-				if (!record)
-					record = builtInDatabase.Find(guid);
-				if (record)
+				if (auto record = findAsset(request.assetGuid))
 					shaderRecords.push_back(std::move(*record));
 			}
 			const auto context = Vans::VansSceneResourceLoadContext::ForEditor(projectRoot, engineRoot,
@@ -674,20 +679,17 @@ namespace
 				dependencyResult.resourcePlan);
 			cookedPlan.prewarmMilliseconds = elapsedMs(phaseStart);
 		}
+		// Prewarming may refresh artifact keys. Use the same post-warmup records for GAF and the index.
+		auto indexedAssets = collectAssets();
 		std::vector<std::string> gafSeeds(
 			dependencyResult.requiredAssets.begin(), dependencyResult.requiredAssets.end());
-		const auto appendRuntimeGameplaySeeds = [&](const std::vector<Vans::VansAssetRecord>& records)
-		{
-			for (const Vans::VansAssetRecord& record : records)
-				if (Vans::VansGameplayAssetSchemaRegistry::IsGameplayAssetType(record.type) &&
-					record.type != Vans::VansAssetType::GAFEditorLayout &&
-					record.state != Vans::VansAssetState::Missing)
-					gafSeeds.push_back(record.guid.ToString());
-		};
 		// GAF 中的 Tag、Attribute、Payload 等运行时注册项允许按稳定名称引用，
 		// 不能只依赖场景里的 GUID 字段推导闭包；打包时必须保留全部运行时 GAF 资产。
-		appendRuntimeGameplaySeeds(database.All());
-		appendRuntimeGameplaySeeds(builtInDatabase.All());
+		for (const auto& record : indexedAssets)
+			if (Vans::VansGameplayAssetSchemaRegistry::IsGameplayAssetType(record.type) &&
+				record.type != Vans::VansAssetType::GAFEditorLayout &&
+				record.state != Vans::VansAssetState::Missing)
+				gafSeeds.push_back(record.guid.ToString());
 		const Vans::VansGameplayPackageCookResult gameplayCook =
 			Vans::VansGameplayAssetPackageCooker::CookClosure(
 				database, &builtInDatabase, gafSeeds, &gafConfiguration);
@@ -706,9 +708,6 @@ namespace
 		cookedPlan.packagePlan.runtimeAssetBindings.clear();
 		for (const auto& [alias, guid] : projectConfig.runtimeAssetBindings)
 			cookedPlan.packagePlan.runtimeAssetBindings.emplace(alias, guid);
-		std::vector<Vans::VansAssetRecord> indexedAssets = database.All();
-		const std::vector<Vans::VansAssetRecord> builtInAssets = builtInDatabase.All();
-		indexedAssets.insert(indexedAssets.end(), builtInAssets.begin(), builtInAssets.end());
 		const std::unordered_set<std::string> packagedGameplayGuids(
 			gameplayCook.requiredAssetGuids.begin(), gameplayCook.requiredAssetGuids.end());
 		indexedAssets.erase(std::remove_if(indexedAssets.begin(), indexedAssets.end(),
@@ -762,7 +761,6 @@ namespace
 				? nullptr
 				: &cookedPlan.packagePlan.assetIndex[found->second];
 		};
-		// CPU 作者数据保留原始量化像素，不能仅复制 PNG 后留下空的运行时索引，
 		for (const auto& sourceAsset : indexedAssets)
 		{
 			if (sourceAsset.type != Vans::VansAssetType::PcgSpline ||
@@ -800,10 +798,17 @@ namespace
 		}
 		for (const Vans::VansAssetRecord& sourceAsset : indexedAssets)
 		{
-			if (sourceAsset.state == Vans::VansAssetState::Missing ||
-				(!Vans::VansAssetObjectBootstrapper::Supports(sourceAsset.type) &&
-					dataPixelGuids.count(sourceAsset.guid.ToString()) == 0) ||
+			if ((!Vans::VansAssetObjectBootstrapper::Supports(sourceAsset.type) &&
+				dataPixelGuids.count(sourceAsset.guid.ToString()) == 0) ||
 				Vans::VansGameplayAssetSchemaRegistry::IsGameplayAssetType(sourceAsset.type))
+				continue;
+			using Type = Vans::VansAssetType;
+			const auto type = sourceAsset.type;
+			const bool projectAuthoring = (type == Type::Material || type == Type::Shader ||
+				type == Type::RenderPass || type == Type::SkinProfile || type == Type::AudioReverbPreset ||
+				type == Type::AudioBusSnapshot || type == Type::AudioDuckingRules) &&
+				database.Find(sourceAsset.guid).has_value();
+			if (sourceAsset.state == Vans::VansAssetState::Missing && !projectAuthoring)
 				continue;
 			std::error_code sourceError;
 			if (!fs::is_regular_file(sourceAsset.sourcePath, sourceError))
@@ -830,6 +835,9 @@ namespace
 			record->artifactPath = RegisterSourceFormatCache(
 				sourceAsset.guid.ToString(), sourceAsset.sourcePath, false, cookedPlan).generic_string();
 			record->artifactFormat = "source";
+			// A shader can subsequently select a directory as its artifact. Keep its authoring file.
+			if (projectAuthoring)
+				record->authoringPath = record->artifactPath;
             if(sourceAsset.type==Vans::VansAssetType::VegetationConfig)
             {
                 const auto vegetation=objectRepository.ResolveLatest<Vans::VansVegetationConfigAsset>(sourceAsset.guid);
@@ -877,79 +885,24 @@ namespace
 				cookedPlan.cookedSourceAssets);
 		}
 
-		std::error_code ec;
 		for (const std::string& guidText : dependencyResult.requiredAssets)
 		{
-			Vans::VansAssetGuid guid;
-			std::optional<Vans::VansAssetRecord> sourceRecord;
-			if (Vans::VansAssetGuid::TryParse(guidText, guid))
-			{
-				sourceRecord = database.Find(guid);
-				if (!sourceRecord)
-					sourceRecord = builtInDatabase.Find(guid);
-			}
+			const auto sourceRecord = findAsset(guidText);
 			if (!sourceRecord || sourceRecord->state == Vans::VansAssetState::Missing)
-			{
 				cookedPlan.missingResources.push_back({ "asset dependency", guidText, {}, {} });
-				continue;
-			}
-			if (Vans::VansAssetObjectBootstrapper::Supports(sourceRecord->type) ||
-				sourceRecord->type != Vans::VansAssetType::AnimationClip)
-				continue;
-			if (!fs::is_regular_file(sourceRecord->sourcePath, ec))
-			{
-				cookedPlan.missingResources.push_back({ "source-format dependency", guidText,
-					sourceRecord->sourcePath.string(), {} });
-				ec.clear();
-				continue;
-			}
-			if (sourceRecord->type == Vans::VansAssetType::AnimationClip)
-			{
-				VansGraphics::VansAnimationClipInfo clipInfo;
-				if (!VansGraphics::VansAnimationClipIO::Peek(
-					sourceRecord->sourcePath.string(), clipInfo))
-				{
-					error = "Animation Clip is not self-contained canonical form: '"
-						+ NormalizeForLog(sourceRecord->sourcePath)
-						+ "'. Run ForestAssetTool rewrite-animation-assets --write before packaging.";
-					return false;
-				}
-			}
-			if (auto* record = indexedRecord(guidText))
-			{
-				const fs::path cachedPath = RegisterSourceFormatCache(
-					guidText, sourceRecord->sourcePath, false, cookedPlan).generic_string();
-				record->artifactPath = cachedPath.generic_string();
-				record->artifactFormat = "source";
-
-				RegisterCookedSourceAsset(projectRoot, sourceRecord->sourcePath.string(),
-					cookedPlan.cookedSourceAssets);
-			}
-			else
-			{
-				cookedPlan.missingResources.push_back({ "source-format dependency index", guidText,
-					sourceRecord->sourcePath.string(), {} });
-			}
-			ec.clear();
 		}
 
+		std::error_code ec;
 		for (auto& mesh : cookedPlan.packagePlan.resourcePlan.meshes)
 		{
 			const Vans::VansResolvedSceneResourcePath resolved = packageBuildContext.ResolveMesh(mesh);
-			Vans::VansAssetGuid guid;
-			std::optional<Vans::VansAssetRecord> sourceRecord;
-			if (Vans::VansAssetGuid::TryParse(mesh.assetGuid, guid))
-			{
-				sourceRecord = database.Find(guid);
-				if (!sourceRecord)
-					sourceRecord = builtInDatabase.Find(guid);
-			}
+			const auto sourceRecord = findAsset(mesh.assetGuid);
 
 			const bool hasCompatibleArtifact = resolved.artifactAvailable && sourceRecord &&
 				Vans::IsMeshCacheCurrent(
 					resolved.artifactPath.string(),
 					sourceRecord->sourcePath.string(),
-					Vans::RequiresMeshTangentImport(mesh),
+					mesh.uploadGpu,
 					mesh.loadMultiMesh,
 					mesh.scaleFactor);
 			mesh.cookedOnly = hasCompatibleArtifact;
@@ -988,14 +941,7 @@ namespace
 			const bool hasArtifact = resolved.artifactAvailable;
 			const bool needsSourceFallback = texture.textureType != 0 ||
 				TextureNeedsPackagedSourceFallback(texture.path) || dataPixelGuids.count(texture.assetGuid) != 0;
-			Vans::VansAssetGuid guid;
-			std::optional<Vans::VansAssetRecord> sourceRecord;
-			if (Vans::VansAssetGuid::TryParse(texture.assetGuid, guid))
-			{
-				sourceRecord = database.Find(guid);
-				if (!sourceRecord)
-					sourceRecord = builtInDatabase.Find(guid);
-			}
+			const auto sourceRecord = findAsset(texture.assetGuid);
 			texture.cookedOnly = true;
 			if (hasArtifact && sourceRecord && sourceRecord->textureInputKey && !needsSourceFallback)
 			{
@@ -1037,86 +983,26 @@ namespace
 			ec.clear();
 		}
 
+		const auto registerMedia = [&](const auto& media, const char* kind)
+		{
+			Vans::VansAssetGuid guid;
+			const auto sourceRecord = Vans::VansAssetGuid::TryParse(media.assetGuid, guid)
+				? database.Find(guid)
+				: std::optional<Vans::VansAssetRecord>{};
+			if (!sourceRecord || !fs::is_regular_file(sourceRecord->sourcePath, ec))
+				cookedPlan.missingResources.push_back({ kind, media.name, media.path, {} });
+			else if (auto* record = indexedRecord(media.assetGuid))
+			{
+				record->artifactPath = RegisterSourceFormatCache(
+					media.assetGuid, sourceRecord->sourcePath, false, cookedPlan).generic_string();
+				record->artifactFormat = "source";
+			}
+			ec.clear();
+		};
 		for (const auto& audio : cookedPlan.packagePlan.resourcePlan.audios)
-		{
-			Vans::VansAssetGuid guid;
-			const auto sourceRecord = Vans::VansAssetGuid::TryParse(audio.assetGuid, guid)
-				? database.Find(guid)
-				: std::optional<Vans::VansAssetRecord>{};
-			if (!sourceRecord || !fs::is_regular_file(sourceRecord->sourcePath, ec))
-				cookedPlan.missingResources.push_back({ "audio", audio.name, audio.path, {} });
-			else if (auto* record = indexedRecord(audio.assetGuid))
-			{
-				record->artifactPath = RegisterSourceFormatCache(
-					audio.assetGuid, sourceRecord->sourcePath, false, cookedPlan).generic_string();
-				record->artifactFormat = "source";
-
-			}
-			ec.clear();
-		}
-
+			registerMedia(audio, "audio");
 		for (const auto& video : cookedPlan.packagePlan.resourcePlan.videos)
-		{
-			Vans::VansAssetGuid guid;
-			const auto sourceRecord = Vans::VansAssetGuid::TryParse(video.assetGuid, guid)
-				? database.Find(guid)
-				: std::optional<Vans::VansAssetRecord>{};
-			if (!sourceRecord || !fs::is_regular_file(sourceRecord->sourcePath, ec))
-				cookedPlan.missingResources.push_back({ "video", video.name, video.path, {} });
-			else if (auto* record = indexedRecord(video.assetGuid))
-			{
-				record->artifactPath = RegisterSourceFormatCache(
-					video.assetGuid, sourceRecord->sourcePath, false, cookedPlan).generic_string();
-				record->artifactFormat = "source";
-
-			}
-			ec.clear();
-		}
-
-		for (const Vans::VansAssetRecord& sourceRecord : database.All())
-		{
-			if (sourceRecord.type != Vans::VansAssetType::Material &&
-				sourceRecord.type != Vans::VansAssetType::Shader &&
-				sourceRecord.type != Vans::VansAssetType::RenderPass &&
-				sourceRecord.type != Vans::VansAssetType::SkinProfile &&
-				sourceRecord.type != Vans::VansAssetType::AudioReverbPreset &&
-				sourceRecord.type != Vans::VansAssetType::AudioBusSnapshot &&
-				sourceRecord.type != Vans::VansAssetType::AudioDuckingRules)
-				continue;
-
-			const std::string guid = sourceRecord.guid.ToString();
-			if (!fs::is_regular_file(sourceRecord.sourcePath, ec))
-			{
-				cookedPlan.missingResources.push_back({ "authoring", guid, {}, {} });
-			}
-			else if (auto* record = indexedRecord(guid))
-			{
-				const fs::path cachedPath = RegisterSourceFormatCache(
-					guid, sourceRecord.sourcePath, false, cookedPlan);
-				record->authoringPath = cachedPath.generic_string();
-				if (sourceRecord.type == Vans::VansAssetType::Material)
-				{
-					record->artifactPath = cachedPath.generic_string();
-					record->artifactFormat = "source";
-
-				}
-				if (sourceRecord.type == Vans::VansAssetType::SkinProfile)
-				{
-					record->artifactPath = cachedPath.generic_string();
-					record->artifactFormat = "source";
-
-				}
-				if (sourceRecord.type == Vans::VansAssetType::AudioReverbPreset ||
-					sourceRecord.type == Vans::VansAssetType::AudioBusSnapshot ||
-					sourceRecord.type == Vans::VansAssetType::AudioDuckingRules)
-				{
-					record->artifactPath = cachedPath.generic_string();
-					record->artifactFormat = "source";
-
-				}
-			}
-			ec.clear();
-		}
+			registerMedia(video, "video");
 
 		for (const auto& shader : cookedPlan.projectShaders)
 		{
@@ -1163,28 +1049,12 @@ namespace
 			return false;
 		}
 
-		const fs::path launcherPath = sourceDir / "ForestGameLauncher.exe";
-		if (!fs::exists(launcherPath, ec))
+		std::unordered_set<std::string> declaredEntries;
+		for (const char* name : { "ForestGameLauncher.exe", "ForestRuntime.dll" })
 		{
-			error = "ForestGameLauncher.exe not found. Build the ForestGameLauncher target first: "
-				+ NormalizeForLog(launcherPath);
-			return false;
-		}
-
-		if (!CopyFileTo(launcherPath, binaryRoot / "ForestGameLauncher.exe", copiedFiles, error))
-			return false;
-
-		const fs::path runtimePath = sourceDir / "ForestRuntime.dll";
-		if (!fs::exists(runtimePath, ec))
-		{
-			error = "ForestRuntime.dll not found. Build the ForestRuntime target first: "
-				+ NormalizeForLog(runtimePath);
-			return false;
-		}
-
-		if (!CopyFileTo(runtimePath, binaryRoot / "ForestRuntime.dll", copiedFiles, error))
-		{
-			return false;
+			declaredEntries.insert(NormalizeLookupPath(name));
+			if (!CopyFileTo(sourceDir / name, binaryRoot / name, copiedFiles, error, true))
+				return false;
 		}
 
 		const fs::path dependencyManifestPath = sourceDir / "ForestRuntimeDependencies.txt";
@@ -1198,7 +1068,6 @@ namespace
 		}
 		std::istringstream dependencyManifest(manifestBytes);
 
-		std::unordered_set<std::string> declaredEntries;
 		std::uint32_t declaredDllCount = 0;
 		std::string manifestLine;
 		std::uint32_t manifestLineNumber = 0;
@@ -1222,7 +1091,7 @@ namespace
 			const std::string kind = entry.substr(0, separator);
 			const fs::path declaredPath(entry.substr(separator + 1));
 			const fs::path normalizedPath = declaredPath.lexically_normal();
-			if (declaredPath.is_absolute() || normalizedPath.empty() ||
+			if (declaredPath.has_root_path() || normalizedPath.empty() ||
 				normalizedPath == "." || normalizedPath == ".." ||
 				(!normalizedPath.empty() && *normalizedPath.begin() == ".."))
 			{
@@ -1232,10 +1101,7 @@ namespace
 			}
 			if (kind == "dll")
 			{
-				std::string extension = normalizedPath.extension().string();
-				std::transform(extension.begin(), extension.end(), extension.begin(),
-					[](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-				if (normalizedPath.filename() != normalizedPath || extension != ".dll")
+				if (normalizedPath.filename() != normalizedPath || NormalizeLookupPath(normalizedPath.extension()) != ".dll")
 				{
 					error = "Invalid DLL dependency manifest entry at line " +
 						std::to_string(manifestLineNumber) + ": " + normalizedPath.generic_string();
@@ -1250,23 +1116,13 @@ namespace
 				return false;
 			}
 
-			std::string normalizedName = kind + "|" + normalizedPath.generic_string();
-			std::transform(normalizedName.begin(), normalizedName.end(), normalizedName.begin(),
-				[](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-			if (!declaredEntries.insert(normalizedName).second)
+			if (!declaredEntries.insert(NormalizeLookupPath(normalizedPath)).second)
 			{
 				error = "Duplicate runtime dependency manifest entry: " + entry;
 				return false;
 			}
 
-			const fs::path sourcePath = sourceDir / normalizedPath;
-			if (!fs::exists(sourcePath, ec) || !fs::is_regular_file(sourcePath, ec))
-			{
-				error = "Declared runtime dependency is missing: " + NormalizeForLog(sourcePath);
-				return false;
-			}
-			ec.clear();
-			if (!CopyFileTo(sourcePath, binaryRoot / normalizedPath, copiedFiles, error))
+			if (!CopyFileTo(sourceDir / normalizedPath, binaryRoot / normalizedPath, copiedFiles, error, true))
 				return false;
 		}
 
@@ -1438,6 +1294,19 @@ namespace Vans
 		{
 			result.message = error;
 			return result;
+		}
+
+		if (request.includeBinaries)
+		{
+			for (const auto& id : projectConfig.plugins)
+			{
+				const auto plugin = VansPluginHost::RelativeBinary(id);
+				if (!CopyFileTo(binarySourceDirectory / plugin, binaryRoot / plugin, copiedFiles, error, true))
+				{
+					result.message = "Cannot package plugin " + id + ": " + error;
+					return result;
+				}
+			}
 		}
 
 		const auto copyProjectFile = [&](const fs::path& entry, bool required)
@@ -1698,6 +1567,10 @@ namespace Vans
 				Vans::VansBuiltInAssetCatalog::Entries())
 			{
 				const fs::path relativeSource = builtIn.sourcePath;
+				// Common directories already include both the asset and its GUID metadata.
+				if (std::any_of(std::begin(EngineCommonAssetDirectories), std::end(EngineCommonAssetDirectories),
+					[&](const char* directory) { return SamePathPrefix(relativeSource, directory); }))
+					continue;
 				const fs::path sourcePath = engineRoot / relativeSource;
 				if (!CopyFileTo(
 					sourcePath, contentRoot / relativeSource, copiedFiles, error))

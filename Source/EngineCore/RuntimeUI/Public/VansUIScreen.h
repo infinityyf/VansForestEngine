@@ -20,6 +20,7 @@ namespace VansRuntime
 			VansUIScreenConfig config,
 			std::shared_ptr<VansUIDocument> document,
 			std::shared_ptr<VansUIViewModel> viewModel = nullptr);
+		~VansUIScreen();
 
 		VansUIHandleId GetHandleId() const { return m_Handle; }
 		const std::string& GetGuid() const { return m_Config.guid; }

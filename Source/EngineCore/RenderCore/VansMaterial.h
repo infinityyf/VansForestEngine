@@ -377,8 +377,11 @@ namespace VansGraphics
 
 
 	private:
+		using MaterialTables = std::array<std::shared_ptr<const std::vector<std::uint8_t>>, 6>;
+		MaterialTables m_PublishedTables;
 		struct FrameMaterialBuffers
 		{
+			MaterialTables uploaded;
 			VansVKBuffer pbr;
 			VansVKBuffer cloth;
 			VansVKBuffer hair;

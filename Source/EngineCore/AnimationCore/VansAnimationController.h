@@ -14,6 +14,7 @@
 
 namespace VansGraphics
 {
+	class VansLocalAnimatorSet;
 	// 前向声明 (VansAnimGraph.h 包含本头文件，避免循环依赖)
 	class VansAnimGraph;
 	class VansAnimGraphInstance;
@@ -293,6 +294,11 @@ namespace VansGraphics
 
 		// ─── 核心更新（每帧调用）──────────────────────────────────────
 		void Update(float deltaTime, const Skeleton& skeleton);
+		// LocalPose 实例只求值 TRS，不发布最终骨骼矩阵或角色移动。
+		void SetLocalPoseOnly(bool enabled) { m_LocalPoseOnly = enabled; }
+		bool IsLocalPoseOnly() const { return m_LocalPoseOnly; }
+		const VansPosePayload& GetLocalPoseOutput() const { return m_LocalPoseOutput; }
+		void SetLocalAnimators(VansLocalAnimatorSet* instances) { m_LocalAnimators = instances; }
 		void PrepareFrame(float deltaTime, const Skeleton& skeleton);
 		bool CanEvaluateLocalPoseInWorker() const
 		{
@@ -450,6 +456,10 @@ namespace VansGraphics
 		void SetOwnerStableId(std::uint64_t ownerId) { m_ExternalInput.ownerId = ownerId; }
 
 	private:
+		bool m_LocalPoseOnly = false;
+		VansPosePayload m_LocalPoseOutput;
+		VansLocalAnimatorSet* m_LocalAnimators = nullptr; // 借用所属 Node 的实例集合。
+		std::vector<glm::mat4> m_LocalAnimatorBaseTransforms;
 		std::string m_Name;
 
 		// ─── 参数表 ───
@@ -562,7 +572,7 @@ namespace VansGraphics
 		std::vector<int> m_PreparedProceduralNodeIds;
 		std::vector<VansWorldQueryRequest> m_PreparedWorldQueries;
 		std::vector<VansBoneTransform> m_ProceduralCompletedPoseScratch;
-		std::string m_ProceduralErrorScratch;
+		mutable std::string m_ErrorScratch;
 		float m_PreparedDeltaTime = 0.0f;
 		bool m_HasPreparedFrame = false;
 

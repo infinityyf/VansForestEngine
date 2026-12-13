@@ -6,6 +6,7 @@
 #include <AL/al.h>
 
 #include <algorithm>
+#include <cmath>
 
 namespace VansEngine
 {
@@ -56,8 +57,11 @@ bool VansAudioStaticVoice::AcquireHardwareVoice()
     }
 
     alSourcei(m_SourceId, AL_BUFFER, static_cast<ALint>(m_SharedBufferId));
-    if (m_PlaybackOffsetSeconds > 0.0f)
-        alSourcef(m_SourceId, AL_SEC_OFFSET, m_PlaybackOffsetSeconds);
+    if (m_PlaybackOffsetSeconds > 0.0f && !Seek(m_PlaybackOffsetSeconds))
+    {
+        ReleaseSource();
+        return false;
+    }
     if (m_LogicalPlaying && !m_LogicalPaused)
         alSourcePlay(m_SourceId);
 
@@ -139,10 +143,21 @@ void VansAudioStaticVoice::Resume()
 
 bool VansAudioStaticVoice::Seek(double seconds)
 {
-    m_PlaybackOffsetSeconds = static_cast<float>(std::max(0.0, seconds));
-    if (!m_SourceId && !AcquireHardwareVoice())
+    if (!std::isfinite(seconds) || !m_SharedBufferId)
         return false;
-    alSourcef(m_SourceId, AL_SEC_OFFSET, m_PlaybackOffsetSeconds);
+    ALint bytes = 0, bits = 0, channels = 0, frequency = 0;
+    alGetBufferi(m_SharedBufferId, AL_SIZE, &bytes);
+    alGetBufferi(m_SharedBufferId, AL_BITS, &bits);
+    alGetBufferi(m_SharedBufferId, AL_CHANNELS, &channels);
+    alGetBufferi(m_SharedBufferId, AL_FREQUENCY, &frequency);
+    if (bits < 8 || channels <= 0 || frequency <= 0 || bytes / (bits / 8) / channels <= 0)
+        return false;
+    // The Timeline endpoint is one past the last sample, outside OpenAL's offset range.
+    const auto offset = static_cast<ALint>(std::clamp(seconds * frequency, 0.0,
+        static_cast<double>(bytes / (bits / 8) / channels - 1)));
+    m_PlaybackOffsetSeconds = static_cast<float>(static_cast<double>(offset) / frequency);
+    if (!m_SourceId) return AcquireHardwareVoice();
+    alSourcei(m_SourceId, AL_SAMPLE_OFFSET, offset);
     return alGetError() == AL_NO_ERROR;
 }
 

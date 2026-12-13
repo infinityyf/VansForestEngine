@@ -9,6 +9,7 @@
 #include "../../AuthoringCore/IVansAuthoringSaveHost.h"
 #include "../../AuthoringCore/IVansSceneAuthoringHost.h"
 #include "../../AuthoringCore/VansAuthoringHistory.h"
+#include "../../AssetCore/VansAssetGuid.h"
 #include "../../GameplayActionDebug/VansGameplayActionDebug.h"
 
 #include <memory>
@@ -453,7 +454,8 @@ namespace Vans::EditorAPI
 			const std::string& componentType,
 			bool enabled);
 		bool ReloadSceneAnimationDefinitions(std::string& error,
-			VansGraphics::VansAnimationNode* onlyNode = nullptr);
+			VansGraphics::VansAnimationNode* onlyNode = nullptr,
+			const std::vector<VansAssetGuid>& changedAssets = {});
         bool ApplyNavigationComponentPreview(const std::vector<RuntimeNavigationComponentEdit>& edits);
 		std::shared_ptr<Vans::VansTerrainAuthoringSession> EnsureTerrainAuthoringSession(
 			std::string& error) const;

@@ -1,4 +1,6 @@
 #pragma once
+#include "VansPhysicsHingeSettings.h"
+#include <optional>
 
 #include <atomic>
 #include <cstdint>
@@ -13,6 +15,7 @@
 
 namespace physx
 {
+    class PxJoint;
     class PxRigidActor;
     class PxMaterial;
     class PxShape;
@@ -89,6 +92,7 @@ namespace VansEngine
         bool isTrigger = false;             // 为 true 时作为触发器，不产生物理碰撞响应
         bool secondaryMotionProxy = false;  // Explicitly include a trigger in hair/secondary-motion contact.
         bool canCharacterStepUp = true;
+        std::optional<VansPhysicsHingeSettings> hinge;
         std::string hitRegion;              // 人体分区标识；空值表示普通碰撞体
     };
 
@@ -190,6 +194,8 @@ namespace VansEngine
         std::atomic<std::uint64_t> m_StaticCollisionRevision{0};
         physx::PxMaterial* m_Material = nullptr;
         physx::PxShape* m_Shape = nullptr;
+        // 随 actor 同生共灭；销毁顺序必须先 joint 后 actor。
+        physx::PxJoint* m_Hinge = nullptr;
         glm::vec3 m_AppliedShapeScale = glm::vec3(1.0f);
         
         // Cooked mesh data (owned by this node)

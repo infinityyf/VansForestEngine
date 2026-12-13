@@ -97,10 +97,10 @@ namespace VansGraphics
         const uint8_t* MaterialBytes(const VansRenderMaterialBufferSnapshot& buffer,
             int index, size_t expectedStride)
         {
-            if (index < 0 || expectedStride == 0 || buffer.elementStride != expectedStride ||
-                static_cast<size_t>(index) >= buffer.bytes.size()/expectedStride)
+            if (index < 0 || !buffer.bytes || expectedStride == 0 || buffer.elementStride != expectedStride ||
+                static_cast<size_t>(index) >= buffer.bytes->size()/expectedStride)
                 return nullptr;
-            return buffer.bytes.data() + static_cast<size_t>(index)*expectedStride;
+            return buffer.bytes->data() + static_cast<size_t>(index)*expectedStride;
         }
     }
 

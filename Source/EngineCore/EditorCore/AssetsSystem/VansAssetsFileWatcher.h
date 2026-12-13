@@ -1,5 +1,7 @@
 #pragma once
 
+#include "../../IOCore/VansDirectoryChangeWatch.h"
+
 #include <atomic>
 #include <chrono>
 #include <cstdint>
@@ -8,7 +10,6 @@
 #include <string>
 #include <thread>
 #include <unordered_map>
-#include <vector>
 
 namespace Vans
 {
@@ -64,8 +65,7 @@ namespace Vans
 		void QueueChange(const std::filesystem::path& path, VansFileChangeKind kind);
 
 		std::mutex m_Mutex;
-		std::vector<std::filesystem::path> m_Roots;
-		std::unordered_map<std::wstring, Snapshot> m_Snapshots;
+		std::unordered_map<std::wstring, std::pair<VansDirectoryChangeWatch, Snapshot>> m_Roots;
 		std::thread m_WatchThread;
 		std::atomic<bool> m_Watching{ false };
 		std::atomic<std::uint64_t> m_NextSequence{ 1 };

@@ -249,7 +249,7 @@ void CheckProjectMaterialReloadRecovery(VkDevice device, const fs::path& directo
     fs::create_directories(sources);
     const auto vertex = sources / "Material.vert";
     const auto fragment = sources / "Material.frag";
-    const auto dependency = sources / "Recovery.glsl";
+    const auto dependency = sources / "Includes" / "Recovery.glsl";
     const auto write = [](const fs::path& path, std::string_view contents)
     {
         std::ofstream stream(path, std::ios::binary | std::ios::trunc);
@@ -290,10 +290,11 @@ void CheckProjectMaterialReloadRecovery(VkDevice device, const fs::path& directo
         }
     };
 
+    fs::create_directories(dependency.parent_path());
     write(dependency, "layout(set=0,binding=0) uniform sampler2D recoveryTexture;\n"
         "float recoveryFactor(){return texture(recoveryTexture,vec2(0.5)).r;}\n");
     write(fragment, "#version 450\n#extension GL_GOOGLE_include_directive : require\n"
-        "#include \"Recovery.glsl\"\nlayout(location=0) out vec4 color;\n"
+        "#include \"Includes/Recovery.glsl\"\nlayout(location=0) out vec4 color;\n"
         "void main(){color=vec4(recoveryFactor());}\n");
     waitFor([&] { return !port.applyError.empty() || !port.applied.empty(); });
     Check(port.applyError == "Shader interface differs from the active material pass" &&

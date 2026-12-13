@@ -134,6 +134,13 @@ bool VansGraphics::VansScene::StopRuntimeTimeline(const std::string& componentGu
 	return component.IsValid() && m_TimelineRuntime->StopComponent(component);
 }
 
+bool VansGraphics::VansScene::SeekRuntimeTimeline(const std::string& componentGuid, std::int64_t tick)
+{
+	if (!m_RuntimeWorld || !m_TimelineRuntime || componentGuid.empty()) return false;
+	const auto component = m_RuntimeWorld->FindComponentByGuid(componentGuid, Vans::VansRuntimeComponentType_Timeline);
+	return component.IsValid() && m_TimelineRuntime->SeekComponent(component, tick);
+}
+
 bool VansGraphics::VansScene::GetRuntimeTimelineState(
 	const std::string& componentGuid, std::string& state, std::int64_t& tick) const
 {

@@ -162,16 +162,6 @@ namespace VansGraphics
 		for (const auto& [name, image] : m_SSR.Images())
 			if (image)
 				AppendPhysicalImage(node, name, image->GetImage(), stages, access, true);
-		const auto appendBuffer = [&](const char* name, VkBuffer buffer)
-		{
-			if (buffer != VK_NULL_HANDLE)
-				node.resources.push_back({ name, stages, access,
-					VK_IMAGE_LAYOUT_UNDEFINED, false, true, true, false,
-					VansPhysicalResourceIdentity::ForBuffer(buffer) });
-		};
-		const auto buffers = m_SSR.GetBuffers();
-		appendBuffer("SSRRayList", buffers.rayList);
-		appendBuffer("SSRTraceControl", buffers.traceControl);
 	}
 
 	void VansVKDevice::AppendNearMediaWrites(
@@ -311,6 +301,10 @@ namespace VansGraphics
                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,VK_ACCESS_SHADER_READ_BIT,false);
             AppendPhysicalImage(node,temporal?"TemporalSurfaceMotion":"MotionVector",motion.GetImage(),
                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,VK_ACCESS_SHADER_READ_BIT,false);
+            if(m_CurrentRenderSceneSnapshot.postProcess.exposure.m_EnableLocalExposure)
+                if(auto* luminance=m_Exposure.Images().luminance)
+                    AppendPhysicalImage(node,"Runtime.PostProcess.Exposure.Luminance",luminance->GetImage(),
+                        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,VK_ACCESS_SHADER_READ_BIT,false);
         }
         if (scene && IsFramePassEnabled(m_CurrentFramePlan, VansRenderPassNames::DepthOfFieldPrepare) &&
 			!isolatedDebug && m_CurrentRenderSceneSnapshot.postProcess.enableDepthOfField)
@@ -322,7 +316,8 @@ namespace VansGraphics
 		if (!display || !IsFramePassEnabled(m_CurrentFramePlan, VansRenderPassNames::ExposureBloom))
 			return;
 		const auto exposure = m_Exposure.Images();
-		if (m_CurrentRenderSceneSnapshot.postProcess.enableAutoExposure && exposure.luminance)
+		if ((m_CurrentRenderSceneSnapshot.postProcess.enableAutoExposure ||
+            m_CurrentRenderSceneSnapshot.postProcess.exposure.m_EnableLocalExposure) && exposure.luminance)
 			AppendPhysicalImage(node, "Runtime.PostProcess.Exposure.Luminance", exposure.luminance->GetImage(),
 				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, true);
 		if (exposure.currentEV)

@@ -119,6 +119,14 @@ namespace VansEngine
 			return !filter.accept || filter.accept(candidate);
 		}
 
+        bool IsPushableHinge(const VansPhysicsQueryCandidate& candidate)
+        {
+            if (!candidate.isDynamic || candidate.isController || candidate.isTrigger || !candidate.actorIdentity) return false;
+            const auto* actor=static_cast<const physx::PxRigidActor*>(candidate.actorIdentity);
+            const auto* node=static_cast<const VansPhysicsNode*>(actor->userData);
+            return node && node->GetActorIdentity()==actor && node->IsEnabled() && node->GetProperties().hinge.has_value();
+        }
+
 		class QueryFilterCallback final : public physx::PxQueryFilterCallback
 		{
 		public:
@@ -755,6 +763,40 @@ namespace VansEngine
 			}
 		}
 	}
+
+    bool VansPhysicsQuery::PushCharacterContactLocked(const VansPhysicsQueryHit& hit,
+        const glm::vec3& intendedVelocity,float deltaTime)
+    {
+        if (!hit.actorIdentity || hit.isController || !hit.supportSimulated || hit.initialOverlap ||
+            !std::isfinite(deltaTime) || deltaTime<=0 || deltaTime>.25f || std::abs(hit.normal.y)>.5f) return false;
+        auto* actor=const_cast<physx::PxRigidActor*>(static_cast<const physx::PxRigidActor*>(hit.actorIdentity));
+        auto* body=actor->is<physx::PxRigidDynamic>();
+        const auto* node=static_cast<const VansPhysicsNode*>(actor->userData);
+        if (!body || !body->getScene() || !node || node->GetActorIdentity()!=actor || !node->IsEnabled() ||
+            !node->GetProperties().hinge || body->getRigidBodyFlags().isSet(physx::PxRigidBodyFlag::eKINEMATIC)) return false;
+        const auto& hinge=*node->GetProperties().hinge;
+        glm::vec3 normal(hit.normal.x,0,hit.normal.z);
+        const float length=glm::length(normal); if (!std::isfinite(length) || length<1.e-5f) return false;
+        normal/=length;
+        const auto point=physx::PxVec3(hit.position.x,hit.position.y,hit.position.z);
+        const auto bodyVelocity=physx::PxRigidBodyExt::getVelocityAtPos(*body,point);
+        const glm::vec3 relative=intendedVelocity-glm::vec3(bodyVelocity.x,bodyVelocity.y,bodyVelocity.z);
+        const float closing=-glm::dot(relative,normal);
+        if (!std::isfinite(closing) || closing<=0 || hinge.characterPushForce<=0) return false;
+        const float impulse=(std::min)(hinge.characterPushForce*deltaTime,node->GetProperties().mass*closing);
+        physx::PxRigidBodyExt::addForceAtPos(*body,physx::PxVec3(-normal.x*impulse,0,-normal.z*impulse),point,physx::PxForceMode::eIMPULSE,true);
+        return true;
+    }
+
+    bool VansPhysicsQuery::FindHingePenetrationLocked(const VansPhysicsCapsuleSweepRequest& shape,VansPhysicsQueryHit& hit)
+    {
+        auto request=shape;
+        const auto accept=shape.filter.accept;
+        request.filter.includeStatic=false; request.filter.includeControllers=false; request.filter.includeTriggers=false;
+        request.filter.accept=[accept](const VansPhysicsQueryCandidate& c){return IsPushableHinge(c) && (!accept || accept(c));};
+        request.direction={1,0,0}; request.distance=.0001f; request.computePenetration=true;
+        return SweepCapsuleClosestLocked(request,hit) && hit.initialOverlap && hit.penetrationDepth>0;
+    }
 
 	std::size_t VansPhysicsQuery::ApplyRadialImpulse(const VansPhysicsRadialImpulseRequest& request)
 	{

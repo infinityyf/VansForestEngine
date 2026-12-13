@@ -46,6 +46,7 @@ inline constexpr std::string_view AnimationClip = "Timeline.AnimationClip";
 inline constexpr std::string_view AnimatorParameter = "Timeline.AnimatorParameter";
 inline constexpr std::string_view BoneOverride = "Timeline.BoneOverride";
 inline constexpr std::string_view Audio = "Timeline.Audio";
+inline constexpr std::string_view AudioClip = "Timeline.AudioClip";
 inline constexpr std::string_view Media = "Timeline.Media";
 inline constexpr std::string_view Particle = "Timeline.Particle";
 inline constexpr std::string_view CameraCut = "Timeline.CameraCut";

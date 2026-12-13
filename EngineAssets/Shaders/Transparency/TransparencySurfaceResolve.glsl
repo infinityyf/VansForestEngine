@@ -69,7 +69,7 @@ vec4 TransparencyResolveSurfaceRange(TransparencyRetainedRange range,uvec2 pixel
         TransparencyTransport surface=TransparencyRetainedCameraSurface(record,slot,uv,phase,
             TransparencyEvaluateSurface(record,uv,phase,querySource,prefix,nativeAlpha),media,rain);
         if(!nativeAlpha) state.flags|=TRANSPARENCY_RESOLVE_GENERAL;
-        state.transport=TransparencyCompose(surface,state.transport);
+        state.radiance=TransparencyApply(surface,state.radiance);
         float blendAlpha=hair ? 1.0-surface.transmittance.x : unpackHalf2x16(record.transmittanceBAndBlendAlpha).y;
         state.alphaRetention*=hair ? surface.transmittance.x : 1.0-blendAlpha;
         resolved=vec4(TransparencyApply(surface,resolved.rgb),blendAlpha+(1.0-blendAlpha)*resolved.a);

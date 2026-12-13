@@ -8,7 +8,6 @@
 
 layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
 layout(set = 1, binding = 12, rgba16f) uniform readonly image3D localMediaInjectionInput;
-#include "NearMediaParams.glsl"
 layout(set = 1, binding = 5, rgba16f) uniform writeonly image3D localMediaScatteringOutput;
 layout(set = 1, binding = 6, rgba16f) uniform writeonly image3D localMediaOpticalDepthOutput;
 
@@ -22,39 +21,35 @@ void main()
     vec3 accumulatedOpticalDepth = vec3(0.0);
     vec2 uv = (vec2(pixel) + 0.5) / vec2(gridSize.xy);
     vec3 rayDirection = AtmosphereWorldDirectionFromUv(uv);
+    float sliceStartDistance = NearMediaRayDistanceFromViewDepth(
+        rayDirection, uLocalMedia.depthRangeAndGrid.x);
     for (int slice = 0; slice < gridSize.z; ++slice)
     {
         vec4 injected = imageLoad(localMediaInjectionInput,
             ivec3(pixel, slice));
-        float nearViewDepth = uLocal.depthRangeAndGrid.x;
-        float farViewDepth = uLocal.depthRangeAndGrid.y;
-        float slicePower = uLocal.sliceHistoryAndVolumeCount.x;
-        float sliceStartViewDepth = NearMediaSliceViewDepth(float(slice),
-            nearViewDepth, farViewDepth, float(gridSize.z), slicePower);
-        float sliceEndViewDepth = NearMediaSliceViewDepth(float(slice + 1),
-            nearViewDepth, farViewDepth, float(gridSize.z), slicePower);
-        float sliceStartDistance = NearMediaRayDistanceFromViewDepth(
-            rayDirection, sliceStartViewDepth);
         float sliceEndDistance = NearMediaRayDistanceFromViewDepth(
-            rayDirection, sliceEndViewDepth);
+            rayDirection, NearMediaSliceViewDepth(float(slice + 1),
+                uLocalMedia.depthRangeAndGrid.x, uLocalMedia.depthRangeAndGrid.y,
+                float(gridSize.z), uLocalMedia.sliceHistoryAndJitter.x));
         float thickness = max(sliceEndDistance - sliceStartDistance, 0.0);
         float sampleDistance = 0.5 *
             (sliceStartDistance + sliceEndDistance);
         vec3 positionRelativeToCamera = rayDirection * sampleDistance;
-		if (thickness > 0.0)
+        if (thickness > 0.0)
         {
             AtmosphereMedium atmosphere = EvaluateNearMediaSegmentMedium(
                 positionRelativeToCamera, rayDirection,
                 sliceStartDistance, sliceEndDistance);
-			ParticipatingMediaSample medium = EmptyParticipatingMediaSample();
-			AddParticipatingMediaSample(medium,
-				EvaluateAtmosphereScatteringSource(
-					positionRelativeToCamera, rayDirection, atmosphere),
-				atmosphere.extinction);
-			AddParticipatingMediaSample(medium, injected.rgb, vec3(injected.a));
-			IntegrateParticipatingMediaStep(medium, thickness,
-				accumulatedScattering, accumulatedOpticalDepth);
+            ParticipatingMediaSample medium = EmptyParticipatingMediaSample();
+            AddParticipatingMediaSample(medium,
+                EvaluateAtmosphereScatteringSource(
+                    positionRelativeToCamera, rayDirection, atmosphere),
+                atmosphere.extinction);
+            AddParticipatingMediaSample(medium, injected.rgb, vec3(injected.a));
+            IntegrateParticipatingMediaStep(medium, thickness,
+                accumulatedScattering, accumulatedOpticalDepth);
         }
+        sliceStartDistance = sliceEndDistance;
         imageStore(localMediaScatteringOutput, ivec3(pixel, slice),
             vec4(accumulatedScattering, 0.0));
         imageStore(localMediaOpticalDepthOutput, ivec3(pixel, slice),

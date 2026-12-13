@@ -7,18 +7,6 @@
 #include <algorithm>
 #include <stdexcept>
 
-namespace
-{
-	VansGraphics::VansShadowAABB ToShadowAABB(
-		const VansGraphics::VansRenderAABB& bounds)
-	{
-		VansGraphics::VansShadowAABB result;
-		result.min = bounds.min;
-		result.max = bounds.max;
-		return result;
-	}
-}
-
 void VansGraphics::VansPunctualShadowFrameState::PreparePublishedFrame(
 	VansRenderSceneFrameSnapshot& snapshot,
 	std::uint64_t frameIndex,
@@ -30,7 +18,6 @@ void VansGraphics::VansPunctualShadowFrameState::PreparePublishedFrame(
 	if (!m_HasSceneEpoch || m_SceneEpoch != snapshot.sceneEpoch)
 	{
 		m_Manager.Reset();
-        m_PendingLightMaterials.clear();
         m_JobMaterialIdentities.clear();
         m_ResidentLightMaterials.clear();
         m_MaterialResidentLights.clear();
@@ -42,9 +29,9 @@ void VansGraphics::VansPunctualShadowFrameState::PreparePublishedFrame(
         m_PublishedDebugSnapshot.reset();
 	}
 
-    m_PendingLightMaterials.clear();
 	if (!snapshot.sceneReady)
 	{
+        m_JobMaterialIdentities.clear();
 		snapshot.punctualShadowJobs.clear();
 		snapshot.features.hasPunctualShadowJobs = false;
 		return;
@@ -67,7 +54,7 @@ void VansGraphics::VansPunctualShadowFrameState::InvalidateResidentMaterialConte
     std::uint64_t materialIdentity)
 {
     if (const auto found = m_MaterialResidentLights.find(materialIdentity); found != m_MaterialResidentLights.end())
-        for (const auto lightId : found->second)
+        for (const auto& [lightId, mask] : found->second)
             m_Manager.InvalidateLightContents(lightId);
 }
 
@@ -83,8 +70,7 @@ void VansGraphics::VansPunctualShadowFrameState::InvalidateMaterialContents(
         {
             const auto& input=*casters.FindCaster(proxy);
             if(!input.hasBounds){unbounded=true;continue;}
-            const auto bounds=ToShadowAABB(input.bounds.aabb);
-            m_Manager.InvalidateCastersInBounds(bounds,bounds,VansShadowDirty_ResourceContents);
+            m_Manager.InvalidateCastersInBounds(input.bounds.aabb,{},VansShadowDirty_ResourceContents);
         }
     }
     if (unbounded) m_Manager.InvalidateAllCasters(VansShadowDirty_ResourceContents);
@@ -98,20 +84,20 @@ void VansGraphics::VansPunctualShadowFrameState::ApplyCasterChanges(const VansSh
         const auto kinds=change.kinds;const auto& before=change.before;const auto& after=change.after;
         if(kinds&VansCasterRemoved)
         {
-            if(before.hasBounds)m_Manager.InvalidateCastersInBounds(ToShadowAABB(before.bounds.aabb),{},VansShadowDirty_CasterGeometry);
+            if(before.hasBounds)m_Manager.InvalidateCastersInBounds(before.bounds.aabb,{},VansShadowDirty_CasterGeometry);
             else global=true;
             continue;
         }
         const bool added=(kinds&VansCasterAdded)!=0;
         if(!added && (kinds&VansCasterMaterial))InvalidateResidentMaterialContents(before.materialIdentity);
         if(!after.hasBounds || (!added && !before.hasBounds)){global=true;continue;}
-        const auto next=ToShadowAABB(after.bounds.aabb);
+        const auto& next=after.bounds.aabb;
         if(added)m_Manager.InvalidateCastersInBounds({},next,VansShadowDirty_CasterGeometry);
         else if(kinds&(VansCasterContent|VansCasterMaterial))
-            m_Manager.InvalidateCastersInBounds(ToShadowAABB(before.bounds.aabb),next,
+            m_Manager.InvalidateCastersInBounds(before.bounds.aabb,next,
                 kinds&VansCasterMaterial?VansShadowDirty_ResourceContents:VansShadowDirty_CasterGeometry);
         else if(after.dynamic || (kinds&(VansCasterBounds|VansCasterPose)))
-            m_Manager.InvalidateCastersInBounds(ToShadowAABB(before.bounds.aabb),next,
+            m_Manager.InvalidateCastersInBounds(before.bounds.aabb,next,
                 after.dynamic?VansShadowDirty_DynamicCaster:VansShadowDirty_CasterTransform);
         else if(kinds&VansCasterMask)m_Manager.InvalidateCastersInBounds(next,next,VansShadowDirty_CasterMaterial);
     }
@@ -123,9 +109,8 @@ void VansGraphics::VansPunctualShadowFrameState::BuildCasterLists(
     std::vector<VansPunctualShadowRenderJob>& jobs)
 {
     VANS_PROFILE_SCOPE("Shadow::SelectJobCandidates", Vans::ProfileCategory::RenderPrepare);
-    m_PendingLightMaterials.clear();
-    if (jobs.empty()) return;
     m_JobMaterialIdentities.resize(jobs.size());
+    if (jobs.empty()) return;
     const auto buildRange = [&](std::size_t begin, std::size_t end,
         std::vector<std::uint32_t>& candidates)
     {
@@ -142,6 +127,8 @@ void VansGraphics::VansPunctualShadowFrameState::BuildCasterLists(
                 job.casterHandles.push_back(caster.proxy);
                 if (caster.materialIdentity != 0) materials.push_back(caster.materialIdentity);
             }
+            std::sort(materials.begin(), materials.end());
+            materials.erase(std::unique(materials.begin(), materials.end()), materials.end());
         }
     };
     if (jobs.size() < 8 || !Vans::VansJobSystem::Get().IsRunning())
@@ -166,62 +153,44 @@ void VansGraphics::VansPunctualShadowFrameState::BuildCasterLists(
         if (group->HasErrors()) throw std::runtime_error(group->GetError());
     }
     // Collect only the already selected job candidates, never the full caster table.
-    for (std::size_t index = 0; index < jobs.size(); ++index)
-    {
-        const auto& job = jobs[index];
-        auto [position, inserted] = m_PendingLightMaterials.try_emplace(job.stableLightId);
-        auto& pending = position->second;
-        if (inserted)
-        {
-            pending.atomicGroupId = job.atomicGroupId;
-            pending.requiredFaceMask = job.lightType == VansPunctualShadowLightType::Point ? 0x3fu : 1u;
-            pending.rendersPendingAllocation = job.rendersPendingAllocation;
-        }
-        pending.sameAtomicGroup = pending.sameAtomicGroup && pending.atomicGroupId == job.atomicGroupId;
-        pending.faceMask |= static_cast<std::uint8_t>(1u << job.faceIndex);
-        const auto& materials = m_JobMaterialIdentities[index];
-        pending.identities.insert(pending.identities.end(), materials.begin(), materials.end());
-    }
-    for (auto& entry : m_PendingLightMaterials)
-    {
-        auto& identities = entry.second.identities;
-        std::sort(identities.begin(), identities.end());
-        identities.erase(std::unique(identities.begin(), identities.end()), identities.end());
-    }
 }
 
-void VansGraphics::VansPunctualShadowFrameState::CommitSubmittedMaterialDependencies()
+void VansGraphics::VansPunctualShadowFrameState::NotifyRenderJobsSubmitted()
 {
-    for (auto& [lightId, pending] : m_PendingLightMaterials)
+    const auto& jobs = m_Manager.GetRenderJobs();
+    if (jobs.size() != m_JobMaterialIdentities.size()) return;
+    m_Manager.NotifyRenderJobsSubmitted();
+    // The manager emits each allocation in face order. A pending group cut short
+    // by view capacity does not replace any of the submitted faces.
+    for (std::size_t first = 0, end; first < jobs.size(); first = end)
     {
-        const bool replacesGroup = pending.faceMask == pending.requiredFaceMask &&
-            (pending.requiredFaceMask == 1u || (pending.sameAtomicGroup && pending.atomicGroupId != 0));
-        // A partial pending allocation was rendered but has not become the resident image.
-        if (pending.rendersPendingAllocation && !replacesGroup) continue;
-        auto& previous = m_ResidentLightMaterials[lightId];
-        auto& next = pending.identities;
-        if (!replacesGroup)
+        const auto& job = jobs[first];
+        const auto id = job.stableLightId;
+        end = first + 1;
+        while (end < jobs.size() && jobs[end].stableLightId == id) ++end;
+        const bool spot = job.lightType == VansPunctualShadowLightType::Spot;
+        if (job.rendersPendingAllocation && end - first != (spot ? 1u : 6u)) continue;
+
+        auto& faces = m_ResidentLightMaterials[id];
+        const auto replace = [&](unsigned face, const Materials& next)
         {
-            // Untouched point faces still contain the old image. Keep their dependencies
-            // until one complete accepted six-face group provides a replacement proof.
-            next.insert(next.end(), previous.begin(), previous.end());
-            std::sort(next.begin(), next.end());
-            next.erase(std::unique(next.begin(), next.end()), next.end());
-        }
-        for (const auto identity : previous)
-            if (!std::binary_search(next.begin(), next.end(), identity))
+            auto& previous = faces[face];
+            if (previous == next) return;
+            const auto bit = static_cast<std::uint8_t>(1u << face);
+            for (const auto identity : previous)
             {
                 auto reverse = m_MaterialResidentLights.find(identity);
                 auto& lights = reverse->second;
-                lights.erase(std::remove(lights.begin(), lights.end(), lightId), lights.end());
+                if (!(lights.at(id) &= ~bit)) lights.erase(id);
                 if (lights.empty()) m_MaterialResidentLights.erase(reverse);
             }
-        for (const auto identity : next)
-            if (!std::binary_search(previous.begin(), previous.end(), identity))
-                m_MaterialResidentLights[identity].push_back(lightId);
-        previous = std::move(next);
+            for (const auto identity : next) m_MaterialResidentLights[identity][id] |= bit;
+            previous = next;
+        };
+        for (auto i = first; i < end; ++i) replace(jobs[i].faceIndex, m_JobMaterialIdentities[i]);
+        if (spot && job.rendersPendingAllocation)
+            for (unsigned face = 1; face < faces.size(); ++face) replace(face, {});
     }
-    m_PendingLightMaterials.clear();
 }
 
 void VansGraphics::VansPunctualShadowFrameState::ResolveLightMetaIndices(
@@ -253,11 +222,6 @@ void VansGraphics::VansPunctualShadowFrameState::ResolveLightMetaIndices(
 	}
 }
 
-void VansGraphics::VansPunctualShadowFrameState::NotifyRenderJobsSubmitted()
-{
-	m_Manager.NotifyRenderJobsSubmitted();
-    CommitSubmittedMaterialDependencies();
-}
 
 void VansGraphics::VansPunctualShadowFrameState::RequestDebugPreview()
 {

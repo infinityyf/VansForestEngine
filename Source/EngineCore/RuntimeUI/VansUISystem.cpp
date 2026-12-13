@@ -4,7 +4,10 @@
 #include "Public/VansUIResourceRegistry.h"
 #include "Public/VansUIScreen.h"
 #include "Public/VansUIScreenManager.h"
+#include "Public/VansUIEvents.h"
 #include "VansUIAssetResolver.h"
+#include "../EventCore/VansEventBus.h"
+#include "../Util/VansLog.h"
 
 #include "Private/Noesis/VansNoesisUISystem.h"
 #include "Private/Noesis/VansNoesisDocument.h"
@@ -101,22 +104,27 @@ void VansUISystem::Shutdown()
 {
     if (!m_Impl) return;
 
+    VANS_LOG("[RuntimeUI] Shutdown: components");
     VansUIComponentRegistry::Get().CloseAll();
+    VANS_LOG("[RuntimeUI] Shutdown: resources");
     VansUIResourceRegistry::Get().Clear();
 
     if (m_Impl->m_ScreenManager)
     {
+        VANS_LOG("[RuntimeUI] Shutdown: screens");
         m_Impl->m_ScreenManager->CloseAll();
         m_Impl->m_ScreenManager.reset();
     }
 
     if (m_Impl->m_NoesisSystem)
     {
+        VANS_LOG("[RuntimeUI] Shutdown: Noesis core");
         m_Impl->m_NoesisSystem->Shutdown();
         m_Impl->m_NoesisSystem.reset();
     }
 
     m_Impl.reset();
+    VANS_LOG("[RuntimeUI] Shutdown: complete");
 }
 
 void VansUISystem::ShutdownRendering()
@@ -133,6 +141,9 @@ void VansUISystem::ShutdownRendering()
 void VansUISystem::Update(float deltaTime)
 {
     if (!m_Impl || !m_Impl->m_NoesisSystem) return;
+    double width = 0.0, height = 0.0;
+    if (GetViewSize(width, height) && width > 0.0 && height > 0.0)
+        Vans::VansEventBus::Get().PublishNow(VansUIPrepareEvent{ deltaTime, width, height });
     m_Impl->m_NoesisSystem->Update(deltaTime);
 }
 

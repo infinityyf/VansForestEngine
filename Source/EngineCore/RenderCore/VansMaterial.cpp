@@ -1442,6 +1442,7 @@ void VansGraphics::VansMaterialManager::ClearScenePBRData(VkDevice device)
 
 	// Clear CPU PBR arrays. Material objects are owned by VansScene.
     m_GIVoxelMaterials.reset();
+	m_PublishedTables = {};
 	m_GlobalPBRParamData.clear();
 	m_GlobalClothParamData.clear();
     m_GlobalHairParamData.clear();
@@ -1463,6 +1464,7 @@ void VansGraphics::VansMaterialManager::ClearScenePBRData(VkDevice device)
 	// Destroy GPU buffers.
 	for (FrameMaterialBuffers& frame : m_FrameMaterialBuffers)
 	{
+		frame.uploaded = {};
 		frame.pbr.DestroyVulkanBuffer(device);
 		frame.cloth.DestroyVulkanBuffer(device);
 		frame.hair.DestroyVulkanBuffer(device);
@@ -1572,20 +1574,13 @@ bool VansGraphics::VansMaterialManager::FlushMaterialPayload(VansMaterial& mater
 	if (index >= static_cast<int>(m_GlobalCustomMaterialParamData.size()))
 		return false;
 	auto& payload = m_GlobalCustomMaterialParamData[index];
-    auto stagedPayload=payload;
-	for (int valueIndex = 0; valueIndex < VANS_CUSTOM_MATERIAL_VEC4_COUNT; ++valueIndex)
-		stagedPayload.values[valueIndex] = material.m_CustomMaterialPayload.values[valueIndex];
+    auto stagedPayload = material.m_CustomMaterialPayload;
+    stagedPayload.textureIndices = payload.textureIndices;
     for (const auto& [name, slot] : material.m_CustomTextureSlots)
     {
         const auto texture = material.m_CustomTextures.find(name);
         if (slot >= 4 && slot < VANS_CUSTOM_MATERIAL_TEXTURE_COUNT &&
             texture != material.m_CustomTextures.end() && texture->second)
-            stagedPayload.values[5][slot - 4] = payload.values[5][slot - 4];
-    }
-    for (const auto& [name, slot] : material.m_CustomTextureSlots)
-    {
-        const auto texture = material.m_CustomTextures.find(name);
-        if (slot >= 4 && slot < 8 && texture != material.m_CustomTextures.end() && texture->second)
             stagedPayload.values[5][slot - 4] = payload.values[5][slot - 4];
     }
     stageValue(payload,stagedPayload);
@@ -1616,24 +1611,30 @@ VansGraphics::VansMaterialManager::CaptureUniqueOwnerRenderMaterialFrameData(
         for (auto* material : activeMaterials) FlushMaterialPayload(*material);
     }
 
-	const auto copyBytes = [](const auto& source, VansRenderMaterialBufferSnapshot& target)
+	// Tables have independent writers, including editor and runtime property updates.
+	// Compare actual bytes so a skipped frame or direct edit cannot lose a change.
+	std::size_t table = 0;
+	const auto publish = [&](const auto& source, VansRenderMaterialBufferSnapshot& target)
 	{
-		using Element = typename std::decay_t<decltype(source)>::value_type;
-		target.elementStride = static_cast<std::uint32_t>(sizeof(Element));
-		target.bytes.resize(source.size() * sizeof(Element));
-		if (!target.bytes.empty())
-			std::memcpy(target.bytes.data(), source.data(), target.bytes.size());
+		auto& current = m_PublishedTables.at(table++);
+		target.elementStride = sizeof(source.front());
+		const auto size = source.size() * sizeof(source.front());
+		const auto* begin = reinterpret_cast<const std::uint8_t*>(source.data());
+		if (!size) current.reset();
+		else if (!current || current->size() != size || std::memcmp(current->data(), begin, size) != 0)
+			current = std::make_shared<const std::vector<std::uint8_t>>(begin, begin + size);
+		target.bytes = current;
 	};
 
 	VansRenderMaterialFrameData frameData;
     {
         VANS_PROFILE_SCOPE("Material::CopyFrameBuffers", Vans::ProfileCategory::RenderPrepare);
-        copyBytes(m_GlobalPBRParamData, frameData.pbr);
-        copyBytes(m_GlobalClothParamData, frameData.cloth);
-        copyBytes(m_GlobalHairParamData, frameData.hair);
-        copyBytes(m_GlobalTreeLeafParamData, frameData.treeLeaf);
-        copyBytes(m_GlobalSkinParamData, frameData.skin);
-        copyBytes(m_GlobalCustomMaterialParamData, frameData.custom);
+        publish(m_GlobalPBRParamData, frameData.pbr);
+        publish(m_GlobalClothParamData, frameData.cloth);
+        publish(m_GlobalHairParamData, frameData.hair);
+        publish(m_GlobalTreeLeafParamData, frameData.treeLeaf);
+        publish(m_GlobalSkinParamData, frameData.skin);
+        publish(m_GlobalCustomMaterialParamData, frameData.custom);
     }
 	{
 		std::lock_guard<std::mutex> lock(m_GlobalPBRTexturesMutex);
@@ -1656,30 +1657,28 @@ bool VansGraphics::VansMaterialManager::UploadRenderMaterialFrameData(
 		return false;
 	FrameMaterialBuffers& target = m_FrameMaterialBuffers[slot];
 
-	const auto upload = [](const VansRenderMaterialBufferSnapshot& source,
-		VansVKBuffer& target, std::uint32_t expectedStride)
+	// A slot owns the immutable versions that were actually copied into its buffers.
+	std::size_t table = 0;
+	const auto upload = [&](const VansRenderMaterialBufferSnapshot& source,
+		VansVKBuffer& buffer, std::uint32_t stride)
 	{
-		if (source.elementStride != expectedStride ||
-			source.bytes.size() > static_cast<std::size_t>(target.GetBufferSize()) ||
-			(!source.bytes.empty() && target.GetNativeBuffer() == VK_NULL_HANDLE))
+		auto& uploaded = target.uploaded.at(table++);
+		const auto& bytes = source.bytes;
+		if (source.elementStride != stride || (bytes && (bytes->size() > buffer.GetBufferSize() ||
+			!buffer.IsMapped() || buffer.GetNativeBuffer() == VK_NULL_HANDLE))) return false;
+		if (uploaded != bytes)
 		{
-			return false;
+			if (bytes) buffer.UpdateMapped(bytes->data(), 0, bytes->size());
+			uploaded = bytes;
 		}
-		if (!source.bytes.empty())
-			target.UpdateMapped(source.bytes.data(), 0, source.bytes.size());
 		return true;
 	};
-
-	if (!upload(frameData.pbr, target.pbr, sizeof(VansBasePBRParam)) ||
-		!upload(frameData.cloth, target.cloth, sizeof(VansClothGPUParam)) ||
-        !upload(frameData.hair, target.hair, sizeof(VansHairParamsGPU)) ||
-		!upload(frameData.treeLeaf, target.treeLeaf, sizeof(VansTreeLeafParamsGPU)) ||
-		!upload(frameData.skin, target.skin, sizeof(VansSkinGPUParam)) ||
-		!upload(frameData.custom, target.custom, sizeof(VansCustomMaterialPayload)))
-	{
-		return false;
-	}
-	return true;
+	return upload(frameData.pbr, target.pbr, sizeof(VansBasePBRParam)) &&
+		upload(frameData.cloth, target.cloth, sizeof(VansClothGPUParam)) &&
+		upload(frameData.hair, target.hair, sizeof(VansHairParamsGPU)) &&
+		upload(frameData.treeLeaf, target.treeLeaf, sizeof(VansTreeLeafParamsGPU)) &&
+		upload(frameData.skin, target.skin, sizeof(VansSkinGPUParam)) &&
+		upload(frameData.custom, target.custom, sizeof(VansCustomMaterialPayload));
 }
 
 bool VansGraphics::VansMaterialManager::ApplyMaterialParameter(

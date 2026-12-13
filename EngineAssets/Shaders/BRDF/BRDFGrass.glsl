@@ -96,10 +96,10 @@ void CalculateDirectLight_Grass(BRDFData b,float transmission,vec4 energy,float 
             b.albedo*transmission*0.96,vec3(0),back,unused);
         vec3 delta=light.position_halfW.xyz-b.positionWS;
         float distance=max(length(delta),1e-5);
-        vec3 L=delta/distance,shadowN=dot(b.normal,L)<0.0?-b.normal:b.normal;
+        vec3 L=delta/distance,shadowN=dot(b.geometricNormal,L)<0.0?-b.geometricNormal:b.geometricNormal;
         float shadow=SampleRectShadowMapBRDF(b.positionWS,shadowN,L,shadowMap,int(i));
         if(IsRectShadowFallbackSelected(tile,i)) shadow=BlendPunctualShadowFallback(shadow,
-            GrassContactShadow(b.positionWS,L,distance,uSSS.punctualRayParams,uSSS.fadeParams.w),2u,int(i));
+            GrassContactShadow(b.positionWS,L,distance,min(uSSS.punctualRayParams,vec4(.5,.025,.005,12)),uSSS.fadeParams.w),2u,int(i));
         result.directDiffuse+=(d+back)*shadow*GrassDiffuseEnergyScale(energy,transmission);
         result.directSpecular+=s*shadow;
     }

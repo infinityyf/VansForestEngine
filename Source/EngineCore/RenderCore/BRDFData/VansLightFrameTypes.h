@@ -47,19 +47,6 @@ namespace VansGraphics
 		glm::vec4 m_CascadeFilterRadius;
 	};
 
-	struct VansCascadeCameraData
-	{
-		glm::vec3 position;
-		glm::vec3 forward;
-		glm::vec3 up;
-		float verticalFovRadians;
-		float aspectRatio;
-		float nearPlane;
-		float farPlane;
-		uint32_t viewportWidth = 1920;
-		uint32_t viewportHeight = 1080;
-	};
-
 	struct VansCelestialLightingState
 	{
 		glm::vec3 direction = glm::vec3(0.0f, 1.0f, 0.0f);

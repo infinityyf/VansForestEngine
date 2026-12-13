@@ -281,7 +281,7 @@ void VisitBuiltInShaderPrograms(VansShaderTargetCapabilities target, VansBuiltIn
         "HairComposite",
         "EngineAssets/Shaders/Hair/Composite",
         VK_FALSE, VK_FALSE, VK_COMPARE_OP_NEVER, VK_CULL_MODE_NONE,
-        0, false, false, -1, false, 0, true
+        sizeof(std::uint32_t), false, false, -1, false, 0, true
     });
 
     VansGraphics::VansShaderEntry transparencyComposite{"TransparencyComposite", "EngineAssets/Shaders/Transparency",
@@ -804,8 +804,6 @@ void VisitBuiltInShaderPrograms(VansShaderTargetCapabilities target, VansBuiltIn
     RegisterComputeShader("ScreenSpaceShadow", "EngineAssets/Shaders/ScreenSpaceShadow");
 	RegisterComputeShader("CascadeShadowMinMaxSeed", "EngineAssets/Shaders/CascadeShadowMinMaxSeed");
 	RegisterComputeShader("CascadeShadowMinMaxReduce", "EngineAssets/Shaders/CascadeShadowMinMaxReduce");
-	RegisterComputeShader("SSRClassify", "EngineAssets/Shaders/SSR_CLASSIFY");
-	RegisterComputeShader("SSRPrepareIndirect", "EngineAssets/Shaders/SSR_PREPARE_INDIRECT");
     RegisterComputeShader("SSRTrace", "EngineAssets/Shaders/SSR_TRACE", sizeof(glm::vec2));
     RegisterComputeShader("SSRTemporalAA", "EngineAssets/Shaders/SSR_TEMPORALAA", sizeof(glm::vec2));
 	RegisterComputeShaderFile("AtmosphereTransmittance", "EngineAssets/Shaders/Atmosphere", "TransmittanceLUT.comp");

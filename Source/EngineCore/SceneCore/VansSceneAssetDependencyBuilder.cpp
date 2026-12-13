@@ -137,10 +137,8 @@ namespace
 			request.source = ReadSerializedStringField(root, "path");
 		if (request.source.empty())
 		{
-			std::error_code relErr;
-			request.source = std::filesystem::relative(record.sourcePath.parent_path(), projectRoot, relErr).generic_string();
-			if (relErr)
-				request.source = record.sourcePath.parent_path().string();
+			request.source = record.sourcePath.parent_path().lexically_normal().lexically_relative(
+                projectRoot.lexically_normal()).generic_string();
 		}
 
 		request.kind = ReadSerializedStringField(root, "kind", ReadSerializedStringField(root, "type", "graphics"));
@@ -1251,6 +1249,14 @@ namespace
 					VansAssetType::AnimatorController, owner + ".animator", dependencies, result);
 				CollectStrictAssetReference(FindObjectField(*data, "rig"),
 					VansAssetType::AnimationRig, owner + ".rig", dependencies, result);
+				if (const auto* locals = ReadSerializedArrayField(*data, "localAnimators"))
+					for (const auto& local : locals->arrayItems)
+					{
+						CollectStrictAssetReference(FindObjectField(local, "animator"),
+							VansAssetType::AnimatorController, owner + ".localAnimators.animator", dependencies, result);
+						CollectStrictAssetReference(FindObjectField(local, "mask"),
+							VansAssetType::BoneMask, owner + ".localAnimators.mask", dependencies, result);
+					}
 
 				if (const VansSerializedValue* retarget = ReadSerializedObjectField(*data, "retarget"))
 				{
@@ -2006,10 +2012,11 @@ VansSceneAssetDependencyBuildResult VansSceneAssetDependencyBuilder::BuildResour
 			VANS_LOG_ERROR("[AssetDatabase] Asset settings must be an object: " << record.metaPath.string());
 			continue;
 		}
-		std::error_code relativeError;
-		const std::string relativePath = std::filesystem::relative(
-			record.sourcePath, projectRoot, relativeError).generic_string();
-		if (relativeError)
+		// Dependency planning consumes registered memory identities. Relative path
+        // calculation must not probe disk or depend on author files existing.
+		const std::string relativePath = record.sourcePath.lexically_normal().lexically_relative(
+            projectRoot.lexically_normal()).generic_string();
+		if (relativePath.empty())
 		{
 			VANS_LOG_ERROR("[AssetDatabase] Cannot make project-relative path: " << record.sourcePath.string());
 			continue;
@@ -2032,7 +2039,6 @@ VansSceneAssetDependencyBuildResult VansSceneAssetDependencyBuilder::BuildResour
 			request.uploadGpu = gpuModels.count(request.assetGuid) != 0;
 			request.sourceFingerprint = record.sourceFingerprint;
 			const bool buildRayTracing = meta.ReadBoolSetting("buildRayTracingData", true);
-			request.needTangent = meta.ReadBoolSetting("generateTangents", true) || buildRayTracing;
 			request.supportRayTracing = request.uploadGpu && buildRayTracing;
 			request.needCpuData = meta.ReadBoolSetting("keepCpuMeshData", false) ||
 				pcgGrassModels.find(record.guid.ToString()) != pcgGrassModels.end() ||
@@ -2208,7 +2214,6 @@ VansSceneAssetDependencyBuildResult VansSceneAssetDependencyBuilder::BuildResour
 						builtInAssetDatabase->ArtifactRoot(), record->type, record->guid);
 				if (artifact)
 					request.artifactPath = artifact.path.string();
-				request.needTangent = meta.ReadBoolSetting("generateTangents", true);
 				request.supportRayTracing = meta.ReadBoolSetting("buildRayTracingData", true);
 				request.needCpuData = meta.ReadBoolSetting("keepCpuMeshData", false);
 				request.scaleFactor = meta.ReadFloatSetting("scaleFactor", 1.0f);

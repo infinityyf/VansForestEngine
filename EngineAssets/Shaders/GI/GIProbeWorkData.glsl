@@ -21,13 +21,6 @@ layout(set = GI_WORK_SET, binding = GI_WORK_BINDING, std430) GI_WORK_ACCESS buff
     GIProbeWorkEntry entries[]; // 32 B；反馈继续使用原有 16 B 身份。
 } giProbeWork;
 
-ivec3 GI_WorkProbeCoordinate(uint physicalIndex, ivec3 dimensions)
-{
-    uint width = uint(dimensions.x);
-    uint height = uint(dimensions.y);
-    return ivec3(physicalIndex % width, (physicalIndex / width) % height, physicalIndex / (width * height));
-}
-
 uint GI_WorkRayOffset(uint entry)
 {
     return giProbeWork.arena.x + entry * giProbeWork.header.y;

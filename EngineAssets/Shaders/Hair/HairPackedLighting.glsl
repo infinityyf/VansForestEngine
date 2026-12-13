@@ -39,8 +39,7 @@ bool HairPackedLightingReady(uvec2 pixel, VansTransparencyResolveParamsGPU regio
         return false;
 
     const uint tileSize = VANS_TRANSPARENCY_TILE_SIZE;
-    uint tile = (pixel.y / tileSize) * transparencyFrame.tileColumns + pixel.x / tileSize;
-    uint page = transparencyMetadata[VANS_TRANSPARENCY_METADATA_HEADER_WORDS + tile];
+    uint page = TransparencyTilePage(pixel, transparencyFrame.tileColumns);
     uint activePages = transparencyMetadata[transparencyFrame.metadataStatsOffset + VANS_TRANSPARENCY_STAT_ACTIVE_PAGES];
     if (page >= activePages || activePages > transparencyFrame.activeTileCapacity)
         return false;

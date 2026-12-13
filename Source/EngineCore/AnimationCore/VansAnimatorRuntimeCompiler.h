@@ -13,6 +13,7 @@ namespace VansGraphics
 	{
 		FullGraph,
 		RetargetSource,
+		LocalPose,
 		ExternalPoseTarget
 	};
 

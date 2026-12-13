@@ -98,6 +98,11 @@ void VansEntityCommandBuffer::AddHairPhysicsComponent(VansEntityHandle entity, s
 {
     AddComponentCommand(entity, VansRuntimeComponentType_HairPhysics, std::move(stableGuid), std::move(component), enabled);
 }
+void VansEntityCommandBuffer::AddPostProcessVolumeComponent(VansEntityHandle entity,std::string stableGuid,
+    VansRuntimePostProcessVolumeComponent component,bool enabled)
+{
+    AddComponentCommand(entity,VansRuntimeComponentType_PostProcessVolume,std::move(stableGuid),std::move(component),enabled);
+}
 
 void VansEntityCommandBuffer::AddClothComponent(
 	VansEntityHandle entity, std::string stableGuid,

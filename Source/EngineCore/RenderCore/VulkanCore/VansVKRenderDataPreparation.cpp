@@ -129,7 +129,7 @@ namespace VansGraphics
 	void VansVKDevice::PrepareRenderingData()
 	{
 		m_SceneRenderResourcesPrepared.store(false, std::memory_order_release);
-		m_SSR.ReleaseAtIdle(m_VansVKLogicDevice);
+		m_SSR.ReleaseAtIdle();
 		m_GIReceiverVisibility.Destroy(m_VansVKLogicDevice);
 		m_SSGI.Destroy(m_VansVKLogicDevice);
 		m_AmbientSkyCache.Destroy(m_VansVKLogicDevice);
@@ -196,7 +196,7 @@ namespace VansGraphics
 		auto& programs = VansShaderManager::Get();
 		m_Exposure.Initialize(m_VansVKLogicDevice, m_VansVKGraphicsQueue, m_MaintenanceGraphicsCommandBuffer,
 			programs.FindComputeShader("ExposureLuminance"), programs.FindComputeShader("ExposureAdapt"),
-			profile.ToExposureAdaptParams(0.0f));
+			profile.ToExposureAdaptParams(0.0f), {m_RenderWidth,m_RenderHeight});
 		m_DepthOfField.Initialize(m_VansVKLogicDevice, m_MaintenanceGraphicsCommandBuffer,
 			{ m_RenderWidth, m_RenderHeight }, programs.FindComputeShader("DepthOfField"),
 			profile.ToDepthOfFieldParams(m_RenderWidth, m_RenderHeight));

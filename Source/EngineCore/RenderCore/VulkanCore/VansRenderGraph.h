@@ -817,7 +817,6 @@ namespace VansGraphics
 		VkSemaphore renderFinishedSemaphore = VK_NULL_HANDLE;
 
 		VkFence graphicsFence = VK_NULL_HANDLE;
-		VkFence gtaoFence = VK_NULL_HANDLE;
 		VkFence graphicsSSRFence = VK_NULL_HANDLE;
 		VkFence graphicsScreenFence = VK_NULL_HANDLE;
 		VkFence shadowMapsFence = VK_NULL_HANDLE;
@@ -826,14 +825,12 @@ namespace VansGraphics
 		VkFence vegetationFence = VK_NULL_HANDLE;
 		VkFence earlyAuxFence = VK_NULL_HANDLE;
 		VkFence asyncAtmosphereFence = VK_NULL_HANDLE;
-		VkFence asyncHZBFence = VK_NULL_HANDLE;
 		VkFence giTraceFence = VK_NULL_HANDLE;
 		VkFence giProbeUpdateFence = VK_NULL_HANDLE;
 		VkFence giDataFence = VK_NULL_HANDLE;
 
 		bool frameSubmitSucceeded = true;
 		bool surfaceResizeRequired = false;
-		bool gtaoRecorded = false;
 		bool graphicsSSRRecorded = false;
 		bool graphicsScreenRecorded = false;
 		bool shadowMapsRecorded = false;
@@ -847,7 +844,6 @@ namespace VansGraphics
 		bool hairDebugPreviewWritten = false;
 		bool fsrReactiveMaskWritten = false;
 		VansFSRCompositionWrite fsrCompositionWrite = VansFSRCompositionWrite::None;
-		bool asyncHZBRecorded = false;
 		bool giTraceRecorded = false;
 		bool giProbeUpdateRecorded = false;
 		bool giDataRecorded = false;

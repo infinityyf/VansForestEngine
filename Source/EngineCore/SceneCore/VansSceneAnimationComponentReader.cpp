@@ -6,6 +6,7 @@
 #include <unordered_set>
 #include "../AssetCore/Serialization/VansSerializedObjectReference.h"
 #include "../AssetCore/VansAssetGuid.h"
+#include "../AssetCore/VansAssetReference.h"
 
 namespace Vans
 {
@@ -128,6 +129,42 @@ VansSceneAnimationComponentConfig VansSceneAnimationComponentReader::ReadAnimati
 	config.enabled = ReadBoolField(animationNode, "enabled", true);
 	config.meshGroup = ReadSerializedStringField(animationNode, "mesh_group", "");
 	config.animatorGuid = ReadAssetReferenceField(animationNode, "animator", "");
+	if (const auto* locals = FindObjectField(animationNode, "localAnimators"))
+	{
+		auto reject = [&]()
+		{
+			config.valid = false;
+			config.validationError = "Animation.localAnimators requires typed entries with id, animator, mask and optional weight/enabled/autoPlay";
+		};
+		if (locals->kind != VansSerializedValue::Kind::Array) { reject(); return config; }
+		for (const auto& item : locals->arrayItems)
+		{
+			if (item.kind != VansSerializedValue::Kind::Object) { reject(); return config; }
+			for (const auto& [key, value] : item.objectFields)
+			{
+				const bool valid = key == "id" ? value.kind == VansSerializedValue::Kind::String
+					: key == "animator" || key == "mask" ? value.kind == VansSerializedValue::Kind::Object
+					: key == "weight" ? value.kind == VansSerializedValue::Kind::Int || value.kind == VansSerializedValue::Kind::Float
+					: key == "enabled" || key == "autoPlay" ? value.kind == VansSerializedValue::Kind::Bool : false;
+				if (!valid) { reject(); return config; }
+			}
+			const auto* animator = FindObjectField(item, "animator");
+			const auto* mask = FindObjectField(item, "mask");
+			VansAssetGuid animatorGuid, maskGuid;
+			if (!animator || !mask || !TryReadAssetGuidReference(*animator, animatorGuid) ||
+				!TryReadAssetGuidReference(*mask, maskGuid)) { reject(); return config; }
+			VansGraphics::VansLocalAnimatorDefinition local;
+			local.id = ReadSerializedStringField(item, "id");
+			local.animatorGuid = animatorGuid.ToString();
+			local.maskGuid = maskGuid.ToString();
+			local.weight = ReadFloatField(item, "weight", 1.0f);
+			local.enabled = ReadBoolField(item, "enabled", true);
+			local.autoPlay = ReadBoolField(item, "autoPlay", true);
+			config.localAnimators.push_back(std::move(local));
+		}
+		if (!VansGraphics::VansLocalAnimatorSet::ValidateDefinitions(config.localAnimators, config.validationError))
+		{ config.valid = false; return config; }
+	}
 	config.rigGuid = ReadAssetReferenceField(animationNode, "rig", "");
 	if (const auto* bindings = FindObjectField(animationNode, "targetBindings"))
 	{

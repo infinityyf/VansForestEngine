@@ -1,6 +1,7 @@
 #pragma once
 #include "VansGISettings.h"
 #include <array>
+#include <functional>
 #include <cstddef>
 #include <cstdint>
 #include <string>
@@ -85,8 +86,9 @@ namespace VansGraphics
     bool AdvanceGIProbeQueueSerial(uint32_t& serial);
     uint64_t GIProbeQueueStorageBytes(uint32_t activeCount);
     // Layout/event packing only. Selection, service ages and completion live on the GPU.
+    using GIProbePlacements = std::vector<std::reference_wrapper<const std::vector<uint32_t>>>;
     bool PackGIProbeQueueFrame(GIProbeQueueFrame frame,
-        const std::vector<std::vector<uint32_t>>& placements,
-        const std::vector<GIProbeQueueEvent>& events,
+        const GIProbePlacements& placements,
+        std::vector<GIProbeQueueEvent> events,
         std::vector<uint8_t>& bytes,std::string& error);
 }

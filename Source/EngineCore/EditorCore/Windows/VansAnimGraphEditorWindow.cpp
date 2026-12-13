@@ -3060,15 +3060,15 @@ void VansAnimGraphEditorWindow::DrawPropertiesPanel()
 	{
 		if (EditStringProperty("Spline Rig Chain", node->m_SplineChainId)) m_EditState->isDirty = true;
 		auto& settings = node->m_SplineSettings;
-		bool changed = ImGui::SliderFloat("Weight", &settings.weight, 0, 1);
+		bool changed = VansEditorWidgets::PropertyRow("Weight", [&] { return ImGui::SliderFloat("Weight", &settings.weight, 0, 1); });
 		changed |= editParameterBinding("Weight Parameter", node->m_SplineWeightParameter, AnimatorParamType::Float);
-		changed |= ImGui::DragFloat("Roll (degrees)", &settings.rollDegrees, 1);
+		changed |= VansEditorWidgets::PropertyRow("Roll (degrees)", [&] { return ImGui::DragFloat("Roll (degrees)", &settings.rollDegrees, 1); });
 		changed |= editParameterBinding("Roll Parameter", node->m_RollParameter, AnimatorParamType::Float);
-		changed |= ImGui::DragFloat("Start Twist (degrees)", &settings.startTwistDegrees, 1);
+		changed |= VansEditorWidgets::PropertyRow("Start Twist (degrees)", [&] { return ImGui::DragFloat("Start Twist (degrees)", &settings.startTwistDegrees, 1); });
 		changed |= editParameterBinding("Start Twist Parameter", node->m_StartTwistParameter, AnimatorParamType::Float);
-		changed |= ImGui::DragFloat("End Twist (degrees)", &settings.endTwistDegrees, 1);
+		changed |= VansEditorWidgets::PropertyRow("End Twist (degrees)", [&] { return ImGui::DragFloat("End Twist (degrees)", &settings.endTwistDegrees, 1); });
 		changed |= editParameterBinding("End Twist Parameter", node->m_EndTwistParameter, AnimatorParamType::Float);
-		changed |= ImGui::DragFloat("Position Tolerance", &settings.positionTolerance, .0001f);
+		changed |= VansEditorWidgets::PropertyRow("Position Tolerance", [&] { return ImGui::DragFloat("Position Tolerance", &settings.positionTolerance, .0001f); });
 		ImGui::TextWrapped(u8"根位置自动取输入骨链；最后一点是路径延续点，不保证尖端到达。点权重的最小值影响整条约束。多圈扭转请在满权重下执行，再解扭退出。");
 		for (std::size_t i = 0; i < node->m_ControlPoints.size(); ++i)
 		{

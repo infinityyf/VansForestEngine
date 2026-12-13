@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <glm/gtc/matrix_transform.hpp>
 #include <glm/gtc/quaternion.hpp>
 
 namespace Vans
@@ -13,6 +14,16 @@ namespace
 bool Finite(const glm::vec3& value)
 {
 	return std::isfinite(value.x) && std::isfinite(value.y) && std::isfinite(value.z);
+}
+bool ValidLookSources(const VansCameraViewSnapshot& view)
+{
+    float total=0;
+    for(const auto& source:view.lookSources)
+    {
+        if(!source.identity || !std::isfinite(source.weight)||source.weight<0||source.weight>1)return false;
+        total+=source.weight;
+    }
+    return total<=1.0001f;
 }
 
 float ShortestAngleDelta(float fromDegrees, float toDegrees)
@@ -66,6 +77,35 @@ glm::vec3 VansCameraUp(const glm::vec3& rotationDegrees)
 	return glm::angleAxis(glm::radians(rotationDegrees.z), forward) * up;
 }
 
+bool VansProjectCameraPoint(const VansCameraViewSnapshot& view, float aspectRatio,
+	const glm::vec3& worldPosition, VansCameraProjectedPoint& result)
+{
+	if (!Finite(worldPosition) || !Finite(view.pose.position) || !Finite(view.pose.rotationDegrees) ||
+		!std::isfinite(aspectRatio) || aspectRatio <= 0.0f ||
+		!std::isfinite(view.lens.fieldOfView) || view.lens.fieldOfView <= 0.0f ||
+		view.lens.fieldOfView >= 180.0f || !std::isfinite(view.lens.nearClip) ||
+		!std::isfinite(view.lens.farClip) || view.lens.nearClip <= 0.0f ||
+		view.lens.farClip <= view.lens.nearClip) return false;
+	const glm::mat4 matrix = glm::perspective(glm::radians(view.lens.fieldOfView),
+		aspectRatio, view.lens.nearClip, view.lens.farClip) *
+		glm::lookAt(view.pose.position, view.pose.position + VansCameraForward(view.pose.rotationDegrees),
+			VansCameraUp(view.pose.rotationDegrees));
+	const glm::vec4 clip = matrix * glm::vec4(worldPosition, 1.0f);
+	if (!Finite(glm::vec3(clip)) || !std::isfinite(clip.w)) return false;
+	VansCameraProjectedPoint projected;
+	projected.screenDirection = { clip.x, -clip.y };
+	projected.inFront = clip.w > 0.0001f;
+	if (projected.inFront)
+	{
+		const glm::vec3 ndc = glm::vec3(clip) / clip.w;
+		projected.viewport = { ndc.x * 0.5f + 0.5f, 0.5f - ndc.y * 0.5f, ndc.z };
+		projected.onScreen = ndc.x >= -1.0f && ndc.x <= 1.0f &&
+			ndc.y >= -1.0f && ndc.y <= 1.0f && ndc.z >= -1.0f && ndc.z <= 1.0f;
+	}
+	result = projected;
+	return true;
+}
+
 glm::vec3 VansCameraLookRotation(const glm::vec3& direction, const glm::vec3& up,
 	const glm::vec3& fallback)
 {
@@ -115,7 +155,7 @@ bool VansValidateCameraView(
 	if (!VansValidateCameraLensLimits(limits, error)) return false;
 	if (!Finite(view.pose.position) || !Finite(view.pose.rotationDegrees) ||
 		!std::isfinite(view.lens.fieldOfView) || !std::isfinite(view.lens.nearClip) ||
-		!std::isfinite(view.lens.farClip))
+		!std::isfinite(view.lens.farClip) || !ValidLookSources(view))
 	{
 		error = "Camera view contains a non-finite value";
 		return false;
@@ -146,7 +186,7 @@ bool VansClampCameraView(
 	}
 	if (!Finite(view.pose.position) || !Finite(view.pose.rotationDegrees) ||
 		!std::isfinite(view.lens.fieldOfView) || !std::isfinite(view.lens.nearClip) ||
-		!std::isfinite(view.lens.farClip))
+		!std::isfinite(view.lens.farClip) || !ValidLookSources(view))
 	{
 		diagnostic = "Camera view contains a non-finite value";
 		return false;
@@ -812,6 +852,19 @@ VansResolvedCameraView VansCameraRuntime::ResolveView(VansCameraViewId view,
 		if (item.channels & VansCameraChannel_FarClip)
 			result.snapshot.lens.farClip = blend(
 				result.snapshot.lens.farClip, item.value.lens.farClip);
+        if(item.channels & VansCameraChannel_LookSource)
+        {
+            for(auto& source:result.snapshot.lookSources)source.weight*=1.0f-weight;
+            for(const auto& source:item.value.lookSources)
+            {
+                auto found=std::find_if(result.snapshot.lookSources.begin(),result.snapshot.lookSources.end(),
+                    [&](const auto& current){return current.identity==source.identity;});
+                if(found==result.snapshot.lookSources.end())result.snapshot.lookSources.push_back({source.identity,source.weight*weight});
+                else found->weight+=source.weight*weight;
+            }
+            auto& sources=result.snapshot.lookSources;
+            sources.erase(std::remove_if(sources.begin(),sources.end(),[](const auto& s){return s.weight<=0.0f;}),sources.end());
+        }
 		result.appliedContributions.push_back(item.handle);
 	}
 	std::string diagnostic;

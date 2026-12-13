@@ -52,6 +52,7 @@ void VansGraphics::VansScene::ResetRenderSourcePublication()
     m_RenderSourcesByTransform.clear(); m_RenderSourcesByEntity.clear();
     m_DirtyRenderSources.clear(); m_RenderTransformSettle.clear(); m_RenderPreparationSources.clear();
     m_RenderDrivenEntities.clear(); ResetRenderMaterialReferences(); m_RenderDrawLocations.clear();
+    m_PublishedAnimations.clear();
     m_PublishedMainCameraCull.Clear(); m_PublishedShadowCasters.clear();
     m_PublishedTransforms.clear(); m_PublishedShadowDraws.clear(); m_PublishedOpaqueDraws.clear();
     m_TextureUsageBounds = {}; m_TextureUsageCandidates.clear(); m_RenderPublicationHasTextureStreams = false;

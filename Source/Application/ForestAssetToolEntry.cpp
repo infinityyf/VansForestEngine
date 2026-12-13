@@ -5,6 +5,8 @@
 #include "../EngineCore/PcgCore/Storage/VansPlantTypeAssetStorage.h"
 #include "../EngineCore/AnimationCore/VansAnimatorIO.h"
 #include "../EngineCore/AnimationCore/VansAnimationClip.h"
+#include "../EngineCore/AnimationCore/VansAnimationClipLoader.h"
+#include "../EngineCore/AnimationCore/Storage/VansBoneMaskStorage.h"
 #include "../EngineCore/AnimationCore/VansSkinnedMeshLoader.h"
 #include "../EngineCore/AnimationCore/Storage/VansAnimationRigStorage.h"
 #include "../EngineCore/AnimationCore/Storage/VansBoneMaskStorage.h"
@@ -108,6 +110,7 @@ namespace
 		fs::path projectRoot;
 		fs::path engineRoot;
 		fs::path sourcePath;
+		fs::path localMaskPath;
 		fs::path skeletonClipPath;
 		fs::path destinationRoot;
 		fs::path outputPath;
@@ -137,7 +140,7 @@ namespace
 			<< "  ForestAssetTool rewrite-animation-assets --project <path> --write\n"
 			<< "  ForestAssetTool validate-animation-assets --project <path>\n"
 			<< "  ForestAssetTool import-animation-fbx --project <path> --source <asset-relative-fbx|gltf|glb>"
-				" --skeleton <asset-relative-vclip|model>\n"
+				" --skeleton <asset-relative-vclip|model> [--local-mask <asset-relative-vbonemask>]\n"
 			<< "  ForestAssetTool rebuild-animation-clips --project <path>"
 				" --source-root <path>... --destination-root <asset-relative-directory>"
 				" --skeleton <asset-relative-model|none> (--dry-run|--write)\n"
@@ -212,6 +215,11 @@ namespace
 					return false;
 				}
 				options.sourcePath = argv[index];
+			}
+			else if (options.command == Command::ImportAnimationFbx && argument == "--local-mask")
+			{
+				if (++index >= argc) { error = "Missing value for --local-mask."; return false; }
+				options.localMaskPath = argv[index];
 			}
 			else if (options.command == Command::BuildModelLods && argument == "--material")
 			{
@@ -1097,6 +1105,14 @@ namespace
 			clip.rootMotion.extractTranslation = true;
 			clip.rootMotion.extractRotation = true;
 			clip.rootMotion.extractScale = false;
+			if (!options.localMaskPath.empty())
+			{
+				VansGraphics::VansBoneMaskAsset mask;
+				if (!VansGraphics::VansBoneMaskStorage::Load(options.projectRoot / options.localMaskPath, mask, error) ||
+					!VansGraphics::VansAnimationClipLoader::PrepareLocalClip(clip, skeleton,
+						VansGraphics::VansBoneMaskCompiler::Compile(mask, skeleton), error))
+				{ std::cerr << error << '\n'; return 1; }
+			}
 			if (!VansGraphics::VansAnimationClipIO::Save(clipPath.string(), clip, skeleton))
 			{
 				std::cerr << "Failed to publish root-motion clip: " << clipPath << '\n';

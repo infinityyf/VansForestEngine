@@ -1192,7 +1192,7 @@ namespace VansGraphics
 		m_GIReceiverVisibility.Destroy(m_VansVKLogicDevice);
 		m_SSGI.Destroy(m_VansVKLogicDevice);
 		m_AmbientSkyCache.Destroy(m_VansVKLogicDevice);
-		m_SSR.ReleaseAtIdle(m_VansVKLogicDevice);
+		m_SSR.ReleaseAtIdle();
 		m_ScreenSpaceShadow.ReleaseAtIdle(m_VansVKLogicDevice);
 		m_HZB.ReleaseAtIdle();
 		m_TileLightLists.ReleaseAtIdle(m_VansVKLogicDevice);
@@ -1285,7 +1285,6 @@ namespace VansGraphics
 
 		std::vector<char const*> desired_instance_extrensions =
 		{
-			VK_KHR_GET_PHYSICAL_DEVICE_PROPERTIES_2_EXTENSION_NAME,
 			VK_KHR_SURFACE_EXTENSION_NAME,
 #ifdef VK_USE_PLATFORM_WIN32_KHR
 			VK_KHR_WIN32_SURFACE_EXTENSION_NAME,

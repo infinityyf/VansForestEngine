@@ -1,5 +1,7 @@
 #include "../NavigationCore/VansNavigationRuntimeComponents.h"
 #include "VansComponentTypeCatalog.h"
+#include "../AnimationCore/VansLocalAnimator.h"
+#include "../AssetCore/VansAssetGuid.h"
 #include "VansSceneHairPhysicsConfig.h"
 #include "VansSceneClothConfig.h"
 #include "VansSceneLightComponentConfig.h"
@@ -9,6 +11,7 @@
 #include "VansSceneEntityFactory.h"
 #include "VansSceneNavigationComponentReader.h"
 #include "VansSceneLocalVolumetricFogComponentConfig.h"
+#include "VansScenePostProcessComponentConfig.h"
 
 #include <utility>
 #include <vector>
@@ -369,11 +372,11 @@ Value DefaultScript()
 }
 }
 
-const std::array<VansComponentTypeDescriptor, 33>& VansComponentTypeCatalog::All()
+const std::array<VansComponentTypeDescriptor, 34>& VansComponentTypeCatalog::All()
 {
-	static const std::array<VansComponentTypeDescriptor, 33> descriptors = []
+	static const std::array<VansComponentTypeDescriptor, 34> descriptors = []
 	{
-		std::array<VansComponentTypeDescriptor, 33> result{{
+		std::array<VansComponentTypeDescriptor, 34> result{{
 		{ "Transform", "transform", VansRuntimeComponentType_Transform,
             VansComponentTypeTrait::None, true, false, true },
 		{ "ModelRenderer", "render", VansRuntimeComponentType_Render,
@@ -404,6 +407,8 @@ const std::array<VansComponentTypeDescriptor, 33>& VansComponentTypeCatalog::All
 			VansComponentTypeTrait::None, true, true, false, &DefaultAudioVolume },
 		{ "LocalVolumetricFog", "localvolumetricfog", VansInvalidComponentTypeId,
 			VansComponentTypeTrait::None, true, true, false, &DefaultLocalVolumetricFog },
+        {"PostProcessVolume","post_process_volume",VansRuntimeComponentType_PostProcessVolume,
+            VansComponentTypeTrait::None,true,true,true,&VansDefaultPostProcessVolumeData},
 		{ "Video", "video", VansRuntimeComponentType_Video,
 			VansComponentTypeTrait::CameraMedia, true, true, false, &DefaultVideo },
 		{ "Particle", "particle", VansRuntimeComponentType_Particle,
@@ -471,7 +476,8 @@ const std::array<VansComponentTypeDescriptor, 33>& VansComponentTypeCatalog::All
 		setAssetRules("ModelRenderer", {
 			{ "data", "model", "Model", Storage::GuidObject },
 			{ "materialoverrides", "", "Material", Storage::GuidObject } });
-		setAssetRules("Audio", {
+        setAssetRules("PostProcessVolume", {{"data","profile","PostProcessProfile",Storage::GuidObject}});
+        setAssetRules("Audio", {
 			{ "data", "source", "Audio", Storage::GuidObject } });
 		setAssetRules("AudioVolume", {
 			{ "data", "presetasset", "AudioReverbPreset", Storage::GuidObject } });
@@ -490,6 +496,8 @@ const std::array<VansComponentTypeDescriptor, 33>& VansComponentTypeCatalog::All
 			{ "data", "asset", "Particle", Storage::GuidObject } });
 		setAssetRules("Animation", {
 			{ "data", "animator", "AnimatorController", Storage::GuidObject },
+			{ "localanimators", "animator", "AnimatorController", Storage::GuidObject },
+			{ "localanimators", "mask", "BoneMask", Storage::GuidObject },
 			{ "ragdoll", "profile", "RagdollProfile", Storage::GuidObject } });
 		setAssetRules("ActionHost", {
 			{ "actionsets", "", "ActionSet", Storage::GuidObject },
@@ -509,6 +517,19 @@ VansSerializedValue VansComponentTypeCatalog::CreateDefaultData(std::string_view
 	return descriptor && descriptor->defaultDataFactory
 		? descriptor->defaultDataFactory()
 		: VansSerializedValue::Object({});
+}
+
+VansSerializedValue VansComponentTypeCatalog::CreateLocalAnimatorBinding()
+{
+	const VansGraphics::VansLocalAnimatorDefinition defaults;
+	return Value::Object({
+		{ "id", Value::String(VansAssetGuid::New().ToString()) },
+		{ "animator", Value::Object({ { "guid", Value::String("") } }) },
+		{ "mask", Value::Object({ { "guid", Value::String("") } }) },
+		{ "weight", Value::Float(defaults.weight) },
+		{ "enabled", Value::Bool(defaults.enabled) },
+		{ "autoPlay", Value::Bool(defaults.autoPlay) }
+	});
 }
 
 const VansComponentAssetReferenceRule* VansComponentTypeCatalog::FindAssetReferenceRule(

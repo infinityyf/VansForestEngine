@@ -1380,8 +1380,11 @@ static void TestRuntimePunctualLightIdentityContract()
         "Read-only identity query changed light/registration/frame state");
     const auto source=[&](std::uint32_t expectedIndex,float expectedIntensity)
     {
-        VansCascadeCameraData camera{};camera.viewportWidth=64;camera.viewportHeight=64;
-        const auto frame=lights->BuildPunctualShadowFrameInput(camera);std::size_t matches=0;
+        VansRenderPunctualShadowFrameInput frame;
+        frame.camera.viewportWidth=64;frame.camera.viewportHeight=64;
+        lights->BuildRenderLightFrameData(lights->PrepareDirectionalLighting(),&frame);
+        Check(frame.IsComplete(),"Missing light shadow input");
+        std::size_t matches=0;
         for(const auto& value:frame.lights)if(value.stableLightId==stable)
         {++matches;Check(value.type==VansPunctualShadowLightType::Spot && value.gpuLightIndex==expectedIndex && value.intensity==expectedIntensity &&
             !value.settings.castShadows && value.settings.policy==VansShadowPolicy::Disabled,"Zero/disabled same-packet source binding changed");}
@@ -2082,8 +2085,8 @@ static void TestComponentInspectorPresentationContract(Vans::EditorAPI::IEngineE
     std::cout << "EDITOR_COMPONENT_INSPECTOR_INVALID_FIXTURES " << invalidFixtures.dump() << '\n';
     Check(invalidFixtures.empty(), "Component Inspector fixture does not satisfy the owning scene schema");
     Check(overflow.empty(), "Component Inspector exceeded its available width; see overflow inventory");
-    Check(inventory.size()==32, "Component Inspector missed a scene-authorable catalog type");
-    std::cout << "EDITOR_COMPONENT_INSPECTOR_PASS types=32 scales=2 widths=4 heights=2 frames=" << draws << " authored_unchanged=1\n";
+    Check(inventory.size()==33, "Component Inspector missed a scene-authorable catalog type");
+    std::cout << "EDITOR_COMPONENT_INSPECTOR_PASS types=33 scales=2 widths=4 heights=2 frames=" << draws << " authored_unchanged=1\n";
 }
 
 static void TestAssetInspectorContract(Vans::EditorAPI::IEngineEditorAPI& api)
@@ -4008,7 +4011,7 @@ static void TestAnimGraphNodeCatalogPresentation(const VansGraphics::VansEditorC
                 type == VansAnimGraphNodeType::AimConstraint || type == VansAnimGraphNodeType::Grounding ||
                 type == VansAnimGraphNodeType::LimbIK || type == VansAnimGraphNodeType::ChainIK ||
                 type == VansAnimGraphNodeType::PoseCheckpoint || type == VansAnimGraphNodeType::RotationDistribution ||
-                type == VansAnimGraphNodeType::ComponentBoneTransform;
+                type == VansAnimGraphNodeType::ComponentBoneTransform || type == VansAnimGraphNodeType::SplineIK;
             AnimatorDocumentDTO asset; asset.name = std::string("Node catalog ") + name;
             asset.animationRigGuid = VansAssetGuid::New().ToString();
             for (const auto& parameter : std::vector<std::pair<const char*, AnimatorParamType>>{
@@ -4054,6 +4057,11 @@ static void TestAnimGraphNodeCatalogPresentation(const VansGraphics::VansEditorC
                 node->m_ChainId = "chain"; node->m_ChainIds = {"chain"};
                 node->m_CheckpointId = "checkpoint"; node->m_CheckpointBones = {"Root"};
                 node->m_RotationProfileId = "rotation";
+                if (type == VansAnimGraphNodeType::SplineIK)
+                {
+                    node->m_SplineChainId = "spline"; node->m_ControlPoints.resize(1);
+                    node->m_ControlPoints.front().source = AnimationGoalSource::Fixed;
+                }
                 node->m_GroundingSettings.contacts = {"foot"}; node->m_GroundingSettings.query.profile = "ground";
                 node->m_GroundingSettings.plantSignal = "Plant";
                 if (type == VansAnimGraphNodeType::StateMachine)
@@ -4349,8 +4357,8 @@ static void TestAnimGraphNodeCatalogPresentation(const VansGraphics::VansEditorC
     std::cout << "EDITOR_ANIMGRAPH_CATALOG_INVENTORY " << inventory.dump() << '\n';
     Check(invalid.empty(), "Animator node catalog input is invalid");
     Check(overflow.empty(), "Animator node catalog properties exceed their available width");
-    Check(inspected==92 && renamed==92 && cachePairs==2 && comparisons==4, "Animator catalog variants or authoring operations are incomplete");
-    std::cout << "EDITOR_ANIMGRAPH_CATALOG_PASS types=32 variants=46 scales=2 widths=3 heights=2 frames=" << rendered << " authored_unchanged=1 chinese_rename=92 cache_pairs=2 comparisons=4 state_condition_pages=24\n";
+    Check(inspected==94 && renamed==94 && cachePairs==2 && comparisons==4, "Animator catalog variants or authoring operations are incomplete");
+    std::cout << "EDITOR_ANIMGRAPH_CATALOG_PASS types=33 variants=47 scales=2 widths=3 heights=2 frames=" << rendered << " authored_unchanged=1 chinese_rename=94 cache_pairs=2 comparisons=4 state_condition_pages=24\n";
 }
 
 static void TestTimelinePresentationContract(const VansGraphics::VansEditorConfiguration& configuration)

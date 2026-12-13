@@ -603,6 +603,12 @@ bool VansRuntimeHost::LoadCurrentScene()
 	}
 
 	m_ScriptContext->SetScene(m_Scene.get());
+	std::string pluginError;
+	if (!m_ScriptContext->StartRuntimePlugins(pluginError))
+	{
+		SetError("Runtime plugin initialization failed: " + pluginError);
+		return false;
+	}
 	const VansEngine::VansPhysicsTiming& physicsTiming =
 		projectManager.GetProjectSettings().GetPhysicsTiming();
 	if (!VansEngine::VansPhysicsSystem::GetInstance().SetTiming(physicsTiming))

@@ -61,8 +61,8 @@ namespace VansGraphics
             const bool road = source.spline->mode == Vans::VansPcgSplineSurfaceMode::RoadDecal;
             const auto& buffer = road ? materials.pbr : materials.custom;
             const size_t stride = road ? sizeof(VansBasePBRParam) : sizeof(VansCustomMaterialPayload);
-            if (source.materialIndex < 0 || buffer.elementStride != stride ||
-                size_t(source.materialIndex) >= buffer.bytes.size() / stride) return false;
+            if (source.materialIndex < 0 || !buffer.bytes || buffer.elementStride != stride ||
+                size_t(source.materialIndex) >= buffer.bytes->size() / stride) return false;
             int32_t dotBits = 0;
             static_assert(sizeof(dotBits) == sizeof(source.minimumDot));
             std::memcpy(&dotBits, &source.minimumDot, sizeof(dotBits));

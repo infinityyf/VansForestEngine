@@ -8,6 +8,7 @@
 
 namespace Vans
 {
+	namespace EditorAPI { class IRuntimeSceneEditorAPI; }
 	class VansSceneDocument;
 	class VansSceneEditService;
 	struct VansSerializedValue;
@@ -33,6 +34,11 @@ namespace Vans
 	class VansSceneHierarchyService
 	{
 	public:
+		static SceneEditResult RemoveSubtree(
+			const VansSceneDocument& document,
+			VansSceneEditService& editService,
+			EditorAPI::IRuntimeSceneEditorAPI& runtime,
+			const std::string& entityGuid);
 		static SceneHierarchyEditResult ValidateReparent(
 			const VansSceneDocument& document,
 			const SceneReparentRequest& request);

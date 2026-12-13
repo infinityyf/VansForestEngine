@@ -85,9 +85,8 @@ public:
     SceneEditResult AppendEntities(std::vector<VansSerializedValue> entities,
         SceneEditLifecycleHooks hooks = {});
     SceneEditResult Remove(const DocumentPropertyPath& path, SceneEditLifecycleHooks hooks = {});
-    SceneEditResult RemoveEntity(const std::string& entityGuid,
-        const std::vector<EditorAPI::RuntimeTransformSnapshot>& promotedChildren,
-        SceneEditLifecycleHooks hooks = {});
+    // 一个历史事务删除完整层级子树，Undo 恢复原局部姿态、身份和顺序。
+    SceneEditResult RemoveEntity(const std::string& entityGuid, SceneEditLifecycleHooks hooks = {});
     SceneEditResult Undo();
     SceneEditResult Redo();
     void ClearHistory();

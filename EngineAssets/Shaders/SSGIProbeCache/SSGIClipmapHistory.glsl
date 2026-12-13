@@ -43,18 +43,18 @@ void SSGI_StoreClipmapDirections(ivec2 cache,
     }
 }
 
-void SSGI_LoadClipmapDirections(ivec2 anchor,ivec2 fullSize,vec4 position,vec3 geometry,
+uint SSGI_LoadClipmapDirections(ivec2 anchor,ivec2 fullSize,vec4 position,vec3 geometry,
     vec3 shading,float material,float footprint,mat3 basis,
     out SSGIClipmapDirection states[SSGI_CLIPMAP_DIRECTION_COUNT])
 {
     for(uint bin=0u;bin<SSGI_CLIPMAP_DIRECTION_COUNT;++bin)states[bin]=SSGI_EmptyClipmapDirection();
-    if(historyFrameParams.x<.5)return;
+    if(historyFrameParams.x<.5)return 0u;
     vec2 uv=(vec2(anchor)+.5)/vec2(fullSize)-texelFetch(inputMotionVector,anchor,0).xy+historyFrameParams.yz;
     if((LastVPMatrix*vec4(position.xyz,1)).w<=0.0 ||
-        any(lessThan(uv,vec2(0))) || any(greaterThanEqual(uv,vec2(1))))return;
+        any(lessThan(uv,vec2(0))) || any(greaterThanEqual(uv,vec2(1))))return 0u;
     ivec2 previousPixel=ivec2(floor(uv*vec2(fullSize)));
     if(!SSGI_HistorySurfaceMatches(texelFetch(inputHistorySurface,previousPixel,0),
-        position,geometry,shading,material,footprint))return;
+        position,geometry,shading,material,footprint))return 0u;
     vec2 cachePosition=(uv*vec2(fullSize)-.5-float(SSGI_CLIPMAP_ANCHOR_OFFSET))/float(SSGI_CLIPMAP_TILE_SIZE);
     ivec2 first=ivec2(floor(cachePosition)),selected=ivec2(-1);
     vec4 selectedSurface=vec4(0);
@@ -74,21 +74,26 @@ void SSGI_LoadClipmapDirections(ivec2 anchor,ivec2 fullSize,vec4 position,vec3 g
         float distance=dot(delta,delta);
         if(distance<closest){closest=distance;selected=cache;selectedSurface=surface;}
     }
-    if(selected.x<0)return;
+    if(selected.x<0)return 0u;
     // 仅对已按几何选中的共同锚点恢复一次旧几何法线；不为每个bin重复查询。
     ivec2 oldAnchor=min(selected*SSGI_CLIPMAP_TILE_SIZE+ivec2(SSGI_CLIPMAP_ANCHOR_OFFSET),fullSize-1);
     vec3 oldShading=SSGI_DecodeSurfaceNormal(selectedSurface);
     vec3 oldGeometry=SSGI_ClipmapHistoryGeometryNormal(oldAnchor,fullSize,selectedSurface,oldShading),tangent,bitangent;
     vec3 oldFrame=SSGI_ClipmapFrameNormal(oldGeometry,oldShading);
     BuildTBN(oldFrame,tangent,bitangent);
-    if(!SSGI_ClipmapFramesAligned(basis,mat3(tangent,bitangent,oldFrame)))return;
+    if(!SSGI_ClipmapFramesAligned(basis,mat3(tangent,bitangent,oldFrame)))return 0u;
     // 年龄只计成功接受帧；光照变化已由补样及观测更新权重处理。
     // 加速这个时钟会让16帧补样保证失效，反复制造高方差的首个观测。
+    uint known=0u;
     for(uint bin=0u;bin<SSGI_CLIPMAP_DIRECTION_COUNT;++bin)
     {
         SSGIClipmapDirection state=SSGI_ReadClipmapDirection(previousDirections,selected,bin);
+        // 读取时非法方向已清零，只有年龄发生变化。
         state.age+=1.0;
-        if(SSGI_ClipmapDirectionKnown(state))states[bin]=state;
+        if(state.observations==0.0 || state.age>SSGI_CLIPMAP_MAX_HISTORY_AGE)continue;
+        states[bin]=state;
+        ++known;
     }
+    return known;
 }
 #endif

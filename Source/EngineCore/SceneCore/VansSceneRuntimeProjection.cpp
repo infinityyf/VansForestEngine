@@ -1550,6 +1550,14 @@ bool AppendAuthoringEntityToContentPlan(
 		return false;
 	objectConfig.localVolumetricFog =
 		ReadAuthoringLocalVolumetricFogComponent(entity);
+    if(const auto* component=FindComponent(entity,"PostProcessVolume"))
+    {
+        const auto* data=FindSerializedObjectField(*component,"data");
+        VansScenePostProcessVolumeConfig config;
+        if(!data || !VansReadPostProcessVolumeData(*data,config,outError))return false;
+        config.enabled=ReadSerializedBoolField(*component,"enabled",true);
+        objectConfig.postProcessVolume=std::move(config);
+    }
 	objectConfig.animation = VansSceneAnimationComponentReader::ReadFromAuthoringEntity(entity);
 	objectConfig.particle = ReadAuthoringParticleComponent(entity);
 	if (!VansSceneTimelineComponentReader::ReadFromAuthoringEntity(

@@ -1,4 +1,6 @@
 #include <algorithm>
+#include <unordered_map>
+#include "../EngineCore/EngineAPILayer/Public/IRuntimeSceneEditorAPI.h"
 #include "../EngineCore/SceneCore/VansSceneContentBuildPlan.h"
 #include "../EngineCore/AuthoringCore/VansAssetDocumentRegistry.h"
 #include "../EngineCore/AuthoringCore/VansAssetDocumentEditService.h"
@@ -23,6 +25,7 @@
 #include <filesystem>
 #include "../EngineCore/SceneCore/Prefab/VansPrefabAsset.h"
 #include "../EngineCore/SceneCore/VansSceneEntityFactory.h"
+#include "../EngineCore/SceneCore/VansSceneObjectGraph.h"
 #include "../EngineCore/SceneCore/VansSceneParentReference.h"
 #include "../EngineCore/SceneCore/VansSceneSchema.h"
 #include "../EngineCore/AssetCore/Serialization/VansSerializedValueJsonAdapter.h"
@@ -174,17 +177,11 @@ void CheckHierarchyTransactionsAndPreviewCoverage()
     VansSceneEditService edits(*document);
     Check(!edits.Remove(MakeDocumentPropertyPath(DocumentPropertySpace::Scene, "/entities/0")).success &&
         JsonOf(document->SerializedRootSnapshot()) == root, "Raw property removal orphaned a child");
-    Check(!edits.RemoveEntity(parentGuid, {}).success && !edits.CanUndo(), "Missing child world pose allowed partial deletion");
-    EditorAPI::RuntimeTransformSnapshot world;
-    world.available = true; world.entityGuid = childGuid; world.space = EditorAPI::RuntimeTransformSpace::World;
-    world.position = {12, 0, 0}; world.scale = {1, 1, 1};
-    Check(edits.RemoveEntity(parentGuid, {world}).success && document->IsHealthy(), "Parent deletion left an invalid authoring graph");
+    Check(edits.RemoveEntity(parentGuid).success && document->IsHealthy(), "Subtree deletion left an invalid authoring graph");
     const auto removed = JsonOf(document->SerializedRootSnapshot());
-    Check(removed["entities"].size() == 1 && removed["entities"][0]["parent"].is_null() &&
-        removed["entities"][0]["components"][0]["data"]["position"][0] == 12,
-        "Promoted child's authoring local pose differs from its runtime world pose");
+    Check(removed["entities"].empty(), "Parent deletion retained a promoted child");
     Check(edits.Undo().success && JsonOf(document->SerializedRootSnapshot()) == root, "Parent undo lost child parent or local pose");
-    Check(edits.Redo().success && JsonOf(document->SerializedRootSnapshot()) == removed, "Parent redo changed the promotion policy");
+    Check(edits.Redo().success && JsonOf(document->SerializedRootSnapshot()) == removed, "Subtree redo retained a descendant");
 
     VansSceneParentReference socket;
     socket.kind = VansSceneParentKind::Socket;
@@ -228,9 +225,131 @@ void CheckHierarchyTransactionsAndPreviewCoverage()
     SceneEditLifecycleHooks hooks;
     hooks.afterExecute = [](const VansSceneDocument&) { return false; };
     hooks.afterUndo = [&](const VansSceneDocument&) { ++restores; return true; };
-    Check(!failedEdits.RemoveEntity(parentGuid, {world}, hooks).success && !failedEdits.CanUndo() &&
+    Check(!failedEdits.RemoveEntity(parentGuid, hooks).success && !failedEdits.CanUndo() &&
         JsonOf(failedDocument->SerializedRootSnapshot()) == root && restores == 1,
         "Failed runtime deletion published a partial document or history command");
+}
+
+void CheckSubtreeRemovalRuntimeTransactions()
+{
+    // 模拟既有窄 Runtime Scene facet，检查真正的整批入口和文档事务边界。
+    struct Runtime final : EditorAPI::IRuntimeSceneEditorAPI
+    {
+        std::unordered_map<std::string, VansSerializedValue> entities;
+        std::vector<std::string> destroyed;
+        bool rejectDestroy = false, rejectCreate = false;
+        EditorAPI::RuntimeSceneEntitiesCreateResult CreateRuntimeSceneEntities(
+            const EditorAPI::RuntimeSceneEntitiesCreateRequest& request) override
+        {
+            EditorAPI::RuntimeSceneEntitiesCreateResult result;
+            if (rejectCreate) return result;
+            auto candidate = entities;
+            for (const auto& entity : request.sceneEntities)
+                if (!candidate.emplace(ReadSerializedStringField(entity, "id"), entity).second) return result;
+            entities = std::move(candidate); result.created = true; return result;
+        }
+        bool DestroyRuntimeSceneEntities(const std::vector<std::string>& guids) override
+        {
+            if (rejectDestroy) return false;
+            auto candidate = entities;
+            for (const auto& guid : guids) if (candidate.erase(guid) != 1) return false;
+            entities = std::move(candidate); destroyed = guids; return true;
+        }
+        EditorAPI::RuntimeEntityDestroyResult DestroyRuntimeEntity(const EditorAPI::RuntimeEntityDestroyRequest&) override
+        { throw std::runtime_error("Subtree deletion used the single-entity promotion entry"); }
+        EditorAPI::ModelAssetPlacementPayload PrepareModelAssetPlacement(const EditorAPI::ModelAssetPlacementRequest&) override { return {}; }
+        EditorAPI::RuntimeEntityReparentResult ReparentRuntimeEntity(const EditorAPI::RuntimeEntityReparentRequest&) override { return {}; }
+        bool IsRuntimeSceneReady() const override { return true; }
+        bool IsRuntimeSceneSwitching() const override { return false; }
+        EditorAPI::RuntimeSceneLoadResult LoadRuntimeScene(const EditorAPI::RuntimeSceneLoadRequest&) override { return {}; }
+        void UnloadRuntimeScene() override {}
+        void UnloadRuntimeProjectResources() override {}
+    } runtime;
+    const auto rootId = VansAssetGuid::New().ToString(), childId = VansAssetGuid::New().ToString();
+    const auto grandchildId = VansAssetGuid::New().ToString(), otherId = VansAssetGuid::New().ToString();
+    auto root = JsonOf(VansSceneEntityFactory::BuildEmptyEntity({}, rootId));
+    auto child = JsonOf(VansSceneEntityFactory::BuildEmptyEntity({}, childId));
+    auto grandchild = JsonOf(VansSceneEntityFactory::BuildEmptyEntity({}, grandchildId));
+    auto other = JsonOf(VansSceneEntityFactory::BuildEmptyEntity({}, otherId));
+    child["parent"] = JsonOf(WriteEntityParentReference(rootId));
+    grandchild["parent"] = JsonOf(WriteEntityParentReference(childId));
+    Json source{{"schemaVersion", VansSceneSchemaVersion}, {"sceneGuid", VansAssetGuid::New().ToString()},
+        {"entities", Json::array({grandchild, other, root, child})}};
+    std::string error;
+    auto document = VansSceneDocument::CreateInMemory(DecodeSerializedValueJson(source), {}, error);
+    Check(document != nullptr, error);
+    const auto initial = document->SerializedRootSnapshot();
+    for (const auto& entity : FindObjectField(initial, "entities")->arrayItems)
+        runtime.entities.emplace(ReadSerializedStringField(entity, "id"), entity);
+    VansSceneEditService edits(*document);
+    runtime.rejectDestroy = true;
+    Check(!VansSceneHierarchyService::RemoveSubtree(*document, edits, runtime, rootId) &&
+        runtime.entities.size() == 4 && !edits.CanUndo() && JsonOf(document->SerializedRootSnapshot()) == source,
+        "Rejected subtree removal changed the runtime, document or history");
+    runtime.rejectDestroy = false;
+    Check(VansSceneHierarchyService::RemoveSubtree(*document, edits, runtime, rootId).success &&
+        runtime.entities.size() == 1 && runtime.entities.count(otherId) &&
+        runtime.destroyed == std::vector<std::string>{grandchildId, childId, rootId} &&
+        JsonOf(document->SerializedRootSnapshot())["entities"] == Json::array({other}),
+        "Subtree delete missed grandchildren, changed unrelated entities or used parent-first teardown");
+    runtime.rejectCreate = true;
+    Check(!edits.Undo() && edits.CanUndo() && !edits.CanRedo() && runtime.entities.size() == 1,
+        "Rejected subtree Undo published authoring state or history");
+    runtime.rejectCreate = false;
+    Check(edits.Undo().success && runtime.entities.size() == 4 &&
+        JsonOf(document->SerializedRootSnapshot()) == source, "Subtree Undo lost original order, local transforms or hierarchy");
+    Check(edits.Redo().success && runtime.entities.size() == 1 && runtime.entities.count(otherId),
+        "Subtree Redo did not remove the complete runtime batch");
+    Check(!VansSceneHierarchyService::RemoveSubtree(*document, edits, runtime, rootId),
+        "A missing subtree root created another deletion command");
+
+    // 结构准入必须看到子节点的 Renderer，即使组根只有 Transform。
+    Check(edits.Undo().success, "Could not restore the subtree before render-admission checks");
+    auto renderChild = child;
+    renderChild["components"].push_back({{"id", VansAssetGuid::New().ToString()}, {"type", "ModelRenderer"},
+        {"version", 1}, {"enabled", true}, {"data", {{"model", {{"guid", VansAssetGuid::New().ToString()}}}}}});
+    auto renderSource = source; renderSource["entities"][3] = renderChild;
+    auto renderDocument = VansSceneDocument::CreateInMemory(DecodeSerializedValueJson(renderSource), {}, error);
+    Check(renderDocument != nullptr, error);
+    VansSceneEditService renderEdits(*renderDocument);
+    VansAuthoringPublication publication;
+    std::size_t candidateSize = 0;
+    renderEdits.SetRenderStructurePreparer([&](const SceneDocumentSnapshot& candidate, VansAuthoringPublication pending)
+    {
+        candidateSize = FindObjectField(candidate.Root(), "entities")->arrayItems.size();
+        publication = std::move(pending); return VansSceneAuthoringResult{true, {}};
+    });
+    const auto queued = VansSceneHierarchyService::RemoveSubtree(*renderDocument, renderEdits, runtime, rootId);
+    Check(queued.preparing && publication.current() && candidateSize == 1 && !renderEdits.CanUndo() && runtime.entities.size() == 4,
+        "A Transform-only parent bypassed descendant render-resource preparation");
+    publication.reject("Injected admission failure");
+    Check(JsonOf(renderDocument->SerializedRootSnapshot()) == renderSource && runtime.entities.size() == 4,
+        "Failed render admission partially removed the subtree");
+    Check(VansSceneHierarchyService::RemoveSubtree(*renderDocument, renderEdits, runtime, rootId).preparing &&
+        publication.current() && publication.applyRuntimeStructure(error), "Prepared subtree delete could not retire the runtime batch");
+    publication.publish();
+    Check(runtime.entities.size() == 1 && renderEdits.CanUndo(), "Prepared subtree deletion did not publish once");
+    Check(renderEdits.Undo().preparing && candidateSize == 4 && publication.current() &&
+        publication.applyRuntimeStructure(error), "Prepared subtree Undo could not recreate the complete hierarchy");
+    publication.publish();
+    Check(JsonOf(renderDocument->SerializedRootSnapshot()) == renderSource &&
+        JsonOf(runtime.entities.at(childId)) == renderChild, "Prepared Undo lost descendant components or source identity");
+    Check(renderEdits.Redo().preparing && candidateSize == 1 && publication.current() &&
+        publication.applyRuntimeStructure(error), "Prepared subtree Redo failed");
+    publication.publish();
+    Check(runtime.entities.size() == 1 && runtime.entities.count(otherId), "Prepared Redo left stale descendants");
+
+    auto anchored = DecodeSerializedValueJson(source["entities"]);
+    VansSceneParentReference socket;
+    socket.kind = VansSceneParentKind::Socket;
+    VansAssetGuid::TryParse(childId, socket.entityGuid);
+    socket.animationComponentGuid = VansAssetGuid::New(); socket.anchorGuid = VansAssetGuid::New(); socket.poseCheckpoint = "FinalPose";
+    SetSerializedObjectField(anchored.arrayItems[0], "parent", WriteSceneParentReference(socket));
+    VansSerializedValue subtree;
+    Check(ExtractSceneObjectSubtree(anchored, rootId, subtree, error) && subtree.arrayItems.size() == 3,
+        "The shared subtree query skipped an anchored descendant");
+    std::cout << "SCENE_SUBTREE_DELETE_PASS depth=3 unrelated=preserved undo=redo=pass runtime_batch=child_first "
+        "destroy_failure=undo_failure=admission_failure=atomic prepared_history=pass socket_descendant=included" << std::endl;
 }
 }
 
@@ -240,6 +359,7 @@ void RunPrefabContractTests()
     CheckSceneEditingSafety();
     CheckPrefabPropertyEditScope();
     CheckHierarchyTransactionsAndPreviewCoverage();
+    CheckSubtreeRemovalRuntimeTransactions();
     const auto rootId = VansAssetGuid::New().ToString();
     const auto childId = VansAssetGuid::New().ToString();
     auto root = JsonOf(VansSceneEntityFactory::BuildEmptyEntity({}, rootId));

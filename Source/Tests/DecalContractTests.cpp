@@ -69,8 +69,15 @@ bool TestDecalRenderingContract()
     if (!Check(!manager.ApplyMaterialParameter(decal, "metallic", 0.4f) &&
         !manager.ApplyMaterialParameter(decal, "ao", 0.4f), "Obsolete PBR payload path remains")) return false;
     auto frame = manager.CaptureRenderMaterialFrameData({&decal});
+    const auto original = frame.custom.bytes;
+    if (!Check(original && manager.CaptureRenderMaterialFrameData({&decal}).custom.bytes == original,
+        "Unchanged material table was copied")) return false;
+    manager.m_GlobalCustomMaterialParamData[0].textureIndices.x = 91;
+    if (!Check(manager.CaptureRenderMaterialFrameData({&decal}).custom.bytes != original,
+        "Direct texture edit missed publication")) return false;
+    manager.m_GlobalCustomMaterialParamData[0].textureIndices.x = 11;
     VansCustomMaterialPayload captured;
-    std::memcpy(&captured, frame.custom.bytes.data(), sizeof(captured));
+    std::memcpy(&captured, original->data(), sizeof(captured));
     if (!Check(captured.values[0].a == 0.4f && captured.values[1].y == 0 && captured.values[1].w == 0 &&
         captured.values[2].x == -4 && captured.textureIndices == glm::ivec4(11,12,13,14),
         "Frame capture lost independent weights, priority or texture indices")) return false;

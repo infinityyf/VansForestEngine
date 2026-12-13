@@ -1,8 +1,27 @@
 #include "VansAnimationClipLoader.h"
+
 #include "VansSkinnedMeshLoader.h"
 #include "../Util/VansLog.h"
 
 using namespace VansGraphics;
+
+bool VansGraphics::VansAnimationClipLoader::PrepareLocalClip(VansAnimationClip& clip,
+	const Skeleton& skeleton, const VansCompiledBoneMask& mask, std::string& error)
+{
+	error.clear();
+	if (!mask.valid || mask.allZero || mask.skeletonSignature != skeleton.signature ||
+		mask.weights.size() != clip.boneKeyframes.size())
+	{
+		error = "Local Clip requires a nonempty Bone Mask compiled for its target skeleton";
+		return false;
+	}
+	for (std::size_t bone = 0; bone < clip.boneKeyframes.size(); ++bone)
+		if (mask.weights[bone] == 0) clip.boneKeyframes[bone].clear();
+	clip.rootMotion = {};
+	clip.rootMotion.enabled = false;
+	clip.nodeTransformChannels.clear();
+	return true;
+}
 
 namespace
 {

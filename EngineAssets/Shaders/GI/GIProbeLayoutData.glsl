@@ -16,7 +16,11 @@ const uint GI_PARENT_CELL_BIT = 0x80000000u;
 uint giLookupCachedRegion=GI_INVALID_ADDRESS,giLookupCachedNode=GI_INVALID_ADDRESS;
 vec3 giLookupCachedMinimum=vec3(0.0),giLookupCachedMaximum=vec3(0.0);
 #endif
+#ifdef GI_LAYOUT_CLIPMAP
+bool GI_LayoutIsFixedWorld() { return false; }
+#else
 bool GI_LayoutIsFixedWorld() { return giLayout[GI_PROBE_LAYOUT_STATE].words[4].y == 0x46574447u; }
+#endif
 // 页表只改变图集/历史地址，接收点可见性与状态仍使用稳定的逻辑 ID。
 uint GI_AtlasPhysicalProbe(uint region,uint probe)
 {
@@ -84,18 +88,20 @@ void GI_LayoutBlendBounds(uint region, inout vec3 minimum, inout vec3 size)
     vec3 center = uintBitsToFloat(giLayout[GI_PROBE_LAYOUT_STATE].words[giLayout[GI_PROBE_LAYOUT_STATE].words[3].w + region * 2u + 1u]).xyz;
     minimum = center - size * 0.5;
 }
-uint GI_LayoutRegularAddress(uint region, ivec3 logical, ivec3 counts)
+// A ring offset is normalized per axis. One correction covers the whole grid.
+ivec3 GI_LayoutRegularCoordinate(uint probe, ivec3 counts, ivec3 offset)
 {
-    if (GI_LayoutRegionScrolls(region)) logical = ivec3((uvec3(logical) + GI_LayoutRingOffset(region)) % uvec3(counts));
-    return uint((logical.z * counts.y + logical.y) * counts.x + logical.x);
+    uvec3 size = uvec3(counts);
+    uint row = probe / size.x;
+    ivec3 p = ivec3(probe % size.x, row % size.y, row / size.y) - offset;
+    return p + counts * ivec3(lessThan(p, ivec3(0)));
 }
 vec4 GI_LayoutPosition(uint region, uint localProbe)
 {
     if (GI_LayoutRegionScrolls(region))
     {
-        uvec3 counts = GI_LayoutRegionWord(region, 2u).xyz;
-        uvec3 physical = uvec3(localProbe % counts.x, (localProbe / counts.x) % counts.y, localProbe / (counts.x * counts.y));
-        uvec3 logical = (physical + counts - GI_LayoutRingOffset(region)) % counts;
+        ivec3 logical = GI_LayoutRegularCoordinate(localProbe,
+            ivec3(GI_LayoutRegionWord(region, 2u).xyz), ivec3(GI_LayoutRingOffset(region)));
         vec4 minimum = GI_LayoutRegionMin(region);
         return vec4(minimum.xyz + (vec3(logical) + 0.5) * minimum.w, minimum.w);
     }
@@ -119,7 +125,7 @@ float GI_FixedWorldQueryLevel(vec3 receivingPosition)
 vec3 GI_LayoutProbePosition(uint region, uint localProbe, ivec3 counts, vec3 minimum, vec3 spacing)
 {
     if (GI_LayoutRegionIsSparse(region) || GI_LayoutRegionScrolls(region)) return GI_LayoutPosition(region, localProbe).xyz;
-    ivec3 p = ivec3(int(localProbe) % counts.x, (int(localProbe) / counts.x) % counts.y, int(localProbe) / (counts.x * counts.y));
+    ivec3 p = GI_LayoutRegularCoordinate(localProbe, counts, ivec3(0));
     return minimum + (vec3(p) + 0.5) * spacing;
 }
 float GI_LayoutVisibilityRange(uint region, uint localProbe)
@@ -296,14 +302,10 @@ void GI_LayoutCellProbes(uint region, uint cell, out uvec4 lower, out uvec4 uppe
 // 先把八个几何角点的三线性权重映射到真实探针，随后各探针仍使用自己的可见性与状态。
 void GI_LayoutCellWeights(uint leaf, vec3 fraction, out vec4 lower, out vec4 upper)
 {
-    lower = vec4(0.0); upper = vec4(0.0);
-    for (uint corner = 0u; corner < 8u; ++corner)
-    {
-        vec3 side = vec3(corner & 1u, (corner >> 1u) & 1u, (corner >> 2u) & 1u);
-        vec3 blend = mix(1.0 - fraction, fraction, side);
-        if (corner < 4u) lower[corner] = blend.x * blend.y * blend.z;
-        else upper[corner - 4u] = blend.x * blend.y * blend.z;
-    }
+    vec3 inv = 1.0 - fraction;
+    vec4 xy = vec4(inv.x, fraction.x, inv.x, fraction.x) * vec4(inv.yy, fraction.yy);
+    lower = xy * inv.z;
+    upper = xy * fraction.z;
     uint stencil = giLayout[GI_PROBE_LAYOUT_TOPOLOGY].words[GI_LayoutCellAddress(leaf) + 3u].w;
     if (stencil == GI_INVALID_ADDRESS) return;
     vec4 cornerLower = lower, cornerUpper = upper;

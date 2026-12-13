@@ -1,6 +1,7 @@
 #include "VansProjectConfigValidator.h"
 
 #include "VansProjectConfig.h"
+#include "../PluginCore/VansPluginHost.h"
 
 #include "../IOCore/VansReadFile.h"
 
@@ -179,6 +180,10 @@ namespace Vans
 				AddDiagnostic(diagnostics, VansProjectConfigDiagnosticSeverity::Error,
 					"/scriptSearchPaths/" + std::to_string(index), "Invalid project script root.");
 		}
+
+		std::string pluginError;
+		if (!VansPluginHost::ValidateIds(config.plugins, pluginError))
+			AddDiagnostic(diagnostics, VansProjectConfigDiagnosticSeverity::Error, "/plugins", pluginError);
 
 		if (config.scriptSearchPaths.empty())
 		{

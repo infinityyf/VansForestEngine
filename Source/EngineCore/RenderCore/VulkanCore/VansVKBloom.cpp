@@ -247,7 +247,8 @@ namespace VansGraphics
             frame.uploadedShape = shape;
         BindSource(slot, source, sourceLayout);
         const bool shapeActive=hasShape && shape.m_Mode!=0 && shape.m_ShapeIntensity>0.0f && shape.m_ShapeBlend>0.0f &&
-            shape.m_StreakLength>0.0f && shape.m_StreakAttenuation>0.0f;
+            (shape.m_Mode==static_cast<std::int32_t>(VansBloomShapeMode::Convolution)
+                ? shape.m_PSFRadius>0.0f : shape.m_StreakLength>0.0f && shape.m_StreakAttenuation>0.0f);
         if(frame.shapeActive!=shapeActive)
         {
             frame.shapeActive=shapeActive;

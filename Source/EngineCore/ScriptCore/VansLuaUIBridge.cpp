@@ -36,8 +36,8 @@ namespace VansRuntime
 		constexpr const char* kViewModelMeta = "Vans.UI.ViewModel";
 		constexpr const char* kComponentMeta = "Vans.UI.Component";
 		constexpr const char* kSubscriptionMeta = "Vans.UI.Subscription";
-		using LuaUIActionSubscriptionId = std::uint64_t;
-		constexpr LuaUIActionSubscriptionId kInvalidLuaUIActionSubscription = 0;
+		using LuaUISubscriptionId = std::uint64_t;
+		constexpr LuaUISubscriptionId kInvalidLuaUISubscription = 0;
 
 		struct LuaUIScreenUserdata
 		{
@@ -53,7 +53,7 @@ namespace VansRuntime
 
 		struct LuaUISubscriptionUserdata
 		{
-			LuaUIActionSubscriptionId id = kInvalidLuaUIActionSubscription;
+			LuaUISubscriptionId id = kInvalidLuaUISubscription;
 		};
 
 		struct LuaUIViewModelUserdata
@@ -66,7 +66,7 @@ namespace VansRuntime
 			VansUIHandleId componentId = kInvalidUIHandle;
 		};
 
-		struct LuaUIActionSubscription
+		struct LuaUISubscription
 		{
 			lua_State* L = nullptr;
 			int ref = LUA_NOREF;
@@ -82,13 +82,13 @@ namespace VansRuntime
 		struct LuaUIBridgeSession
 		{
 			std::uint64_t generation = AllocateUIHandle();
-			std::unordered_map<LuaUIActionSubscriptionId, LuaUIActionSubscription> actionSubscriptions;
+			std::unordered_map<LuaUISubscriptionId, LuaUISubscription> subscriptions;
 			std::unordered_map<std::uint64_t, LuaCommandCallback> commandCallbacks;
 			std::unordered_map<VansUIHandleId, std::shared_ptr<VansUIViewModel>> viewModels;
 			std::unordered_map<VansUIHandleId, std::vector<std::uint64_t>> viewModelCommandTokens;
-			std::unordered_map<VansUIHandleId, std::vector<LuaUIActionSubscriptionId>> screenElementSubscriptions;
-			std::unordered_map<VansUIHandleId, std::vector<LuaUIActionSubscriptionId>> componentElementSubscriptions;
-			LuaUIActionSubscriptionId nextActionSubscriptionId = 1;
+			std::unordered_map<VansUIHandleId, std::vector<LuaUISubscriptionId>> screenElementSubscriptions;
+			std::unordered_map<VansUIHandleId, std::vector<LuaUISubscriptionId>> componentElementSubscriptions;
+			LuaUISubscriptionId nextSubscriptionId = 1;
 			std::uint64_t nextCommandToken = 1;
 		};
 
@@ -167,7 +167,7 @@ namespace VansRuntime
 			lua_setmetatable(L, -2);
 		}
 
-		void PushSubscription(lua_State* L, LuaUIActionSubscriptionId id)
+		void PushSubscription(lua_State* L, LuaUISubscriptionId id)
 		{
 			auto* userdata = static_cast<LuaUISubscriptionUserdata*>(
 				lua_newuserdatauv(L, sizeof(LuaUISubscriptionUserdata), 0));
@@ -278,7 +278,7 @@ namespace VansRuntime
 			}, value.value);
 		}
 
-		LuaUIActionSubscriptionId SubscribeLuaAction(
+		LuaUISubscriptionId SubscribeLuaAction(
 			lua_State* L,
 			std::string actionName,
 			int ref,
@@ -286,11 +286,11 @@ namespace VansRuntime
 			const char* callbackName)
 		{
 			if (!L || actionName.empty() || ref == LUA_NOREF)
-				return kInvalidLuaUIActionSubscription;
+				return kInvalidLuaUISubscription;
 
 			LuaUIBridgeSession& session = RequireSession(L);
 			const std::uint64_t sessionGeneration = session.generation;
-			const LuaUIActionSubscriptionId id = session.nextActionSubscriptionId++;
+			const LuaUISubscriptionId id = session.nextSubscriptionId++;
 			Vans::VansEventConnection connection = Vans::VansEventBus::Get().Subscribe<VansUIActionEvent>(
 				[L, sessionGeneration, id, actionName = std::move(actionName), includeParams,
 					callbackName = std::string(callbackName ? callbackName : "UI action")](const VansUIActionEvent& action)
@@ -301,8 +301,8 @@ namespace VansRuntime
 					LuaUIBridgeSession* activeSession = FindSession(L, sessionGeneration);
 					if (!activeSession)
 						return;
-					const auto it = activeSession->actionSubscriptions.find(id);
-					if (it == activeSession->actionSubscriptions.end() ||
+					const auto it = activeSession->subscriptions.find(id);
+					if (it == activeSession->subscriptions.end() ||
 						it->second.ref == LUA_NOREF)
 						return;
 
@@ -336,25 +336,25 @@ namespace VansRuntime
 					}
 				},
 				Vans::VansEventLane::MainThread);
-			session.actionSubscriptions.emplace(id,
-				LuaUIActionSubscription{ L, ref, std::move(connection) });
+			session.subscriptions.emplace(id,
+				LuaUISubscription{ L, ref, std::move(connection) });
 			return id;
 		}
 
-		void UnsubscribeLuaAction(lua_State* L, LuaUIActionSubscriptionId id)
+		void UnsubscribeLuaAction(lua_State* L, LuaUISubscriptionId id)
 		{
-			if (id == kInvalidLuaUIActionSubscription)
+			if (id == kInvalidLuaUISubscription)
 				return;
 
 			LuaUIBridgeSession* session = FindSession(L);
 			if (!session)
 				return;
-			if (const auto it = session->actionSubscriptions.find(id);
-				it != session->actionSubscriptions.end())
+			if (const auto it = session->subscriptions.find(id);
+				it != session->subscriptions.end())
 			{
 				if (it->second.L == L && it->second.ref != LUA_NOREF)
 					luaL_unref(L, LUA_REGISTRYINDEX, it->second.ref);
-				session->actionSubscriptions.erase(it);
+				session->subscriptions.erase(it);
 			}
 		}
 
@@ -367,7 +367,7 @@ namespace VansRuntime
 			if (it == session->screenElementSubscriptions.end())
 				return;
 
-			for (LuaUIActionSubscriptionId id : it->second)
+			for (LuaUISubscriptionId id : it->second)
 				UnsubscribeLuaAction(L, id);
 			session->screenElementSubscriptions.erase(it);
 		}
@@ -397,7 +397,7 @@ namespace VansRuntime
 			if (it == session->componentElementSubscriptions.end())
 				return;
 
-			for (LuaUIActionSubscriptionId id : it->second)
+			for (LuaUISubscriptionId id : it->second)
 				UnsubscribeLuaAction(L, id);
 			session->componentElementSubscriptions.erase(it);
 		}
@@ -731,6 +731,38 @@ namespace VansRuntime
 			return 0;
 		}
 
+		int UIOnPrepare(lua_State* L)
+		{
+			luaL_checktype(L, 1, LUA_TFUNCTION);
+			lua_pushvalue(L, 1);
+			const int ref = luaL_ref(L, LUA_REGISTRYINDEX);
+			LuaUIBridgeSession& session = RequireSession(L);
+			const std::uint64_t generation = session.generation;
+			const LuaUISubscriptionId id = session.nextSubscriptionId++;
+			auto connection = Vans::VansEventBus::Get().Subscribe<VansUIPrepareEvent>(
+				[L, generation, id](const VansUIPrepareEvent& event)
+				{
+					LuaUIBridgeSession* active = FindSession(L, generation);
+					if (!active) return;
+					const auto found = active->subscriptions.find(id);
+					if (found == active->subscriptions.end() || found->second.ref == LUA_NOREF) return;
+					lua_rawgeti(L, LUA_REGISTRYINDEX, found->second.ref);
+					lua_createtable(L, 0, 3);
+					lua_pushnumber(L, event.deltaSeconds); lua_setfield(L, -2, "delta_seconds");
+					lua_pushnumber(L, event.viewWidth); lua_setfield(L, -2, "view_width");
+					lua_pushnumber(L, event.viewHeight); lua_setfield(L, -2, "view_height");
+					if (lua_pcall(L, 1, 0, 0) != LUA_OK)
+					{
+						VANS_LOG_ERROR("[LuaUI] prepare callback failed: " << lua_tostring(L, -1));
+						lua_pop(L, 1);
+					}
+				}, Vans::VansEventLane::MainThread);
+			session.subscriptions.emplace(id,
+				LuaUISubscription{ L, ref, std::move(connection) });
+			PushSubscription(L, id);
+			return 1;
+		}
+
 		int UIOnAction(lua_State* L)
 		{
 			const char* actionName = luaL_checkstring(L, 1);
@@ -738,9 +770,9 @@ namespace VansRuntime
 			lua_pushvalue(L, 2);
 			const int ref = luaL_ref(L, LUA_REGISTRYINDEX);
 
-			const LuaUIActionSubscriptionId id = SubscribeLuaAction(
+			const LuaUISubscriptionId id = SubscribeLuaAction(
 				L, actionName ? actionName : "", ref, true, "UI action");
-			if (id == kInvalidLuaUIActionSubscription)
+			if (id == kInvalidLuaUISubscription)
 			{
 				luaL_unref(L, LUA_REGISTRYINDEX, ref);
 				lua_pushnil(L);
@@ -949,8 +981,9 @@ namespace VansRuntime
 			std::string error;
 			if (!VansLuaValueConverter::TryToVariant(L, 3, value, error))
 				return luaL_argerror(L, 3, error.c_str());
-			ResolveElement(L, element).SetProperty(property ? property : "", VariantToString(value));
-			return 0;
+			const bool applied = ResolveElement(L, element).SetProperty(property ? property : "", VariantToString(value));
+			lua_pushboolean(L, applied);
+			return 1;
 		}
 
 		int ElementOn(lua_State* L)
@@ -976,9 +1009,9 @@ namespace VansRuntime
 			const int ref = luaL_ref(L, LUA_REGISTRYINDEX);
 			const std::string actionName = "__lua.element." +
 				std::to_string(AllocateUIHandle());
-			const LuaUIActionSubscriptionId id = SubscribeLuaAction(
+			const LuaUISubscriptionId id = SubscribeLuaAction(
 				L, actionName, ref, false, "UI element");
-			if (id == kInvalidLuaUIActionSubscription)
+			if (id == kInvalidLuaUISubscription)
 			{
 				luaL_unref(L, LUA_REGISTRYINDEX, ref);
 				lua_pushnil(L);
@@ -1234,11 +1267,11 @@ namespace VansRuntime
 		int SubscriptionUnsubscribe(lua_State* L)
 		{
 			auto* subscription = CheckSubscription(L, 1);
-			if (subscription->id == kInvalidLuaUIActionSubscription)
+			if (subscription->id == kInvalidLuaUISubscription)
 				return 0;
 
 			UnsubscribeLuaAction(L, subscription->id);
-			subscription->id = kInvalidLuaUIActionSubscription;
+			subscription->id = kInvalidLuaUISubscription;
 			return 0;
 		}
 
@@ -1247,7 +1280,7 @@ namespace VansRuntime
 			auto* subscription = static_cast<LuaUISubscriptionUserdata*>(
 				luaL_checkudata(L, 1, kSubscriptionMeta));
 			UnsubscribeLuaAction(L, subscription->id);
-			subscription->id = kInvalidLuaUIActionSubscription;
+			subscription->id = kInvalidLuaUISubscription;
 			return 0;
 		}
 
@@ -1362,6 +1395,7 @@ namespace VansRuntime
 			{ "close_screen_by_name", UICloseScreenByName },
 			{ "dispatch", UIDispatch },
 			{ "on_action", UIOnAction },
+			{ "on_prepare", UIOnPrepare },
 			{ "create_vm", UICreateViewModel },
 			{ "bind_vm", UIBindViewModel },
 			{ "get_token", UIGetToken },
@@ -1380,7 +1414,7 @@ namespace VansRuntime
 		if (found == g_Sessions.end())
 			return;
 		LuaUIBridgeSession& session = found->second;
-		for (const auto& [id, subscription] : session.actionSubscriptions)
+		for (const auto& [id, subscription] : session.subscriptions)
 		{
 			(void)id;
 			if (subscription.L == L && subscription.ref != LUA_NOREF)

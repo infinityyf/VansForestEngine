@@ -163,13 +163,6 @@ namespace VansGraphics
 		std::size_t m_Count = 0;
 	};
 
-    // Optional CPU diagnostic callback. No instance/GPU layout field is added.
-    struct VansDrawBatchObserver
-    {
-        void* context = nullptr;
-        void (*beforeBatch)(void*, std::size_t) = nullptr;
-    };
-
 	class VansDrawSubmission
 	{
 	public:
@@ -206,23 +199,15 @@ namespace VansGraphics
 			VansVKCommandBuffer& commandBuffer,
 			const VansDrawSubmissionList& submission,
 			std::size_t batchBegin,
-			std::size_t batchEnd, const VansDrawBatchObserver* observer = nullptr);
-
-        static void RecordBatches(VansVKCommandBuffer& commandBuffer,const VansDrawSubmissionList& submission,
-            const std::vector<VansDrawBatch>& batches,std::size_t batchBegin,std::size_t batchEnd,
-            const VansDrawBatchObserver* observer = nullptr);
+			std::size_t batchEnd);
 
         // 只接受资源 owner 已发布、实例上传成功的共享状态范围；录制不重验资源。
         static void RecordPreparedStates(VansVKCommandBuffer& commandBuffer,const std::vector<VansDrawStateBatch>& batches);
         static void RecordPreparedOpaque(VansVKCommandBuffer& commandBuffer,const VansDrawSubmissionList& submission,
             std::size_t batchBegin,std::size_t batchEnd);
-        static bool IsBatchRecordable(const VansDrawSubmissionList& submission, const VansDrawBatch& batch);
 		static bool AreBatchCompatible(const VansDrawPacket& lhs, const VansDrawPacket& rhs);
     private:
-        template<bool Observe,bool Validate>
-        static void RecordBatchesImpl(VansVKCommandBuffer& commandBuffer,
-            const VansDrawSubmissionList& submission, const std::vector<VansDrawBatch>& batches,
-            std::size_t batchBegin, std::size_t batchEnd, const VansDrawBatchObserver* observer);
+        static bool IsBatchRecordable(const VansDrawSubmissionList& submission, const VansDrawBatch& batch);
 
 	};
 }

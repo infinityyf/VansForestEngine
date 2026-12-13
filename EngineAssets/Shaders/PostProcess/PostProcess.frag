@@ -1,4 +1,5 @@
 #version 450
+#extension GL_GOOGLE_include_directive : require
 
 // Final composite order:
 // Bloom -> Exposure -> White Balance -> Tone Mapping -> Color Grading.
@@ -62,9 +63,17 @@ layout(set = 1, binding = 3) uniform PostProcessParams
     int m_EnableFilmGrain;
     float m_FilmGrainIntensity,m_FilmGrainSeed;
     vec4 m_DepthUnproject;
+    vec4 m_GradingSettings;
+    vec4 m_GlobalGamma;
+    vec4 m_GlobalOffset;
+    vec4 m_TonalGrading[15];
+    vec4 m_FilmCurve[2];
+    vec4 m_LocalExposure[2];
+    vec4 m_LensFlare[2];
 } uPP;
 layout(set=1,binding=4) uniform sampler2D motionInput;
 layout(set=1,binding=5) uniform sampler2D depthInput;
+layout(set=1,binding=6) uniform sampler2D luminanceInput;
 
 layout(location = 0) in vec2 fragTexCoord;
 layout(location = 0) out vec4 outColor;
@@ -89,6 +98,8 @@ vec3 ReinhardExtended(vec3 x, float whitePoint)
     float wp2 = whitePoint * whitePoint;
     return x * (1.0 + x / wp2) / (1.0 + x);
 }
+
+#include "PostProcessColor.glsl"
 
 vec3 RGBtoHSV(vec3 c)
 {
@@ -199,40 +210,36 @@ void main()
     vec2 bloomTexel = 1.0 / vec2(textureSize(bloomResult, 0));
     vec2 bloomUV = clamp(uv, bloomTexel * 0.5, vec2(1.0) - bloomTexel * 0.5);
     vec3 bloom = uPP.m_BloomIntensity>0.0 ? texture(bloomResult, bloomUV).rgb : vec3(0.0);
-    hdr += bloom * uPP.m_BloomIntensity;
 
 	float currentEV = uPP.m_EnableAutoExposure != 0
         ? texelFetch(exposureEV, ivec2(0, 0), 0).r
         : 0.0;
 	if (isnan(currentEV) || isinf(currentEV))
 		currentEV = 0.0;
-	hdr *= uPP.m_EnablePostProcess!=0 ? exp2(currentEV + uPP.m_ExposureCompensation) : 1.0;
+    float exposure = uPP.m_EnablePostProcess!=0 ? currentEV + uPP.m_ExposureCompensation : 0.0;
+    hdr *= exp2(exposure + LocalExposureCorrection(colorUV,hdr,exposure));
+    hdr += (bloom * uPP.m_BloomIntensity + LensFlare(uv)) * exp2(exposure);
 
     if (uPP.m_EnableColorGrading != 0)
         hdr = max(vec3(dot(uPP.m_WhiteBalanceR.xyz,hdr),dot(uPP.m_WhiteBalanceG.xyz,hdr),
             dot(uPP.m_WhiteBalanceB.xyz,hdr)),vec3(0.0))*vec3(uPP.m_ColorGainR,uPP.m_ColorGainG,uPP.m_ColorGainB);
+    if(uPP.m_EnableColorGrading!=0 && uPP.m_GradingSettings.x>0.5)
+        hdr=GradeColor(hdr,false);
 
     vec3 ldr;
     if (uPP.m_EnablePostProcess==0 || uPP.m_ToneMapperType == 0)
         ldr = clamp(hdr, 0.0, 1.0);
     else if (uPP.m_ToneMapperType == 1)
-        ldr = ACESFilm(hdr);
+        ldr = FilmicToneMap(hdr);
     else
         ldr = ReinhardExtended(hdr, uPP.m_WhitePoint);
 
-    if (uPP.m_EnableColorGrading != 0)
+    if (uPP.m_EnableColorGrading != 0 && uPP.m_GradingSettings.x<0.5)
     {
-        ldr = clamp((ldr - 0.5) * uPP.m_Contrast + 0.5, 0.0, 1.0);
-        float lum = Luminance(ldr);
-        ldr = max(mix(vec3(lum), ldr, uPP.m_Saturation), vec3(0.0));
-
-        if (abs(uPP.m_HueShift) > 0.001)
-        {
-            vec3 hsv = RGBtoHSV(ldr);
-            hsv.x = fract(hsv.x + uPP.m_HueShift);
-            ldr = HSVtoRGB(hsv);
-        }
+        ldr = GradeColor(ldr,true);
     }
+    if(uPP.m_EnableColorGrading!=0 && abs(uPP.m_HueShift)>0.001)
+    { vec3 hsv=RGBtoHSV(ldr); hsv.x=fract(hsv.x+uPP.m_HueShift); ldr=HSVtoRGB(hsv); }
 
     if(uPP.m_EnableVignette!=0)
     {

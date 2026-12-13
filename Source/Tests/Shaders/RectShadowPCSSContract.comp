@@ -1,0 +1,33 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define PUNCTUAL_SHADOW_ATLAS_COUNT 1
+#include "../../../EngineAssets/Shaders/Lights/RectShadowPCSS.glsl"
+struct Input { mat4 matrix; vec4 position; vec4 normal; vec4 parameters; uvec4 extent; };
+struct Output { vec4 projection; vec4 gradientBiasClearance; vec4 depths; vec4 comparisons; vec4 planeDistances; };
+layout(set=0,binding=0,std430) readonly buffer Inputs { Input inputs[]; };
+layout(set=0,binding=1,std430) writeonly buffer Outputs { Output outputs[]; };
+layout(set=0,binding=2) uniform sampler2D rawDepth[1];
+layout(set=0,binding=3) uniform sampler2DShadow comparisonDepth[1];
+layout(set=0,binding=4,std430) readonly buffer ShadowViews { PunctualShadowViewData views[]; };
+PunctualShadowViewData GetRectShadowView(uint index) { return views[index]; }
+layout(local_size_x=32) in;
+void main()
+{
+    uint index=gl_GlobalInvocationID.x;
+    if(index>=inputs.length())return;
+    Input v=inputs[index];
+    PunctualShadowReceiver r;
+    r.uv=v.position.xy;r.depth=v.position.z;r.depthGradient=v.normal.xy;
+    r.depthBias=v.normal.z;r.planeClearance=0.0;
+    Output result;
+    if(v.extent.z==1u) result.projection=vec4(RectShadowFaceWeights(v.position.xyz),0);
+    else if(v.extent.z==2u) result.projection=vec4(RectShadowCompareOutside(comparisonDepth,0u,
+        v.position.xy,v.position.z,v.parameters.xy,0u,0u),0,0,0);
+    else result.projection=vec4(SampleRectShadowPCSS(r,v.position.xy,v.matrix[1],v.matrix[0],
+        v.parameters.xy,v.position.w,1.0/float(v.extent.x),v.parameters.z,
+        rawDepth,comparisonDepth,0u,int(v.normal.w),v.extent.w==0u?0xffffffffu:0u,
+        max(v.extent.w,1u)-1u,v.matrix[2].xy),0,0,0);
+    result.gradientBiasClearance=vec4(0);result.depths=vec4(0);
+    result.comparisons=vec4(0);result.planeDistances=vec4(0);
+    outputs[index]=result;
+}

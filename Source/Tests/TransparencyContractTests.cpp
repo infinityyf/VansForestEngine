@@ -81,6 +81,7 @@ namespace
             const auto has=[](const auto& accesses,const char* name,VansRenderResourceUsage usage)
             { return std::any_of(accesses.begin(),accesses.end(),[&](const auto& a){return a.name==name && a.usage==usage;}); };
             Check(raw->queue==VansRenderQueueClass::Graphics &&
+                has(raw->reads,"HairGeometry",VansRenderResourceUsage::SampledRead) &&
                 has(raw->reads,"RawOpaqueSceneColor",VansRenderResourceUsage::TransferSrc) &&
                 has(raw->writes,"OpaqueSceneColor",VansRenderResourceUsage::TransferDst) &&
                 has(raw->reads,"OpaqueSceneColor",VansRenderResourceUsage::SampledRead) &&
@@ -88,7 +89,7 @@ namespace
                 has(raw->writes,"TransparencyKeys",VansRenderResourceUsage::StorageWrite) &&
                 has(raw->writes,"TransparencyMetadata",VansRenderResourceUsage::StorageWrite),
                 "Raw capture does not declare its actual background and complete record producer");
-            Check(!std::any_of(raw->reads.begin(),raw->reads.end(),[](const auto& a){return a.name=="HairLighting";}),
+            Check(!std::any_of(raw->reads.begin(),raw->reads.end(),[](const auto& a){return a.name=="HairLighting" || a.name=="HairVisibilityData";}),
                 "Raw capture depends on late Hair camera statistics");
             const auto index=[&](const char* name)
             {
@@ -96,7 +97,9 @@ namespace
                 auto i=std::find_if(passes.begin(),passes.end(),[&](const auto& pass){return pass.name==name;});
                 Check(i!=passes.end(),"Missing source lifecycle stage");return std::size_t(i-passes.begin());
             };
-            Check(index(VansRenderPassNames::SceneMediaBackgroundResolve)<index(VansRenderPassNames::TransparencyRawCapture) &&
+            Check(index(VansRenderPassNames::HairVisibility)<index(VansRenderPassNames::TransparencyRawCapture) &&
+                index(VansRenderPassNames::TransparencyRawCapture)<index(VansRenderPassNames::HairDepthResolve) &&
+                index(VansRenderPassNames::SceneMediaBackgroundResolve)<index(VansRenderPassNames::TransparencyRawCapture) &&
                 index(VansRenderPassNames::HairLighting)<index(VansRenderPassNames::TransparencyResolve),
                 "Glass background capture precedes background completion or final resolve precedes Hair statistics");
             if(water) Check(index(VansRenderPassNames::WaterSceneColorPyramidPrepare)<index(VansRenderPassNames::WaterPreCompute) &&
@@ -1398,9 +1401,9 @@ namespace
         Check(edge && edge->tileCount == 4 && edge->activePixelCapacity == 1024 &&
             edge->frontRecordBytes == 1024u * 3u * 48u && edge->protectedRecordBytes == 9u * 48u &&
             edge->protectedCountOffsetWords == 40u && edge->scanScratchOffsetWords == 3112u && edge->scanScratchWordCount == 4u &&
-            edge->captureMetadataBytes == 21548u * sizeof(std::uint32_t) &&
-            edge->resolveStateOffsetWords == 3116u && edge->resolveStateWordCount == 18432u &&
-            edge->rainParametersOffsetWords == 21568u && edge->metadataBytes == 21592u * sizeof(std::uint32_t) &&
+            edge->captureMetadataBytes == 18476u * sizeof(std::uint32_t) &&
+            edge->resolveStateOffsetWords == 3116u && edge->resolveStateWordCount == 15360u &&
+            edge->rainParametersOffsetWords == 18496u && edge->metadataBytes == 18524u * sizeof(std::uint32_t) &&
             edge->workspaceBytes == edge->metadataBytes + edge->keyBytes + edge->recordBytes,
             "Edge tiles or shared GPU workspace budget incorrect");
         const auto singleSlot=VansBuildTransparencyCaptureLayout(17u,17u,4u,9u,1u,unlimited,unlimited,error);

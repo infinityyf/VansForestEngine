@@ -1,6 +1,8 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "TransparencyMetadata.glsl"
+#include "TransparencyFrame.glsl"
+#include "TransparencyQueryPayload.glsl"
 #include "TransparencyMeasurement.glsl"
 #include "TransparencyPackedLayout.glsl"
 
@@ -234,6 +236,10 @@ void ChoosePackedTiles()
     transparencyMetadata[VANS_TRANSPARENCY_FRAME_SUFFIX_COUNT_WORD] = packedLayout.suffixOffset != 0u ? packedLayout.pixels : 0u;
     transparencyMetadata[VANS_TRANSPARENCY_FRAME_MEDIA_OFFSET_WORD] = packedLayout.mediaOffset;
     if (packedLayout.queryOffset != 0u) transparencyMetadata[packedLayout.queryOffset - 1u] = 0u;
+    // Before the resident background is stored, its arena holds one unbounded
+    // query flag and one demand word per admitted tile. No additional allocation.
+    if (packedLayout.suffixOffset != 0u && admitted.x != 0u)
+        transparencyMetadata[packedLayout.suffixOffset] = 0u;
 }
 
 void ChooseTiles()
@@ -354,7 +360,12 @@ void PrepareTile(uint group, uint lane)
                 atomicOr(transparencyMetadata[stats + VANS_TRANSPARENCY_STAT_ALLOCATION_ERRORS], 1u);
                 page = VANS_TRANSPARENCY_EMPTY_KEY;
             }
-            else transparencyMetadata[VANS_TRANSPARENCY_METADATA_HEADER_WORDS + tile] = page;
+            else
+            {
+                transparencyMetadata[VANS_TRANSPARENCY_METADATA_HEADER_WORDS + tile] = page;
+                uint suffix = transparencyMetadata[VANS_TRANSPARENCY_FRAME_SUFFIX_OFFSET_WORD];
+                if (suffix != 0u) transparencyMetadata[suffix + 1u + page] = 0u;
+            }
         }
         barrier();
         if (page == VANS_TRANSPARENCY_EMPTY_KEY) return;
@@ -408,6 +419,44 @@ void PrepareTile(uint group, uint lane)
     barrier();
     if (page < params.window.pageCapacity)
         transparencyMetadata[params.window.captureCountOffset + page * TilePixels + lane] = count;
+}
+
+// The four thin-filter taps lie within one mip footprint of the exit UV.
+// Any trace, incomplete capture or larger footprint retains every local layer.
+void MarkQueryDemand(uint invocation)
+{
+    uint suffix = transparencyFrame.suffixOffsetWords;
+    if (transparencyFrame.suffixEntryCount == 0u || suffix == 0u) return;
+    uint count = transparencyFrame.queryPayloadCapacity;
+    if (transparencyMetadata[transparencyFrame.queryPayloadOffsetWords - 1u] != count)
+    {
+        if (invocation == 0u) atomicOr(transparencyMetadata[suffix], 1u);
+        return;
+    }
+    for (uint i = invocation; i < count; i += gl_NumWorkGroups.x * gl_NumWorkGroups.y * TilePixels)
+    {
+        TransparencyRadianceQueryPayload q;
+        if (!TransparencyReadQueryPayload(i, q)) continue;
+        if (q.policy.w <= 0.0 || q.policy.z >= 1.5) continue;
+        float span = max(1.0, exp2(q.fallbackAndLod.w));
+        if (q.policy.z >= 0.5 || span > float(TileSize))
+        {
+            atomicOr(transparencyMetadata[suffix], 1u);
+            return;
+        }
+        vec2 size = vec2(transparencyFrame.width, transparencyFrame.height);
+        vec2 center = clamp(q.policy.xy, 0.0, 1.0) * size;
+        uvec2 lo = uvec2(max(center - (span + 1.0), vec2(0.0))) / TileSize;
+        uvec2 hi = uvec2(min(center + (span + 1.0), size - 1.0)) / TileSize;
+        for (uint y = lo.y; y <= hi.y; ++y)
+            for (uint x = lo.x; x <= hi.x; ++x)
+            {
+                uint tile = y * transparencyFrame.tileColumns + x;
+                uint target = transparencyMetadata[VANS_TRANSPARENCY_METADATA_HEADER_WORDS + tile];
+                if (target < transparencyFrame.activeTileCapacity)
+                    atomicOr(transparencyMetadata[suffix + 1u + target], 1u);
+            }
+    }
 }
 
 void PublishSortDispatch()
@@ -471,6 +520,10 @@ void main()
         if (params.window.packedRecordCapacity != 0u) ChoosePackedTiles();
         else ChooseTiles();
     }
-    else if (params.window.operation == VANS_TRANSPARENCY_WINDOW_DISPATCH && group == 0u && lane == 0u)
-        PublishSortDispatch();
+    else if (params.window.operation == VANS_TRANSPARENCY_WINDOW_DISPATCH)
+    {
+        if (group == 0u && lane == 0u) PublishSortDispatch();
+        if (params.window.packedRecordCapacity != 0u && params.window.packedResidentQueries != 0u)
+            MarkQueryDemand(group * TilePixels + lane);
+    }
 }

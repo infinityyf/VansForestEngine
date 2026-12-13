@@ -1,0 +1,71 @@
+{
+  "output": "D:/WorkSpace/ForestEngine/EngineDoc/07_Evidence/Rendering/GenericPostProcessCompletion_20261209/ProjectBefore",
+  "width": 3840,
+  "height": 2160,
+  "projectRendering": true,
+  "play": false,
+  "scene": "Scenes/LightGoesOn.json",
+  "fixedPreviewDeltaSeconds": 0.016666666666666666,
+  "position": [
+    7.3,
+    1.65,
+    -9.6
+  ],
+  "rotation": [
+    1,
+    125,
+    0
+  ],
+  "fieldOfViewDegrees": 55,
+  "warmupFrames": 96,
+  "keys": [
+    {
+      "frame": 0,
+      "offset": [
+        0,
+        0,
+        0
+      ],
+      "rotation": [
+        0,
+        0,
+        0
+      ]
+    },
+    {
+      "frame": 64,
+      "offset": [
+        6.9,
+        0,
+        1.1
+      ],
+      "rotation": [
+        -1,
+        -5,
+        0
+      ]
+    },
+    {
+      "frame": 128,
+      "offset": [
+        14.45,
+        0.05,
+        0.08
+      ],
+      "rotation": [
+        -1,
+        35,
+        0
+      ]
+    }
+  ],
+  "captureFrames": [
+    96,
+    128,
+    160,
+    192,
+    224
+  ],
+  "captureDisplayOnly": true,
+  "serializeFrames": true
+}

@@ -114,24 +114,16 @@ void VansGraphics::VansVKDevice::DestroyLightFrameResources()
 bool VansGraphics::VansVKDevice::UploadRenderLightFrameData(
 	const VansRenderLightFrameData& frameData)
 {
-	const VkDeviceSize expectedSize = VansLightManager::GetLightBufferPayloadSize();
-	VansVKBuffer& lightBuffer = CurrentFrameSlot().lightDataBuffer;
-	std::vector<std::uint8_t> payload;
-	if (!m_LightFrameResourcesReady || !frameData.IsComplete() ||
-		lightBuffer.GetBufferSize() != expectedSize ||
-		!VansLightManager::BuildRenderLightBufferPayload(
-			frameData,
-			m_PunctualShadowFrameState.GetGPUShadowData(),
-			m_PunctualShadowFrameState.GetGPUShadowViews(),
-			payload) ||
-		payload.size() != static_cast<std::size_t>(expectedSize))
-	{
+	auto& buffer = CurrentFrameSlot().lightDataBuffer;
+	if (!m_LightFrameResourcesReady || !m_Scene || !buffer.PersistentMap() ||
+		!VansLightManager::BuildRenderLightBufferPayload(frameData,
+			m_PunctualShadowFrameState.GetGPUShadowData(), m_PunctualShadowFrameState.GetGPUShadowViews(),
+			buffer.GetMappedPtr(), static_cast<std::size_t>(buffer.GetBufferSize())))
 		return false;
-	}
 
-    return UploadLightCookies(frameData.cookies) && lightBuffer.SetBufferData(payload.data(), 0, expectedSize) &&
-        m_Scene && m_Scene->GetSkyLighting().UploadFrame(
-            frameData.skyLighting, GetFrameResourceSlot());
+	buffer.FlushMappedRange(0, buffer.GetBufferSize());
+	return UploadLightCookies(frameData.cookies) &&
+		m_Scene->GetSkyLighting().UploadFrame(frameData.skyLighting, GetFrameResourceSlot());
 }
 
 

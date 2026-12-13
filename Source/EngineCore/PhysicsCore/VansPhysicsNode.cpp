@@ -1,3 +1,4 @@
+#define GLM_ENABLE_EXPERIMENTAL
 #include "VansPhysicsNode.h"
 #include "VansPhysics.h"
 #include "VansPhysicsNativeAccess.h"
@@ -6,6 +7,8 @@
 #include "../SceneRuntime/Transform/VansTransformStore.h"
 #include "../Util/VansLog.h"
 #include <glm/gtc/quaternion.hpp>
+#include <glm/gtx/quaternion.hpp>
+#include <extensions/PxRevoluteJoint.h>
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -159,6 +162,16 @@ namespace VansEngine
         if (previousBodyType != m_Properties.bodyType && m_BodyTypeChangeObserver)
             m_BodyTypeChangeObserver();
         m_UncookedGeometry = std::move(collisionMesh);
+        if (m_Properties.hinge)
+        {
+            std::string error;
+            if (!m_Properties.hinge->Validate(error) || m_Properties.bodyType!=PhysicsBodyType::Dynamic ||
+                m_Properties.isTrigger || !std::isfinite(m_Properties.mass) || m_Properties.mass<=0)
+            {
+                VANS_LOG_ERROR("[PhysX] Invalid hinged dynamic body '" << m_Name << "': " << error);
+                m_Enabled=false; m_UncookedGeometry.reset(); return;
+            }
+        }
         if (cookedPrototype)
         {
             cookedPrototype->acquireReference();
@@ -197,6 +210,7 @@ namespace VansEngine
 
     void VansPhysicsNode::ShutdownLocked()
     {
+        if (m_Hinge) { m_Hinge->release(); m_Hinge=nullptr; }
         m_StaticCollisionRevision.store(0, std::memory_order_release);
         if (m_Actor)
         {
@@ -309,6 +323,28 @@ namespace VansEngine
         }
 
         // 将 VansPhysicsNode* 存入 userData，供碰撞回调使用
+        if (m_Properties.hinge && m_Shape)
+        {
+            const auto& hinge=*m_Properties.hinge;
+            auto* body=m_Actor->is<PxRigidDynamic>();
+            const glm::quat axisRotation=glm::rotation(glm::vec3(1,0,0),glm::normalize(hinge.localAxis));
+            const PxTransform localFrame(ToPxVec3(hinge.localAnchor),ToPxQuat(axisRotation));
+            auto* joint=PxRevoluteJointCreate(*physics,nullptr,transform*localFrame,body,localFrame);
+            if (!joint)
+            {
+                VANS_LOG_ERROR("[PhysX] Hinge creation failed: " << m_Name);
+                m_Actor->release(); m_Actor=nullptr; m_Shape=nullptr; return;
+            }
+            joint->setLimit(PxJointAngularLimitPair(glm::radians(hinge.lowerAngleDegrees),glm::radians(hinge.upperAngleDegrees)));
+            joint->setRevoluteJointFlag(PxRevoluteJointFlag::eLIMIT_ENABLED,true);
+            m_Hinge=joint;
+            body->setAngularDamping(hinge.angularDamping);
+            body->setMaxAngularVelocity(hinge.maximumAngularSpeed);
+            body->setMaxDepenetrationVelocity(2.f);
+            body->setSolverIterationCounts(8,2);
+            body->setRigidBodyFlag(PxRigidBodyFlag::eENABLE_SPECULATIVE_CCD,true);
+            m_Shape->setContactOffset(.004f);
+        }
         m_Actor->userData = this;
         m_CollisionIdentity = nextCollisionIdentity.fetch_add(1, std::memory_order_relaxed);
 

@@ -37,36 +37,58 @@ void main()
     }
 
     float centerCoC = ComputeCoC(centerDepth);
-    if (centerCoC <= 0.25)
+    vec2 texel = vec2(uDOF.invRenderWidth, uDOF.invRenderHeight);
+    float nearRadius=0.0;
+    for(int i=0;i<8;++i)
+    {
+        vec2 delta=kSampleOffsets[i]*uDOF.maxCoC*0.5;
+        float z=texture(gbuffer2,clamp(uv+delta*texel,0.0,1.0)).w;
+        if(z>0.0001)
+        {
+            float nearCoC=ComputeSignedCoC(z);
+            if(nearCoC>length(delta))nearRadius=max(nearRadius,nearCoC);
+        }
+    }
+    float radius=max(centerCoC,nearRadius);
+    if (radius <= 0.25)
     {
         imageStore(dstColor, coord, vec4(centerColor, 1.0));
         return;
     }
 
-    vec2 texel = vec2(uDOF.invRenderWidth, uDOF.invRenderHeight);
     vec3 accum = centerColor;
     float weightSum = 1.0;
+    vec3 nearSum=vec3(0.0);float nearWeight=0.0;
+    int count=clamp(uDOF.sampleCount,16,64);
 
-    for (int i = 0; i < 16; ++i)
+    for (int i = 0; i < 64; ++i)
     {
-        vec2 sampleUv = uv + kSampleOffsets[i] * texel * centerCoC;
+        if(i>=count)break;
+        vec2 offset=ApertureOffset(i,count)*radius;
+        vec2 sampleUv = clamp(uv + offset * texel,texel*0.5,vec2(1)-texel*0.5);
         vec3 sampleColor = texture(srcColor, sampleUv).rgb;
         float sampleDepth = max(texture(gbuffer2, sampleUv).w, 0.0);
         if (sampleDepth <= 0.0001)
             continue;
 
-        float sampleCoC = ComputeCoC(sampleDepth);
-        float sampleWeight = clamp(max(sampleCoC, centerCoC) / max(uDOF.maxCoC, 0.001), 0.0, 1.0);
+        float signedCoC=ComputeSignedCoC(sampleDepth);
+        float sampleCoC = abs(signedCoC);
+        float sampleWeight = smoothstep(length(offset)-0.5,length(offset)+0.5,max(sampleCoC,centerCoC));
 
         float foregroundThreshold = max(centerDepth * 0.01, 0.05);
         if (sampleDepth < centerDepth - foregroundThreshold)
-            sampleWeight *= 0.35;
+        {
+            float coverage=smoothstep(length(offset)-0.5,length(offset)+0.5,max(signedCoC,0.0));
+            nearSum+=sampleColor*coverage;nearWeight+=coverage;
+            sampleWeight=0.0;
+        }
 
         accum += sampleColor * sampleWeight;
         weightSum += sampleWeight;
     }
 
     vec3 result = accum / max(weightSum, 0.001);
+    if(nearWeight>0.0)result=mix(result,nearSum/nearWeight,clamp(nearWeight/(float(count)*0.5),0.0,1.0));
     if (any(isnan(result)) || any(isinf(result)))
         result = centerColor;
 

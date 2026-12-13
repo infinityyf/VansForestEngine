@@ -12,7 +12,7 @@ namespace VansGraphics
 	class VansAnimatorValidator
 	{
 	public:
-		static bool Validate(const AnimatorAssetData& data, std::string& error);
+		static bool Validate(const AnimatorAssetData& data, std::string& error, bool localPoseOnly = false);
 		static bool ValidateGraph(
 			const VansAnimGraph& graph,
 			AnimatorGraphAsset::Role role,

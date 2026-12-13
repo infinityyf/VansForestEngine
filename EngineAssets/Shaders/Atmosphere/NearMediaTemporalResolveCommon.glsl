@@ -37,15 +37,15 @@ void main()
         return;
 
     vec4 current = max(imageLoad(localMediaCurrent, voxel), vec4(0.0));
-    if (uLocal.sliceHistoryAndVolumeCount.y <= 0.5)
+    if (uLocalMedia.sliceHistoryAndJitter.y <= 0.5)
     {
         imageStore(localMediaResolved, voxel, current);
         return;
     }
 
-    float nearViewDepth = uLocal.depthRangeAndGrid.x;
-    float farViewDepth = uLocal.depthRangeAndGrid.y;
-    float slicePower = uLocal.sliceHistoryAndVolumeCount.x;
+    float nearViewDepth = uLocalMedia.depthRangeAndGrid.x;
+    float farViewDepth = uLocalMedia.depthRangeAndGrid.y;
+    float slicePower = uLocalMedia.sliceHistoryAndJitter.x;
     vec2 uv = (vec2(voxel.xy) + 0.5) / vec2(gridSize.xy);
     vec3 rayDirection = AtmosphereWorldDirectionFromUv(uv);
     float centerViewDepth = NearMediaSliceViewDepth(float(voxel.z) + 0.5,
@@ -101,7 +101,7 @@ void main()
         normalizedClipDistance.y), max(normalizedClipDistance.z,
         normalizedClipDistance.w)), 0.0, 1.0);
     float configuredHistoryWeight = clamp(
-        uLocal.sliceHistoryAndVolumeCount.z, 0.0, 0.999);
+        uLocalMedia.sliceHistoryAndJitter.z, 0.0, 0.999);
     float responsiveHistoryWeight = min(configuredHistoryWeight, 0.2);
     float historyWeight = mix(configuredHistoryWeight,
         responsiveHistoryWeight, clipAmount);

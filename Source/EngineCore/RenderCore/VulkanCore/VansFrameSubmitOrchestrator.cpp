@@ -736,8 +736,6 @@ const char* VansGraphics::ToString(VansSyncPoint point)
 	case VansSyncPoint::VegetationReady: return "VegetationReady";
 	case VansSyncPoint::DepthReady: return "DepthReady";
 	case VansSyncPoint::GBufferMaterialReady: return "GBufferMaterialReady";
-	case VansSyncPoint::GTAOReady: return "GTAOReady";
-	case VansSyncPoint::HZBReady: return "HZBReady";
 	case VansSyncPoint::SSRReady: return "SSRReady";
 	case VansSyncPoint::GITraceReady: return "GITraceReady";
 	case VansSyncPoint::GIDataReady: return "GIDataReady";

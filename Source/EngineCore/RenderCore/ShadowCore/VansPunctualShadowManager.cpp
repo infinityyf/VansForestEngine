@@ -49,6 +49,14 @@ namespace
 		return fallback;
 	}
 
+	glm::vec2 ShadowDepthRange(const VansGraphics::VansPunctualShadowLightInput& light)
+	{
+		const float nearPlane = light.settings.nearPlaneOverride > 0.0f
+			? light.settings.nearPlaneOverride
+			: glm::clamp(light.radius * 0.005f, 0.02f, 0.20f);
+		return glm::vec2(nearPlane, (std::max)(light.radius, nearPlane + 0.01f));
+	}
+
 	glm::vec3 StableUp(const glm::vec3& forward)
 	{
 		const glm::vec3 axes[] = {
@@ -130,6 +138,7 @@ namespace VansGraphics
 			// 上一帧若没有收到提交成功通知，这些 job 必须重新排队。
 			pair.second.queuedActiveFaceMask = 0;
 			pair.second.queuedPendingFaceMask = 0;
+			pair.second.scheduledActiveFaceMask = 0;
 		}
 
 		std::vector<Candidate> candidates;
@@ -417,29 +426,42 @@ namespace VansGraphics
 		for (auto& pair : m_Runtimes)
 		{
 			Runtime& runtime = pair.second;
-			if (runtime.activeResolution == 0 || (IsSecondaryPointResident(runtime) &&
-                (dirtyReason & VansShadowDirty_ResourceContents) == 0u))
+			if (runtime.activeResolution == 0)
 				continue;
             MarkCasterDirty(runtime, dirtyReason);
 		}
 	}
 
 	void VansPunctualShadowManager::InvalidateCastersInBounds(
-		const VansShadowAABB& oldBounds,
-		const VansShadowAABB& newBounds,
+		const VansRenderAABB& oldBounds,
+		const VansRenderAABB& newBounds,
 		uint32_t dirtyReason)
 	{
 		for (auto& pair : m_Runtimes)
 		{
 			Runtime& runtime = pair.second;
-			if (runtime.activeResolution == 0 || (IsSecondaryPointResident(runtime) &&
-                (dirtyReason & VansShadowDirty_ResourceContents) == 0u))
+			if (runtime.activeResolution == 0)
 				continue;
-			if (IntersectsSphere(oldBounds, runtime.input.position, runtime.input.radius) ||
-				IntersectsSphere(newBounds, runtime.input.position, runtime.input.radius))
-			{
+            if (!IntersectsSphere(oldBounds, runtime.input.position, runtime.input.radius) &&
+                !IntersectsSphere(newBounds, runtime.input.position, runtime.input.radius)) continue;
+            if (runtime.requiredFaceMask == 1u || !runtime.projectionValid ||
+                (dirtyReason & VansShadowDirty_ResourceContents))
+            {
                 MarkCasterDirty(runtime, dirtyReason);
-			}
+                continue;
+            }
+
+            // Old and new bounds affect the union of faces in the submitted projection.
+            for (uint32_t face = 0; face < ViewCount(runtime.input.type); ++face)
+            {
+                const auto bit = static_cast<uint8_t>(1u << face);
+                if (runtime.dirtyFaceMask & bit) continue;
+                const VansRenderClipFrustum frustum(runtime.activeWorldToShadow[face]);
+                if ((oldBounds.IsValid() && frustum.IntersectsAABB(oldBounds.min, oldBounds.max)) ||
+                    (newBounds.IsValid() && frustum.IntersectsAABB(newBounds.min, newBounds.max)))
+                    runtime.dirtyFaceMask |= bit;
+            }
+            if (runtime.dirtyFaceMask) runtime.dirtyReasons |= dirtyReason;
 		}
 	}
 
@@ -520,12 +542,12 @@ namespace VansGraphics
 
 	uint8_t VansPunctualShadowManager::RequiredFaceMask(VansPunctualShadowLightType type)
 	{
-		return type == VansPunctualShadowLightType::Point ? 0x3Fu : 0x01u;
+		return static_cast<uint8_t>((1u << ViewCount(type)) - 1u);
 	}
 
 	uint32_t VansPunctualShadowManager::ViewCount(VansPunctualShadowLightType type)
 	{
-		return type == VansPunctualShadowLightType::Point ? 6u : 1u;
+		return type == VansPunctualShadowLightType::Spot ? 1u : 6u;
 	}
 
 	uint32_t VansPunctualShadowManager::PageCost(
@@ -543,7 +565,7 @@ namespace VansGraphics
 	}
 
 	bool VansPunctualShadowManager::IntersectsSphere(
-		const VansShadowAABB& bounds,
+		const VansRenderAABB& bounds,
 		const glm::vec3& center,
 		float radius)
 	{
@@ -630,7 +652,10 @@ namespace VansGraphics
 		float coverage) const
 	{
 		if (input.settings.resolution != VansShadowResolution::Auto)
-			return (std::min)(static_cast<uint16_t>(input.settings.resolution), kMaximumShadowResolution);
+		{
+			const uint16_t requested = (std::min)(static_cast<uint16_t>(input.settings.resolution), kMaximumShadowResolution);
+			return input.type == VansPunctualShadowLightType::Rect ? DownshiftResolution(requested) : requested;
+		}
 
 		const float viewportPixels = static_cast<float>((std::max)(camera.viewportWidth, 1u)) *
 			static_cast<float>((std::max)(camera.viewportHeight, 1u));
@@ -640,7 +665,7 @@ namespace VansGraphics
 			resolution = static_cast<uint16_t>(resolution * 2u);
 		if (input.settings.policy == VansShadowPolicy::Hero)
 			resolution = (std::max)(resolution, static_cast<uint16_t>(512));
-		return resolution;
+		return input.type == VansPunctualShadowLightType::Rect ? DownshiftResolution(resolution) : resolution;
 	}
 
 	uint16_t VansPunctualShadowManager::ResolveHystereticResolution(Runtime& runtime, uint16_t desiredResolution) const
@@ -699,12 +724,9 @@ namespace VansGraphics
 		const VansPunctualShadowLightInput& previous = runtime.input;
 		if (previous.type != input.type || !NearlyEqual(previous.position, input.position) || !NearlyEqual(previous.radius, input.radius))
 			return true;
-		if (input.type != VansPunctualShadowLightType::Point && !NearlyEqual(previous.direction, input.direction))
+		if (input.type == VansPunctualShadowLightType::Spot && !NearlyEqual(previous.direction, input.direction))
 			return true;
 		if (input.type == VansPunctualShadowLightType::Spot && !NearlyEqual(previous.outerConeRadians, input.outerConeRadians))
-			return true;
-		if (input.type == VansPunctualShadowLightType::Rect &&
-			(!NearlyEqual(previous.halfWidth, input.halfWidth) || !NearlyEqual(previous.halfHeight, input.halfHeight)))
 			return true;
 		if (previous.settings.shadowCasterMask != input.settings.shadowCasterMask)
 			return true;
@@ -806,6 +828,7 @@ namespace VansGraphics
 		runtime.pendingFaceMask = 0;
 		runtime.queuedActiveFaceMask = 0;
 		runtime.queuedPendingFaceMask = 0;
+		runtime.scheduledActiveFaceMask = 0;
 		runtime.activeWorldToShadow = {};
 		runtime.queuedWorldToShadow = {};
 		runtime.projectionValid = false;
@@ -979,7 +1002,7 @@ namespace VansGraphics
             }
 
 			uint8_t scheduledMask = runtime->dirtyFaceMask;
-			const bool requiresAtomicUpdate = runtime->input.type == VansPunctualShadowLightType::Point ||
+			const bool requiresAtomicUpdate = viewCount > 1u ||
 				!runtime->projectionValid;
 			const uint64_t faceTexels = static_cast<uint64_t>(runtime->activeResolution) * runtime->activeResolution;
 			const uint64_t requestedTexels = faceTexels * CountBits(scheduledMask);
@@ -1013,7 +1036,9 @@ namespace VansGraphics
 				job.shadowCasterMask = runtime->input.settings.shadowCasterMask;
 				job.atlasIndex = block.atlasIndex;
 				job.atlasRect = { block.x, block.y, block.resolution, block.resolution };
-				job.worldToShadow = BuildPunctualShadowMatrix(runtime->input, face, block);
+				job.worldToShadow = scheduledMask == runtime->requiredFaceMask
+                    ? BuildPunctualShadowMatrix(runtime->input, face, block) : runtime->activeWorldToShadow[face];
+				runtime->queuedWorldToShadow[face] = job.worldToShadow;
 				m_RenderJobs.push_back(std::move(job));
 				remainingTexels = faceTexels < remainingTexels
 					? remainingTexels - faceTexels
@@ -1023,17 +1048,9 @@ namespace VansGraphics
 				queuedMask |= bit;
 			}
 
-			const uint8_t unscheduledMask = runtime->dirtyFaceMask & static_cast<uint8_t>(~queuedMask);
-			if (unscheduledMask == 0)
-			{
-				// 提交成功前仍保持 dirty，避免录制/提交失败后丢失更新。
-				runtime->state = VansShadowRuntimeState::ResidentDirty;
-			}
-			else
-			{
-				++runtime->staleFrames;
-				runtime->state = VansShadowRuntimeState::ResidentDirty;
-			}
+			runtime->scheduledActiveFaceMask = queuedMask;
+            if (queuedMask != runtime->dirtyFaceMask) ++runtime->staleFrames;
+            runtime->state = VansShadowRuntimeState::ResidentDirty;
 		}
 	}
 
@@ -1071,8 +1088,14 @@ namespace VansGraphics
 				gpu.flags |= VansShadowGPU_AffectsGI;
 
 			const uint32_t viewCount = ViewCount(input.type);
+			// Resident pages are written before lighting in this frame's render graph.
+			// Publish the exact scheduled matrices when every invalid face is replaced;
+			// otherwise a hand-held light invalidates its cache again on every frame
+			// and can never leave screen-space fallback. This does not commit cache
+			// contents: only NotifyRenderJobsSubmitted advances persistent validity.
+			const bool completeFrameWrite = runtime.scheduledActiveFaceMask == runtime.requiredFaceMask;
 			bool allocationValid = hasUniqueStableId && shadowEnabled && runtime.activeResolution != 0 &&
-				runtime.projectionValid && runtime.validFaceMask == runtime.requiredFaceMask &&
+				((runtime.projectionValid && runtime.validFaceMask == runtime.requiredFaceMask) || completeFrameWrite) &&
 				viewCount <= VANS_MAX_PUNCTUAL_SHADOW_VIEWS - m_GPUShadowViews.size();
 			if (allocationValid)
 			{
@@ -1094,7 +1117,8 @@ namespace VansGraphics
 					m_GPUShadowViews.push_back(BuildGPUView(
 						runtime,
 						runtime.activeBlocks[face],
-						runtime.activeWorldToShadow[face]));
+						(runtime.scheduledActiveFaceMask & (1u << face)) != 0 ? runtime.queuedWorldToShadow[face] :
+							runtime.activeWorldToShadow[face]));
 				++m_Statistics.residentLights;
 				m_Statistics.residentViews += gpu.viewCount;
 				++runtime.residencyFrames;
@@ -1140,7 +1164,6 @@ namespace VansGraphics
 				if (viewIndex >= m_GPUShadowViews.size())
 					throw std::logic_error("Punctual shadow resident metadata lost its GPU view");
 				job.shadowViewIndex = viewIndex;
-				runtime.queuedWorldToShadow[job.faceIndex] = job.worldToShadow;
 				runtime.queuedActiveFaceMask |= faceBit;
 			}
 			else if (m_GPUShadowViews.size() < VANS_MAX_PUNCTUAL_SHADOW_VIEWS)
@@ -1151,7 +1174,6 @@ namespace VansGraphics
 					throw std::logic_error("Punctual shadow active allocation is no longer valid");
 				job.shadowViewIndex = static_cast<uint32_t>(m_GPUShadowViews.size());
 				m_GPUShadowViews.push_back(BuildGPUView(runtime, block, job.worldToShadow));
-				runtime.queuedWorldToShadow[job.faceIndex] = job.worldToShadow;
 				runtime.queuedActiveFaceMask |= faceBit;
 			}
 		}
@@ -1174,15 +1196,14 @@ namespace VansGraphics
 	{
 		const float resolution = static_cast<float>((std::max)(block.resolution, static_cast<uint16_t>(1)));
 		const float usable = (std::max)(resolution - static_cast<float>(block.gutter * 2u), 1.0f);
-		const float nearPlane = light.settings.nearPlaneOverride > 0.0f
-			? light.settings.nearPlaneOverride
-			: glm::clamp(light.radius * 0.005f, 0.02f, 0.20f);
-		const float farPlane = (std::max)(light.radius, nearPlane + 0.01f);
+		const glm::vec2 depthRange = ShadowDepthRange(light);
+		const float nearPlane = depthRange.x;
+		const float farPlane = depthRange.y;
 
 		glm::vec3 forward;
 		glm::vec3 up;
 		float fov = glm::radians(90.0f);
-		if (light.type == VansPunctualShadowLightType::Point)
+		if (light.type != VansPunctualShadowLightType::Spot)
 		{
 			static const glm::vec3 directions[6] = {
 				glm::vec3(1, 0, 0), glm::vec3(-1, 0, 0),
@@ -1196,7 +1217,9 @@ namespace VansGraphics
 			};
 			forward = directions[(std::min)(faceIndex, 5u)];
 			up = upVectors[(std::min)(faceIndex, 5u)];
-			fov = 2.0f * std::atan(resolution / usable);
+			// Rect lights illuminate a hemisphere (or both sides); a single <180 degree
+			// perspective cannot cover it. Reuse the point-light cube view lifecycle.
+			fov = 2.0f * std::atan((light.type == VansPunctualShadowLightType::Rect ? 1.5f : 1.0f) * resolution / usable);
 		}
 		else if (light.type == VansPunctualShadowLightType::Spot)
 		{
@@ -1204,14 +1227,6 @@ namespace VansGraphics
 			up = StableUp(forward);
 			const float guardedTan = std::tan(glm::clamp(light.outerConeRadians, 0.001f, glm::radians(89.5f))) * resolution / usable;
 			fov = glm::clamp(2.0f * std::atan(guardedTan), glm::radians(1.0f), glm::radians(179.0f));
-		}
-		else
-		{
-			forward = SafeNormalize(light.direction, glm::vec3(0.0f, 0.0f, 1.0f));
-			up = StableUp(forward);
-			const float halfDiagonal = std::sqrt(light.halfWidth * light.halfWidth + light.halfHeight * light.halfHeight);
-			const float baseFov = glm::clamp(2.0f * std::atan2(halfDiagonal + light.radius * 0.05f, nearPlane), glm::radians(1.0f), glm::radians(160.0f));
-			fov = glm::clamp(2.0f * std::atan(std::tan(baseFov * 0.5f) * resolution / usable), glm::radians(1.0f), glm::radians(179.0f));
 		}
 
 		const glm::mat4 projection = glm::perspective(fov, 1.0f, nearPlane, farPlane);
@@ -1244,6 +1259,19 @@ namespace VansGraphics
 			runtime.input.settings.depthBiasTexels,
 			runtime.input.settings.normalBiasTexels,
 			(std::max)(resolution - static_cast<float>(block.gutter * 2u), 1.0f));
+		if (runtime.input.type == VansPunctualShadowLightType::Rect)
+		{
+			// 将源半轴和深度换算按 view 准备，避免每个接收点重复矩阵运算。
+			const glm::vec4 right = worldToShadow * glm::vec4(runtime.input.rectRight * runtime.input.halfWidth, 0.0f);
+			const glm::vec4 up = worldToShadow * glm::vec4(runtime.input.rectUp * runtime.input.halfHeight, 0.0f);
+			view.rectSourceAxes = glm::vec4(glm::vec2(right) * 0.5f * glm::vec2(view.atlasScaleBias),
+				glm::vec2(up) * 0.5f * glm::vec2(view.atlasScaleBias));
+			view.rectSourceDepth = glm::vec2(right.w, up.w);
+			const glm::vec2 depthRange = ShadowDepthRange(runtime.input);
+			const float inverseNear = 1.0f / depthRange.x;
+			// 与投影共用裁面；不从带大世界平移的矩阵相减恢复系数。
+			view.depthToInverseZ = glm::vec2(1.0f / depthRange.y - inverseNear, inverseNear);
+		}
 		return view;
 	}
 }

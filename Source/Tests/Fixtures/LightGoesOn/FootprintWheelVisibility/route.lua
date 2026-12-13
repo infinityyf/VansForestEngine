@@ -1,0 +1,22 @@
+return {
+ {n='fresh_boots_approach',x=18.2,z=1.6},
+ {n='gate_shoeprints_normal_view',look={19.7,.001,.95},capture=true,hold=4},
+ {n='near_ramp_upper_approach',x=19.12,z=.75},
+ {n='near_mud_tire_turn',look={18.6,-.02,1.8},capture=true,hold=4},
+ {n='near_ramp_ordinary_downhill',x=19.12,z=3.65},
+ {n='near_mud_tires_from_road',look={19.1,-.08,2},capture=true,hold=4},
+ {n='cross_existing_road_water',x=19.12,z=8.35},
+ {n='water_pickup_ramp_from_road',look={19.15,-.06,10.1},capture=true,hold=4},
+ {n='far_wet_wheel_exit',x=20.65,z=11.9},
+ {n='long_bending_wet_tire_trails',look={19.1,.001,10.8},capture=true,hold=4},
+ {n='wet_reflection_return',x=20.6,z=12.25,tolerance=.12},
+ {n='wet_tread_existing_lamp_grazing',fixedYaw=180,fixedPitch=32,hold=4},
+ {n='far_boots_approach',x=21.5,z=10.9},
+ {n='residential_bootprints_normal_view',look={19.3,.001,11.35},capture=true,hold=4},
+ {n='soil_margin_approach',x=16.8,z=12.45},
+ {n='mud_soil_curved_wheel_rut',look={15.8,-.001,13.05},capture=true,hold=4},
+ {n='phone_ordinary_walk',x=32.4,z=10.9},
+ {n='phone_loose_footprint_normal',look={33.85,.001,11.0},capture=true,hold=4},
+ {n='stop_ordinary_walk',x=36.9,z=10.9},
+ {n='stop_loose_footprint_normal',look={38.4,.001,10.95},capture=true,hold=4}
+}

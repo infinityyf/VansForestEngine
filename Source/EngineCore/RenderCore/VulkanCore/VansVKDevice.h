@@ -757,8 +757,7 @@ namespace VansGraphics
         void BindTransparencyWorkspace();
         void BindTransparencyResolveInputs(VansRenderPassManager* passes, const VansTransparencyCaptureWorkload& workload);
         void MeasureTransparencyFrame(VansRenderPassManager* passes,VansVKCommandBuffer& command);
-        void RecordTransparencyMeasurement(VansRenderPassManager* passes, VansVKCommandBuffer& command,
-            VansTransparencyFrozenFrame& frozen);
+        void RecordTransparencyWindow(VansRenderPassManager* passes, VansVKCommandBuffer& command, bool raw);
         void PrepareSceneMediaBackgroundResources(VansRenderPassManager* renderPassManager);
 		bool ValidateTransparencyConfig(const VansTransparencyConfig& config, std::string& error) const;
 		bool QueryTransparencySceneInput(std::uint32_t width, std::uint32_t height,
@@ -851,13 +850,11 @@ namespace VansGraphics
 			VansVKCommandBuffer shadowMaps;
 			VansVKCommandBuffer gbuffer;
 			VansVKCommandBuffer gbufferMaterial;
-			VansVKCommandBuffer gtao;
 			VansVKCommandBuffer graphicsSSR;
 			VansVKCommandBuffer graphicsScreen;
 			VansVKCommandBuffer vegetation;
 			VansVKCommandBuffer earlyAux;
 			VansVKCommandBuffer asyncAtmosphere;
-			VansVKCommandBuffer asyncHZB;
 			VansVKCommandBuffer giTrace;
 			VansVKCommandBuffer giProbeUpdate;
 			VansVKCommandBuffer giData;
@@ -868,19 +865,17 @@ namespace VansGraphics
 				const char* createName;
 				const char* resetName;
 			};
-			std::array<VansCommandEntry, 13> Entries()
+			std::array<VansCommandEntry, 11> Entries()
 			{
 				return {{
 					{ shadowMaps, VansQueueRole::Graphics, "ShadowMaps", "shadow maps" },
 					{ gbuffer, VansQueueRole::Graphics, "GBuffer", "GBuffer" },
 					{ gbufferMaterial, VansQueueRole::Graphics, "GBufferMaterial", "GBuffer-material" },
-					{ gtao, VansQueueRole::Compute, "GTAO", "GTAO" },
 					{ graphicsSSR, VansQueueRole::Graphics, "GraphicsSSR", "graphics SSR" },
 					{ graphicsScreen, VansQueueRole::Graphics, "GraphicsScreen", "graphics-screen" },
 					{ vegetation, VansQueueRole::Compute, "Vegetation", "vegetation" },
 					{ earlyAux, VansQueueRole::Compute, "EarlyAux", "early auxiliary" },
 					{ asyncAtmosphere, VansQueueRole::Compute, "AsyncAtmosphere", "async atmosphere" },
-					{ asyncHZB, VansQueueRole::Compute, "AsyncHZB", "async HZB" },
 					{ giTrace, VansQueueRole::Compute, "GITrace", "GI geometry trace" },
 					{ giProbeUpdate, VansQueueRole::Compute, "GIProbeUpdate", "GI probe update" },
 					{ giData, VansQueueRole::Compute, "GIData", "GI-data" }

@@ -376,52 +376,25 @@ namespace VansGraphics
             << ", bindlessTextures=" << textureBindings.size()
             << ", customPayloads=" << m_GlobalCustomMaterialParamData.size());
 
-        const VkDeviceSize materialDataSize = sizeof(VansBasePBRParam) * m_GlobalPBRParamData.size();
-        const VkDeviceSize clothMaterialDataSize =
-            sizeof(VansClothGPUParam) * m_GlobalClothParamData.size();
-        const VkDeviceSize treeLeafMaterialDataSize =
-            sizeof(VansTreeLeafParamsGPU) * m_GlobalTreeLeafParamData.size();
-        const VkDeviceSize skinMaterialDataSize =
-            sizeof(VansSkinGPUParam) * m_GlobalSkinParamData.size();
-        const VkDeviceSize customMaterialDataSize =
-            sizeof(VansCustomMaterialPayload) * m_GlobalCustomMaterialParamData.size();
-        const VkDeviceSize hairDataSize =
-            sizeof(VansHairParamsGPU) * m_GlobalHairParamData.size();
-        const auto createAndSeed = [&device](VansVKBuffer& buffer, VkDeviceSize size,
-            VkBufferUsageFlags usage, const void* source, VkDeviceSize sourceSize)
+        const VkBufferUsageFlags storage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        const VkBufferUsageFlags extension = storage | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        const VkBufferUsageFlags material = extension | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT;
+        const auto createAndSeed = [&device](VansVKBuffer& buffer, const auto& source, VkBufferUsageFlags usage)
         {
-            if (!buffer.CreatVulkanBuffer(device, size,
-                VK_FORMAT_R32_SFLOAT, usage, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
-                return false;
-            if (sourceSize > 0 && !buffer.SetBufferData(source, 0, sourceSize))
-                return false;
-            return buffer.PersistentMap();
+            const VkDeviceSize bytes = source.size() * sizeof(source.front());
+            return buffer.CreatVulkanBuffer(device, std::max<VkDeviceSize>(bytes, sizeof(source.front())),
+                VK_FORMAT_R32_SFLOAT, usage, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
+                buffer.PersistentMap() && (!bytes || buffer.SetBufferData(source.data(), 0, bytes));
         };
-        const VkBufferUsageFlags materialUsage = VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT;
-        const VkBufferUsageFlags extensionUsage = VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
         for (auto& buffers : m_FrameMaterialBuffers)
         {
-            if (createAndSeed(buffers.pbr,
-                std::max<VkDeviceSize>(materialDataSize, sizeof(VansBasePBRParam)),
-                materialUsage, m_GlobalPBRParamData.data(), materialDataSize) &&
-                createAndSeed(buffers.cloth,
-                    std::max<VkDeviceSize>(clothMaterialDataSize, sizeof(VansClothGPUParam)),
-                    extensionUsage, m_GlobalClothParamData.data(), clothMaterialDataSize) &&
-                createAndSeed(buffers.hair,
-                    std::max<VkDeviceSize>(hairDataSize, sizeof(VansHairParamsGPU)),
-                    VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                    m_GlobalHairParamData.data(), hairDataSize) &&
-                createAndSeed(buffers.treeLeaf,
-                    std::max<VkDeviceSize>(treeLeafMaterialDataSize, sizeof(VansTreeLeafParamsGPU)),
-                    extensionUsage, m_GlobalTreeLeafParamData.data(), treeLeafMaterialDataSize) &&
-                createAndSeed(buffers.skin,
-                    std::max<VkDeviceSize>(skinMaterialDataSize, sizeof(VansSkinGPUParam)),
-                    extensionUsage, m_GlobalSkinParamData.data(), skinMaterialDataSize) &&
-                createAndSeed(buffers.custom,
-                    std::max<VkDeviceSize>(customMaterialDataSize, sizeof(VansCustomMaterialPayload)),
-                    materialUsage, m_GlobalCustomMaterialParamData.data(), customMaterialDataSize))
+            buffers.uploaded = {};
+            if (createAndSeed(buffers.pbr, m_GlobalPBRParamData, material) &&
+                createAndSeed(buffers.cloth, m_GlobalClothParamData, extension) &&
+                createAndSeed(buffers.hair, m_GlobalHairParamData, storage) &&
+                createAndSeed(buffers.treeLeaf, m_GlobalTreeLeafParamData, extension) &&
+                createAndSeed(buffers.skin, m_GlobalSkinParamData, extension) &&
+                createAndSeed(buffers.custom, m_GlobalCustomMaterialParamData, material))
                 continue;
             for (auto& allocated : m_FrameMaterialBuffers)
             {

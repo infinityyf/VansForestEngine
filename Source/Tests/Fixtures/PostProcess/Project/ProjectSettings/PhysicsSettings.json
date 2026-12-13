@@ -1,0 +1,15 @@
+{
+  "simulation": {
+    "fixedTimeStep": 0.016666666666666666,
+    "maximumSubsteps": 8,
+    "clothFixedTimeStep": 0.008333333333333333,
+    "clothMaximumSteps": 8
+  },
+  "queryProfiles": {
+    "characterGround": {
+      "collisionLayers": [
+        "Default"
+      ]
+    }
+  }
+}

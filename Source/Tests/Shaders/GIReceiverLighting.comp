@@ -52,7 +52,7 @@ void main()
 
     if(i==0u || i==1u || i==3u || i==6u)
     {
-        GIProbeCandidates candidates=GI_GatherProbeCandidates(region,ivec3(2),P,N,vec3(0),vec3(2),bias);
+        GIProbeCandidates candidates=GI_GatherProbeCandidateLayers(region,ivec3(2),P,N,vec3(0),vec3(2),bias).fine;
         candidates.neighbor=true;
         GIProbeLighting neighbor=GI_SampleCandidateIrradianceAtlas(region,ivec3(2),irradianceAtlas,visibilityAtlas,
             P,GIReceiverNormals(N,N),vec3(0),vec3(2),volumeWeight,candidates);

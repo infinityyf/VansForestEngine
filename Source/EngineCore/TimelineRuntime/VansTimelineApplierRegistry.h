@@ -59,6 +59,8 @@ struct VansTimelineApplyContext
 	const VansTimelineSessionScope* scope = nullptr;
 	VansTimelineBindingResolver* bindings = nullptr;
 	VansTimelineDiagnostics* diagnostics = nullptr;
+	VansTimelinePlayerState playbackState = VansTimelinePlayerState::Stopped;
+	double playbackRate = 1.0;
 };
 
 enum class VansTimelineApplyStatus : std::uint8_t { Applied, Ignored, Failed };

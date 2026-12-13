@@ -264,7 +264,8 @@ public:
 		const Vans::VansTransform& sourceTransform = Vans::VansTransformStore::Read(sourceTransformId);
 		viewSnapshot.pose.position = sourceTransform.m_Position;
 		viewSnapshot.pose.rotationDegrees = sourceTransform.m_Rotation;
-		std::uint32_t channels = 0x03u;
+        viewSnapshot.lookSources={{(static_cast<std::uint64_t>(sourceEntity.generation)<<32u)|sourceEntity.index,1.0f}};
+		std::uint32_t channels = 0x03u | Vans::VansCameraChannel_LookSource;
 		if (const VansVirtualCameraParameters* lens = m_VirtualCameraParameters.Find(sourceEntity))
 		{
 			viewSnapshot.lens.fieldOfView = lens->fieldOfView;

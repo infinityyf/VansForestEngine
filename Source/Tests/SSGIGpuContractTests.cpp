@@ -719,7 +719,7 @@ namespace
                 vkCmdClearColorImage(command, images[GatherCache].image, VK_IMAGE_LAYOUT_GENERAL, &zero, 1, &range);
                 Barrier();
             }
-            dispatch(17,clipmapFilterSet,images[GatherCache].width,images[GatherCache].height);
+            dispatch(17,clipmapFilterSet,(images[GatherCache].width+1)/2,images[GatherCache].height);
             Barrier();
             dispatch(5, gatherSets[1], (images[rawOutput].width + 7) / 8, (images[rawOutput].height + 7) / 8);
             Barrier();
@@ -744,7 +744,7 @@ namespace
             const VkDescriptorSet sets[]={cameraSet,clipmapFilterSet};
             vkCmdBindPipeline(command,VK_PIPELINE_BIND_POINT_COMPUTE,pipelines[17].pipeline);
             vkCmdBindDescriptorSets(command,VK_PIPELINE_BIND_POINT_COMPUTE,pipelines[17].layout,0,2,sets,0,nullptr);
-            vkCmdDispatch(command,images[GatherCache].width,images[GatherCache].height,1);
+            vkCmdDispatch(command,(images[GatherCache].width+1)/2,images[GatherCache].height,1);
             Barrier();
         };
         auto colorMatches = [](glm::vec3 actual, glm::vec3 expected)
@@ -1392,7 +1392,7 @@ namespace
                 std::memset(buffers[39].mapped,0,buffers[39].size);
                 Begin();
                 dispatch(4,gatherSets[0],(images[GatherCache].width+7)/8,(images[GatherCache].height+7)/8);
-                dispatch(17,clipmapFilterSet,images[GatherCache].width,images[GatherCache].height);
+                dispatch(17,clipmapFilterSet,(images[GatherCache].width+1)/2,images[GatherCache].height);
                 dispatch(5,gatherSets[1],(Width+7)/8,(Height+7)/8);
                 VkImageCopy stateCopy{};
                 stateCopy.srcSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,SSGI_CLIPMAP_STATE_LAYERS};
@@ -1450,7 +1450,7 @@ namespace
         std::memcpy(buffers[1].mapped,&motionHistory,sizeof(motionHistory));
         Begin();Upload(SurfaceA,movedSource);Upload(ClipmapPreviousDirection,directions);Barrier();
         dispatch(4,gatherSets[0],(images[GatherCache].width+7)/8,(images[GatherCache].height+7)/8);
-        dispatch(17,clipmapFilterSet,images[GatherCache].width,images[GatherCache].height);
+        dispatch(17,clipmapFilterSet,(images[GatherCache].width+1)/2,images[GatherCache].height);
         dispatch(5,gatherSets[1],(Width+7)/8,(Height+7)/8);Submit();
         const auto changed=Read(ClipmapDirection);
         const uint32_t cachePixel=(anchorY/SSGI_CLIPMAP_TILE_SIZE)*images[ClipmapDirection].width+anchorX/SSGI_CLIPMAP_TILE_SIZE;

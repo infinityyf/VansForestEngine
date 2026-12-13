@@ -13,6 +13,7 @@
 #include "../../TimelineCore/VansTimelineTrackExtensionRegistry.h"
 
 #include <algorithm>
+#include <cmath>
 
 namespace Vans
 {
@@ -20,14 +21,18 @@ namespace
 {
 VansEngine::VansAudioSourceBinding* ResolveAudioBinding(
 	VansRuntimeWorld& world,
-	const VansResolvedTimelineTarget& target)
+	const VansResolvedTimelineTarget& target, VansComponentHandle* handle = nullptr)
 {
 	auto* storage = world.FindStorage<VansRuntimeAudioComponent>(
 		VansRuntimeComponentType_Audio);
 	if (!storage || !world.IsAlive(target.entity)) return nullptr;
 	for (VansComponentHandle component : world.CollectComponentsOwnedBy(target.entity))
 		if (component.typeId == VansRuntimeComponentType_Audio)
-			if (const auto* audio = storage->Get(component)) return audio->sourceBinding;
+			if (const auto* audio = storage->Get(component))
+			{
+				if (handle) *handle = component;
+				return audio->sourceBinding;
+			}
 	return nullptr;
 }
 
@@ -150,6 +155,140 @@ private:
 	VansEngine::VansAudioManager& m_AudioManager;
 };
 
+struct VansAudioClipRestoreState
+{
+	VansTimelineWriterHandle writer;
+	VansComponentHandle component;
+	std::string source;
+	VansEngine::VansAudioProperties properties;
+	double seconds = 0;
+	bool playing = false;
+	bool paused = false;
+	bool hadVoice = false;
+};
+
+void RestoreClipProperties(VansEngine::VansAudioVoice& voice, const VansEngine::VansAudioProperties& properties)
+{
+	voice.SetVolume(properties.m_Volume);
+	voice.SetPitch(properties.m_Pitch);
+	voice.SetSpatial(properties.m_Spatial);
+	voice.SetLoop(properties.m_Loop);
+	voice.SetBusName(properties.m_BusName);
+	voice.SetStereoPan(properties.m_StereoPan);
+	voice.SetRefDistance(properties.m_RefDist);
+	voice.SetMaxDistance(properties.m_MaxDist);
+	voice.SetRolloff(properties.m_RollOff);
+	voice.SetAttenuationMode(VansEngine::AudioAttenuationModeFromString(properties.m_AttenuationMode));
+	voice.SetReverbSend(properties.m_ReverbSend);
+	voice.SetLowpassHighFrequencyGain(properties.m_LowpassHighFrequencyGain);
+}
+
+// 对白借用场景 Audio 组件唯一的独立 Voice；不另建 Source 池或传输状态机。
+class VansAudioClipTimelineApplier final : public IVansTimelineOutputApplier
+{
+public:
+	explicit VansAudioClipTimelineApplier(VansRuntimeWorld& world) : m_World(world) {}
+	VansTimelineOutputTypeId OutputType() const override
+	{ return VansMakeStableId<VansTimelineOutputTypeTag>(std::string(TimelineNames::AudioClip) + ".Output"); }
+	std::string_view StableName() const override { return "Audio.AudioClipTimelineApplier"; }
+	std::uint32_t PayloadSize() const override { return sizeof(VansTimelineSampleOutput); }
+	std::uint32_t PayloadAlignment() const override { return alignof(VansTimelineSampleOutput); }
+	VansTimelineApplyResult Apply(const VansTimelineApplyContext& context,
+		const VansResolvedTimelineTarget& target, VansTimelineOutputPayloadView view) override
+	{
+		const auto* sample = view.As<VansTimelineSampleOutput>();
+		if (!sample || !context.section) return { VansTimelineApplyStatus::Failed, {}, "Audio Clip output is invalid" };
+		if (!sample->active) return { VansTimelineApplyStatus::Ignored };
+		VansComponentHandle component;
+		auto* binding = ResolveAudioBinding(m_World, target, &component);
+		if (!binding || context.section->assetGuid.empty())
+			return { VansTimelineApplyStatus::Failed, {}, "Audio Clip requires an Audio component and section asset" };
+		auto [restore, state] = m_State.Acquire(context.writer, [&]
+		{
+			VansAudioClipRestoreState captured;
+			captured.writer = context.writer; captured.component = component;
+			captured.source = binding->GetSourceName();
+			if (const auto* voice = binding->GetVoice())
+			{
+				captured.hadVoice = true; captured.properties = voice->GetProperties();
+				captured.seconds = voice->GetPlaybackOffsetSeconds();
+				captured.playing = voice->IsPlaying(); captured.paused = voice->IsPaused();
+			}
+			return captured;
+		});
+		if (!state) return { VansTimelineApplyStatus::Failed, {}, "Audio Clip capture failed" };
+		if (binding->GetSourceName() != context.section->assetGuid && !binding->SwitchSource(context.section->assetGuid))
+			return { VansTimelineApplyStatus::Failed, {}, "Audio Clip source binding failed" };
+		auto* voice = binding->GetVoice();
+		if (!voice) return { VansTimelineApplyStatus::Failed, {}, "Audio Clip has no playback voice" };
+		const VansTimelineCompiledDataReader reader(context.timeline.CompiledBytes(), context.timeline.CompiledValues());
+		double gain = Number(reader.ValueAt(context.section->extensionData, 0), 1) * sample->weight;
+		for (const auto& channel : context.section->channels)
+			if (channel.name == "volume")
+				if (const auto value = VansTimelineEvaluator::SampleChannel(channel, sample->localTick)) gain *= Number(&*value, 1);
+		const auto* busValue = reader.ValueAt(context.section->extensionData, 1);
+		if (const auto* bus = busValue ? std::get_if<std::string>(busValue) : nullptr) voice->SetBusName(*bus);
+		const auto* spatial = reader.ValueAt(context.section->extensionData, 2);
+		voice->SetSpatial(spatial && std::get_if<bool>(spatial) && *std::get_if<bool>(spatial));
+		voice->SetVolume(static_cast<float>(std::max(0.0, gain)));
+		voice->SetLoop(false);
+		const double rate = context.playbackRate * context.section->playRate;
+		const double seconds = std::max(0.0, VansTimelineTime::TickToSeconds(sample->localTick, context.timeline.Timebase()));
+		bool forceSeek = sample->rebuild;
+		if (context.playbackState == VansTimelinePlayerState::Playing && rate > 0)
+		{
+			voice->SetPitch(static_cast<float>(rate));
+			if (!voice->IsPlaying())
+			{
+				if (voice->IsPaused()) voice->Resume(); else voice->Play();
+				forceSeek = true;
+			}
+		}
+		else
+		{
+			if (voice->IsPlaying()) voice->Pause();
+			forceSeek = true;
+		}
+		// 连续播放由 Voice 传输；时钟跳转或明显漂移时才同步位置，避免逐帧重启音频。
+		constexpr double driftToleranceSeconds = 1.0 / 30.0;
+		if ((forceSeek || std::abs(voice->GetPlaybackOffsetSeconds() - seconds) > driftToleranceSeconds) && !voice->Seek(seconds))
+			return { VansTimelineApplyStatus::Failed, {}, "Audio Clip seek failed" };
+		return { VansTimelineApplyStatus::Applied, { restore, {}, {},
+			{ VansStableHash64("Audio.SourceBinding"), VansStableHash64(std::to_string(component.index) + "#" + std::to_string(component.generation)) } } };
+	}
+	bool Restore(VansTimelineRestoreToken token) override
+	{
+		auto* state = m_State.Resolve(token.handle);
+		if (!state) return false;
+		auto* storage = m_World.FindStorage<VansRuntimeAudioComponent>(VansRuntimeComponentType_Audio);
+		auto* component = storage ? storage->Get(state->component) : nullptr;
+		auto* binding = component ? component->sourceBinding : nullptr;
+		bool restored = true;
+		if (binding)
+		{
+			if (binding->GetSourceName() != state->source) restored = binding->SwitchSource(state->source);
+			if (restored)
+				if (auto* voice = binding->GetVoice())
+				{
+					voice->Stop();
+					if (state->hadVoice)
+					{
+						RestoreClipProperties(*voice, state->properties);
+						if (state->playing || state->paused) voice->Play();
+						if (state->paused) voice->Pause();
+						restored = voice->Seek(state->seconds);
+					}
+				}
+		}
+		return m_State.Release(token.handle) && restored;
+	}
+	void ReleaseWriter(VansTimelineWriterHandle writer) override { m_State.ReleaseWriter(writer); }
+	void ReleaseAll() override { m_State.Clear(); }
+private:
+	VansRuntimeWorld& m_World;
+	VansTimelineModuleApplierState<VansAudioClipRestoreState> m_State;
+};
+
 void EvaluateAudioOneShot(VansTimelineExtensionEvaluationContext& context)
 {
 	if (!context.section) return;
@@ -201,7 +340,8 @@ bool VansRegisterAudioTimelineIntegration(
 	VansTimelineApplierRegistry& registry,
 	std::string& error)
 {
-	return registry.Register(std::make_shared<AudioTimelineApplier>(world, audioManager), error);
+	return registry.Register(std::make_shared<AudioTimelineApplier>(world, audioManager), error) &&
+		registry.Register(std::make_shared<VansAudioClipTimelineApplier>(world), error);
 }
 
 bool VansRegisterAudioTimelineExtensions(
@@ -227,6 +367,17 @@ bool VansRegisterAudioTimelineExtensions(
 			{}, false, false });
 	descriptor.evaluate = EvaluateAudioOneShot;
 	descriptor.sectionAssetKind = "Audio";
-	return registry.Register(std::move(descriptor), error);
+	if (!registry.Register(std::move(descriptor), error)) return false;
+	auto clip = VansMakeTimelineSampleExtension(TimelineNames::AudioClip, "Audio Clip", "Media",
+		VansTimelineEvaluationPhase::PostScript, VansTimelineBindingRequirement::Required,
+		VansTimelineTrackFlags::Continuous | VansTimelineTrackFlags::SupportsSections |
+		VansTimelineTrackFlags::SeekRebuildable | VansTimelineTrackFlags::Reversible |
+		VansTimelineTrackFlags::SupportsChannels,
+		{ { VansMakeTimelineSourceField("volume", F::Float, 1.0f),
+			VansMakeTimelineSourceField("bus", F::String, std::string("Voice")),
+			VansMakeTimelineSourceField("spatial", F::Bool, false) },
+			{ VansMakeTimelineChannelSchema("volume", F::Float) }, false, false });
+	clip.sectionAssetKind = "Audio";
+	return registry.Register(std::move(clip), error);
 }
 }

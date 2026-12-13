@@ -371,7 +371,14 @@ bool VansAnimationNode::ExchangeController(
 	std::string error;
 	const Skeleton previousSkeleton = m_Skeleton;
 	if (const Skeleton* runtimeSkeleton = controller->GetRuntimeSkeleton())
+	{
+		if (!m_LocalAnimators.MatchesSkeleton(*runtimeSkeleton))
+		{
+			VANS_LOG_WARN("[VansAnimationNode] Controller replacement changes the Local Animator skeleton");
+			return false;
+		}
 		SetSkeleton(*runtimeSkeleton);
+	}
 	if (!controller->BindAnimationRigSkeleton(m_Skeleton, error))
 	{
 		SetSkeleton(previousSkeleton);
@@ -383,10 +390,19 @@ bool VansAnimationNode::ExchangeController(
 	// Node owns author overrides; the active Controller applies them once when
 	// it publishes the final local pose.
 	controller->SetBoneOverrides(&m_BoneOverrides);
+	controller->SetLocalAnimators(m_LocalAnimators.Empty() ? nullptr : &m_LocalAnimators);
+	if (m_Controller) m_Controller->SetLocalAnimators(nullptr);
 	previousController = std::move(m_Controller);
 	m_Controller = std::move(controller);
 	VANS_LOG("[VansAnimationNode] " << m_Name << ": controller '"
 		<< m_Controller->GetName() << "' bound");
+	return true;
+}
+
+bool VansAnimationNode::ConfigureLocalAnimators(std::vector<VansLocalAnimatorSetup> setups, std::string& error)
+{
+	if (!m_LocalAnimators.Configure(std::move(setups), m_Skeleton, error)) return false;
+	if (m_Controller) m_Controller->SetLocalAnimators(m_LocalAnimators.Empty() ? nullptr : &m_LocalAnimators);
 	return true;
 }
 
@@ -396,6 +412,7 @@ bool VansAnimationNode::ExchangeController(
 
 void VansAnimationNode::Play(VansAnimationFrameContext context)
 {
+	m_LocalAnimators.StartAutoplay();
 	if (m_Controller)
 	{
 		m_Controller->Play();
@@ -425,6 +442,7 @@ void VansAnimationNode::Play(
 
 void VansAnimationNode::Pause()
 {
+	m_LocalAnimators.SetHostPaused(true);
 	if (m_Controller)
 		m_Controller->Pause();
 	if (m_RetargetEnabled && m_SourceController)
@@ -433,6 +451,7 @@ void VansAnimationNode::Pause()
 
 void VansAnimationNode::Resume()
 {
+	m_LocalAnimators.SetHostPaused(false);
 	if (m_Controller)
 		m_Controller->Resume();
 	if (m_RetargetEnabled && m_SourceController)
@@ -441,6 +460,7 @@ void VansAnimationNode::Resume()
 
 void VansAnimationNode::Stop()
 {
+	m_LocalAnimators.Stop();
 	if (m_Controller)
 		m_Controller->Stop();
 	if (m_RetargetEnabled && m_SourceController)

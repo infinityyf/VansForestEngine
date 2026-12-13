@@ -12,6 +12,6 @@ void main()
     vec4 p=source.corners[caseIndex*8u+indices[gl_VertexIndex]];
     if((uint(p.w)&1u)!=0u) p.xyz=vec3(unpackHalf2x16(packHalf2x16(p.xy)),unpackHalf2x16(packHalf2x16(p.zz)).x);
     vec4 position=vec4(p.xyz,1.0);
-    if((uint(p.w)&2u)!=0u) position=VansBuildCurrentSkinMatrix()*position;
+    if((uint(p.w)&2u)!=0u) position=((uint(p.w)&4u)!=0u ? VansBuildPreviousSkinMatrix() : VansBuildCurrentSkinMatrix())*position;
     gl_Position=frame.viewProjection*(frame.model*position);
 }

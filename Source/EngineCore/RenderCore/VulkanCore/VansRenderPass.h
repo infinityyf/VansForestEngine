@@ -248,7 +248,6 @@ namespace VansGraphics
 		VansVKRenderPass m_VansHairVisibilityPass;
 		VansVKRenderPass m_VansHairDepthResolvePass;
 		VansVKRenderPass m_VansHairLightingPass;
-        VansVKRenderPass m_VansHairLightingLoadPass;
 
 		VkDevice m_LogicDevice;
 
@@ -348,7 +347,6 @@ namespace VansGraphics
 		VansVKRenderPass& GetVansHairVisibilityPass() { return m_VansHairVisibilityPass; }
 		VansVKRenderPass& GetVansHairDepthResolvePass() { return m_VansHairDepthResolvePass; }
 		VansVKRenderPass& GetVansHairLightingPass() { return m_VansHairLightingPass; }
-        VansVKRenderPass& GetVansHairLightingLoadPass() { return m_VansHairLightingLoadPass; }
 		VansVKImage& GetHairColor(std::uint32_t slot) { return m_HairFrameTargets.at(slot).color; }
 		VansVKImage& GetHairOpticalDepth(std::uint32_t slot) { return m_HairFrameTargets.at(slot).opticalDepth; }
 		VansVKBuffer& GetHairLayerDepthBuffer(std::uint32_t slot) { return m_HairFrameTargets.at(slot).layerDepthBuffer; }

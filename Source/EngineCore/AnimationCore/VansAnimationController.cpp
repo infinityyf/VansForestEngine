@@ -1,4 +1,5 @@
 #include "VansAnimationController.h"
+#include "VansLocalAnimator.h"
 #include "VansAnimatorValidator.h"
 #include <nlohmann/json.hpp>
 #include "VansAnimGraph.h"
@@ -92,7 +93,7 @@ namespace
 		float alpha,
 		const VansGraphSetTransitionPolicy& policy)
 	{
-		VansPosePayload result = VansPosePayloadMixer::BlendOverride(source, incoming, alpha);
+		VansPosePayload result = VansAnimationLayerMixer::BlendOverride(source, incoming, alpha);
 		if (!result.valid)
 			return result;
 		if (policy.events == VansGraphSetEventPolicy::DominantSource)
@@ -1135,6 +1136,12 @@ bool VansAnimationController::TransferRuntimeStateFrom(
 	m_QueuedGraphSetId.clear();
 
 	m_SlotRuntime.TransferRuntimeStateFrom(previous.m_SlotRuntime, m_Clips);
+	m_LocalAnimatorBaseTransforms = previous.m_LocalAnimatorBaseTransforms;
+	if (m_LocalPoseOnly && previous.m_LocalPoseOnly)
+	{
+		m_LocalPoseOutput.localPose = previous.m_LocalPoseOutput.localPose;
+		m_LocalPoseOutput.valid = previous.m_LocalPoseOutput.valid;
+	}
 	m_PlaybackState = previous.m_PlaybackState;
 	m_GlobalSpeed = previous.m_GlobalSpeed;
 	m_RootMotionEnabled = previous.m_RootMotionEnabled;
@@ -1615,6 +1622,7 @@ bool VansAnimationController::SubmitExternalModelPose(
 	bool prepareWorldQueries,
 	const VansAnimationFrameVector<VansAnimationCurveSample>* curves)
 {
+	if (m_LocalAnimators) m_LocalAnimators->Advance(deltaTime, skeleton);
 	m_FramePool.BeginFrame();
 	VansAnimationFrameMemory::Scope frameMemoryScope(m_FramePool.Resource());
 	struct FramePoolCompletion
@@ -1836,6 +1844,7 @@ void VansAnimationController::Resume()
 
 void VansAnimationController::Stop()
 {
+	m_LocalPoseOutput.valid = false;
 	m_PlaybackState = AnimationState::Stopped;
 	m_SlotRuntime.Reset();
 	for (auto& [slotId, payload] : m_SlotPayloads)
@@ -2433,7 +2442,7 @@ bool VansAnimationController::EvaluateGraphSet(
 			poseToMix = &adjustedPose;
 		}
 		outPayload = VansAnimationLayerMixer::ApplyLayer(
-			outPayload, *poseToMix, layer.mixDefinition, layer.compiledMask,
+			std::move(outPayload), *poseToMix, layer.mixDefinition, layer.compiledMask,
 			skeleton, referencePose, sampledLayerWeight);
 		if (graphSet.composedPoseUsed[layerIndex])
 			graphSet.cachedComposedPoses[layerIndex] = outPayload;
@@ -2527,11 +2536,10 @@ bool VansAnimationController::ConvertModelPoseToLocalPayload(
 		return false;
 
 	auto& localTransforms = m_LocalTransformScratch;
-	std::string topologyError;
 	if (!VansPoseMath::BuildLocalTransforms(
-		modelSpaceTransforms, skeleton, localTransforms, &topologyError))
+		modelSpaceTransforms, skeleton, localTransforms, &m_ErrorScratch))
 	{
-		VANS_LOG_WARN("[AnimController] Model pose rejected: " << topologyError);
+		VANS_LOG_WARN("[AnimController] Model pose rejected: " << m_ErrorScratch);
 		return false;
 	}
 	if (!VansPoseMath::FromMatrices(localTransforms, outPayload.localPose))
@@ -2623,10 +2631,9 @@ bool VansAnimationController::FinalizeLocalPose(
 		return true;
 	}
 	if (!ComposeAfterProceduralLocalPose(deltaTime,skeleton,localTransforms)) return false;
-	std::string topologyError;
-	if (!BuildFinalMatricesFromLocal(localTransforms, skeleton, topologyError))
+	if (!BuildFinalMatricesFromLocal(localTransforms, skeleton, m_ErrorScratch))
 	{
-		VANS_LOG_WARN("[AnimController] Local pose rejected: " << topologyError);
+		VANS_LOG_WARN("[AnimController] Local pose rejected: " << m_ErrorScratch);
 		return false;
 	}
 	return true;
@@ -2693,7 +2700,7 @@ bool VansAnimationController::GatherPreparedWorldQueries(const Skeleton& skeleto
 	m_ExternalInput.ownerWorld = m_OwnerWorldTransform;
 	auto& completedPose = m_ProceduralCompletedPoseScratch;
 	bool needsResolve = false;
-	auto& error = m_ProceduralErrorScratch;
+	auto& error = m_ErrorScratch;
 	error.clear();
 	if (!m_ProceduralRuntime->Prepare(
 		m_PreparedDeltaTime, m_PreparedProceduralPose, m_PreparedProceduralNodeIds,
@@ -2747,7 +2754,7 @@ bool VansAnimationController::ResolvePreparedWorldQueries(
 	{
 		m_AnimationRig->skeleton = &skeleton;
 		auto& completedPose = m_ProceduralCompletedPoseScratch;
-		auto& error = m_ProceduralErrorScratch;
+		auto& error = m_ErrorScratch;
 		error.clear();
 		if (m_ProceduralRuntime->Resolve(results, completedPose, error))
 		{
@@ -2761,10 +2768,9 @@ bool VansAnimationController::ResolvePreparedWorldQueries(
 		}
 	}
 	if (!ComposeAfterProceduralLocalPose(m_PreparedDeltaTime,skeleton,m_LocalTransformScratch)) return false;
-	std::string topologyError;
-	if (!BuildFinalMatricesFromLocal(m_LocalTransformScratch, skeleton, topologyError))
+	if (!BuildFinalMatricesFromLocal(m_LocalTransformScratch, skeleton, m_ErrorScratch))
 	{
-		VANS_LOG_WARN("[AnimController] Resolved pose rejected: " << topologyError);
+		VANS_LOG_WARN("[AnimController] Resolved pose rejected: " << m_ErrorScratch);
 		m_PreparedLocalTransforms.clear();
 		m_PreparedProceduralPose.clear();
 		m_PreparedProceduralNodeIds.clear();
@@ -2800,6 +2806,7 @@ bool VansAnimationController::HasPreparedWorldQueries() const
 void VansAnimationController::UpdateInternal(
 	float deltaTime, const Skeleton& skeleton, bool deferWorldSpacePostProcess)
 {
+	if (m_LocalAnimators) m_LocalAnimators->Advance(deltaTime, skeleton);
 	m_FramePool.BeginFrame();
 	VansAnimationFrameMemory::Scope frameMemoryScope(m_FramePool.Resource());
 	struct FramePoolCompletion
@@ -2820,7 +2827,18 @@ void VansAnimationController::UpdateInternal(
 	m_PreparedWorldQueries.clear();
 
 	if (m_PlaybackState == AnimationState::Stopped || m_PlaybackState == AnimationState::Paused)
+	{
+		// 身体时钟停止时仍可独立播放局部实例；从未叠加的身体结果重新合成。
+		if (m_LocalAnimators)
+		{
+			if (m_LocalAnimatorBaseTransforms.empty())
+				for (const auto& bone : skeleton.bones)
+					m_LocalAnimatorBaseTransforms.push_back(bone.localTransform);
+			if (!BuildFinalMatricesFromLocal(m_LocalAnimatorBaseTransforms, skeleton, m_ErrorScratch))
+				VANS_LOG_WARN("[AnimController] Local Animator pose rejected: " << m_ErrorScratch);
+		}
 		return;
+	}
 	if (m_MotionMatching)
 		m_MotionMatching->BeginEvaluationFrame();
 	if (m_IncomingMotionMatching)
@@ -2867,6 +2885,12 @@ void VansAnimationController::UpdateInternal(
 		VansPosePayload composed;
 		if (!EvaluateFinalComposition(deltaTime, skeleton, processed, composed))
 			return;
+		if (m_LocalPoseOnly)
+		{
+			m_LocalPoseOutput.localPose.assign(composed.localPose.begin(), composed.localPose.end());
+			m_LocalPoseOutput.valid = composed.valid && composed.localPose.size() == skeleton.bones.size();
+			return;
+		}
 		FinalizeLocalPose(
 			deltaTime, skeleton, std::move(composed), true, true,
 			deferWorldSpacePostProcess);
@@ -2927,11 +2951,10 @@ void VansAnimationController::BuildFinalMatrices(const std::vector<glm::mat4>& g
 
 	// 最终姿态是动画、程序化处理和布娃娃写回之后的统一只读快照。
 	m_CachedGlobalTransforms = globalTransforms;
-	std::string topologyError;
 	if (!VansPoseMath::BuildLocalTransforms(
-		globalTransforms, skeleton, m_CachedLocalTransforms, &topologyError))
+		globalTransforms, skeleton, m_CachedLocalTransforms, &m_ErrorScratch))
 	{
-		VANS_LOG_WARN("[AnimController] Final pose cache rejected: " << topologyError);
+		VANS_LOG_WARN("[AnimController] Final pose cache rejected: " << m_ErrorScratch);
 		m_CachedLocalTransforms.clear();
 		m_CachedGlobalTransforms.clear();
 		return;
@@ -2942,9 +2965,18 @@ void VansAnimationController::BuildFinalMatrices(const std::vector<glm::mat4>& g
 bool VansAnimationController::BuildFinalMatricesFromLocal(const std::vector<glm::mat4>& localTransforms,
                                                           const Skeleton& skeleton, std::string& error)
 {
-	if (!VansPoseMath::BuildModelTransforms(localTransforms, skeleton, m_CachedGlobalTransforms, &error))
+	const auto* composed = &localTransforms;
+	if (m_LocalAnimators)
+	{
+		m_LocalAnimatorBaseTransforms = localTransforms;
+		m_LocalTransformScratch = localTransforms;
+		if (!m_LocalAnimators->Apply(m_LocalTransformScratch, skeleton, error)) return false;
+		composed = &m_LocalTransformScratch;
+	}
+	if (!VansPoseMath::BuildModelTransforms(*composed, skeleton, m_CachedGlobalTransforms, &error))
 		return false;
-	m_CachedLocalTransforms = localTransforms;
+	if (m_LocalAnimators) m_CachedLocalTransforms.swap(m_LocalTransformScratch);
+	else m_CachedLocalTransforms = localTransforms;
 	PublishFinalBoneMatrices(skeleton);
 	return true;
 }

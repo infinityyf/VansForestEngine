@@ -77,10 +77,9 @@ namespace Vans
 			std::error_code entryEc;
 			if (entry.is_regular_file(entryEc) && !entryEc)
 			{
-				const std::filesystem::path path = NormalizeExistingPath(entry.path());
 				const FileTime writeTime = entry.last_write_time(entryEc);
 				if (!entryEc)
-					snapshot.emplace(MakePathKey(path), writeTime);
+					snapshot.emplace(MakePathKey(entry.path()), writeTime);
 			}
 			it.increment(ec);
 		}
@@ -100,32 +99,29 @@ namespace Vans
 		std::lock_guard<std::mutex> lock(m_Mutex);
 		for (const auto& existing : m_Roots)
 		{
-			if (IsSameOrChildPath(normalized, existing))
+			if (IsSameOrChildPath(normalized, existing.first))
 				return;
 		}
 
 		for (auto it = m_Roots.begin(); it != m_Roots.end();)
 		{
-			if (IsSameOrChildPath(*it, normalized))
-			{
-				m_Snapshots.erase(MakePathKey(*it));
+			if (IsSameOrChildPath(it->first, normalized))
 				it = m_Roots.erase(it);
-			}
 			else
 			{
 				++it;
 			}
 		}
 
-		m_Roots.push_back(normalized);
-		m_Snapshots[MakePathKey(normalized)] = SnapshotTree(normalized);
+		auto& [watch, snapshot] = m_Roots.try_emplace(MakePathKey(normalized)).first->second;
+		watch.Start(normalized);
+		snapshot = SnapshotTree(normalized);
 	}
 
 	void VansAssetsFileWatcher::ClearWatches()
 	{
 		std::lock_guard<std::mutex> lock(m_Mutex);
 		m_Roots.clear();
-		m_Snapshots.clear();
 	}
 
 	void VansAssetsFileWatcher::Start(std::chrono::milliseconds pollInterval)
@@ -155,11 +151,15 @@ namespace Vans
 	void VansAssetsFileWatcher::PollOnce()
 	{
 		std::lock_guard<std::mutex> lock(m_Mutex);
-		for (const std::filesystem::path& root : m_Roots)
+		for (auto& [rootKey, state] : m_Roots)
 		{
-			const std::wstring rootKey = MakePathKey(root);
-			Snapshot current = SnapshotTree(root);
-			Snapshot& previous = m_Snapshots[rootKey];
+			auto& [watch, previous] = state;
+			const auto change = watch.Poll();
+			std::error_code ec;
+			const bool rootExists = std::filesystem::is_directory(rootKey, ec);
+			if (change == VansDirectoryChange::Unchanged && rootExists) continue;
+			if (change == VansDirectoryChange::Unavailable || !rootExists) watch.Start(rootKey);
+			Snapshot current = SnapshotTree(rootKey);
 
 			for (const auto& [pathKey, writeTime] : current)
 			{

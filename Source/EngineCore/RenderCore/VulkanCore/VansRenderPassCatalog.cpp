@@ -120,13 +120,12 @@ namespace VansGraphics
             }
             if(features.usesFixedWorldGI && std::strcmp(entry.name,VansRenderPassNames::GIData)==0)
                 desc.reads.push_back({"GIReceiverVisibilityBias",VansRenderResourceUsage::StorageRead});
-            if (features.hasHair && std::strcmp(entry.name, VansRenderPassNames::TransparentPostProcess) == 0)
+            if (features.hasHair && (std::strcmp(entry.name, VansRenderPassNames::TransparentPostProcess) == 0 ||
+                std::strcmp(entry.name, VansRenderPassNames::TransparencyResolve) == 0))
             {
                 desc.reads.push_back({ "HairLighting", VansRenderResourceUsage::SampledRead });
                 desc.reads.push_back({ "HairOpticalDepth", VansRenderResourceUsage::StorageRead });
             }
-            if (features.hasHair && std::strcmp(entry.name,VansRenderPassNames::TransparencyResolve) == 0)
-                desc.reads.push_back({"HairLighting",VansRenderResourceUsage::SampledRead});
             if (features.hasHair && (std::strcmp(entry.name,VansRenderPassNames::TransparencyCapture) == 0 ||
                 std::strcmp(entry.name,VansRenderPassNames::TransparencyRawCapture) == 0))
                 desc.reads.push_back({"HairGeometry",VansRenderResourceUsage::SampledRead});
@@ -486,6 +485,12 @@ namespace VansGraphics
 					  { "LocalMediaOpticalDepth", VansRenderResourceUsage::SampledRead } },
 					{ { "SceneColor", VansRenderResourceUsage::StorageWrite } },
 					{ "Physical sky and participating media over opaque and water surfaces" } },
+				{ VansRenderPassNames::HairVisibility, VansRenderQueueClass::Graphics, true, false, VansRenderPassCondition::HasHair,
+					{ { "HairGeometry", VansRenderResourceUsage::SampledRead },
+                      { "Depth", VansRenderResourceUsage::DepthStencilAttachmentRead } },
+					{ { "HairVisibilityData", VansRenderResourceUsage::StorageWrite },
+                      { "HairOpticalDepth", VansRenderResourceUsage::ColorAttachmentWrite } },
+					{ "Hair visibility", "Hair bounded depth layers" } },
                 MakeTransparencyCaptureEntry(VansRenderPassNames::TransparencyRawCapture,true),
 				{ VansRenderPassNames::RainPrecipitation, VansRenderQueueClass::Graphics, true, false, VansRenderPassCondition::HasRainPrecipitation,
 					{ { "GBuffer", VansRenderResourceUsage::SampledRead },
@@ -501,12 +506,6 @@ namespace VansGraphics
 					  { "Depth", VansRenderResourceUsage::DepthStencilAttachmentRead } },
 					{ { "SceneColor", VansRenderResourceUsage::ColorAttachmentWrite } },
 					{ "Probe/sky and shadowed direct-lit rain streaks plus atlas splashes after atmosphere composition" } },
-				{ VansRenderPassNames::HairVisibility, VansRenderQueueClass::Graphics, true, false, VansRenderPassCondition::HasHair,
-					{ { "HairGeometry", VansRenderResourceUsage::SampledRead },
-                      { "Depth", VansRenderResourceUsage::DepthStencilAttachmentRead } },
-					{ { "HairVisibilityData", VansRenderResourceUsage::StorageWrite },
-                      { "HairOpticalDepth", VansRenderResourceUsage::ColorAttachmentWrite } },
-					{ "Hair visibility", "Hair bounded depth layers" } },
 				{ VansRenderPassNames::HairDepthResolve, VansRenderQueueClass::Graphics, true, false, VansRenderPassCondition::HasHair,
                     { { "HairVisibilityData", VansRenderResourceUsage::StorageRead },
                       { "Depth", VansRenderResourceUsage::DepthStencilAttachmentSampledRead } },

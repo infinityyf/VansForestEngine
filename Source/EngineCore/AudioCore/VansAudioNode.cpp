@@ -1,5 +1,5 @@
 #include "VansAudioNode.h"
-#include "VansAudioDecoder.h"
+#include "../MediaCore/VansMediaDecodeSession.h"
 #include "VansAudioSystem.h"
 #include "../Util/VansLog.h"
 
@@ -70,17 +70,29 @@ bool VansAudioNode::Open(const VansAudioProperties& props)
 // ---------------------------------------------------------------------------
 bool VansAudioNode::OpenStatic()
 {
-    VansAudioDecoder decoder;
+    VansMediaDecodeSession decoder;
+    std::string error;
     const int targetChannels = m_Properties.m_Spatial ? 1 : 2;
-    if (!decoder.Open(m_Properties.m_FilePath, targetChannels))
+    if (!decoder.OpenAudio(m_Properties.m_FilePath, targetChannels, 48000, error))
     {
-        VANS_LOG_ERROR("[VansAudioNode] Static decode failed: " << m_Properties.m_FilePath);
+        VANS_LOG_ERROR("[VansAudioNode] Static decode failed: " << m_Properties.m_FilePath << " (" << error << ")");
         return false;
     }
 
-    int channels   = 2;
-    int sampleRate = 48000;
-    std::vector<int16_t> samples = decoder.DecodeAll(channels, sampleRate);
+    const int channels = decoder.GetChannels(), sampleRate = decoder.GetSampleRate();
+    std::vector<int16_t> samples, chunk;
+    samples.reserve(static_cast<size_t>(decoder.GetDuration() * sampleRate * channels) + 4096);
+    for (;;)
+    {
+        const auto status = decoder.DecodeAudioChunk(4096, chunk, error);
+        if (status == VansMediaDecodeStatus::Failed)
+        {
+            VANS_LOG_ERROR("[VansAudioNode] Static decode failed: " << error);
+            return false;
+        }
+        samples.insert(samples.end(), chunk.begin(), chunk.end());
+        if (status == VansMediaDecodeStatus::EndOfStream) break;
+    }
 
     if (samples.empty())
     {
@@ -121,11 +133,13 @@ bool VansAudioNode::OpenStatic()
 bool VansAudioNode::OpenStreaming()
 {
     m_StopDecode.store(false);
-    m_Decoder = std::make_unique<VansAudioDecoder>();
+    m_DecodeEOF.store(false);
+    m_Decoder = std::make_unique<VansMediaDecodeSession>();
+    std::string error;
     const int targetChannels = m_Properties.m_Spatial ? 1 : 2;
-    if (!m_Decoder->Open(m_Properties.m_FilePath, targetChannels, 48000, &m_StopDecode))
+    if (!m_Decoder->OpenAudio(m_Properties.m_FilePath, targetChannels, 48000, error, &m_StopDecode))
     {
-        VANS_LOG_ERROR("[VansAudioNode] Streaming open failed: " << m_Properties.m_FilePath);
+        VANS_LOG_ERROR("[VansAudioNode] Streaming open failed: " << m_Properties.m_FilePath << " (" << error << ")");
         m_Decoder.reset();
         return false;
     }
@@ -146,7 +160,7 @@ bool VansAudioNode::OpenStreaming()
             std::lock_guard<std::mutex> decoderLock(m_DecoderMutex);
             if (!m_Decoder || !m_Decoder->IsOpen())
                 continue;
-            chunk = m_Decoder->DecodeNextChunk();
+            chunk = DecodeNextChunk();
         }
         if (chunk.samples.empty()) break;
 
@@ -351,78 +365,51 @@ void VansAudioNode::Stop()
 {
     m_LogicalPlaying = false;
     m_LogicalPaused = false;
-    std::lock_guard<std::mutex> lk(m_SourceMutex);
-    if (m_SourceId == 0)
+    const bool streaming = m_StreamingReady && m_Decoder;
+    // Retire in-flight decoded PCM before clearing queues or rewinding the session.
+    if (streaming) StopDecodeThread();
+    std::lock_guard<std::mutex> sourceLock(m_SourceMutex);
+    if (m_SourceId)
     {
-        if (m_Properties.m_PlayMode == VansAudioPlayMode::Streaming &&
-            m_StreamingReady &&
-            m_Decoder &&
-            m_Decoder->IsOpen())
+        alGetError();
+        alSourceStop(m_SourceId);
+        if (const auto error = alGetError(); error != AL_NO_ERROR)
+            VANS_LOG_WARN("[VansAudioNode::Stop] alSourceStop error=" << error);
+        if (streaming)
         {
+            ALint queued = 0;
+            alGetSourcei(m_SourceId, AL_BUFFERS_QUEUED, &queued);
+            while (queued-- > 0)
             {
-                std::lock_guard<std::mutex> lk2(m_PCMQueueMtx);
-                while (!m_PCMQueue.empty()) m_PCMQueue.pop();
+                ALuint buffer = 0;
+                alSourceUnqueueBuffers(m_SourceId, 1, &buffer);
             }
-            {
-                std::lock_guard<std::mutex> decoderLock(m_DecoderMutex);
-                if (m_Decoder && m_Decoder->Reset())
-                    m_DecodeEOF.store(false);
-            }
-            m_PCMQueueCv.notify_all();
         }
+    }
+    if (!streaming) return;
+    {
+        std::lock_guard<std::mutex> queueLock(m_PCMQueueMtx);
+        while (!m_PCMQueue.empty()) m_PCMQueue.pop();
+    }
+    m_StopDecode.store(false);
+    std::string error;
+    if (!m_Decoder->Reset(error))
+    {
+        VANS_LOG_WARN("[VansAudioNode] Reset failed: " << error);
+        m_DecodeEOF.store(true);
         return;
     }
-    alGetError();               // Clear pending OpenAL errors before this operation.
-    alSourceStop(m_SourceId);
-    ALenum stopErr = alGetError();
-    if (stopErr != AL_NO_ERROR)
-        VANS_LOG_WARN("[VansAudioNode::Stop] '" << m_Properties.m_Name << "' alSourceStop error=" << stopErr);
-
-    if (m_Properties.m_PlayMode == VansAudioPlayMode::Streaming &&
-        m_StreamingReady &&
-        m_Decoder &&
-        m_Decoder->IsOpen())
+    m_DecodeEOF.store(false);
+    for (int i = 0; m_SourceId && i < 2; ++i)
     {
-        // Clear queued buffers and reset the decoder to the start.
-        ALint queued = 0;
-        alGetSourcei(m_SourceId, AL_BUFFERS_QUEUED, &queued);
-        while (queued-- > 0)
-        {
-            ALuint buf = 0;
-            alSourceUnqueueBuffers(m_SourceId, 1, &buf);
-        }
-
-        {
-            std::lock_guard<std::mutex> lk2(m_PCMQueueMtx);
-            while (!m_PCMQueue.empty()) m_PCMQueue.pop();
-        }
-
-        {
-            std::lock_guard<std::mutex> decoderLock(m_DecoderMutex);
-            if (m_Decoder && m_Decoder->Reset())
-                m_DecodeEOF.store(false);
-        }
-
-        // Prefill the first two buffers again.
-        for (int i = 0; i < 2; ++i)
-        {
-            AudioPCMChunk chunk;
-            {
-                std::lock_guard<std::mutex> decoderLock(m_DecoderMutex);
-                chunk = m_Decoder ? m_Decoder->DecodeNextChunk() : AudioPCMChunk{};
-            }
-            if (chunk.samples.empty()) break;
-
-            alBufferData(m_StreamBuffers[i],
-                         static_cast<ALenum>(GetAlFormat(chunk.channels)),
-                         chunk.samples.data(),
-                         static_cast<ALsizei>(chunk.samples.size() * sizeof(int16_t)),
-                         static_cast<ALsizei>(chunk.sampleRate));
-
-            alSourceQueueBuffers(m_SourceId, 1, &m_StreamBuffers[i]);
-            if (chunk.endOfStream) { m_DecodeEOF.store(true); break; }
-        }
+        AudioPCMChunk chunk = DecodeNextChunk();
+        if (chunk.samples.empty()) break;
+        alBufferData(m_StreamBuffers[i], static_cast<ALenum>(GetAlFormat(chunk.channels)),
+            chunk.samples.data(), static_cast<ALsizei>(chunk.samples.size() * sizeof(int16_t)), chunk.sampleRate);
+        alSourceQueueBuffers(m_SourceId, 1, &m_StreamBuffers[i]);
+        if (chunk.endOfStream) { m_DecodeEOF.store(true); break; }
     }
+    StartDecodeThread();
 }
 
 bool VansAudioNode::Seek(double seconds)
@@ -500,9 +487,8 @@ bool VansAudioNode::CanCreateStaticVoice() const
 
 void VansAudioNode::Tick()
 {
-    if (!m_SourceId) return;
-    if (m_Properties.m_PlayMode != VansAudioPlayMode::Streaming) return;
-    if (!m_StreamingReady) return;
+    if (!m_SourceId || m_Properties.m_PlayMode != VansAudioPlayMode::Streaming ||
+        !m_StreamingReady || !m_LogicalPlaying || m_LogicalPaused) return;
 
     std::lock_guard<std::mutex> lk(m_SourceMutex);
 
@@ -538,16 +524,17 @@ void VansAudioNode::Tick()
                 }
 
                 bool resetSucceeded = false;
+                std::string error;
                 {
                     std::lock_guard<std::mutex> decoderLock(m_DecoderMutex);
-                    resetSucceeded = m_Decoder && m_Decoder->Reset();
+                    resetSucceeded = m_Decoder && m_Decoder->Reset(error);
                     if (resetSucceeded)
                     {
                         m_DecodeEOF.store(false);
 
                         for (int i = 0; i < 2; ++i)
                         {
-                            AudioPCMChunk chunk = m_Decoder->DecodeNextChunk();
+                            AudioPCMChunk chunk = DecodeNextChunk();
                             if (chunk.samples.empty()) break;
 
                             alBufferData(m_StreamBuffers[i],
@@ -561,6 +548,7 @@ void VansAudioNode::Tick()
                         }
                     }
                 }
+                if (!resetSucceeded) VANS_LOG_WARN("[VansAudioNode] Reset failed: " << error);
                 if (resetSucceeded)
                 {
                     m_PCMQueueCv.notify_all();
@@ -661,10 +649,25 @@ void VansAudioNode::RefillStreamBuffers()
 // ===========================================================================
 // Streaming background decode thread.
 // ===========================================================================
+VansAudioNode::AudioPCMChunk VansAudioNode::DecodeNextChunk()
+{
+    AudioPCMChunk chunk;
+    chunk.channels = m_Decoder->GetChannels();
+    chunk.sampleRate = m_Decoder->GetSampleRate();
+    std::string error;
+    const auto status = m_Decoder->DecodeAudioChunk(4096, chunk.samples, error);
+    chunk.endOfStream = status != VansMediaDecodeStatus::FrameReady;
+    if (status == VansMediaDecodeStatus::Failed)
+    {
+        VANS_LOG_ERROR("[VansAudioNode] Decode failed: " << m_Properties.m_FilePath << " (" << error << ")");
+        chunk.samples.clear();
+    }
+    return chunk;
+}
+
 void VansAudioNode::StartDecodeThread()
 {
     m_StopDecode.store(false);
-    m_DecodeEOF .store(false);
     m_DecodeThread = std::thread(&VansAudioNode::DecodeThreadFunc, this);
 }
 
@@ -695,7 +698,11 @@ void VansAudioNode::DecodeThreadFunc()
         }
 
         // Decode one PCM block.
-        AudioPCMChunk chunk = m_Decoder->DecodeNextChunk();
+        AudioPCMChunk chunk;
+        {
+            std::lock_guard<std::mutex> decoderLock(m_DecoderMutex);
+            chunk = DecodeNextChunk();
+        }
 
         {
             std::unique_lock<std::mutex> lk(m_PCMQueueMtx);

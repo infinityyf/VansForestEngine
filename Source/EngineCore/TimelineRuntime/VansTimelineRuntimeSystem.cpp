@@ -293,6 +293,16 @@ bool VansTimelineRuntimeSystem::StopComponent(VansComponentHandle component)
 	return found != m_Components.end() && found->second.session.IsValid() && m_Sessions->Stop(found->second.session);
 }
 
+bool VansTimelineRuntimeSystem::SeekComponent(VansComponentHandle component, VansTimelineTick tick)
+{
+	const auto found = m_Components.find(Key(component));
+	if (found == m_Components.end() || !found->second.session.IsValid()) return false;
+	const auto state = m_Sessions->Query(found->second.session);
+	if (!state || (state->state != VansTimelinePlayerState::Playing &&
+		state->state != VansTimelinePlayerState::Paused)) return false;
+	return m_Sessions->Seek(found->second.session, tick, VansTimelineSeekPolicy::ContinuousOnly);
+}
+
 bool VansTimelineRuntimeSystem::GetComponentState(
 	VansComponentHandle component,
 	VansTimelinePlayerState& state,

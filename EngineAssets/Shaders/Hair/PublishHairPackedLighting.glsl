@@ -7,7 +7,8 @@ void PublishHairPackedLighting(uvec2 pixel, uint count)
     const uint scratch = HairPackedLightingScratch(queryPixel);
     transparencyMetadata[scratch + 4u] = 0u;
     // A zero-depth fragment would still pass the fallback depth test.
-    if (hairLayerDepths[hairPixel] == 0u)
+    uint page = queryPixel / (VANS_TRANSPARENCY_TILE_SIZE * VANS_TRANSPARENCY_TILE_SIZE);
+    if (hairLayerDepths[hairPixel] == 0u || !TransparencyPageNeedsRadiance(page, transparencyFrame.suffixOffsetWords))
         return;
 
     TransparencyRetainedRange range = TransparencyGetRetainedRange(pixel);
