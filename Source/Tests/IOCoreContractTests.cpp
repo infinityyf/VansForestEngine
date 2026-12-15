@@ -414,3 +414,118 @@ bool RunIOCoreContractTests()
         return false;
     }
 }
+
+// Supply a real, multi-block package entry and the corresponding authoring cache.
+bool RunPackedReadContract(const char* archiveName, const char* entryName, const char* source)
+{
+    try
+    {
+        const fs::path archive(archiveName), entry(entryName);
+        VansDirectoryMount mount;
+        VansContentLocator locator;
+        VansReadFileLease reference, sync;
+        Require(!VansMountPackage(archive.parent_path(), archive.filename(), mount) &&
+            mount.ContainsPacked(entry) && !mount.Locate(entry, locator) && !mount.OpenRead(entry, sync) &&
+            !VansOpenRead(source, reference) && sync.Size() == reference.Size() && sync.Size() > 2 * 1024 * 1024,
+            "Expected a packed file larger than 2 MiB and its matching source");
+        VansAsyncIO io;
+        auto channel = io.CreateChannel();
+        VansIORequestId id;
+        Require(mount.BindContentRoot(), "Cannot bind mounted content");
+        const auto virtualPath = mount.Root() / entry;
+        VansDirectoryMount subdirectory;
+        VansReadFileLease routed;
+        Require(VansContentIsFile(virtualPath) && VansContentIsDirectory(virtualPath.parent_path()) &&
+            !VansMountDirectory(virtualPath.parent_path(), subdirectory) &&
+            !subdirectory.OpenRead(entry.filename(), routed) && routed.Metadata() == sync.Metadata() &&
+            !VansOpenRead(virtualPath, routed) && routed.Metadata() == sync.Metadata(),
+            "Path and directory routes disagree");
+        const auto listed = VansListContentFiles(virtualPath.parent_path());
+        Require(std::find(listed.begin(), listed.end(), virtualPath) != listed.end(),
+            "Virtual file missing from enumeration");
+        const auto shadow = mount.Root() / archive.filename();
+        Require(!VansContentIsFile(shadow) && VansOpenRead(shadow, routed).code == VansIOErrorCode::NotFound &&
+            !io.OpenReadAsync(channel, shadow, id) && WaitFor(io, channel, id).error.code == VansIOErrorCode::NotFound,
+            "Physical file leaked into the package namespace");
+        Require(!io.OpenReadAsync(channel, virtualPath, id) && WaitFor(io, channel, id).file.Metadata() == sync.Metadata(),
+            "Async path and locator disagree");
+        Require(!io.OpenReadAsync(channel, locator, id), "Cannot schedule packed open");
+        auto opened = WaitFor(io, channel, id);
+        Require(!opened.error && opened.file.Metadata() == sync.Metadata(), "Packed open metadata mismatch");
+        mount.StopAccepting();
+        VansReadFileLease rejected;
+        Require(VansOpenRead(locator, rejected).code == VansIOErrorCode::ShuttingDown &&
+            io.OpenReadAsync(channel, locator, id).code == VansIOErrorCode::ShuttingDown,
+            "A stopped package still accepts opens");
+        mount = {};
+        locator = {};
+
+        constexpr std::size_t length = 2 * 1024 * 1024 + 3;
+        VansReadBufferLease buffer;
+        Require(!io.AllocateBuffer(channel, length, buffer), "Cannot acquire packed read buffer");
+        Require(io.ReadAtAsync(channel, opened.file, sync.Size(), 1, buffer, id).code == VansIOErrorCode::InvalidRange &&
+            buffer && VansReadAt(sync, sync.Size(), nullptr, 1).code == VansIOErrorCode::InvalidRange,
+            "Invalid packed range was accepted or consumed the buffer");
+        std::string expected(length, 0), actual(length, 0);
+        for (std::uint64_t pos = 0; pos < sync.Size();)
+        {
+            const auto n = std::min<std::uint64_t>(sync.Size() - pos, length);
+            Require(!VansReadAt(reference, pos, expected.data(), n) && !VansReadAt(sync, pos, actual.data(), n) &&
+                expected.compare(0, n, actual, 0, n) == 0, "Synchronous packed data mismatch");
+            Require(!io.ReadAtAsync(channel, opened.file, pos, n, buffer, id), "Packed submit failed");
+            auto result = WaitFor(io, channel, id);
+            Require(!result.error && result.bytesRead == n &&
+                expected.compare(0, n, result.buffer.Data(), n) == 0, "Async packed data mismatch");
+            buffer = std::move(result.buffer);
+            pos += n;
+        }
+        Require(!io.ReadAtAsync(channel, opened.file, 7, length, buffer, id), "Cancel submit failed");
+        const bool accepted = io.Cancel(id);
+        auto cancelled = WaitFor(io, channel, id);
+        Require(accepted ? cancelled.error.code == VansIOErrorCode::Cancelled :
+            (!cancelled.error && cancelled.bytesRead == length), "Invalid cancellation completion");
+        cancelled = {};
+        opened = {};
+        io.CloseChannel(channel);
+        WaitUntil([&] { return io.IsChannelDrained(channel); });
+        Require(!VansReadAt(sync, 0, actual.data(), 1) && !VansReadAt(reference, 0, expected.data(), 1) &&
+            actual.front() == expected.front(), "Closing one lease affected a second packed reader");
+        // Reuse fixed buffers. Compare identical offsets after checking every byte above.
+        const auto measure = [&](const char* provider, const VansReadFileLease& file, std::size_t size, bool random)
+        {
+            using Clock = std::chrono::steady_clock;
+            const std::size_t count = random ? 2048 : 256;
+            std::vector<double> timings(count);
+            std::uint64_t seed = 47;
+            for (std::size_t i = 0; i < count; ++i)
+            {
+                seed = seed * 6364136223846793005ULL + 1;
+                const auto pos = random ? seed % (file.Size() - size + 1) : (i % (file.Size() / size)) * size;
+                const auto start = Clock::now();
+                const auto error = VansReadAt(file, pos, actual.data(), size);
+                timings[i] = std::chrono::duration<double, std::micro>(Clock::now() - start).count();
+                Require(!error, "Benchmark read failed");
+            }
+            double us = 0;
+            for (auto time : timings) us += time;
+            std::sort(timings.begin(), timings.end());
+            std::cout << "ReadAt provider=" << provider << " bytes=" << size << " random=" << random
+                << " count=" << count << " MiBps=" << size * count * 1e6 / (us * 1048576.0)
+                << " medianUs=" << timings[count / 2] << " p95Us=" << timings[count * 95 / 100]
+                << " p99Us=" << timings[count * 99 / 100] << " maxUs=" << timings.back() << '\n';
+        };
+        for (const auto size : {4096u, 131072u, 1048576u})
+        {
+            measure("directory", reference, size, size != 1048576);
+            measure("archive", sync, size, size != 1048576);
+        }
+        std::cout << "Packed locator, retained leases, range parity and drain passed. Bytes=" << sync.Size()
+                  << " cancelled=" << accepted << '\n';
+        return true;
+    }
+    catch (const std::exception& error)
+    {
+        std::cerr << "Packed read failed: " << error.what() << '\n';
+        return false;
+    }
+}

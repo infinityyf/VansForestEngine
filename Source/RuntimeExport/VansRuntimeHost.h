@@ -23,6 +23,7 @@ namespace Vans
 {
 class VansRuntimeWindow;
 class VansPackageReadLease;
+struct VansPackagedResourcePlan;
 
 class VansRuntimeHost final
 {
@@ -75,9 +76,10 @@ class VansRuntimeHost final
 	VansRuntimeServices m_Services;
 	VansRuntimeLifecycleState m_State = VansRuntimeLifecycleState::Stopped;
 	VansDirectoryMount m_ContentMount;
+	std::filesystem::path m_BinaryRoot;
 	std::unique_ptr<VansPackageReadLease> m_PackageReadLease;
 	std::string m_LoadedScene;
-	std::string m_ResourcePlan;
+	std::unique_ptr<VansPackagedResourcePlan> m_ResourcePlan;
 	std::string m_ProjectRoot;
 	std::string m_LastError;
 	std::unique_ptr<VansRuntimeWindow> m_Window;

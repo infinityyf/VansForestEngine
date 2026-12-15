@@ -152,7 +152,8 @@ namespace VansGraphics
 		bool hasRainPrecipitation = false;
 		bool usesUnifiedTransparency = false;
         bool usesResolvedTemporalSurfaces=false;
-        bool usesFixedWorldGI=false;
+        bool usesRayTracingGI = false;
+        bool usesFixedWorldGI = false;
 
 		bool Any() const
 		{

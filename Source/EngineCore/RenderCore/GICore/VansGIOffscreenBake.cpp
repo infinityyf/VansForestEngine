@@ -117,7 +117,7 @@ namespace VansGraphics
             auto settings = scene.GetGISettings();
             const auto sourceRegions = BuildActiveGIRegionOrder(settings);
             const bool fixed = settings.mode == VansGIMode::FixedWorldDDGI;
-            if (!fixed && sourceRegions.empty())
+            if (!m_Device.SupportsRayTracing() || (!fixed && sourceRegions.empty()))
             {
                 m_Probes.InitializeEmptyGIResources(m_Device, command);
                 return true;

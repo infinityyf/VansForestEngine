@@ -13,6 +13,7 @@ struct VansPackageManifest
     std::string generatedAt;
     std::string binaryRoot = "Binaries/Windows";
     std::string scene;
+    std::string contentArchive = "Resources.fpak";
     std::string resourcePlan;
     std::string resourcePlanReport;
 	std::string shaderArtifacts;

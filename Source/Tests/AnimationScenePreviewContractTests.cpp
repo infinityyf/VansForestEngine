@@ -630,7 +630,7 @@ void TestLocalAnimatorSceneGpu(VansGraphics::VansVKDevice& device, const std::st
 {
     VANS_INIT_MAIN_THREAD();
     VANS_SET_FRAME_PHASE(VansFramePhase::GameLogic);
-    Check(captureFrames >= 2 && captureFrames <= 195, "Native facial capture frames must be in [2,195]");
+    Check(captureFrames >= 2 && captureFrames <= 290, "Native office capture frames must be in [2,290]");
     {
     auto owner = std::make_unique<VansTests::ScenePreviewFixture>(device);
     auto& fixture = *owner;
@@ -650,7 +650,6 @@ void TestLocalAnimatorSceneGpu(VansGraphics::VansVKDevice& device, const std::st
     } endEvaluation{fixture.scene, node};
     auto* face = node.GetLocalAnimators().Find("face");
     Check(face && face->IsLocalPoseOnly(), "Scene did not assemble the independent face instance");
-    node.GetController()->SetFloat("TieDemoWeight", 1);
     std::ifstream sequence(std::filesystem::path(projectRoot) / "Assets/Characters/OfficeMale/Face/OfficeMale_Enzo.vtimeline");
     const std::string canonical((std::istreambuf_iterator<char>(sequence)), std::istreambuf_iterator<char>());
     const std::string preview = "LocalAnimator.Native";
@@ -761,17 +760,32 @@ void TestLocalAnimatorSceneGpu(VansGraphics::VansVKDevice& device, const std::st
     evaluate(120000, 0);
     SubmitPreviewFrame(fixture, "local-body");
     Check(fixture.renderer.ExecuteRenderThreadTransaction(std::make_unique<VansTests::CaptureEditorFrame>(output / "body_and_face.ppm")), "Body/face capture failed");
-    cameraAt(head + forward, head - glm::vec3(0, .025f, 0), 28);
+    // 短对白特写跟随头部，完整起身表演用固定机位检查座椅、脚步和结束位置。
+    node.GetController()->SetFloat("RiseSpeed", 1);
+    if (captureFrames > 195)
+    {
+        const auto size = device.GetUpscalerOutputExtent();
+        Check(size.width && size.height, "Office preview has no display extent");
+        fixture.camera.SetAspectRatio(static_cast<float>(size.width) / size.height);
+        cameraAt(glm::vec3(ownerWorld * glm::vec4(2.62f, 1.68f, 4.15f, 1)),
+            glm::vec3(ownerWorld * glm::vec4(.57f, .78f, .89f, 1)), 45);
+    }
     for (int frame = 0; frame < captureFrames; ++frame)
     {
-        evaluate(frame * 2000, frame == 0 ? 0 : 1.0f / 30);
+        evaluate(frame * 2000 % 388800, frame == 0 ? 0 : 1.0f / 30);
+        if (captureFrames <= 195)
+        {
+            const auto current = node.GetFinalPoseView();
+            const auto focus = glm::vec3(ownerWorld * (*current.modelTransforms)[node.GetSkeleton().FindBoneIndex("head")][3]);
+            cameraAt(focus + forward, focus - glm::vec3(0, .025f, 0), 28);
+        }
         Check(audio->m_Source.GetVoice() && !audio->m_Source.GetVoice()->IsPlaying(), "Paused audio capture transport advanced");
         SubmitPreviewFrame(fixture, "local-face");
         char name[40]; std::snprintf(name, sizeof(name), "frame_%04d.ppm", frame);
         Check(fixture.renderer.ExecuteRenderThreadTransaction(std::make_unique<VansTests::CaptureEditorFrame>(output / "frames" / name)), "Face native capture failed");
     }
     std::ofstream(output / "native_result.json") << nlohmann::json({ {"status", "PASS"}, {"frames", captureFrames}, {"fps", 30},
-        {"scene", "original project default scene"}, {"body", "existing walk, unchanged asset"},
+        {"scene", "project default scene"}, {"body", "OfficeMale_SitToStand"},
         {"face", "independent LocalPose Animator"}, {"audioPauseSeekResumeRestore", true},
         {"capture", "native final display at shared Timeline sample positions; original audio is muxed for review"} }).dump(2);
     std::cout << "LOCAL_ANIMATOR_NATIVE_PASS frames=" << captureFrames << '\n';
@@ -786,11 +800,15 @@ void TestLocalAnimatorSceneGpu(VansGraphics::VansVKDevice& device, const std::st
     auto* audio = object ? object->GetComponent<VansScriptAudioComponent>() : nullptr;
     Check(animation && animation->m_AnimNode && audio, "Runtime face owner missing");
     auto& node = *animation->m_AnimNode;
-    node.GetController()->SetFloat("TieDemoWeight", 1);
     const std::string component = "6aefba0c-b053-5462-897a-a041d09a44f7";
-    Check(runtime.scene.PlayRuntimeTimeline(component, true), "Runtime dialogue component Play failed");
     Vans::VansSceneRuntimeFramePort port(&runtime.scene, &runtime.scripts);
     const Vans::VansRuntimeFramePolicy policy{true, true, true, false};
+    // 先运行角色 on_start，让入门脚本初始化坐姿，再模拟同一帧的身体与对白启动。
+    Vans::VansRuntimeFrameScheduler::RunGameplay(port, nullptr, policy, {1.0 / 30});
+    runtime.scene.EvaluateAnimations(1.0f / 30);
+    Check(!audio->m_Source.GetVoice(), "Runtime dialogue started before office entry");
+    node.GetController()->SetFloat("RiseSpeed", 1);
+    Check(runtime.scene.PlayRuntimeTimeline(component, true), "Runtime dialogue component Play failed");
     glm::mat4 firstJaw(1), firstPelvis(1);
     float jawMotion = 0, bodyMotion = 0;
     const int jaw = node.GetSkeleton().FindBoneIndex("FACIAL_C_Jaw");

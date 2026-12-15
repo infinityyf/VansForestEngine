@@ -4,6 +4,17 @@ include_guard(GLOBAL)
 # the same change; configure fails for missing, duplicate, or unowned sources.
 include("${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/IOCore/VansIOSources.cmake")
 
+set(FOREST_UPSCALER_BACKEND_SOURCES
+    "${CMAKE_CURRENT_SOURCE_DIR}/Source/Graphics/Vulkan/VansStreamlineRuntime.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/RenderCore/VulkanCore/VansVKUpscalerIntegration.cpp"
+)
+set(FOREST_MEDIA_FULL_SOURCES
+    "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/MediaCore/VansMediaDecodeSession.cpp"
+)
+set(FOREST_MEDIA_FLAC_SOURCES
+    "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/MediaCore/VansFlacDecodeSession.cpp"
+)
+
 set(FOREST_RUNTIME_CORE_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/SceneCore/VansScenePostProcessComponentConfig.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/PostProcessCore/VansPostProcessCompositor.cpp"
@@ -105,6 +116,7 @@ set(FOREST_RUNTIME_CORE_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/AnimationCore/VansSkinnedMeshLoader.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/AssetCore/Importers/Shader/VansShaderArtifactCache.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/AssetCore/Importers/Shader/VansShaderCompiler.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/AssetCore/VansTextureImportSettings.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/AssetCore/Importers/VansTextureArtifact.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/AssetCore/Importers/VansTextureCooker.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/AssetCore/Importers/VansTextureMipSource.cpp"
@@ -189,7 +201,6 @@ set(FOREST_RUNTIME_CORE_SOURCES
 	"${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/TimelineRuntime/VansTimelineSampleExtension.cpp"
 	"${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/TimelineRuntime/VansTimelineWriterRegistry.cpp"
 	"${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/Timeline/VansEngineTimelineRegistry.cpp"
-	"${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/MediaCore/VansMediaDecodeSession.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/AudioCore/VansAudioManager.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/AudioCore/VansAudioMixConfig.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/AudioCore/VansAudioNode.cpp"
@@ -493,7 +504,6 @@ set(FOREST_RUNTIME_CORE_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/RenderCore/VulkanCore/VansVKDescriptorManager.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/RenderCore/VulkanCore/VansVKDevice.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/RenderCore/VulkanCore/VansGpuProfiler.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/RenderCore/VulkanCore/VansVKUpscalerIntegration.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/RenderCore/VulkanCore/VansVKImage.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/RenderCore/VulkanCore/VansVKMemoryAllocator.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/RenderCore/VulkanCore/VansVKMemoryManager.cpp"
@@ -629,7 +639,6 @@ set(FOREST_RUNTIME_CORE_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/Util/VansSceneViewMath.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/VansTimer.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/Graphics/Vulkan/VansVKFunctions.cpp"
-	"${CMAKE_CURRENT_SOURCE_DIR}/Source/Graphics/Vulkan/VansStreamlineRuntime.cpp"
 )
 
 set(FOREST_ASSET_AUTHORING_SOURCES
@@ -789,7 +798,11 @@ set(FOREST_EDITOR_CORE_SOURCES
 )
 
 set(FOREST_PACKAGING_CORE_SOURCES
+    "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/PackagingCore/VansAudioCooker.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/PackagingCore/VansRuntimePackagePlan.cpp"
 	"${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/PackagingCore/VansGamePackageBuilder.cpp"
+	"${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/PackagingCore/VansPakWriter.cpp"
+	"${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/PackagingCore/VansFrozenPackage.cpp"
 	"${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/PackagingCore/VansPackagePublication.cpp"
 	"${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/PackagingCore/VansGameplayAssetPackageCooker.cpp"
 )
@@ -799,6 +812,7 @@ set(FOREST_RUNTIME_EXPORT_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/RuntimeExport/VansRuntimeHost.cpp"
 )
 
+set(FOREST_COOKED_AUDIO_TEST_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/Source/Tests/CookedAudioContract.cpp")
 set(FOREST_PLUGIN_TEST_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/Source/Tests/PluginContractTests.cpp")
 
 set(FOREST_CONTRACT_TEST_SOURCES

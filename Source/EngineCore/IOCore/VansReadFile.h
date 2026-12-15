@@ -5,6 +5,7 @@
 #include <filesystem>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace Vans
 {
@@ -21,6 +22,7 @@ enum class VansIOErrorCode
     Cancelled,
     WouldBlock,
     ShuttingDown,
+    CorruptData,
     IOError
 };
 
@@ -74,6 +76,7 @@ struct VansReadFileState;
 struct VansDirectoryMountState;
 struct VansAsyncIOState;
 class VansDirectoryMount;
+class VansContentLocator;
 
 class VansReadFileLease
 {
@@ -85,6 +88,7 @@ public:
 private:
     friend struct VansAsyncIOState;
     friend VansIOError VansOpenRead(const std::filesystem::path&, VansReadFileLease&);
+    friend VansIOError VansOpenRead(const VansContentLocator&, VansReadFileLease&);
     friend VansIOError VansReadAt(const VansReadFileLease&, std::uint64_t, void*, std::size_t);
 
     std::shared_ptr<VansReadFileState> m_State;
@@ -109,6 +113,9 @@ class VansDirectoryMount
 public:
     explicit operator bool() const noexcept { return static_cast<bool>(m_State); }
     std::filesystem::path Root() const;
+    bool BindContentRoot() const;
+    bool ContainsDirectory(const std::filesystem::path& entry) const;
+    bool ContainsPacked(const std::filesystem::path& entry) const;
     VansIOError ResolvePath(const std::filesystem::path& entry, std::filesystem::path& path) const;
     VansIOError Locate(const std::filesystem::path& entry, VansContentLocator& locator) const;
     VansIOError OpenRead(const std::filesystem::path& entry, VansReadFileLease& file) const;
@@ -118,10 +125,19 @@ public:
     void StopAccepting() const noexcept;
 
 private:
+    friend VansIOError VansMountPackage(const std::filesystem::path&, const std::filesystem::path&, VansDirectoryMount&);
     friend VansIOError VansMountDirectory(const std::filesystem::path&, VansDirectoryMount&);
+    friend bool VansRouteContent(const std::filesystem::path&, VansDirectoryMount&, std::filesystem::path&);
+    friend std::vector<std::filesystem::path> VansListContentFiles(const std::filesystem::path&);
     std::shared_ptr<VansDirectoryMountState> m_State;
+    std::filesystem::path m_Prefix;
 };
 
+bool VansIsReadOnlyContent(const std::filesystem::path& path);
+bool VansContentIsFile(const std::filesystem::path& path);
+bool VansContentIsDirectory(const std::filesystem::path& path);
+std::vector<std::filesystem::path> VansListContentFiles(const std::filesystem::path& directory);
+VansIOError VansMountPackage(const std::filesystem::path& root, const std::filesystem::path& archive, VansDirectoryMount& mount);
 VansIOError VansMountDirectory(const std::filesystem::path& root, VansDirectoryMount& mount);
 VansIOError VansNormalizeContentEntry(const std::filesystem::path& entry, std::filesystem::path& normalized);
 VansIOError VansOpenRead(const std::filesystem::path& path, VansReadFileLease& file);

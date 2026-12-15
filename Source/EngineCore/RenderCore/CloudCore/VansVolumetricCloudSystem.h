@@ -23,6 +23,11 @@ namespace VansGraphics
 		bool Initialize(VansVKDevice& device, VansScene& scene,
 			const VansCloudShadowQualityConfig& quality,
 			std::uint32_t renderWidth, std::uint32_t renderHeight);
+		bool IsInitialized() const { return m_Initialized; }
+		bool Matches(const VansCloudShadowQualityConfig& quality, std::uint32_t width, std::uint32_t height) const
+		{
+			return m_Initialized && m_RenderWidth == width && m_RenderHeight == height && m_Quality.Key() == quality.Key();
+		}
 		bool Reinitialize(const VansCloudShadowQualityConfig& quality,
 			std::uint32_t renderWidth, std::uint32_t renderHeight);
 		void RecordShadow(VansVKCommandBuffer& commandBuffer);

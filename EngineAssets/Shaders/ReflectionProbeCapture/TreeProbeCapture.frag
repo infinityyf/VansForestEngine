@@ -1,6 +1,7 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_nonuniform_qualifier : require
+#include "../Common/TangentNormal.glsl"
 #include "ReflectionProbeTreeMaterial.glsl"
 
 layout(location = 0) in vec2 surfaceUV;
@@ -20,7 +21,7 @@ void main()
     int slot = materialIndex * 5;
     vec4 color = texture(globalPBRTextures[nonuniformEXT(slot)], surfaceUV);
     if (isLeaf && color.a < clamp(leaf.scattering.w, 0.0, 1.0)) discard;
-    vec3 normalTexel = texture(globalPBRTextures[nonuniformEXT(slot + 1)], surfaceUV).rgb * 2.0 - 1.0;
+    vec3 normalTexel = VansDecodeTangentNormal(texture(globalPBRTextures[nonuniformEXT(slot + 1)], surfaceUV).rgb);
     float metallic = material.metallic * texture(globalPBRTextures[nonuniformEXT(slot + 2)], surfaceUV).r;
     vec4 roughness = texture(globalPBRTextures[nonuniformEXT(slot + 3)], surfaceUV);
     vec4 ao = texture(globalPBRTextures[nonuniformEXT(slot + 4)], surfaceUV);

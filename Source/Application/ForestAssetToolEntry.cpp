@@ -89,6 +89,7 @@ namespace
 	enum class Command
 	{
 		Invalid,
+		CookTextures,
 		Rewrite,
 		Validate,
 		ImportAnimationFbx,
@@ -132,6 +133,7 @@ namespace
 		std::cout
 			<< "ForestAssetTool\n"
 			<< "Usage:\n"
+            << "  ForestAssetTool cook-textures --project <path> (--dry-run|--write)\n"
             << "  ForestAssetTool build-pcg-lods --project <path> --source <asset-relative-vplant> (--dry-run|--write)\n"
             << "  ForestAssetTool adapt-fixed-vegetation --project <path> --source <asset-relative-recipe> --settings <project-relative-plan> (--dry-run|--write)\n"
 			<< "  ForestAssetTool build-model-lods --project <path> --source <asset-relative-model> --material <guid>"
@@ -165,7 +167,8 @@ namespace
 			return false;
 		}
 		const std::string command = argv[1];
-		if (command == "rewrite-animation-assets") options.command = Command::Rewrite;
+		if (command == "cook-textures") options.command = Command::CookTextures;
+		else if (command == "rewrite-animation-assets") options.command = Command::Rewrite;
 		else if (command == "validate-animation-assets") options.command = Command::Validate;
 		else if (command == "import-animation-fbx") options.command = Command::ImportAnimationFbx;
 		else if (command == "bake-retarget-clips") options.command = Command::BakeRetargetClips;
@@ -347,6 +350,11 @@ namespace
 		if (options.projectRoot.empty())
 		{
 			error = "--project is required.";
+			return false;
+		}
+		if (options.command == Command::CookTextures && (modeCount != 1 || !options.sourcePath.empty()))
+		{
+			error = "cook-textures processes the project catalog and requires --dry-run or --write.";
 			return false;
 		}
 		if (options.command == Command::Rewrite && modeCount != 1)
@@ -1633,6 +1641,41 @@ namespace
 		{
 			std::cerr << "Invalid project root: " << options.projectRoot << '\n';
 			return 2;
+		}
+		if (options.command == Command::CookTextures)
+		{
+			Vans::VansProjectConfig config;
+			if (!config.LoadFromFile((projectRoot / "ForestProject.json").string()))
+				return 1;
+			Vans::VansAssetDatabase catalog(projectRoot / config.assetsRoot, projectRoot / config.importedArtifactRoot);
+			const auto scan = catalog.Scan(Vans::VansAssetOperationPolicy::ReadOnly(), options.write);
+			for (const auto& error : scan.errors)
+				std::cerr << error << '\n';
+			if (!scan) return 2;
+
+			std::size_t current = 0, pending = 0, failed = 0, source = 0;
+			for (const auto& record : catalog.All())
+			{
+				if (record.type != Vans::VansAssetType::Texture || record.state == Vans::VansAssetState::Missing)
+					continue;
+				if (!record.textureInputKey) { ++source; continue; }
+				if (!record.artifactPath.empty()) { ++current; continue; }
+				++pending;
+				if (!options.write)
+				{
+					std::cout << record.sourcePath.u8string() << '\n';
+					continue;
+				}
+				const auto result = catalog.EnsureTextureArtifact(record.guid);
+				if (!result.HasArtifact())
+				{
+					++failed;
+					std::cerr << record.sourcePath.u8string() << " " << result.error << '\n';
+				}
+			}
+			std::cout << "Textures current=" << current << " source=" << source
+				<< (options.write ? " prepared=" : " pending=") << pending - failed << " failed=" << failed << '\n';
+			return failed ? 1 : 0;
 		}
 		if (options.command == Command::ValidateLuaScript)
 		{

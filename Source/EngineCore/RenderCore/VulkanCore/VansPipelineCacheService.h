@@ -98,7 +98,6 @@ namespace VansGraphics
 		void MergeAndDestroyChildCachesLocked();
 		bool FlushLocked(VansPipelineCacheFlushReason reason);
 		void MarkPipelineCreatedLocked(VansPipelineCachePipelineKind kind);
-		void QuarantineInvalidCacheFile() const;
 
 		static std::filesystem::path ResolveCacheFilePath(const CacheIdentity& identity);
 		static uint64_t HashBytes(const uint8_t* data, size_t size);

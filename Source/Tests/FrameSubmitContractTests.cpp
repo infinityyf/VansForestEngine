@@ -1401,11 +1401,11 @@ bool TestAsyncComputeSubmitGraphContract()
         VansSubmitResourceAccess video{"VideoTexture0", VK_PIPELINE_STAGE_TRANSFER_BIT,
             VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
             true, false, true, false, VansPhysicalResourceIdentity::ForImage(image)};
-        const auto stable = VansGIFrameSubmission::BuildTrace(command, fence, {video});
+        const auto stable = VansGIFrameSubmission::BuildTrace(command, fence, {video}, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT);
         if (!stable.waits.empty() || stable.name != VansGIFrameSubmission::TraceName ||
             stable.signals != std::vector<VansSyncPoint>{VansSyncPoint::GITraceReady}) return false;
         video.write = true;
-        const auto streamed = VansGIFrameSubmission::BuildTrace(command, fence, {video});
+        const auto streamed = VansGIFrameSubmission::BuildTrace(command, fence, {video}, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR);
         constexpr VkPipelineStageFlags stages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR;
         if (streamed.waits.size() != 1u || streamed.waits[0].point != VansSyncPoint::DepthReady ||
             streamed.waits[0].stages != stages || streamed.resources.size() != 1u ||

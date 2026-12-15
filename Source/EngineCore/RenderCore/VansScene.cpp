@@ -365,76 +365,19 @@ bool VansGraphics::VansScene::InitializeEnvironmentRendering(VansVKDevice& devic
 {
 	ShutdownEnvironmentRendering();
 	m_AtmosphereSystem = std::make_unique<VansAtmosphereSystem>();
-	if (!m_AtmosphereSystem->Initialize(
-		device,
-		*this,
-		device.GetAtmosphereQualityConfig(),
-		device.GetRenderWidth(),
-		device.GetRenderHeight()))
-	{
-		m_AtmosphereSystem.reset();
-		return false;
-	}
 	m_NearMediaSystem = std::make_unique<VansNearMediaSystem>();
-	if (!m_NearMediaSystem->Initialize(
-		device,
-		*this,
-		device.GetNearMediaQualityConfig(),
-		device.GetRenderWidth(),
-		device.GetRenderHeight()))
-	{
-		m_NearMediaSystem.reset();
-		m_AtmosphereSystem->Shutdown();
-		m_AtmosphereSystem.reset();
-		return false;
-	}
 	m_VolumetricCloudSystem = std::make_unique<VansVolumetricCloudSystem>();
-	if (!m_VolumetricCloudSystem->Initialize(
-		device,
-		*this,
-		device.GetCloudShadowQualityConfig(),
-		device.GetRenderWidth(),
-		device.GetRenderHeight()))
+	const auto width = device.GetRenderWidth(), height = device.GetRenderHeight();
+	if (m_AtmosphereSystem->Initialize(device, *this, device.GetAtmosphereQualityConfig(), width, height) &&
+		m_NearMediaSystem->Initialize(device, *this, device.GetNearMediaQualityConfig(), width, height) &&
+		m_VolumetricCloudSystem->Initialize(device, *this, device.GetCloudShadowQualityConfig(), width, height) &&
+		BindEnvironmentDescriptors(device))
 	{
-		m_VolumetricCloudSystem.reset();
-		m_NearMediaSystem->Shutdown();
-		m_NearMediaSystem.reset();
-		m_AtmosphereSystem->Shutdown();
-		m_AtmosphereSystem.reset();
-		return false;
+		m_RainRenderSystem = std::make_unique<VansRainRenderSystem>();
+		if (m_RainRenderSystem->Initialize(*this)) return true;
 	}
-	for (std::uint32_t slot = 0; slot < m_GlobalDescriptorSets.size(); ++slot)
-	{
-		const VkDescriptorSet globalSet = m_GlobalDescriptorSets[slot];
-		m_AtmosphereSystem->BindGlobalDescriptors(
-			globalSet,
-			slot,
-			m_VolumetricCloudSystem->GetShadowDescriptor(),
-			m_VolumetricCloudSystem->GetResultDescriptor(),
-			m_NearMediaSystem->GetScatteringDescriptor(),
-			m_NearMediaSystem->GetOpticalDepthDescriptor());
-		m_NearMediaSystem->BindGlobalDescriptor(globalSet, slot);
-		m_VolumetricCloudSystem->BindGlobalDescriptors(globalSet, slot);
-	}
-	if (!m_AtmosphereSystem->SelectFrameGlobalDescriptorSet(
-		m_GlobalDescriptorSet, device.GetFrameResourceSlot()))
-	{
-		ShutdownEnvironmentRendering();
-		return false;
-	}
-	m_RainRenderSystem = std::make_unique<VansRainRenderSystem>();
-	if (!m_RainRenderSystem->Initialize(*this))
-	{
-		m_RainRenderSystem.reset();
-		m_VolumetricCloudSystem->Shutdown();
-		m_VolumetricCloudSystem.reset();
-		m_NearMediaSystem->Shutdown();
-		m_NearMediaSystem.reset();
-		m_AtmosphereSystem->Shutdown();
-		m_AtmosphereSystem.reset();
-		return false;
-	}
-	return true;
+	ShutdownEnvironmentRendering();
+	return false;
 }
 
 void VansGraphics::VansScene::ShutdownEnvironmentRendering()
@@ -461,30 +404,32 @@ void VansGraphics::VansScene::ShutdownEnvironmentRendering()
 	}
 }
 
-bool VansGraphics::VansScene::ReinitializeEnvironmentRendering(
-	const VansAtmosphereQualityConfig& quality,
-	std::uint32_t renderWidth,
-	std::uint32_t renderHeight)
+bool VansGraphics::VansScene::ReinitializeEnvironmentRendering(VansVKDevice& device)
 {
-	const bool hasAtmosphereSystem = m_AtmosphereSystem != nullptr;
-	const bool hasNearMediaSystem = m_NearMediaSystem != nullptr;
-	const bool hasVolumetricCloudSystem = m_VolumetricCloudSystem != nullptr;
-	if (!hasAtmosphereSystem && !hasNearMediaSystem && !hasVolumetricCloudSystem)
-		return true;
-	if (!hasAtmosphereSystem || !hasNearMediaSystem || !hasVolumetricCloudSystem)
-	{
-		VANS_LOG_ERROR("[Atmosphere] Environment subsystem ownership is incomplete during reinitialization");
+	if (!m_AtmosphereSystem && !m_NearMediaSystem && !m_VolumetricCloudSystem) return true;
+	if (!m_AtmosphereSystem || !m_NearMediaSystem || !m_VolumetricCloudSystem) return false;
+	const auto width = device.GetRenderWidth(), height = device.GetRenderHeight();
+	const auto& sky = device.GetAtmosphereQualityConfig();
+	const auto& media = device.GetNearMediaQualityConfig();
+	const auto& cloud = device.GetCloudShadowQualityConfig();
+	const bool updateSky = !m_AtmosphereSystem->Matches(sky, width, height);
+	const bool updateMedia = !m_NearMediaSystem->Matches(media, width, height);
+	const bool updateCloud = !m_VolumetricCloudSystem->Matches(cloud, width, height);
+	if (!updateSky && !updateMedia && !updateCloud) return true;
+	if (!device.WaitForDevice()) return false;
+	if ((updateCloud && !(m_VolumetricCloudSystem->IsInitialized()
+			? m_VolumetricCloudSystem->Reinitialize(cloud, width, height)
+			: m_VolumetricCloudSystem->Initialize(device, *this, cloud, width, height))) ||
+		(updateMedia && !m_NearMediaSystem->Initialize(device, *this, media, width, height)) ||
+		(updateSky && !(m_AtmosphereSystem->IsInitialized()
+			? m_AtmosphereSystem->ReinitializeViewResources(sky, width, height)
+			: m_AtmosphereSystem->Initialize(device, *this, sky, width, height))))
 		return false;
-	}
-	if (!m_VolumetricCloudSystem->Reinitialize(
-		m_RuntimeResourceDevice->GetCloudShadowQualityConfig(), renderWidth, renderHeight))
-		return false;
-	if (!m_NearMediaSystem->Reinitialize(
-		m_RuntimeResourceDevice->GetNearMediaQualityConfig(), renderWidth, renderHeight))
-		return false;
-	if (!m_AtmosphereSystem->ReinitializeViewResources(
-		quality, renderWidth, renderHeight))
-		return false;
+	return BindEnvironmentDescriptors(device) && (!m_RainRenderSystem || m_RainRenderSystem->RebindSceneTextures());
+}
+
+bool VansGraphics::VansScene::BindEnvironmentDescriptors(VansVKDevice& device)
+{
 	for (std::uint32_t slot = 0; slot < m_GlobalDescriptorSets.size(); ++slot)
 	{
 		const VkDescriptorSet globalSet = m_GlobalDescriptorSets[slot];
@@ -498,12 +443,7 @@ bool VansGraphics::VansScene::ReinitializeEnvironmentRendering(
 		m_NearMediaSystem->BindGlobalDescriptor(globalSet, slot);
 		m_VolumetricCloudSystem->BindGlobalDescriptors(globalSet, slot);
 	}
-	if (!m_AtmosphereSystem->SelectFrameGlobalDescriptorSet(
-		m_GlobalDescriptorSet, m_RuntimeResourceDevice->GetFrameResourceSlot()))
-		return false;
-	if (m_RainRenderSystem && !m_RainRenderSystem->RebindSceneTextures())
-		return false;
-	return true;
+	return m_AtmosphereSystem->SelectFrameGlobalDescriptorSet(m_GlobalDescriptorSet, device.GetFrameResourceSlot());
 }
 
 void VansGraphics::VansScene::InjectCamera(VansCamera* camera)
@@ -676,16 +616,16 @@ bool VansGraphics::VansScene::AdoptNodeMaterial(VansRenderNode& node,
     return true;
 }
 
-void VansGraphics::VansScene::LoadProjectAudioResources(
+bool VansGraphics::VansScene::LoadProjectAudioResources(
 	const std::vector<Vans::VansSceneAudioResourceRequest>& audios)
 {
-	m_AudioManager.Load(audios);
+	return m_AudioManager.Load(audios);
 }
 
-void VansGraphics::VansScene::LoadProjectVideoResources(
+bool VansGraphics::VansScene::LoadProjectVideoResources(
 	const std::vector<Vans::VansSceneVideoResourceRequest>& videos)
 {
-	m_VideoManager.Load(videos, m_RuntimeResourceDevice);
+	return m_VideoManager.Load(videos, m_RuntimeResourceDevice);
 }
 
 bool VansGraphics::VansScene::PrepareWorldShadowShaders(std::string& error)
@@ -2787,6 +2727,7 @@ std::unique_ptr<VansGraphics::VansRayTracingGeometry> VansGraphics::VansScene::P
     VkDevice device = vans_device->GetLogicDevice();
     std::vector<VkAccelerationStructureInstanceKHR> instances;
     auto candidate=std::make_unique<VansRayTracingGeometry>(vans_device);
+    if (!vans_device->SupportsRayTracing()) return candidate;
     const auto excludesCloth=[&](VansRenderNode* node)
     {const auto found=edits.clothExclusions.find(node);return found==edits.clothExclusions.end()?node->m_ClothRenderBinding!=nullptr:found->second;};
     const auto materialFor = [&](const VansRenderNode& node)

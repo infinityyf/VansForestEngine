@@ -9,8 +9,7 @@ namespace Vans::VansTextureArtifact
 {
 namespace
 {
-constexpr char Magic[8] = "VANSTEX";
-constexpr std::uint32_t FormatVersion = 2;
+constexpr char Magic[12] = "FOREST_TEX";
 constexpr std::uint64_t MipOffsetAlignment = 4;
 
 template <class UInt>
@@ -70,6 +69,19 @@ bool CalculateMipSize(VansCookedTextureFormat format, std::uint32_t width,
 }
 }
 
+VansCookedTextureFormat SelectFormat(int channels, bool srgb, bool compress, bool opaque)
+{
+    using Format = VansCookedTextureFormat;
+    switch (channels)
+    {
+    case 1: return !compress ? Format::R8 : srgb ? Format::Unknown : Format::BC4;
+    case 2: return !compress ? Format::RG8 : srgb ? Format::Unknown : Format::BC5;
+    case 3: return compress ? Format::BC1 : Format::RGBA8;
+    case 4: return !compress ? Format::RGBA8 : opaque ? Format::BC1 : Format::BC3;
+    default: return Format::Unknown;
+    }
+}
+
 std::uint32_t CountMips(std::uint32_t width, std::uint32_t height)
 {
     std::uint32_t count = 1;
@@ -123,7 +135,6 @@ const char* DecodeHeader(const void* data, std::size_t size, std::uint64_t fileS
         return "Cooked texture has an invalid header";
 
     const auto* bytes = static_cast<const std::uint8_t*>(data);
-    const auto version = ReadLittleEndian<std::uint32_t>(bytes + 8);
     Header header;
     header.format = static_cast<VansCookedTextureFormat>(ReadLittleEndian<std::uint32_t>(bytes + 12));
     header.width = ReadLittleEndian<std::uint32_t>(bytes + 16);
@@ -133,7 +144,7 @@ const char* DecodeHeader(const void* data, std::size_t size, std::uint64_t fileS
     header.tableOffset = ReadLittleEndian<std::uint64_t>(bytes + 40);
     header.dataOffset = ReadLittleEndian<std::uint64_t>(bytes + 48);
     header.dataSize = ReadLittleEndian<std::uint64_t>(bytes + 56);
-    if (version != FormatVersion || GetTexelBlock(header.format).bytes == 0 ||
+    if (GetTexelBlock(header.format).bytes == 0 ||
         header.width == 0 || header.height == 0 || header.mipCount == 0 ||
         header.mipCount > CountMips(header.width, header.height) ||
         header.dataSize == 0 || header.dataSize > MaxPayloadBytes)
@@ -196,7 +207,6 @@ const char* DecodeMipTable(const Header& header, const void* data, std::size_t s
 void AppendMetadata(std::string& bytes, const Header& header, const std::vector<VansCookedTextureMip>& mips)
 {
     bytes.append(Magic, sizeof(Magic));
-    AppendLittleEndian(bytes, FormatVersion);
     AppendLittleEndian(bytes, static_cast<std::uint32_t>(header.format));
     AppendLittleEndian(bytes, header.width);
     AppendLittleEndian(bytes, header.height);

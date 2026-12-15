@@ -61,8 +61,8 @@ bool TestDescriptorLayoutSharingContract()
     VansGraphics::vkCreateDescriptorSetLayout = Create;
     VansGraphics::vkDestroyDescriptorSetLayout = Destroy;
     VansGraphics::vkGetPhysicalDeviceProperties2 = GetProperties;
-    VkPhysicalDevice physical{}; VkDevice device{}; VkCommandBuffer command{};
-    manager->BindDevice(physical, device, command);
+    VkPhysicalDevice physical{}; VkDevice device{};
+    manager->BindDevice(physical, device);
     creates = destroys = 0;
     try
     {

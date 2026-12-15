@@ -730,6 +730,26 @@ namespace
             Check(bool(file),"Retained color fixture write failed");
         }
         auto& command=device.GetImmediateGraphicsCommandBuffer();
+        const VkFormat rawFormats[] = { VK_FORMAT_R8_UNORM, VK_FORMAT_R8G8_UNORM,
+            VK_FORMAT_R8G8B8A8_UNORM, VK_FORMAT_R8G8B8A8_UNORM };
+        const VkFormat blockFormats[] = { VK_FORMAT_BC4_UNORM_BLOCK, VK_FORMAT_BC5_UNORM_BLOCK,
+            VK_FORMAT_BC1_RGB_UNORM_BLOCK, VK_FORMAT_BC3_UNORM_BLOCK };
+        for (int channels = 1; channels <= 4; ++channels)
+        for (bool compress : {false, true})
+        for (bool mipmapped : {false, true})
+        {
+            VansTexture::TextureLoadDesc desc;
+            desc.path = sourcePath.string();
+            desc.isSRGB = false;
+            desc.importChannel = channels;
+            desc.useCompress = compress;
+            desc.needMip = mipmapped;
+            VansTexture texture;
+            Check(texture.LoadTexture(command, desc), "Source texture upload failed");
+            const auto& info = texture.GetImage().GetImageCreateInfo();
+            Check(info.format == (compress ? blockFormats : rawFormats)[channels - 1] &&
+                info.mipLevels == (mipmapped ? 2u : 1u), "Source upload ignored channel or mip settings");
+        }
         for(bool srgb:{false,true})
         {
             Vans::VansAssetMeta meta;
@@ -755,11 +775,11 @@ namespace
                 desc.retainRgba8Pixels=true;desc.needMip=true;
                 if(path!=0){desc.cookedPath=cooked.artifactPath.string();desc.path=(fixture.path/"source-must-not-be-read.tga").string();}
                 VansTexture source;
-                if(path!=2)source.LoadTexture(command,desc);
+                if(path!=2)Check(source.LoadTexture(command,desc),"Retained texture upload failed");
                 else
                 {
                     VansTextureMipChainUpload upload;std::vector<uint8_t> storage;
-                    Check(source.TryPrepareCookedBatchUpload(device,desc,upload,storage),"Color batch preparation failed");
+                    Check(source.TryPrepareMipChainUpload(device,desc,upload,storage),"Color batch preparation failed");
                     Check(device.SubmitTextureMipChainUploadBatch(command,{upload}),"Color batch submission failed");
                 }
                 const auto& retained=source.GetRetainedRgba8Image();
@@ -4128,8 +4148,11 @@ bool TestGIDirectionalResourcesGpuContract()
     {std::cerr<<"GI_DIRECTIONAL_RESOURCES_GPU_FAIL: "<<error.what()<<std::endl;return false;}
 }
 
-static bool RunGIProbeResourcesGpuContract(bool sourceOverlayOnly, bool fixedWorldCacheOnly)
+enum class ResourceTest { Full, SourceOverlay, FixedWorldCache, TextureUpload };
+
+static bool RunGIProbeResourcesGpuContract(ResourceTest test)
 {
+    const bool fixedWorldCacheOnly = test == ResourceTest::FixedWorldCache;
     try
     {
 #ifndef _DEBUG
@@ -4173,7 +4196,19 @@ static bool RunGIProbeResourcesGpuContract(bool sourceOverlayOnly, bool fixedWor
             VkInstance instance;VkDebugUtilsMessengerEXT& handle;PFN_vkDestroyDebugUtilsMessengerEXT destroy;
             ~MessengerLifetime(){if(handle)destroy(instance,handle,nullptr);}
         } messengerLifetime{device->GetInstance(),messenger,destroyMessenger};
-        if(sourceOverlayOnly)
+        if (test == ResourceTest::TextureUpload)
+        {
+            VerifyColorUploadPaths(*device);
+            VerifyRetainedColorEncoding(*device);
+            Check(errors == 0, "Vulkan validation errors during texture upload");
+            destroyMessenger(device->GetInstance(), messenger, nullptr);
+            messenger = VK_NULL_HANDLE;
+            device.reset();
+            m_GraphicsDevice = nullptr;
+            std::cout << "[TextureUploadGPU] PASS: 16 raw/block channel and mip combinations, retained color and LUT\n";
+            return true;
+        }
+        if (test == ResourceTest::SourceOverlay)
         {
             auto& shaders=VansShaderManager::Get();
             shaders.RegisterComputeShader("GIPointLight","EngineAssets/Shaders/GIPointLight",sizeof(VansGIProbeDispatchParameters));
@@ -4536,10 +4571,15 @@ static bool RunGIProbeResourcesGpuContract(bool sourceOverlayOnly, bool fixedWor
 
 bool TestGIProbeResourcesGpuContract(bool sourceOverlayOnly)
 {
-    return RunGIProbeResourcesGpuContract(sourceOverlayOnly, false);
+    return RunGIProbeResourcesGpuContract(sourceOverlayOnly ? ResourceTest::SourceOverlay : ResourceTest::Full);
 }
 
 bool TestGIFixedWorldLayoutCacheGpuContract()
 {
-    return RunGIProbeResourcesGpuContract(false, true);
+    return RunGIProbeResourcesGpuContract(ResourceTest::FixedWorldCache);
+}
+
+bool TestTextureUploadGpuContract()
+{
+    return RunGIProbeResourcesGpuContract(ResourceTest::TextureUpload);
 }

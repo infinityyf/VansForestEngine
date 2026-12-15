@@ -1,5 +1,6 @@
 #ifndef CLOTH_SURFACE_INCLUDED
 #define CLOTH_SURFACE_INCLUDED
+#include "../Common/TangentNormal.glsl"
 #include "../BRDF/ClothBSDF.glsl"
 #include "ClothCoverage.glsl"
 #ifndef CLOTH_TEXTURE_SET
@@ -48,7 +49,7 @@ ClothSampledSurface SampleClothSurface(vec4 albedoTint, float roughnessScale,
     vec3 bitangent = normalize(cross(geometricNormal, tangent)) * handedness;
 
     vec3 normal_sample = texture(clothNormal, uv, mipBias).rgb;
-    normal_sample = normal_sample * 2.0 - 1.0;
+    normal_sample = VansDecodeTangentNormal(normal_sample);
     mat3 TBN           = mat3(tangent, bitangent, geometricNormal);
     vec3 normal        = normalize(TBN * normal_sample);
     float rotation = cloth.surface.z;

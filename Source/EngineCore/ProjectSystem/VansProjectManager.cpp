@@ -1,3 +1,4 @@
+#include "../IOCore/VansReadFile.h"
 #include "../NavigationCore/Storage/VansNavigationSettingsStorage.h"
 #include "VansProjectManager.h"
 #include <new>
@@ -219,7 +220,8 @@ VansProjectOpenResult VansProjectManager::OpenProject(const VansProjectOpenReque
 
 	VansSceneManager sceneManager;
 	sceneManager.SetDefaultScene(projectConfig.defaultScene);
-	sceneManager.DiscoverScenes(root + "Scenes");
+	if (request.m_Options.m_AssetLoadMode != VansProjectAssetLoadMode::None)
+		sceneManager.DiscoverScenes(root + "Scenes");
 	std::unique_ptr<VansAssetDatabase> assetDatabase;
 	std::unique_ptr<VansAssetDatabase> builtInAssetDatabase;
 	VansAssetObjectRepository assetObjectRepository;
@@ -232,7 +234,7 @@ VansProjectOpenResult VansProjectManager::OpenProject(const VansProjectOpenReque
 			request.m_Options.m_UseFingerprintCache);
 		for (const std::string& error : assetScan.errors)
 			VANS_LOG_ERROR("[AssetDatabase] " << error);
-		if (!assetScan && request.m_Options.m_AssetLoadMode == VansProjectAssetLoadMode::Catalog)
+		if (!assetScan)
 			return fail(VansProjectOpenFailure::AssetCatalog, "Project source asset catalog is invalid");
 		VANS_LOG("[AssetDatabase] Registered " << assetScan.registered << " assets, generated "
 											   << assetScan.generatedMeta << " meta files, cooked "
@@ -842,7 +844,7 @@ std::vector<RecentProjectEntry> VansProjectManager::GetRecentProjects() const
 bool VansProjectManager::ValidateProjectStructure(const std::string& rootPath) const
 {
 	std::string configFile = rootPath + "ForestProject.json";
-	if (!fs::exists(configFile))
+	if (!VansContentIsFile(configFile))
 	{
 		VANS_LOG_ERROR("[ProjectManager] ForestProject.json not found in " << rootPath);
 		return false;

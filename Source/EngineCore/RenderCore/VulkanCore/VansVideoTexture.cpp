@@ -27,7 +27,7 @@ bool VansVideoTexture::Open(VansVKDevice* device,
                              const std::string& filePath,
                              bool loop,
                              bool autoPlay,
-                             bool isSrgb)
+                             bool isSrgb, const Vans::VansReadFileLease& input)
 {
     if (!device || filePath.empty())
     {
@@ -45,7 +45,7 @@ bool VansVideoTexture::Open(VansVKDevice* device,
 
     auto decodeSession = std::make_unique<VansEngine::VansMediaDecodeSession>();
     std::string error;
-    if (!decodeSession->OpenVideo(filePath, error, &m_ShouldStop))
+    if (!decodeSession->OpenVideo(filePath, error, &m_ShouldStop, input))
     {
         VANS_LOG_ERROR("[VansVideoTexture] 打开视频失败: " << filePath << " (" << error << ")");
         return false;

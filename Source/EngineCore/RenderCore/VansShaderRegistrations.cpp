@@ -80,7 +80,7 @@ void VisitBuiltInShaderPrograms(VansShaderTargetCapabilities target, VansBuiltIn
     };
     const auto RegisterRayTracingShader = [&](std::string name, std::string path, int pushConstantSize = 0)
     {
-        visit(MakeRayTracingShaderEntry(std::move(name), std::move(path), pushConstantSize));
+        if (target.rayTracing) visit(MakeRayTracingShaderEntry(std::move(name), std::move(path), pushConstantSize));
     };
 
     RegisterComputeShaderFile("TerrainRvtBake", "EngineAssets/Shaders/Terrain/Rvt", "TerrainRvtBake.comp", 16);
@@ -771,7 +771,7 @@ void VisitBuiltInShaderPrograms(VansShaderTargetCapabilities target, VansBuiltIn
     RegisterComputeShaderFile("SSGIDirectionalProbeCache","EngineAssets/Shaders/SSGIProbeCache","SSGIDirectionalProbeCache.comp");
     RegisterComputeShaderFile("SSGIDirectionalReconstruct","EngineAssets/Shaders/SSGI","SSGIDirectionalReconstruct.comp");
     RegisterComputeShaderFile("SSGIPartitionProbeCache","EngineAssets/Shaders/SSGIProbeCache","SSGIPartitionProbeCache.comp",sizeof(uint32_t));
-    if (target.screenProbeRayQuery)
+    if (target.rayTracing && target.screenProbeRayQuery)
         RegisterComputeShaderFile("SSGIPartitionNearTrace","EngineAssets/Shaders/SSGIProbeCache","SSGIPartitionNearTrace.comp",4u*sizeof(uint32_t));
     RegisterComputeShaderFile("SSGIUniformProbeSurface","EngineAssets/Shaders/SSGIProbeCache","SSGIUniformProbeSurface.comp",sizeof(float));
     RegisterComputeShaderFile("SSGIPartitionReconstruct","EngineAssets/Shaders/SSGI","SSGIPartitionReconstruct.comp",sizeof(uint32_t));
@@ -780,13 +780,16 @@ void VisitBuiltInShaderPrograms(VansShaderTargetCapabilities target, VansBuiltIn
     RegisterComputeShaderFile("SSGIPartitionWorldFallbackReconstruct","EngineAssets/Shaders/SSGI","SSGIPartitionWorldFallbackReconstruct.comp");
     RegisterComputeShaderFile("SSGIReconstructCompare","EngineAssets/Shaders/SSGI","SSGIReconstructCompare.comp");
     RegisterComputeShaderFile("SSGIFilteredCoverage","EngineAssets/Shaders/SSGI","SSGIFilteredCoverage.comp");
-    RegisterComputeShader("GIReceiverVisibilityPrepare", "EngineAssets/Shaders/GIReceiverVisibilityPrepare", 32);
-    RegisterComputeShaderFile("GIReceiverVisibilityAlternate", "EngineAssets/Shaders/GIReceiverVisibilityPrepare",
-        "GIReceiverVisibilityAlternate.comp", 32);
-    RegisterComputeShader("GIReceiverVisibilityReproject", "EngineAssets/Shaders/GIReceiverVisibilityReproject", 80);
-    RegisterComputeShader("GIReceiverVisibilityInvalidate", "EngineAssets/Shaders/GIReceiverVisibilityInvalidate", 96);
-    RegisterRayTracingShader("GIReceiverBias", "EngineAssets/Shaders/GIReceiverBias");
-    RegisterRayTracingShader("GIReceiverVisibilityTrace", "EngineAssets/Shaders/GIReceiverVisibilityTrace");
+    if (target.rayTracing)
+    {
+        RegisterComputeShader("GIReceiverVisibilityPrepare", "EngineAssets/Shaders/GIReceiverVisibilityPrepare", 32);
+        RegisterComputeShaderFile("GIReceiverVisibilityAlternate", "EngineAssets/Shaders/GIReceiverVisibilityPrepare",
+            "GIReceiverVisibilityAlternate.comp", 32);
+        RegisterComputeShader("GIReceiverVisibilityReproject", "EngineAssets/Shaders/GIReceiverVisibilityReproject", 80);
+        RegisterComputeShader("GIReceiverVisibilityInvalidate", "EngineAssets/Shaders/GIReceiverVisibilityInvalidate", 96);
+        RegisterRayTracingShader("GIReceiverBias", "EngineAssets/Shaders/GIReceiverBias");
+        RegisterRayTracingShader("GIReceiverVisibilityTrace", "EngineAssets/Shaders/GIReceiverVisibilityTrace");
+    }
     RegisterComputeShader("SSGITemporal", "EngineAssets/Shaders/SSGITemporal");
     RegisterComputeShaderFile("SSGIAdvanceLighting", "EngineAssets/Shaders/SSGI", "SSGIAdvanceLighting.comp");
     RegisterComputeShader("SSGIAtrous", "EngineAssets/Shaders/SSGIAtrous", sizeof(VansGraphics::VansSSGIAtrousPushConstants));
@@ -946,9 +949,9 @@ bool PrepareBuiltInShaderArtifacts(const std::filesystem::path& engineRoot,
 }
 }
 
-void RegisterEngineShaders(bool registerScreenProbeRayQuery)
+void RegisterEngineShaders(VansGraphics::VansShaderTargetCapabilities target)
 {
     auto& reg = VansGraphics::VansShaderManager::Get();
-    VansGraphics::VisitBuiltInShaderPrograms({registerScreenProbeRayQuery}, VansGraphics::VansBuiltInShaderSet::Startup,
+    VansGraphics::VisitBuiltInShaderPrograms(target, VansGraphics::VansBuiltInShaderSet::Startup,
         [&](VansGraphics::VansShaderEntry&& entry) { reg.RegisterShader(std::move(entry)); });
 }

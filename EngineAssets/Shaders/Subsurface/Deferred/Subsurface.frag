@@ -3,6 +3,7 @@
 #extension GL_EXT_nonuniform_qualifier : require
 layout(early_fragment_tests) in;
 
+#include "../../Common/TangentNormal.glsl"
 #include "../../Common/CameraData.glsl"
 #include "../../Common/VansDrawSubmission.glsl"
 #include "../../Common/MotionVector.glsl"
@@ -42,7 +43,7 @@ void main()
     float ao = 1.0;
 
     vec3 normalSample = texture(globalPBRTextures[nonuniformEXT(mi * 5 + 1)], frag_uv, MaterialMipBias).rgb;
-    normalSample = normalSample * 2.0 - 1.0;
+    normalSample = VansDecodeTangentNormal(normalSample);
 
     mat3 TBN = mat3(normalize(tangent_ws), normalize(bitangent_ws), normalize(normal_ws));
     vec3 normal = normalize(TBN * normalSample);

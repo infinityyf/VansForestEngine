@@ -139,6 +139,13 @@ namespace Vans
 				"Project name must not be empty.");
 		}
 
+		if (config.packaging.runtimeProfile != VansRuntimeProfile::Full &&
+			config.packaging.runtimeProfile != VansRuntimeProfile::Compact)
+			AddDiagnostic(diagnostics, VansProjectConfigDiagnosticSeverity::Error,
+				"/packaging/runtimeProfile", "Unknown runtime profile.");
+		if (config.packaging.zstdLevel < 1 || config.packaging.zstdLevel > VansPackageSettings::MaxZstdLevel)
+			AddDiagnostic(diagnostics, VansProjectConfigDiagnosticSeverity::Error,
+				"/packaging/zstdLevel", "Zstd level must be between 1 and 19.");
 		ValidateRequiredPath(diagnostics, "/defaultScene", config.defaultScene);
 		ValidateRequiredPath(diagnostics, "/assetDatabase/assetsRoot", config.assetsRoot);
 		ValidateRequiredPath(diagnostics, "/assetDatabase/importedArtifactRoot", config.importedArtifactRoot);

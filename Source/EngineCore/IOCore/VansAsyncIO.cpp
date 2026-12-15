@@ -412,9 +412,24 @@ struct VansAsyncIOState
             uv_close(reinterpret_cast<uv_handle_t*>(&wake), nullptr);
     }
 
+    void FinishRead(VansRequest& request, std::size_t result)
+    {
+        request.result.bytesRead += result;
+        stats.actualBytes += result;
+        if (result < request.chunk)
+            ++stats.shortReads;
+        if (result == 0)
+            Complete(request, {VansIOErrorCode::UnexpectedEof});
+        else if (request.cancelled || request.result.bytesRead == request.length)
+            Complete(request, {});
+        else
+            Enqueue(request);
+    }
+
     void Dispatch(VansRequest& request)
     {
-        if (request.opening && request.locator)
+        if ((request.opening && request.locator) ||
+            (!request.opening && request.length && request.result.file.m_State->packed))
         {
             request.stage = VansRequestStage::Resolve;
             request.work.data = &request;
@@ -425,6 +440,21 @@ struct VansAsyncIOState
                 auto& req = *static_cast<VansRequest*>(work->data);
                 try
                 {
+                    if (!req.opening)
+                    {
+                        const auto done = req.result.bytesRead;
+                        req.chunk = std::min(req.length - done, VansMaxReadChunk);
+                        req.resolveError = VansReadAt(req.result.file, req.offset + done,
+                            req.result.buffer.m_State->bytes.data() + done, req.chunk);
+                        return;
+                    }
+                    if (VansBindPacked(*req.locator.m_Mount, req.locator.m_Entry, *req.result.file.m_State))
+                        return;
+                    if (req.locator.m_Mount->pak)
+                    {
+                        req.resolveError = {VansIOErrorCode::NotFound};
+                        return;
+                    }
                     std::filesystem::path path;
                     req.resolveError = VansResolveEntry(*req.locator.m_Mount, req.locator.m_Entry, path);
                     if (!req.resolveError)
@@ -448,6 +478,10 @@ struct VansAsyncIOState
                     req.cancelled |= owner.stopping;
                     if (req.cancelled || status < 0 || req.resolveError)
                         owner.Complete(req, status < 0 ? VansMapUVError(status) : req.resolveError);
+                    else if (!req.opening)
+                        owner.FinishRead(req, req.chunk);
+                    else if (req.result.file.m_State->packed)
+                        owner.Complete(req, {});
                     else
                         owner.StartFileStage(req, VansRequestStage::Open);
                 }
@@ -532,16 +566,7 @@ struct VansAsyncIOState
             Complete(request, VansReadMetadata(stat, request.result.file.m_State->metadata));
             break;
         case VansRequestStage::Read:
-            request.result.bytesRead += static_cast<std::size_t>(result);
-            stats.actualBytes += result;
-            if (static_cast<std::size_t>(result) < request.chunk)
-                ++stats.shortReads;
-            if (result == 0)
-                Complete(request, {VansIOErrorCode::UnexpectedEof});
-            else if (request.cancelled || request.result.bytesRead == request.length)
-                Complete(request, {});
-            else
-                Enqueue(request);
+            FinishRead(request, static_cast<std::size_t>(result));
             break;
         default:
             std::terminate();
@@ -723,6 +748,15 @@ VansIOError VansAsyncIO::OpenReadAsync(const VansIOChannel& channel, const std::
     VansIORequestId& id, VansIOPriority priority)
 {
     id = {};
+    VansDirectoryMount mount;
+    std::filesystem::path entry;
+    if (VansRouteContent(path, mount, entry))
+    {
+        VansContentLocator locator;
+        if (auto error = mount.Locate(entry, locator))
+            return error;
+        return OpenReadAsync(channel, locator, id, priority);
+    }
     std::string utf8;
     if (const auto error = VansEncodePath(path, utf8))
         return error;

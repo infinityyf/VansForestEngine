@@ -1,5 +1,6 @@
 #include "VansEnginePaths.h"
 
+#include "../IOCore/VansReadFile.h"
 #include <Windows.h>
 
 #include <array>
@@ -11,8 +12,7 @@ namespace
 {
 bool IsEngineRoot(const std::filesystem::path& candidate)
 {
-	std::error_code error;
-	return std::filesystem::is_directory(candidate / "EngineAssets", error) && !error;
+	return VansContentIsDirectory(candidate / "EngineAssets");
 }
 
 std::string NormalizeDirectory(const std::filesystem::path& path)

@@ -128,13 +128,19 @@ namespace
 
 		bool Load(const fs::path& runtimeDllPath)
 		{
-			SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_DEFAULT_DIRS | LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR);
-			AddDllDirectory(runtimeDllPath.parent_path().wstring().c_str());
-			module = LoadLibraryA(runtimeDllPath.string().c_str());
+			// 限定运行时及其间接依赖来源，避免开发机 PATH 掩盖漏打的 DLL。
+			if (!SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32))
+			{
+				std::cerr << "[ForestGameLauncher] Cannot configure DLL search directories" << std::endl;
+				return false;
+			}
+			module = LoadLibraryExW(runtimeDllPath.c_str(), nullptr,
+				LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
 			if (!module)
 			{
+				const DWORD code = ::GetLastError();
 				std::cerr << "[ForestGameLauncher] Cannot load runtime DLL: "
-					<< runtimeDllPath.string() << " (GetLastError=" << ::GetLastError() << ")" << std::endl;
+					<< runtimeDllPath.string() << " (GetLastError=" << code << ")" << std::endl;
 				return false;
 			}
 

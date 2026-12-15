@@ -176,7 +176,11 @@ void VansTextureStreaming::UpdateDemand(const std::vector<VansTextureStreamDeman
             texture.observedDimension = 0;
             texture.observedImportance = 0.0f;
         }
-        texture.observedDimension = (std::max)(texture.observedDimension, observation.dimension);
+        const auto& initial = texture.initialResident;
+        const auto required = observation.LongEdge(
+            texture.levels || !initial ? texture.width : initial->width,
+            texture.levels || !initial ? texture.height : initial->height);
+        texture.observedDimension = (std::max)(texture.observedDimension, required);
         texture.observedImportance = (std::max)(texture.observedImportance, observation.importance);
         if (texture.dormant)
         {
@@ -184,7 +188,7 @@ void VansTextureStreaming::UpdateDemand(const std::vector<VansTextureStreamDeman
             texture.retryAt = 0;
             Queue(observation.texture, texture);
         }
-        if (observation.dimension > m_Limits.tailDimension && !texture.demandTracked)
+        if (required > m_Limits.tailDimension && !texture.demandTracked)
         {
             m_Demanded.push_back(observation.texture);
             texture.demandTracked = true;
@@ -260,7 +264,14 @@ void VansTextureStreaming::SolveBudget(std::uint64_t bytes)
     std::size_t limited = 0;
     std::size_t demanded = 0, pending = 0;
     m_BudgetOrder.clear();
-    for (const auto& [id, texture] : m_Textures)
+    const auto applyBudget = [&](VansTextureStreamHandle id, Texture& texture, std::uint32_t target)
+    {
+        if (target == texture.budgetMip) return;
+        if (target > texture.budgetMip) texture.retryAt = 0;
+        texture.budgetMip = target;
+        Queue(id, texture);
+    };
+    for (auto& [id, texture] : m_Textures)
     {
         if (!texture.removed && !texture.failed && texture.demandTracked)
         {
@@ -276,10 +287,14 @@ void VansTextureStreaming::SolveBudget(std::uint64_t bytes)
                 bytes -= (std::min)(bytes, texture.initialResident->allocationBytes);
             continue;
         }
-        m_BudgetOrder.push_back(id);
-        const auto tail = texture.mipBytes[MipForDimension(texture, 0)];
-        bytes -= (std::min)(bytes, tail);
+        const auto tail = MipForDimension(texture, 0);
+        bytes -= (std::min)(bytes, texture.mipBytes[tail]);
         bytes -= (std::min)(bytes, m_Limits.imageAllocationPadding);
+        // All tails count towards residency. Only upgrades compete for the remaining bytes.
+        if (texture.demand > m_Limits.tailDimension && tail > 0)
+            m_BudgetOrder.push_back(id);
+        else
+            applyBudget(id, texture, tail);
     }
     std::sort(m_BudgetOrder.begin(), m_BudgetOrder.end(), [this](auto a, auto b)
     {
@@ -301,12 +316,7 @@ void VansTextureStreaming::SolveBudget(std::uint64_t bytes)
         if (target > wanted)
             ++limited;
         bytes -= texture.mipBytes[target] - texture.mipBytes[tail];
-        if (target == texture.budgetMip)
-            continue;
-        if (target > texture.budgetMip)
-            texture.retryAt = 0;
-        texture.budgetMip = target;
-        Queue(id, texture);
+        applyBudget(id, texture, target);
     }
     if (limited != m_BudgetLimitedCount)
     {

@@ -122,51 +122,32 @@ namespace VansGraphics
 		return true;
 	}
 
-	bool VansVKSurface::CheckVulkanSurfaceFormat(VkPhysicalDevice& physical_device, VkSurfaceFormatKHR& desired_surface_format)
+	bool VansVKSurface::CheckVulkanSurfaceFormat(VkPhysicalDevice& device, VkSurfaceFormatKHR& desired)
 	{
-		//color format , date type, color space : formate + color space = surface format
-		uint32_t  formats_count;
-		VkResult result = VansGraphics::vkGetPhysicalDeviceSurfaceFormatsKHR(physical_device, m_VansVKPresentSurface, &formats_count, nullptr);
-		if ((VK_SUCCESS != result) || (0 == formats_count))
-		{
-			VANS_LOG_ERROR("Could not get the number of supported surface formats.");
+		uint32_t count = 0;
+		if (vkGetPhysicalDeviceSurfaceFormatsKHR(device, m_VansVKPresentSurface, &count, nullptr) != VK_SUCCESS || !count)
 			return false;
-		}
-
-		std::vector<VkSurfaceFormatKHR> surface_formats(formats_count);
-		result = VansGraphics::vkGetPhysicalDeviceSurfaceFormatsKHR(physical_device, m_VansVKPresentSurface, &formats_count, &surface_formats[0]);
-		if ((VK_SUCCESS != result) || (0 == formats_count)) 
-		{
-			VANS_LOG_ERROR("Could not enumerate supported surface formats.");
+		std::vector<VkSurfaceFormatKHR> formats(count);
+		if (vkGetPhysicalDeviceSurfaceFormatsKHR(device, m_VansVKPresentSurface, &count, formats.data()) != VK_SUCCESS)
 			return false;
-		}
-
-		//if only VK_FORMAT_UNDEFINED, it support every formate
-		if((1 == surface_formats.size()) && (VK_FORMAT_UNDEFINED == surface_formats[0].format)) 
+		formats.resize(count);
+		// 最终呈现使用 blit，保持 sRGB 传递函数和原先的格式优先级。
+		for (auto format : { VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_B8G8R8A8_SRGB })
 		{
-			m_VansVKSwapChainImageFormat = desired_surface_format.format;
-			m_VansVKSwapChainColorSpace = desired_surface_format.colorSpace;
-		}
-		else
-		{
-			bool foundSurfaceFormat = false;
-			for (auto& surface_format : surface_formats)
+			VkFormatProperties props{};
+			vkGetPhysicalDeviceFormatProperties(device, format, &props);
+			if (!(props.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT)) continue;
+			for (const auto& candidate : formats)
 			{
-				if ((desired_surface_format.format == surface_format.format) && (desired_surface_format.colorSpace == surface_format.colorSpace))
-				{
-					m_VansVKSwapChainImageFormat = desired_surface_format.format;
-					m_VansVKSwapChainColorSpace = desired_surface_format.colorSpace;
-					foundSurfaceFormat = true;
-					break;
-				}
-			}
-			if (!foundSurfaceFormat)
-			{
-				VANS_LOG_ERROR("Could not found desired surface formats.");
-				return false;
+				if (candidate.colorSpace != desired.colorSpace ||
+					(candidate.format != format && candidate.format != VK_FORMAT_UNDEFINED)) continue;
+				m_VansVKSwapChainImageFormat = desired.format = format;
+				m_VansVKSwapChainColorSpace = desired.colorSpace;
+				return true;
 			}
 		}
-		return true;
+		VANS_LOG_WARN("[Vulkan] No blit-capable sRGB presentation format");
+		return false;
 	}
 
 	bool VansVKSurface::GetVulkanSwapChainImages(VkDevice& logical_device, VkSwapchainKHR& swapchain)

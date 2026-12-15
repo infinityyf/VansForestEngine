@@ -1,5 +1,6 @@
 #include "../../../Graphics/Vulkan/VansVKFunctions.h"
 #include "VansMesh.h"
+#include "../TextureStreaming/VansTextureStreamDemand.h"
 #include "../../AssetCore/Importers/VansStaticMeshSource.h"
 #include "../../AssetCore/Importers/VansMeshCacheFormat.h"
 #include "../../AssetCore/Importers/VansMeshCacheWriter.h"
@@ -227,6 +228,7 @@ namespace
 
 void VansGraphics::VansMesh::ResetLocalBounds()
 {
+	m_TextureUnitsPerUV = glm::vec2(0.0f);
 	m_HasLocalBounds = false;
 	m_LocalBoundsMin = glm::vec3(0.0f);
 	m_LocalBoundsMax = glm::vec3(0.0f);
@@ -295,6 +297,7 @@ void VansGraphics::VansMesh::RebuildLocalBoundsFromRawPositions()
 		ExpandLocalBounds(position);
 		positions.push_back(position);
 	}
+	m_TextureUnitsPerUV = VansGraphics::TextureUnitsPerUV(positions, m_MeshRawTexCoordData, m_MeshTriangleIndex);
 	RebuildLocalOBBFromPositions(positions);
 }
 

@@ -43,6 +43,7 @@ struct VansClothTextureImportSettings
 {
     bool linear = true;
     int channelCount = 4;
+    bool tangentXY = false;
 };
 // Validate the effective import settings before a texture enters a Cloth slot.
 // Pixel content (normal handedness / doubled fiber angle) is an authoring contract.

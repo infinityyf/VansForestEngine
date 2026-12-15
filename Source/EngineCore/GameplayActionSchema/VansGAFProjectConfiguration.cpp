@@ -1,3 +1,4 @@
+#include "../IOCore/VansReadFile.h"
 #include "VansGAFProjectConfiguration.h"
 
 #include "../GameplayActionCore/VansGAFExtensionRegistry.h"
@@ -236,7 +237,9 @@ bool LoadTemplateDirectory(
 		error = "GAF templateDirectory escapes the project or engine root";
 		return false;
 	}
-	const bool exists = std::filesystem::exists(candidate, pathError);
+	const bool packaged = VansIsReadOnlyContent(candidate);
+    const bool exists = packaged ? (VansContentIsDirectory(candidate) || VansContentIsFile(candidate))
+                                 : std::filesystem::exists(candidate, pathError);
 	if (pathError)
 	{
 		error = "GAF templateDirectory cannot be inspected: " + pathError.message();
@@ -244,7 +247,7 @@ bool LoadTemplateDirectory(
 	}
 	if (!exists) return true;
 	const std::filesystem::path directory =
-		std::filesystem::weakly_canonical(candidate, pathError);
+		packaged ? candidate : std::filesystem::weakly_canonical(candidate, pathError);
 	if (pathError)
 	{
 		error = "GAF templateDirectory cannot be resolved: " + pathError.message();
@@ -257,17 +260,15 @@ bool LoadTemplateDirectory(
 		error = "GAF templateDirectory escapes the project or engine root";
 		return false;
 	}
-	if (!std::filesystem::is_directory(directory))
+	if (!VansContentIsDirectory(directory))
 	{
 		error = "GAF templateDirectory is not a directory: " + directory.string();
 		return false;
 	}
 	std::vector<std::filesystem::path> files;
-	for (const std::filesystem::directory_entry& entry :
-		std::filesystem::directory_iterator(directory))
-		if (entry.is_regular_file() && IsTemplateFile(entry.path()))
-			files.push_back(entry.path());
-	std::sort(files.begin(), files.end());
+    for (const auto& file : VansListContentFiles(directory))
+        if (IsTemplateFile(file))
+            files.push_back(file);
 	std::unordered_set<std::string> externalKinds;
 	for (const std::filesystem::path& file : files)
 	{

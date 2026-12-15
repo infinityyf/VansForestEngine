@@ -59,7 +59,8 @@ namespace VansGraphics
         // 以实际发布的资源为准；无几何时作者配置不代表存在可采样探针。
         data.regionInfo.x = float(rayTracingContext.GetGIRegionCount());
         data.regionInfo.w = rayTracingContext.UsesSparseGI() ? 1.0f : 0.0f;
-        if (settings.mode==VansGIMode::FixedWorldDDGI && rayTracingContext.IsReady())
+        if (!SupportsRayTracing()) data.deferredProbeDebug.x = data.directionalReconstruction.x = 0.f;
+        if (m_SSGI.directional && rayTracingContext.IsReady())
         {
             for (uint32_t index = 0; index < rayTracingContext.GetGIRegionCount(); ++index)
             {
@@ -371,7 +372,7 @@ namespace VansGraphics
 		if (m_SSGI.probeCacheSets.size() < 2u * VansCommandRecordingConfig::MaximumFramesInFlight ||
 			m_SSGI.temporalSets.size() < 2u * VansCommandRecordingConfig::MaximumFramesInFlight ||
 			m_SSGI.sets.size() != VansCommandRecordingConfig::MaximumFramesInFlight ||
-			receiver.sets.size() != VansCommandRecordingConfig::MaximumFramesInFlight ||
+            (receiver.enabled && receiver.sets.size() != VansCommandRecordingConfig::MaximumFramesInFlight) ||
             ssgiResult == nullptr || !giDescriptors || hzbResult == nullptr || ssgiTemporalA == nullptr || ssgiTemporalB == nullptr ||
 
 			ssgiFilterResult == nullptr ||
@@ -1051,11 +1052,9 @@ void VansGraphics::VansVKDevice::UpdateGIReceiverVisibility(VansVKCommandBuffer&
         VANS_CPU_SCOPE(GIProfileScope(GICostStage::ReceiverRecord));
     auto& receiver = m_GIReceiverVisibility;
     const uint32_t slot = GetFrameResourceSlot();
-    if (!receiver.prepareShader || receiver.sets.size() <= slot) return;
+    if (!receiver.enabled || !receiver.prepareShader || receiver.sets.size() <= slot) return;
     UpdateGIReceiverDescriptorSet();
     const VkDescriptorSet receiverSet = receiver.sets[slot];
-    // 启动时的诊断关闭使用已清零的 header，连预计算和历史拷贝也跳过，便于测量真实增量。
-    if (!receiver.enabled) return;
     auto& work = m_RecordedGIConsumerWork.receiver;
     uint32_t worldRegions = 0;
     for (uint32_t index = 0; index < rayTracingContext.GetGIRegionCount(); ++index)

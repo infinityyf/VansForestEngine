@@ -54,6 +54,8 @@ struct Header
     std::uint64_t dataSize = 0;
 };
 
+// The fourth channel may be discarded only after verifying every alpha sample.
+VansCookedTextureFormat SelectFormat(int channels, bool srgb, bool compress, bool opaque = false);
 std::uint32_t CountMips(std::uint32_t width, std::uint32_t height);
 std::uint64_t AlignMipOffset(std::uint64_t offset);
 // 按文件顺序选择紧密排列的一个块矩形。整行超预算时切分列，尾部保留真实尺寸。

@@ -17,12 +17,13 @@ namespace VansGraphics
 
     struct VansShaderTargetCapabilities
     {
+        bool rayTracing = false;
         bool screenProbeRayQuery = false;
     };
 
     // A Windows distribution serves both device paths. The running device
     // decides which optional program to load.
-    inline constexpr VansShaderTargetCapabilities VansWindowsShaderTarget{true};
+    inline constexpr VansShaderTargetCapabilities VansWindowsShaderTarget{true, true};
 
     enum class VansBuiltInShaderSet { Startup, Package };
 

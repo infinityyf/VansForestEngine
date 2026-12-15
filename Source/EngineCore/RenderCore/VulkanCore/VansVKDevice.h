@@ -1,6 +1,7 @@
 #pragma once
 #include "../ShadowCore/VansWorldShadowCache.h"
 #include "../VansRenderSettings.h"
+#include "../VansShaderPrograms.h"
 #include <unordered_set>
 #include <unordered_map>
 #include <atomic>
@@ -94,12 +95,6 @@ namespace VansGraphics
 		VkImageLayout layout;
 		VkPipelineStageFlags stages;
 		VkAccessFlags access;
-	};
-
-	struct QueueInfo 
-	{
-		uint32_t FamilyIndex;
-		std::vector<float> Priorities;
 	};
 
 	class VansRenderPassManager;
@@ -323,7 +318,8 @@ namespace VansGraphics
 		bool PrepareTemporalUpscaleResources(VansVKCommandBuffer& commandBuffer);
 		void RecordFSRMasks(VansVKCommandBuffer& commandBuffer, VansFSRFrameInput& input);
 		void RestoreFSRDepthLayout(VansVKCommandBuffer& commandBuffer);
-		bool RecordFSRFallbackUpscale(VansVKCommandBuffer& commandBuffer);
+		void RecordTemporalUpscale(VansVKCommandBuffer& command);
+		bool CopyNativeOutput(VansVKCommandBuffer& commandBuffer);
 		void RecordDisplayPostProcess(VansVKCommandBuffer& commandBuffer);
 		void RecordFinalDisplayToSwapchain();
 		enum class FrameHistoryOutcome { NotSubmitted, GraphFailed, Accepted };
@@ -602,9 +598,16 @@ namespace VansGraphics
 
 		//获取device properties
 		VkPhysicalDeviceProperties GetDeviceProperties() { return m_DeviceProperties; }
-		const VkPhysicalDeviceFeatures& GetDeviceFeatures() const { return m_DeviceFeatures2.features; }
-        bool SupportsIndirectRayTracing() const { return m_RaytracingFeature.rayTracingPipelineTraceRaysIndirect == VK_TRUE; }
-        bool SupportsRayQuery() const { return m_RayQueryFeature.rayQuery == VK_TRUE; }
+		const VkPhysicalDeviceFeatures& GetDeviceFeatures() const { return m_EnabledFeatures; }
+        const VansShaderTargetCapabilities& GetShaderTarget() const { return m_ShaderTarget; }
+        bool SupportsRayTracing() const { return m_ShaderTarget.rayTracing; }
+        bool SupportsIndirectRayTracing() const { return m_IndirectRayTracing; }
+        bool SupportsRayQuery() const { return m_ShaderTarget.screenProbeRayQuery; }
+        VkPipelineStageFlags GIStages() const
+        {
+            return VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+                (SupportsRayTracing() ? VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR : 0u);
+        }
 
 		VkPhysicalDeviceRayTracingPipelinePropertiesKHR GetRayTracingProperties() { return m_RayTracingProperties; }
 		VkDeviceSize GetAccelerationStructureScratchAlignment() const
@@ -667,7 +670,6 @@ namespace VansGraphics
 
 		VkDeviceAddress GetAccelerationAddress(VkAccelerationStructureDeviceAddressInfoKHR* addressInfo);
 
-		VkDeviceAddress GetBufferAddress(VkBufferDeviceAddressInfo* bufferInfo);
 
 		void GetAccelerationStructureBuildSizes(VkAccelerationStructureBuildGeometryInfoKHR* buildInfo, uint32_t* maxPrimitiveCounts, VkAccelerationStructureBuildSizesInfoKHR* buildSizeInfo);
 
@@ -864,6 +866,7 @@ namespace VansGraphics
 				VansQueueRole queue;
 				const char* createName;
 				const char* resetName;
+                bool requiresRayTracing = false;
 			};
 			std::array<VansCommandEntry, 11> Entries()
 			{
@@ -876,8 +879,8 @@ namespace VansGraphics
 					{ vegetation, VansQueueRole::Compute, "Vegetation", "vegetation" },
 					{ earlyAux, VansQueueRole::Compute, "EarlyAux", "early auxiliary" },
 					{ asyncAtmosphere, VansQueueRole::Compute, "AsyncAtmosphere", "async atmosphere" },
-					{ giTrace, VansQueueRole::Compute, "GITrace", "GI geometry trace" },
-					{ giProbeUpdate, VansQueueRole::Compute, "GIProbeUpdate", "GI probe update" },
+					{ giTrace, VansQueueRole::Compute, "GITrace", "GI geometry trace", true },
+					{ giProbeUpdate, VansQueueRole::Compute, "GIProbeUpdate", "GI probe update", true },
 					{ giData, VansQueueRole::Compute, "GIData", "GI-data" }
 				}};
 			}
@@ -1065,31 +1068,24 @@ namespace VansGraphics
 		bool m_CalibratedTimestampsEnabled = false;
 		bool m_MemoryBudgetEnabled = false;
 		
-		//ray tracing相关的扩展
-		VkPhysicalDeviceRayTracingPipelineFeaturesKHR m_RaytracingFeature{};
-        VkPhysicalDeviceRayQueryFeaturesKHR m_RayQueryFeature{};
-		VkPhysicalDeviceAccelerationStructureFeaturesKHR m_AcceralteFeature;
-		VkPhysicalDeviceVulkan12Features m_Features12;
-		VkPhysicalDeviceVulkan11Features m_Features11;
-
-
-		VkPhysicalDeviceAccelerationStructurePropertiesKHR m_AccelerationProps;
-		VkPhysicalDeviceRayTracingPipelinePropertiesKHR m_RayTracingProperties;
-
-		VkPhysicalDeviceFeatures2 m_DeviceFeatures2;
-		VkPhysicalDeviceProperties2 m_DeviceProperties2;
-
+        VkPhysicalDeviceFeatures m_EnabledFeatures{};
+        VansShaderTargetCapabilities m_ShaderTarget{};
+        bool m_IndirectRayTracing = false;
+        bool m_HostQueryReset = false;
+        bool m_TimelineSemaphore = false;
+        VkPhysicalDeviceAccelerationStructurePropertiesKHR m_AccelerationProps{};
+        VkPhysicalDeviceRayTracingPipelinePropertiesKHR m_RayTracingProperties{};
 		VansVKSurface m_VansVKSurface;
 
-		VkInstance m_VansVKInstance;
+		VkInstance m_VansVKInstance = VK_NULL_HANDLE;
 
 #ifdef _DEBUG
 		VkDebugUtilsMessengerEXT m_DebugMessenger = VK_NULL_HANDLE;
 #endif
 
-		VkPhysicalDevice m_VansVKPhysicalDevice;
+		VkPhysicalDevice m_VansVKPhysicalDevice = VK_NULL_HANDLE;
 
-		VkDevice m_VansVKLogicDevice;
+		VkDevice m_VansVKLogicDevice = VK_NULL_HANDLE;
 		VansPipelineCacheService m_PipelineCacheService;
 
 		//queues
@@ -1147,23 +1143,15 @@ namespace VansGraphics
 		//get call avaliable extensions
 		bool CheckAvaliableInstanceExtensions(std::vector<VkExtensionProperties>& available_extensions);
 
-		bool CheckAvaliableInstanceLayer(std::vector<VkLayerProperties>& available_layers);
-
 		bool CheckAvaliableDeviceExtensions(VkPhysicalDevice device, std::vector<VkExtensionProperties>& available_extensions);
-
-		bool CheckAvalialeDeviceQueue(VkPhysicalDevice device, uint32_t& queue_family_index, VkQueueFlags desired_capabilty);
-
-		bool CheckPhysicDeviceFeature(VkPhysicalDevice device, bool rayQueryExtension);
 
 		bool IsExtensionSupported(const std::vector<VkExtensionProperties>& available_extensions, char const* desire_extension);
 
-		bool IsLayersSupported(const std::vector<VkLayerProperties>& available_layers, char const* desire_layer);
-
 		void RequestDeviceQueue(uint32_t queue_family_index, uint32_t queue_index, VkQueue& queue);
 
-		bool CreateVulkanInstance(std::vector<char const*>& desired_extensions, std::vector<char const*>& desired_layers);
+		bool CreateVulkanInstance(std::vector<char const*>& desired_extensions);
 
-		bool CreateVulkanLogicDevice(std::vector<char const*>& desired_extensions);
+		bool CreateVulkanLogicDevice();
 
 		bool InitVulkanLogicDevice();
 

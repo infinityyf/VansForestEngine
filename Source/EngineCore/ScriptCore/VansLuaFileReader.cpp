@@ -270,6 +270,25 @@ void VansInstallLuaFileReaders(lua_State* state)
     lua_pop(state, 2);
 }
 
+void VansSetLuaProjectBinaryRoot(lua_State* state, const std::filesystem::path& root)
+{
+    if (!state)
+        return;
+    lua_getglobal(state, "package");
+    if (lua_istable(state, -1))
+    {
+        if (root.empty())
+            lua_pushnil(state);
+        else
+        {
+            const auto directory = root.generic_u8string();
+            lua_pushlstring(state, directory.data(), directory.size());
+        }
+        lua_setfield(state, -2, "projectBinaryRoot");
+    }
+    lua_pop(state, 1);
+}
+
 void VansInstallLuaProjectSearchPath(lua_State* state, const std::filesystem::path& projectRoot,
     const std::vector<std::string>& relativeRoots, bool reloadModules)
 {
@@ -322,5 +341,6 @@ void VansInstallLuaProjectSearchPath(lua_State* state, const std::filesystem::pa
     lua_pop(state, 1);
     ForgetFileModules(state);
 
+    VansSetLuaProjectBinaryRoot(state, root.empty() ? std::filesystem::path{} : root / "Binaries" / "Windows");
     SetRegistryString(state, &projectPathKey, projectPath);
 }

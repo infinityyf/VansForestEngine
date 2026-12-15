@@ -6,7 +6,7 @@
 #include "../AssetCore/Serialization/VansSerializedValueAccess.h"
 #include "../AssetCore/Serialization/VansSerializedObjectReference.h"
 #include "../AssetCore/VansAssetMeta.h"
-#include "../AssetCore/VansTextureResidentMip.h"
+#include "../AssetCore/VansTextureUsage.h"
 #include "../AssetCore/VansAssetObjectRepository.h"
 #include "../AssetCore/VansAssetReference.h"
 #include "../AssetCore/VansBuiltInAssetCatalog.h"
@@ -488,58 +488,42 @@ namespace
 			}
 		};
 
+		const auto collectTexture = [&](const std::string& slot, const VansSerializedValue& texture)
+		{
+			VansAssetGuid textureGuid;
+			if (!TryReadAssetGuidReference(texture, textureGuid)) return;
+			const std::string guid = textureGuid.ToString();
+			const auto context = "Material '" + material.guid + "'.textures['" + slot + "']";
+			recordUse(guid, streamable ? StreamFallbackForSlot(slot) : VansTextureStreamFallback::None);
+			logTexture(slot, guid);
+			CollectIndexedAssetReference(texture, VansAssetType::Texture, context, recordsByGuid, result);
+			const auto record = recordsByGuid.find(guid);
+			if (record == recordsByGuid.end() || record->second.type != VansAssetType::Texture ||
+				record->second.state == VansAssetState::Missing) return;
+			const auto meta = ResolveMemoryAsset<VansAssetMeta>(objectRepository, record->second);
+			std::string error;
+			if (meta)
+			{
+				const auto usage = meta->ReadStringSetting("usage", "custom");
+				if (!TextureUsageMatchesSlot(usage, slot, material.materialType))
+					error = "incompatible texture usage '" + usage + "'";
+				else if (material.materialType == "cloth")
+					ValidateClothTextureImport(slot, *meta, error);
+			}
+			else if (material.materialType == "cloth")
+				error = "texture import metadata is not published";
+			if (!error.empty()) AppendDependencyError(result, context + " -> " + guid + ": " + error);
+		};
 		if (material.textures.kind == VansSerializedValue::Kind::Object)
 		{
 			for (const auto& [slot, texture] : material.textures.objectFields)
-			{
-				VansAssetGuid textureGuid;
-				if (TryReadAssetGuidReference(texture, textureGuid))
-				{
-					const std::string guidText = textureGuid.ToString();
-					recordUse(guidText, streamable ? StreamFallbackForSlot(slot) : VansTextureStreamFallback::None);
-					logTexture(slot, guidText);
-					CollectIndexedAssetReference(texture, VansAssetType::Texture,
-						"Material '" + material.guid + "'.textures['" + slot + "']",
-						recordsByGuid, result);
-					if (material.materialType == "cloth")
-					{
-						const auto record = recordsByGuid.find(guidText);
-						if (record != recordsByGuid.end() && record->second.type == VansAssetType::Texture &&
-							record->second.state != VansAssetState::Missing)
-						{
-							const auto meta = ResolveMemoryAsset<VansAssetMeta>(objectRepository, record->second);
-							std::string error;
-							if (!meta || !ValidateClothTextureImport(slot, *meta, error))
-								AppendDependencyError(result, "Material '" + material.guid + "'.textures['" + slot +
-									"'] -> " + guidText + ": " + (meta ? error : "texture import metadata is not published"));
-						}
-					}
-				}
-			}
+				collectTexture(slot, texture);
 		}
 		else if (material.textures.kind == VansSerializedValue::Kind::Array)
 		{
-			for (const VansSerializedValue& entry : material.textures.arrayItems)
-			{
-				if (entry.kind != VansSerializedValue::Kind::Object)
-					continue;
-				const VansSerializedValue* texture = FindObjectField(entry, "texture");
-				if (texture == nullptr)
-					continue;
-
-				VansAssetGuid textureGuid;
-				if (TryReadAssetGuidReference(*texture, textureGuid))
-				{
-					const std::string guidText = textureGuid.ToString();
-					const auto slot = ReadSerializedStringField(entry, "slot");
-					recordUse(guidText, streamable ? StreamFallbackForSlot(slot) : VansTextureStreamFallback::None);
-					logTexture(slot, guidText);
-					CollectIndexedAssetReference(*texture, VansAssetType::Texture,
-						"Material '" + material.guid + "'.textures['" +
-						ReadSerializedStringField(entry, "slot") + "']",
-						recordsByGuid, result);
-				}
-			}
+			for (const auto& entry : material.textures.arrayItems)
+				if (const auto* texture = FindObjectField(entry, "texture"))
+					collectTexture(ReadSerializedStringField(entry, "slot"), *texture);
 		}
 
 		auto collectObjectValues = [&](const VansSerializedValue& values,
@@ -1360,14 +1344,8 @@ bool VansSceneAssetDependencyBuilder::ApplyTextureImportSettings(
 	std::string& error)
 {
 	VansTextureAssetImportSettings settings;
-	if (!VansAssetDatabase::ReadTextureImportSettings(meta, settings, error)) return false;
-	request.srgb = !settings.linear;
-	request.useCompress = settings.compressed;
-	request.needMip = settings.mipmapped;
-	request.maxResidentDimension = settings.maxResidentDimension;
-	request.precision = settings.precision;
-	request.importChannel = settings.channelCount;
-	request.addressMode = meta.ReadStringSetting("addressMode", "repeat");
+	if (!ReadTextureImportSettings(meta, settings, error)) return false;
+	request.ApplyImportSettings(settings);
 	return true;
 }
 
@@ -1947,16 +1925,17 @@ VansSceneAssetDependencyBuildResult VansSceneAssetDependencyBuilder::BuildResour
 	if (!result.errors.empty())
 		return result;
 
+	const auto readTextureSettings = [&](VansSceneTextureResourceRequest& request, const VansAssetMeta& meta)
+	{
+		std::string error;
+		if (ApplyTextureImportSettings(request, meta, error))
+			return true;
+		AppendDependencyError(result, "Texture " + request.assetGuid + " has invalid import settings: " + error);
+		return false;
+	};
 	const auto appendTextureRequest = [&](VansSceneTextureResourceRequest& request,
 		const VansAssetMeta& meta)
 	{
-		std::string importError;
-		if (!ApplyTextureImportSettings(request, meta, importError))
-		{
-			AppendDependencyError(result, "Texture " + request.assetGuid +
-				" has invalid import settings: " + importError);
-			return;
-		}
 		request.retainRgba8Pixels =
 			rectLightEmissiveTextures.count(request.assetGuid) != 0;
 		const auto assetStreaming = meta.ReadStringSetting("textureStreaming", "Auto");
@@ -2054,19 +2033,18 @@ VansSceneAssetDependencyBuildResult VansSceneAssetDependencyBuilder::BuildResour
 				terrainHeightTextures.end() || pcgPixelTextures.count(record.guid.ToString()) != 0;
 			const bool terrainSplat = terrainSplatTextures.find(record.guid.ToString()) !=
 				terrainSplatTextures.end();
+			if (!terrainHeight && !terrainSplat && !result.requiredTextures.count(record.guid.ToString()))
+				continue;
+			VansSceneTextureResourceRequest request;
+			request.assetGuid = record.guid.ToString();
+			if (!readTextureSettings(request, meta))
+				continue;
 			if (terrainHeight || terrainSplat)
 			{
-				const std::string colorSpace = LowerAsciiCopy(meta.ReadStringSetting("colorSpace"));
-				const bool linear = colorSpace == "linear" ||
-					(colorSpace.empty() && !meta.ReadBoolSetting("sRGB", true));
-				const bool uncompressed = !meta.ReadBoolSetting("useCompress", true);
-				const bool noMip = !meta.ReadBoolSetting("needMip", true);
-				const int channels = meta.ReadIntSetting("importChannel", terrainHeight ? 1 : 4);
-				const std::string precision = LowerAsciiCopy(meta.ReadStringSetting("precision"));
-				const std::string addressMode = LowerAsciiCopy(meta.ReadStringSetting("addressMode"));
-				const bool valid = linear && uncompressed && noMip && addressMode == "clamp" &&
-					(terrainHeight ? channels == 1 && precision == "mid16"
-						: channels == 4 && precision == "low8");
+				const bool valid = !request.srgb && !request.useCompress && !request.needMip &&
+					LowerAsciiCopy(request.addressMode) == "clamp" &&
+					(terrainHeight ? request.importChannel == 1 && request.precision == "mid16"
+						: request.importChannel == 4 && request.precision == "low8");
 				if (!valid)
 				{
 					AppendDependencyError(result,
@@ -2084,16 +2062,8 @@ VansSceneAssetDependencyBuildResult VansSceneAssetDependencyBuilder::BuildResour
 				record.guid.ToString());
 			if (localFogField != localFogFieldTextureRequiredChannels.end())
 			{
-				const std::string colorSpace = LowerAsciiCopy(
-					meta.ReadStringSetting("colorSpace"));
-				const bool isSrgb = colorSpace.empty()
-					? meta.ReadBoolSetting("sRGB", true) : colorSpace != "linear";
 				const VansLocalFogFieldTextureImportSettings fieldImport{
-					!isSrgb,
-					meta.ReadBoolSetting("useCompress", true),
-					meta.ReadBoolSetting("needMip", true),
-					meta.ReadIntSetting("importChannel", 4),
-					meta.ReadStringSetting("precision", "low8")
+					!request.srgb, request.useCompress, request.needMip, request.importChannel, request.precision
 				};
 				if (!ValidateLocalFogFieldTextureImportSettings(
 					fieldImport, localFogField->second))
@@ -2108,9 +2078,7 @@ VansSceneAssetDependencyBuildResult VansSceneAssetDependencyBuilder::BuildResour
 			const bool isCubemap = record.sourcePath.extension() == ".cubemap";
 			const std::string texturePath = isCubemap
 				? meta.ReadStringSetting("sourcePath") : relativePath;
-			VansSceneTextureResourceRequest request;
-			request.name = record.guid.ToString();
-			request.assetGuid = record.guid.ToString();
+			request.name = request.assetGuid;
 			request.path = texturePath;
 			request.artifactPath = record.artifactPath.string();
 			request.textureType = isCubemap ? SceneTextureCube : SceneTexture2D;
@@ -2226,6 +2194,8 @@ VansSceneAssetDependencyBuildResult VansSceneAssetDependencyBuilder::BuildResour
 				VansSceneTextureResourceRequest request;
 				request.name = entry.runtimeAlias;
 				request.assetGuid = record->guid.ToString();
+				if (!readTextureSettings(request, meta))
+					break;
 				// 内建纹理由 GUID/asset index 解析，不能误按项目相对路径读取。
 				request.path.clear();
 				request.artifactPath = record->artifactPath.string();

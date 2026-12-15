@@ -243,18 +243,37 @@ bool RunOfficeMaleLocalAnimatorProjectContract(const std::string& projectRoot, c
 			std::vector<VansLocalAnimatorSetup> setups; setups.push_back(std::move(setup));
 			Require(node.ConfigureLocalAnimators(std::move(setups), error), error);
 			node.GetController()->Play(); baseline.GetController()->Play();
-			node.GetController()->SetFloat("TieDemoWeight", static_cast<float>(mode));
-			baseline.GetController()->SetFloat("TieDemoWeight", static_cast<float>(mode));
+			if (mode == 1)
+			{
+				node.GetController()->SetFloat("RiseSpeed", 1);
+				baseline.GetController()->SetFloat("RiseSpeed", 1);
+			}
 			auto* face = node.GetLocalAnimators().Find("face");
+			const auto* rise = baseline.GetController()->GetClip("OfficeMale_SitToStand");
+			Require(rise && rise->duration > 0, "office performance clip missing");
+			const int pelvis = skeleton.FindBoneIndex("pelvis"), jaw = skeleton.FindBoneIndex("FACIAL_C_Jaw");
+			Require(pelvis >= 0 && jaw >= 0, "office skeleton landmarks missing");
+			// 首尾帧以角色片段为准，桌边路径调整后仍能检出时钟漂移或意外回绕。
+			const auto endpoint = [&](float time)
+			{
+				VansAnimationSampleRequest sample;
+				sample.previousTime = sample.currentTime = time; sample.loop = false; sample.extractRootMotion = false;
+				VansPosePayload pose;
+				Require(VansAnimationSampler::Sample(*rise, skeleton, sample, pose), "office endpoint sampling");
+				return glm::vec3(VansPoseMath::Compose(pose.localPose[pelvis])[3]);
+			};
+			const auto seated = endpoint(0), standing = endpoint(rise->duration);
+			Require(standing.y > seated.y + .2f && standing.x > seated.x + 1.f && standing.z > seated.z + 1.f,
+				"office performance must rise and round the lamp end of the desk");
 			VansSlotPlayRequest request;
 			request.clipName = "Enzo"; request.externallyDriven = true; request.suppressRootMotion = true;
 			request.blendIn = 0.0f; request.blendOut = 0.0f;
 			const auto playback = face->PlaySlot("dialogue", request);
 			Require(static_cast<bool>(playback), "actual face slot rejected");
 			glm::mat4 initialBody(1), initialFace(1);
-			for (int frame = 0; frame < 390; ++frame)
+			for (int frame = 0; frame < 840; ++frame)
 			{
-				const float time = std::min(frame / 60.0f, 6.48f);
+				const float time = (frame * 1000 % 388800) / 60000.0f;
 				Require(face->DriveSlot(playback, time, 1), "actual face Timeline seek");
 				Tick(node, frame == 0 ? 0.0f : 1.0f / 60);
 				Tick(baseline, frame == 0 ? 0.0f : 1.0f / 60);
@@ -276,8 +295,12 @@ bool RunOfficeMaleLocalAnimatorProjectContract(const std::string& projectRoot, c
 							else maximumBodyDifference = std::max(maximumBodyDifference, difference);
 						}
 				}
-				const int pelvis = skeleton.FindBoneIndex("pelvis"), jaw = skeleton.FindBoneIndex("FACIAL_C_Jaw");
 				if (frame == 0) { initialBody = (*view.modelTransforms)[pelvis]; initialFace = (*view.localTransforms)[jaw]; }
+				const auto hip = glm::vec3((*view.modelTransforms)[pelvis][3]);
+				if (!mode || frame == 0)
+					Require(glm::distance(hip, seated) < .001f, "seated first frame drifted");
+				else if (frame / 60.0f > rise->duration + .1f)
+					Require(glm::distance(hip, standing) < .001f, "standing pose did not hold");
 				bodyTravel = std::max(bodyTravel, glm::distance(glm::vec3(initialBody[3]), glm::vec3((*view.modelTransforms)[pelvis][3])));
 				for (int column = 0; column < 4; ++column)
 					facialMotion = std::max(facialMotion, glm::length(initialFace[column] - (*view.localTransforms)[jaw][column]));
@@ -287,7 +310,7 @@ bool RunOfficeMaleLocalAnimatorProjectContract(const std::string& projectRoot, c
 		Require(maximumBodyDifference == 0 && maximumFaceDifference < 1.e-5f && bodyTravel > .001f && facialMotion > .001f,
 			"actual body/face composition mismatch: body=" + std::to_string(maximumBodyDifference) + " face=" + std::to_string(maximumFaceDifference));
 		std::ofstream(reportPath) << nlohmann::json({{"status", "PASS"}, {"frames", evaluatedFrames},
-			{"bodyModes", {"existing idle", "existing walk"}}, {"skeletonBones", 236}, {"facialBones", 84},
+			{"bodyModes", {"held seated frame", "one-shot rise and held standing frame"}}, {"skeletonBones", 236}, {"facialBones", 84},
 			{"protectedBodyBones", 152}, {"maximumBodyLocalMatrixDifference", maximumBodyDifference},
 			{"maximumFacialMatrixDifference", maximumFaceDifference}, {"bodyPelvisTravelMeters", bodyTravel},
 			{"jawLocalMotion", facialMotion}}).dump(2);

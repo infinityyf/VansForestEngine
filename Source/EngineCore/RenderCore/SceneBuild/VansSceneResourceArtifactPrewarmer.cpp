@@ -56,7 +56,7 @@ VansSceneResourceArtifactPrewarmResult VansSceneResourceArtifactPrewarmer::Prewa
     const fs::path& projectRoot,
     Vans::VansAssetDatabase& database,
     Vans::VansAssetDatabase& builtInAssetDatabase,
-    const Vans::VansSceneResourceBuildPlan& resourcePlan)
+    const Vans::VansSceneResourceBuildPlan& resourcePlan, bool allowCook)
 {
     VansSceneResourceArtifactPrewarmResult result;
 
@@ -96,7 +96,7 @@ VansSceneResourceArtifactPrewarmResult VansSceneResourceArtifactPrewarmer::Prewa
             request.scaleFactor,
             request.skeletalImport,
             cachePath.string(),
-            error, record->sourceFingerprint ? &*record->sourceFingerprint : nullptr);
+            error, record->sourceFingerprint ? &*record->sourceFingerprint : nullptr, allowCook);
 
         switch (status)
         {
@@ -112,6 +112,7 @@ VansSceneResourceArtifactPrewarmResult VansSceneResourceArtifactPrewarmer::Prewa
             break;
         case Vans::VansMeshCacheBuildStatus::NotEligible:
             ++result.meshNotEligible;
+            result.sourceMeshes.insert(request.assetGuid);
             owner->UpdateMeshArtifact(guid, {});
             break;
         case Vans::VansMeshCacheBuildStatus::Failed:
@@ -152,6 +153,8 @@ VansSceneResourceArtifactPrewarmResult VansSceneResourceArtifactPrewarmer::Prewa
             continue;
         }
 
+        if (!allowCook)
+            continue;
         const Vans::VansTextureArtifactEnsureResult ensured = owner->EnsureTextureArtifact(guid);
         switch (ensured.status)
         {
@@ -164,6 +167,7 @@ VansSceneResourceArtifactPrewarmResult VansSceneResourceArtifactPrewarmer::Prewa
             ++result.textureUpToDate;
             break;
         case Vans::VansTextureArtifactEnsureStatus::NotEligible:
+            result.sourceTextures.insert(request.assetGuid);
             ++result.textureNotEligible;
             break;
         case Vans::VansTextureArtifactEnsureStatus::Failed:

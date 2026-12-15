@@ -11,3 +11,4 @@ int VansLoadLuaFile(lua_State* state, const std::filesystem::path& path);
 void VansInstallLuaFileReaders(lua_State* state);
 void VansInstallLuaProjectSearchPath(lua_State* state, const std::filesystem::path& projectRoot,
     const std::vector<std::string>& relativeRoots, bool reloadModules = false);
+void VansSetLuaProjectBinaryRoot(lua_State* state, const std::filesystem::path& root);

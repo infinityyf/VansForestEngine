@@ -181,7 +181,7 @@ try
 {
     m_ComparisonTotals={};m_ComparisonTotals.resourceCommitGeneration=1u;
     m_ComparisonExtent={width,height};m_ComparisonConsumedSerial.fill(0u);m_ComparisonHasConsumed.fill(false);
-    directional=gi.mode==VansGIMode::FixedWorldDDGI;
+    directional=device.SupportsRayTracing() && gi.mode==VansGIMode::FixedWorldDDGI;
     if(directional && !FilteredCoveragePath().empty())
     {
         filteredCoverageShader=VansShaderManager::Get().FindComputeShader("SSGIFilteredCoverage");

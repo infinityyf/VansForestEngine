@@ -5,6 +5,7 @@
 
 #include "vulkan/vulkan.h"
 #include "VulkanCore/VansShader.h"
+#include "VansShaderPrograms.h"
 #include "VulkanCore/VansPipelineDescriptor.h"
 #include "../AssetCore/Importers/Shader/VansShaderArtifactCache.h"
 
@@ -157,4 +158,4 @@ namespace VansGraphics
     };
 }
 
-void RegisterEngineShaders(bool registerScreenProbeRayQuery = false);
+void RegisterEngineShaders(VansGraphics::VansShaderTargetCapabilities target = {});

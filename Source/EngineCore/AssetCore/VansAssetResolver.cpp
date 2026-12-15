@@ -1,3 +1,4 @@
+#include "../IOCore/VansReadFile.h"
 #include "VansAssetResolver.h"
 
 #include <utility>
@@ -9,12 +10,6 @@ namespace
 bool CanReadSourceDirectory(const VansAssetRecord& record)
 {
 	return record.type == VansAssetType::Texture || record.type == VansAssetType::Shader;
-}
-
-bool IsDirectory(const std::filesystem::path& path)
-{
-	std::error_code error;
-	return std::filesystem::is_directory(path, error);
 }
 
 std::filesystem::path MountedArtifactEntry(const std::filesystem::path& path, const VansDirectoryMount& mount)
@@ -44,13 +39,15 @@ bool OpenArtifact(const VansAssetRecord& record,
 		if (!mount.OpenRead(entry, file))
 			return true;
 		std::filesystem::path directory;
-		return allowsDirectory && !mount.ResolvePath(entry, directory) && IsDirectory(directory);
+		return allowsDirectory && (mode == VansAssetAccessMode::Package
+            ? mount.ContainsDirectory(entry)
+            : !mount.ResolvePath(entry, directory) && VansContentIsDirectory(directory));
 	}
 	if (mode == VansAssetAccessMode::Package)
 		return false;
 	// 离线工具的显式输入和外部项目产物目录仍可使用索引授予的原生路径。
 	return !VansOpenRead(record.artifactPath, file) ||
-		(allowsDirectory && IsDirectory(record.artifactPath));
+		(allowsDirectory && VansContentIsDirectory(record.artifactPath));
 }
 }
 
@@ -144,22 +141,16 @@ VansResolvedAsset VansAssetResolver::Resolve(const std::string& assetGuid, VansA
 			resolved.error = "Packaged asset has no indexed cache artifact: " + assetGuid;
 			return resolved;
 		}
-		resolved.readPath = resolved.artifactPath;
 		resolved.valid = true;
 		return resolved;
 	}
 
-	VansReadFileLease sourceFile;
 	resolved.sourceAvailable = !record.sourcePath.empty() &&
-		(!VansOpenRead(record.sourcePath, sourceFile) ||
-			(CanReadSourceDirectory(record) && IsDirectory(record.sourcePath)));
-	if (resolved.artifactAvailable)
-		resolved.readPath = resolved.artifactPath;
-	else if (resolved.sourceAvailable)
-		resolved.readPath = resolved.sourcePath;
-	else
-		resolved.error = "Indexed editor asset has neither source nor cache: " + assetGuid;
-	resolved.valid = !resolved.readPath.empty();
+		(!VansOpenRead(record.sourcePath, resolved.sourceFile) ||
+			(CanReadSourceDirectory(record) && VansContentIsDirectory(record.sourcePath)));
+    resolved.valid = resolved.artifactAvailable || resolved.sourceAvailable;
+    if (!resolved.valid)
+        resolved.error = "Indexed editor asset has neither source nor cache: " + assetGuid;
 	return resolved;
 }
 }

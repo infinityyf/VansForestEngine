@@ -8691,12 +8691,8 @@ namespace Vans::EditorAPI
 				request.path = record->sourcePath.string();
 				request.artifactPath = record->artifactPath.string();
 				request.textureType = 0;
+				request.ApplyImportSettings(record->textureImport);
 				request.srgb = false;
-				request.useCompress = record->textureImport.compressed;
-				request.needMip = record->textureImport.mipmapped;
-				request.maxResidentDimension = record->textureImport.maxResidentDimension;
-				request.precision = record->textureImport.precision;
-				request.importChannel = record->textureImport.channelCount;
 				request.addressMode = "clamp";
 				class CookieTextureTransaction final : public VansGraphics::IVansRenderThreadTransaction
 				{
@@ -8881,12 +8877,7 @@ namespace Vans::EditorAPI
 				request.path = record->sourcePath.string();
 				request.artifactPath = record->artifactPath.string();
 				request.textureType = 0;
-				request.srgb = !record->textureImport.linear;
-				request.useCompress = record->textureImport.compressed;
-				request.needMip = record->textureImport.mipmapped;
-				request.maxResidentDimension = record->textureImport.maxResidentDimension;
-				request.precision = record->textureImport.precision;
-				request.importChannel = record->textureImport.channelCount;
+				request.ApplyImportSettings(record->textureImport);
 				request.addressMode = "repeat";
 				state->textureRequests.push_back(std::move(request));
 			}

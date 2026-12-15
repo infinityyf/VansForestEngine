@@ -9,10 +9,36 @@
 #include <cmath>
 #include <locale>
 #include <string>
+#include <string_view>
 #include <vector>
+
+#if defined(_MSC_VER) && !defined(_DEBUG)
+#include <delayimp.h>
+#include <ffx_api/ffx_api_loader.h>
+#endif
 
 namespace
 {
+	bool HasFSRRuntime()
+	{
+#if defined(_MSC_VER) && !defined(_DEBUG)
+		// 只从应用目录取 SDK。确认入口完整再绑定，缺件时基础渲染仍可启动。
+		static const bool ready = [] {
+			HMODULE sdk = LoadLibraryExW(L"amd_fidelityfx_vk.dll", nullptr, LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+			if (!sdk) return false;
+			ffxFunctions api{};
+			ffxLoadFunctions(&api, sdk);
+			const bool bound = api.CreateContext && api.DestroyContext && api.Query && api.Dispatch &&
+				SUCCEEDED(__HrLoadAllImportsForDll("amd_fidelityfx_vk.dll"));
+			FreeLibrary(sdk);
+			return bound;
+		}();
+		return ready;
+#else
+		return true;
+#endif
+	}
+
 	std::string NarrowSDKMessage(const wchar_t* message)
 	{
 		if (message == nullptr)
@@ -95,6 +121,11 @@ namespace VansGraphics
 	{
 		featureVersion.clear();
 		unavailableReason.clear();
+		if (!HasFSRRuntime())
+		{
+			unavailableReason = "FidelityFX Vulkan runtime is missing or incomplete";
+			return false;
+		}
 
 		ffx::QueryDescGetVersions query{};
 		query.createDescType = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;
@@ -150,6 +181,7 @@ namespace VansGraphics
 		VansVKImage& outputImage,
 		std::uint32_t framesInFlight)
 	{
+		if (!HasFSRRuntime()) return false;
         // Same-sized public images may already be borrowed by this frame's editor draw data.
         const bool reusePublicImages=m_Device==device && m_PhysicalDevice==physicalDevice &&
             m_RenderWidth==renderWidth && m_RenderHeight==renderHeight &&
@@ -280,7 +312,11 @@ namespace VansGraphics
 		backendDesc.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_BACKEND_VK;
 		backendDesc.vkDevice = m_Device;
 		backendDesc.vkPhysicalDevice = m_PhysicalDevice;
-		backendDesc.vkDeviceProcAddr = VansVKDevice::GetDeviceProcAddr();
+		// SDK 仍按 KHR 名称查询内存需求。设备使用 Vulkan 1.2 核心入口。
+		backendDesc.vkDeviceProcAddr = [](VkDevice device, const char* name) {
+			return VansVKDevice::GetDeviceProcAddr()(device, std::string_view(name) == "vkGetBufferMemoryRequirements2KHR"
+				? "vkGetBufferMemoryRequirements2" : name);
+		};
 
 		ffx::CreateContextDescUpscale createUpscaling{};
 		createUpscaling.header.type = FFX_API_CREATE_CONTEXT_DESC_TYPE_UPSCALE;

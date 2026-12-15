@@ -1,3 +1,4 @@
+#include "../../../IOCore/VansReadFile.h"
 #include "VansNoesisProviders.h"
 #include "VansNoesisRenderDevice.h"
 #include "../../VansUIAssetResolver.h"
@@ -449,16 +450,14 @@ void VansNoesisFontProvider::ScanDirIfNeeded(const std::string& dir) const
     if (cache.scanned) return;
     cache.scanned = true;
 
-    if (!std::filesystem::is_directory(dir)) return;
-
-    for (const auto& entry : std::filesystem::directory_iterator(dir))
+    for (const auto& entry : Vans::VansListContentFiles(dir))
     {
-        const auto ext = entry.path().extension().string();
+        const auto ext = entry.extension().string();
         if (ext != ".ttf" && ext != ".otf" && ext != ".ttc") continue;
 
-        const std::string filename = entry.path().filename().string();
+        const std::string filename = entry.filename().string();
         const std::string stem     = MakeCompactStem(filename);
-        cache.stemToPath[stem]     = entry.path().string();
+        cache.stemToPath[stem]     = entry.string();
     }
 }
 

@@ -5,6 +5,7 @@
 // In-memory project settings used by the current Scene Schema.
 // -----------------------------------------------------------------------
 
+#include "VansPackageSettings.h"
 #include <string>
 #include <vector>
 #include <unordered_map>
@@ -29,6 +30,7 @@ struct VansProjectConfig
 	std::string defaultScene;   // e.g. "Scenes/MainScene.json"
 	std::string assetsRoot = "Assets";
 	std::string importedArtifactRoot = "Library/Artifacts";
+	VansPackageSettings packaging;
 	std::unordered_map<std::string, std::string> runtimeAssetBindings;
 
 	// Logical directory names (relative to project root)

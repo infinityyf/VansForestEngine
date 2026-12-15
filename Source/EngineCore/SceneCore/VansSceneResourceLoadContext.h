@@ -21,9 +21,9 @@ struct VansResolvedSceneResourcePath
 	std::filesystem::path sourcePath;
 	std::filesystem::path artifactPath;
 	VansReadFileLease artifactFile;
+	VansReadFileLease sourceFile;
 	bool cookedOnly = false;
 	bool artifactAvailable = false;
-	bool sourceFallbackAllowed = true;
 	bool sourceAvailable = false;
 	bool valid = false;
 	std::string error;

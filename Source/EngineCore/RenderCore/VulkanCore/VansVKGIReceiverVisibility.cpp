@@ -16,7 +16,7 @@ void VansGraphics::VansVKGIReceiverVisibility::Initialize(VansVKDevice& device, 
     VkDevice logicalDevice = device.GetLogicDevice();
     const auto usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
     const char* alternate = std::getenv("FORESTENGINE_GI_ALTERNATE_RECEIVER");
-    const bool alternateEnabled = alternate && std::strcmp(alternate, "1") == 0;
+    const bool alternateEnabled = device.SupportsRayTracing() && alternate && std::strcmp(alternate, "1") == 0;
     receiver.alternateShader = alternateEnabled ?
         VansShaderManager::Get().FindComputeShader("GIReceiverVisibilityAlternate") : nullptr;
     if (alternateEnabled && !receiver.alternateShader)
@@ -37,13 +37,21 @@ void VansGraphics::VansVKGIReceiverVisibility::Initialize(VansVKDevice& device, 
     initialized.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
     initialized.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
     command.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,
-        VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,
+        device.GIStages() | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
         {initialized});
     if (!command.EndCommandBufferRecord() ||
         !VansVKCommandBuffer::SubmitCommands(device.GetGraphicsQueue(), logicalDevice,
             {command.GetVKCommandBuffer()}, {}, {}, command.m_CommandBufferFinishSubmitFence) ||
         !command.ResetCommandBuffer(false))
         throw std::runtime_error("Failed to initialize GI receiver visibility history");
+    receiver.state = {};
+    receiver.enabled = device.SupportsRayTracing() && std::getenv("FOREST_DISABLE_GI_RECEIVER_VISIBILITY") == nullptr;
+    // SSGI 仍读取已清零的可见性与偏移头。没有硬件路径时无需追踪工作区和管线。
+    if (!device.SupportsRayTracing())
+    {
+        RefreshMemory();
+        return;
+    }
     const VkDeviceSize workBytes = VansGIReceiverVisibility::WorkBytes + (alternateEnabled ? sizeof(glm::uvec4) : 0u);
     if (!receiver.work.CreatVulkanBuffer(logicalDevice, workBytes, VK_FORMAT_R32_UINT,
         usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) throw std::runtime_error("Failed to allocate GI receiver visibility work");
@@ -66,8 +74,6 @@ void VansGraphics::VansVKGIReceiverVisibility::Initialize(VansVKDevice& device, 
     receiver.invalidateShader = VansShaderManager::Get().FindComputeShader("GIReceiverVisibilityInvalidate");
     if (!receiver.prepareShader || !receiver.reprojectShader || !receiver.invalidateShader)
         throw std::runtime_error("GI receiver visibility shaders are unavailable");
-    receiver.state = {};
-    receiver.enabled = std::getenv("FOREST_DISABLE_GI_RECEIVER_VISIBILITY") == nullptr;
     VANS_LOG("[GIReceiverVisibility] cache=" << width << "x" << height << ", rayBudget=" << VansGIReceiverVisibility::RayBudget
         << ", historyBytes=" << bytes * 2
         << ", anchorBytes=" << receiver.anchors.GetBufferSize() << ", enabled=" << receiver.enabled);

@@ -156,8 +156,10 @@ namespace VansGraphics
 		bool Initialize(VansVKDevice& device, VansScene& scene,
 			const VansNearMediaQualityConfig& quality,
 			std::uint32_t renderWidth, std::uint32_t renderHeight);
-		bool Reinitialize(const VansNearMediaQualityConfig& quality,
-			std::uint32_t renderWidth, std::uint32_t renderHeight);
+		bool Matches(const VansNearMediaQualityConfig& quality, std::uint32_t width, std::uint32_t height) const
+		{
+			return m_Initialized && m_RenderWidth == width && m_RenderHeight == height && m_Quality.Key() == quality.Key();
+		}
 		void Record(VansVKCommandBuffer& commandBuffer);
 		void PrepareVolumetricParticles(
 			const VansRenderViewSnapshot& view,

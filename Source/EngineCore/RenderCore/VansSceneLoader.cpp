@@ -383,8 +383,11 @@ bool VansGraphics::VansScene::LoadPackagedProjectAssets(
 			if (VansAsset* asset = GetMeshAsset(guid))
 				SetProjectMeshAlias(alias, asset);
 			else
+			{
 				VANS_LOG_ERROR("[PackageResourcePlan] Runtime mesh binding '" << alias
 					<< "' references missing guid " << guid);
+				return false;
+			}
 		}
 		LogSceneLoadPhase("packagedProjectAssets.runtimeBindings", phaseStart);
 

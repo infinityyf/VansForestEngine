@@ -55,6 +55,9 @@ VansDerivedArtifactLocation VansDerivedArtifactLayout::ImportedRuntimeCache(
     if(artifactRoot.empty()||!assetGuid.IsValid())return {};
     switch(type)
     {
+    case VansAssetType::Audio:
+        return {(artifactRoot/"Audio"/(assetGuid.ToString()+".flac")).lexically_normal(),
+            VansDerivedArtifactClass::RegenerableCache};
     case VansAssetType::Texture:
         return {(artifactRoot/"Textures"/(assetGuid.ToString()+".vtex")).lexically_normal(),
             VansDerivedArtifactClass::RegenerableCache};
@@ -64,6 +67,12 @@ VansDerivedArtifactLocation VansDerivedArtifactLayout::ImportedRuntimeCache(
     default:
         return {};
     }
+}
+
+VansDerivedArtifactLocation VansDerivedArtifactLayout::FrozenPackages(const std::filesystem::path& artifactRoot)
+{
+    if (artifactRoot.empty()) return {};
+    return {artifactRoot / "Frozen", VansDerivedArtifactClass::RegenerableCache};
 }
 
 VansDerivedArtifactLocation VansDerivedArtifactLayout::ProjectBuiltInArtifactRoot(

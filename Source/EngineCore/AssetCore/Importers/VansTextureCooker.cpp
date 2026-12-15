@@ -13,7 +13,7 @@
 #include <cstring>
 #include <cmath>
 #include <limits>
-#include <optional>
+#include <memory>
 #include <stdexcept>
 #include <utility>
 #include <glm/glm.hpp>
@@ -49,53 +49,27 @@ std::wstring LowerExtension(const std::filesystem::path& path)
     return extension;
 }
 
-struct CookSettings
+std::uint64_t TextureInputKey(const VansTextureAssetImportSettings& settings, std::uint64_t sourceHash)
 {
-    VansCookedTextureFormat format;
-    int channels;
-    std::string mipFilter;
-    int atlasColumns;
-    int atlasRows;
-    bool srgbColor;
-
-    std::uint64_t InputKey(std::uint64_t sourceHash) const
+    const auto format = VansTextureArtifact::SelectFormat(
+        settings.channelCount, !settings.linear, settings.compressed);
+    auto hash = ContinueUint64LittleEndianFnv1a64(sourceHash, static_cast<std::uint64_t>(format));
+    hash = ContinueUint64LittleEndianFnv1a64(hash, settings.channelCount);
+    hash = ContinueUint64LittleEndianFnv1a64(hash, !settings.linear);
+    hash = ContinueMemoryFnv1a64(hash, settings.mips.filter.data(), settings.mips.filter.size());
+    if (settings.mips.filter == "normal" || settings.mips.filter == "normalCoverage")
+        hash = ContinueUint64LittleEndianFnv1a64(hash, 1); // Vector filter revision.
+    hash = ContinueUint64LittleEndianFnv1a64(hash, settings.mips.atlasColumns);
+    hash = ContinueUint64LittleEndianFnv1a64(hash, settings.mips.atlasRows);
+    // Full chains are reusable at every resident limit. Single-level images bake that selection.
+    if (!settings.mipmapped)
     {
-        auto hash = ContinueUint64LittleEndianFnv1a64(sourceHash, static_cast<std::uint64_t>(format));
-        // 通道选择参与失效键，同时使旧固定 BC3 策略产物按当前数据驱动策略重建。
-        hash = ContinueUint64LittleEndianFnv1a64(hash, static_cast<std::uint64_t>(channels));
-        hash = ContinueUint64LittleEndianFnv1a64(hash, srgbColor?1u:0u);
-        hash = ContinueMemoryFnv1a64(hash, mipFilter.data(), mipFilter.size());
-        hash = ContinueUint64LittleEndianFnv1a64(hash, static_cast<std::uint64_t>(atlasColumns));
-        hash = ContinueUint64LittleEndianFnv1a64(hash, static_cast<std::uint64_t>(atlasRows));
-        return hash ? hash : 1;
+        hash = ContinueUint64LittleEndianFnv1a64(hash, settings.mipmapped);
+        hash = ContinueUint64LittleEndianFnv1a64(hash, settings.maxResidentDimension);
     }
-};
-
-std::optional<CookSettings> ReadCookSettings(const std::filesystem::path& sourcePath, const VansAssetMeta& meta)
-{
-    const auto extension = LowerExtension(sourcePath);
-    if (extension != L".png" && extension != L".jpg" && extension != L".jpeg" && extension != L".tga")
-        return std::nullopt;
-    const auto precision = meta.ReadStringSetting("precision", "low8");
-    if (precision != "low8" && precision != "8" && precision != "rgba8")
-        return std::nullopt;
-
-    const int channels = meta.ReadIntSetting("importChannel", 4);
-    const bool compress = meta.ReadBoolSetting("useCompress", true);
-    if (channels < 1 || channels > 4 || (!compress && channels == 3))
-        return std::nullopt;
-    if (compress && channels <= 2 && meta.ReadStringSetting("colorSpace", "sRGB") != "linear")
-        return std::nullopt;
-    const auto format = compress ? (channels == 1 ? VansCookedTextureFormat::BC4 :
-        channels == 2 ? VansCookedTextureFormat::BC5 : channels == 3 ? VansCookedTextureFormat::BC1 : VansCookedTextureFormat::BC3) :
-        channels == 1 ? VansCookedTextureFormat::R8 :
-        channels == 2 ? VansCookedTextureFormat::RG8 : VansCookedTextureFormat::RGBA8;
-    return CookSettings{format, channels, meta.ReadStringSetting("mipFilter", "box"),
-        meta.ReadIntSetting("mipAtlasColumns", 1), meta.ReadIntSetting("mipAtlasRows", 1),
-        meta.ReadStringSetting("colorSpace", "sRGB")=="sRGB"};
+    return hash ? hash : 1;
 }
 
-// 原始覆盖率保持不变；每级 mip 的双线性 footprint 都有相邻表面属性，且不越过图集 tile。
 void DilateCoveredAttributes(std::vector<uint8_t>& pixels,int width,int height,int columns,int rows)
 {
     if(width<columns||height<rows)return;
@@ -122,8 +96,66 @@ void DilateCoveredAttributes(std::vector<uint8_t>& pixels,int width,int height,i
     }
 }
 
+void EncodeNormal(std::uint8_t* pixel, glm::vec3 n)
+{
+    const float length2 = glm::dot(n, n);
+    n = length2 > 1.e-4f ? n / std::sqrt(length2) : glm::vec3(0, 0, 1);
+    for (int c = 0; c < 3; ++c)
+        pixel[c] = static_cast<std::uint8_t>(std::lround((n[c] + 1.f) * 127.5f));
+}
+
+void EncodeTangentNormal(std::uint8_t* pixel, const glm::vec3& n)
+{
+    EncodeNormal(pixel, n);
+    // B=0 is the Vulkan missing component for RG views, reserved for reconstructing Z.
+    if (pixel[2] == 0) pixel[2] = 1;
+    pixel[3] = 255;
+}
+
+void PrepareTangentNormals(std::vector<std::uint8_t>& rgba, bool xy)
+{
+    for (std::size_t i = 0; i < rgba.size(); i += 4)
+    {
+        auto* pixel = rgba.data() + i;
+        auto n = glm::vec3(pixel[0], pixel[1], pixel[2]) / 127.5f - 1.f;
+        if (xy) n.z = std::max(0.f, n.z);
+        EncodeTangentNormal(pixel, n);
+    }
+}
+
+// Filter unit vectors before dropping Z. Integer area weights also include the
+// last row/column of odd-sized images, independent of the source alpha.
+std::vector<std::uint8_t> DownsampleTangentNormals(const std::uint8_t* source, int width, int height)
+{
+    const int w = std::max(1, width / 2);
+    const int h = std::max(1, height / 2);
+    std::vector<std::uint8_t> output(static_cast<std::size_t>(w) * h * 4);
+    for (int y = 0; y < h; ++y)
+    {
+        const std::int64_t top = std::int64_t(y) * height, bottom = top + height;
+        for (int x = 0; x < w; ++x)
+        {
+            const std::int64_t left = std::int64_t(x) * width, right = left + width;
+            glm::vec3 sum(0);
+            for (auto j = top / h; j * h < bottom; ++j)
+            {
+                const float wy = float(std::min(bottom, (j + 1) * h) - std::max(top, j * h));
+                for (auto i = left / w; i * w < right; ++i)
+                {
+                    const float wx = float(std::min(right, (i + 1) * w) - std::max(left, i * w));
+                    const auto* p = source + (j * width + i) * 4;
+                    sum += (glm::vec3(p[0], p[1], p[2]) - 127.5f) * (wx * wy);
+                }
+            }
+            EncodeTangentNormal(output.data() + (std::size_t(y) * w + x) * 4,
+                sum / (127.5f * width * height));
+        }
+    }
+    return output;
+}
+
 std::vector<std::uint8_t> DownsampleRGBA8(const std::uint8_t* source, int width, int height,
-    bool srgbColor,bool objectNormal,bool linearCoverage)
+    bool srgbColor, bool normal, bool linearCoverage)
 {
     const int outputWidth = std::max(1, width / 2);
     const int outputHeight = std::max(1, height / 2);
@@ -145,7 +177,7 @@ std::vector<std::uint8_t> DownsampleRGBA8(const std::uint8_t* source, int width,
             const std::uint8_t* p01 = sample(x * 2, y * 2 + 1);
             const std::uint8_t* p11 = sample(x * 2 + 1, y * 2 + 1);
             std::uint8_t* output = result.data() + (static_cast<std::size_t>(y) * outputWidth + x) * 4u;
-            for (int channel = 0; channel < 4; ++channel)
+            for (int channel = (normal || linearCoverage) ? 3 : 0; channel < 4; ++channel)
             {
                 if(srgbColor && channel<3) {
                     const auto linear=[](float c){c/=255.f;return c<=.04045f?c/12.92f:std::pow((c+.055f)/1.055f,2.4f);};
@@ -155,20 +187,21 @@ std::vector<std::uint8_t> DownsampleRGBA8(const std::uint8_t* source, int width,
                 } else output[channel] = static_cast<std::uint8_t>(
                     (static_cast<unsigned>(p00[channel]) + p10[channel] + p01[channel] + p11[channel]) >> 2);
             }
-            if(objectNormal||linearCoverage) {
-                const std::uint8_t* samples[]={p00,p10,p01,p11};
-                const float weight=float(p00[3])+p10[3]+p01[3]+p11[3];
+            if (normal || linearCoverage)
+            {
+                const std::uint8_t* samples[] = {p00, p10, p01, p11};
+                const float weight = float(p00[3]) + p10[3] + p01[3] + p11[3];
                 glm::vec3 value(0);
-                for(const auto* pixel:samples) {
-                    const glm::vec3 v(pixel[0]/255.f,pixel[1]/255.f,pixel[2]/255.f);
-                    value+=(objectNormal?v*2.f-1.f:v)*float(pixel[3]);
+                for (const auto* pixel : samples)
+                {
+                    const auto v = glm::vec3(pixel[0], pixel[1], pixel[2]) / 255.f;
+                    value += (normal ? v * 2.f - 1.f : v) * float(pixel[3]);
                 }
-                if(weight>0)value/=weight;
-                else value=objectNormal?glm::vec3(0,0,1):glm::vec3(1);
-                if(objectNormal) value=glm::dot(value,value)>1.e-10f?glm::normalize(value):glm::vec3(0,0,1);
-                if(objectNormal)value=value*.5f+.5f;
-                for(int channel=0;channel<3;++channel)
-                    output[channel]=static_cast<uint8_t>(std::lround(std::clamp(value[channel],0.f,1.f)*255.f));
+                if (weight > 0) value /= weight;
+                else value = normal ? glm::vec3(0, 0, 1) : glm::vec3(1);
+                if (normal) EncodeNormal(output, value);
+                else for (int c = 0; c < 3; ++c)
+                    output[c] = static_cast<std::uint8_t>(std::lround(std::clamp(value[c], 0.f, 1.f) * 255.f));
             }
         }
     }
@@ -260,11 +293,14 @@ std::vector<std::uint8_t> PackUncompressed(
     int channelCount)
 {
     const std::size_t pixelCount = static_cast<std::size_t>(width) * height;
-    std::vector<std::uint8_t> result(pixelCount * static_cast<std::size_t>(channelCount));
+    // RGB is stored in a portable RGBA image. Never expose a discarded source alpha.
+    const int stride = channelCount == 3 ? 4 : channelCount;
+    std::vector<std::uint8_t> result(pixelCount * stride);
     for (std::size_t pixel = 0; pixel < pixelCount; ++pixel)
     {
-        for (int channel = 0; channel < channelCount; ++channel)
-            result[pixel * channelCount + channel] = source[pixel * 4u + channel];
+        std::memcpy(result.data() + pixel * stride, source + pixel * 4u, channelCount);
+        if (channelCount == 3)
+            result[pixel * stride + 3] = 255;
     }
     return result;
 }
@@ -381,11 +417,126 @@ bool PublishArtifact(
 }
 }
 
-std::uint64_t VansTextureCooker::InputKey(
-    const std::filesystem::path& sourcePath, const VansAssetMeta& meta, std::uint64_t sourceHash)
+bool VansTextureCooker::EncodeSource(const std::string& bytes,
+    const VansTextureAssetImportSettings& settings, VansCookedTextureData& result, std::string& error)
 {
-    const auto settings = ReadCookSettings(sourcePath, meta);
-    return settings ? settings->InputKey(sourceHash) : 0;
+    error.clear();
+    const int channels = settings.channelCount;
+    auto format = VansTextureArtifact::SelectFormat(channels, !settings.linear, settings.compressed);
+    if (format == VansCookedTextureFormat::Unknown || settings.precision != "low8")
+    {
+        error = "Unsupported texture precision, channels or color space for low8 encoding";
+        return false;
+    }
+    const auto& filter = settings.mips.filter;
+    const bool colorCoverage = filter == "colorCoverage";
+    const bool tangentNormal = filter == "normal";
+    const bool coverageNormal = filter == "normalCoverage";
+    const bool normal = tangentNormal || coverageNormal;
+    const bool linearCoverage = filter == "attributeCoverage";
+    const int columns = settings.mips.atlasColumns;
+    const int rows = settings.mips.atlasRows;
+    int width = 0, height = 0, sourceChannels = 0;
+    const auto* input = reinterpret_cast<const stbi_uc*>(bytes.data());
+    if (bytes.empty() || bytes.size() > (std::numeric_limits<int>::max)() ||
+        !stbi_info_from_memory(input, static_cast<int>(bytes.size()), &width, &height, &sourceChannels) ||
+        width <= 0 || height <= 0 || std::uint64_t(width) * height * 4 > VansTextureArtifact::MaxPayloadBytes)
+    {
+        error = "Invalid or oversized texture source";
+        return false;
+    }
+    if (normal && (!settings.linear || sourceChannels < 3 ||
+        (channels != 4 && !(tangentNormal && channels == 2)) ||
+        (tangentNormal && channels == 4 && settings.compressed)))
+    {
+        error = "Normals require linear RGB input and an XY, XYZ or coverage normal layout";
+        return false;
+    }
+    if ((filter != "box" && !colorCoverage && !normal && !linearCoverage) ||
+        columns < 1 || rows < 1 || width % columns || height % rows)
+    {
+        error = "Invalid texture mip filter or atlas layout";
+        return false;
+    }
+
+    // Decode RGBA before selecting components. stb's one/two-channel requests convert RGB to luminance.
+    std::unique_ptr<stbi_uc, decltype(&stbi_image_free)> source(stbi_load_from_memory(
+        input, static_cast<int>(bytes.size()), &width, &height, &sourceChannels, 4), stbi_image_free);
+    if (!source)
+    {
+        error = "Cannot decode texture source";
+        return false;
+    }
+    const auto baseBytes = static_cast<std::size_t>(width) * height * 4u;
+    std::vector<std::uint8_t> rgba(source.get(), source.get() + baseBytes);
+    source.reset();
+    if (tangentNormal) PrepareTangentNormals(rgba, channels == 2);
+    if (format == VansCookedTextureFormat::BC3 && !colorCoverage && !linearCoverage)
+    {
+        bool opaque = true;
+        for (std::size_t i = 3; i < rgba.size(); i += 4)
+            if (rgba[i] != 255) { opaque = false; break; }
+        format = VansTextureArtifact::SelectFormat(channels, !settings.linear, settings.compressed, opaque);
+    }
+
+    const auto coverage = colorCoverage ? AlphaCoverage(rgba, width, height, columns, rows, .5f)
+                                        : std::vector<float>{};
+    if (coverageNormal || linearCoverage)
+        DilateCoveredAttributes(rgba, width, height, columns, rows);
+    const auto firstMip = SelectTextureResidentMip(width, height, settings.maxResidentDimension);
+    const auto endMip = settings.mipmapped ? VansTextureArtifact::CountMips(width, height) : firstMip + 1;
+    VansCookedTextureData encoded;
+    encoded.format = format;
+    encoded.mips.reserve(endMip - firstMip);
+    for (std::uint32_t level = 0; level < endMip; ++level)
+    {
+        if (level != 0)
+        {
+            rgba = tangentNormal ? DownsampleTangentNormals(rgba.data(), width, height) :
+                DownsampleRGBA8(rgba.data(), width, height, !settings.linear, coverageNormal, linearCoverage);
+            width = std::max(1, width / 2);
+            height = std::max(1, height / 2);
+            if (colorCoverage && width >= columns && height >= rows)
+                PreserveAlphaCoverage(rgba, width, height, columns, rows, .5f, coverage);
+            if (coverageNormal || linearCoverage)
+                DilateCoveredAttributes(rgba, width, height, columns, rows);
+        }
+        if (level < firstMip)
+            continue;
+        auto payload = settings.compressed ? CompressBlocks(rgba.data(), width, height, format)
+                                           : PackUncompressed(rgba.data(), width, height, channels);
+        const auto offset = VansTextureArtifact::AlignMipOffset(encoded.data.size());
+        if (offset > VansTextureArtifact::MaxPayloadBytes ||
+            payload.size() > VansTextureArtifact::MaxPayloadBytes - offset)
+        {
+            error = "Texture mip chain exceeds the artifact size limit";
+            return false;
+        }
+        encoded.mips.push_back({std::uint32_t(width), std::uint32_t(height), offset, payload.size()});
+        if (level == firstMip)
+        {
+            encoded.width = width;
+            encoded.height = height;
+            encoded.data = std::move(payload);
+        }
+        else
+        {
+            encoded.data.resize(static_cast<std::size_t>(offset), 0);
+            encoded.data.insert(encoded.data.end(), payload.begin(), payload.end());
+        }
+    }
+    result = std::move(encoded);
+    return true;
+}
+
+std::uint64_t VansTextureCooker::InputKey(const std::filesystem::path& sourcePath,
+    const VansTextureAssetImportSettings& settings, std::uint64_t sourceHash)
+{
+    const auto extension = LowerExtension(sourcePath);
+    if (settings.precision != "low8" || (extension != L".png" && extension != L".jpg" &&
+        extension != L".jpeg" && extension != L".tga"))
+        return 0;
+    return TextureInputKey(settings, sourceHash);
 }
 
 bool VansTextureCooker::IsArtifactCurrent(const std::filesystem::path& artifactPath, std::uint64_t inputKey)
@@ -399,7 +550,7 @@ bool VansTextureCooker::IsArtifactCurrent(const std::filesystem::path& artifactP
     return OpenCookedTexture(artifactPath, file, error) &&
         ReadHeaderAndTable(file, artifactPath, header, mips, error) &&
         header.inputKey == inputKey &&
-        header.mipCount == VansTextureArtifact::CountMips(header.width, header.height);
+        (header.mipCount == 1 || header.mipCount == VansTextureArtifact::CountMips(header.width, header.height));
 }
 
 VansTextureCookResult VansTextureCooker::CookIfNeeded(
@@ -409,13 +560,20 @@ VansTextureCookResult VansTextureCooker::CookIfNeeded(
     const VansFileFingerprint& source)
 {
     VansTextureCookResult result;
-    const auto settings = ReadCookSettings(sourcePath, meta);
-    if (artifactRoot.empty() || !settings)
+    VansTextureAssetImportSettings settings;
+    if (!ReadTextureImportSettings(meta, settings, result.error))
+    {
+        result.status = VansTextureCookStatus::Failed;
         return result;
+    }
+    const auto inputKey = InputKey(sourcePath, settings, source.contentHash);
+    if (artifactRoot.empty() || !inputKey)
+        return result;
+    if (settings.mipmapped)
+        settings.maxResidentDimension = 0;
 
     const auto artifact = VansDerivedArtifactLayout::ImportedRuntimeCache(
         artifactRoot, VansAssetType::Texture, meta.guid);
-    const auto inputKey = settings->InputKey(source.contentHash);
     if (IsArtifactCurrent(artifact.path, inputKey))
     {
         result.status = VansTextureCookStatus::UpToDate;
@@ -431,122 +589,37 @@ VansTextureCookResult VansTextureCooker::CookIfNeeded(
         return result;
     }
 
-    int width = 0;
-    int height = 0;
-    int sourceChannels = 0;
-    stbi_uc* loaded = nullptr;
-    {
-        std::string bytes;
-        if (const auto readError = VansReadAll(sourceFile, bytes, (std::numeric_limits<int>::max)()))
-        {
-            result.status = VansTextureCookStatus::Failed;
-            result.error = "Cannot read texture for offline cooking: " + sourcePath.string() +
-                " (" + readError.Message() + ")";
-            return result;
-        }
-        if (ComputeMemoryFnv1a64(bytes.data(), bytes.size()) != source.contentHash)
-        {
-            result.status = VansTextureCookStatus::Failed;
-            result.error = "Texture source changed after indexing: " + sourcePath.u8string();
-            return result;
-        }
-        loaded = stbi_load_from_memory(
-            reinterpret_cast<const stbi_uc*>(bytes.data()), static_cast<int>(bytes.size()),
-            &width, &height, &sourceChannels, 4);
-    }
-    if (!loaded || width <= 0 || height <= 0)
+    std::string bytes;
+    if (const auto readError = VansReadAll(sourceFile, bytes, (std::numeric_limits<int>::max)()))
     {
         result.status = VansTextureCookStatus::Failed;
-        result.error = "Cannot decode texture for offline cooking: " + sourcePath.string();
-        if (loaded)
-            stbi_image_free(loaded);
+        result.error = "Cannot read texture: " + sourcePath.u8string() + " (" + readError.Message() + ")";
         return result;
     }
-
-    const std::size_t baseBytes = static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4u;
-    if (baseBytes > VansTextureArtifact::MaxPayloadBytes)
+    if (ComputeMemoryFnv1a64(bytes.data(), bytes.size()) != source.contentHash)
     {
-        stbi_image_free(loaded);
         result.status = VansTextureCookStatus::Failed;
-        result.error = "Texture is too large for the offline cooker: " + sourcePath.string();
+        result.error = "Texture source changed after indexing: " + sourcePath.u8string();
         return result;
     }
-
-    std::vector<std::uint8_t> rgba(loaded, loaded + baseBytes);
-    stbi_image_free(loaded);
-    const auto& mipFilter = settings->mipFilter;
-    const bool colorCoverage=mipFilter=="colorCoverage",objectNormal=mipFilter=="normalCoverage",linearCoverage=mipFilter=="attributeCoverage";
-    const int atlasColumns = settings->atlasColumns;
-    const int atlasRows = settings->atlasRows;
-    auto outputFormat=settings->format;
-    const bool useCompress=outputFormat==VansCookedTextureFormat::BC1||outputFormat==VansCookedTextureFormat::BC3||
-        outputFormat==VansCookedTextureFormat::BC4||outputFormat==VansCookedTextureFormat::BC5;
-    if((mipFilter!="box"&&!colorCoverage&&!objectNormal&&!linearCoverage)||atlasColumns<1||atlasRows<1||
-        width%atlasColumns||height%atlasRows) {
-        result.status=VansTextureCookStatus::Failed;result.error="Invalid texture mip filter or atlas layout: "+sourcePath.string();return result;
-    }
-    const auto coverage=colorCoverage?AlphaCoverage(rgba,width,height,atlasColumns,atlasRows,.5f):std::vector<float>{};
-    if(objectNormal||linearCoverage)DilateCoveredAttributes(rgba,width,height,atlasColumns,atlasRows);
-    // 没有覆盖率语义且整张 A=1 时，BC1 的 RGB 与 BC3 使用同一个颜色编码器；不丢失有效 alpha。
-    if(outputFormat==VansCookedTextureFormat::BC3&&!colorCoverage&&!linearCoverage)
+    VansCookedTextureData encoded;
+    if (!EncodeSource(bytes, settings, encoded, result.error))
     {
-        bool opaque=true;for(std::size_t i=3;i<rgba.size();i+=4)if(rgba[i]!=255){opaque=false;break;}
-        if(opaque)outputFormat=VansCookedTextureFormat::BC1;
-    }
-
-    const auto mipCount = VansTextureArtifact::CountMips(width, height);
-    std::vector<VansCookedTextureMip> artifactMips;
-    artifactMips.reserve(static_cast<std::size_t>(mipCount));
-    std::vector<std::uint8_t> artifactData;
-    artifactData.reserve(useCompress ? baseBytes / 3u + 256u : baseBytes);
-
-    int mipWidth = width;
-    int mipHeight = height;
-    for (std::uint32_t mipIndex = 0; mipIndex < mipCount; ++mipIndex)
-    {
-        std::vector<std::uint8_t> mipPayload = useCompress
-            ? CompressBlocks(rgba.data(), mipWidth, mipHeight, outputFormat)
-            : PackUncompressed(rgba.data(), mipWidth, mipHeight, settings->channels);
-        const std::size_t alignedOffset = static_cast<std::size_t>(
-            VansTextureArtifact::AlignMipOffset(artifactData.size()));
-        if (alignedOffset > VansTextureArtifact::MaxPayloadBytes ||
-            mipPayload.size() > VansTextureArtifact::MaxPayloadBytes - alignedOffset)
-        {
-            result.status = VansTextureCookStatus::Failed;
-            result.error = "Cooked texture mip chain exceeds the artifact size limit: " + sourcePath.string();
-            return result;
-        }
-		artifactData.resize(alignedOffset, 0u);
-        VansCookedTextureMip mip;
-        mip.width = static_cast<std::uint32_t>(mipWidth);
-        mip.height = static_cast<std::uint32_t>(mipHeight);
-        mip.offset = static_cast<std::uint64_t>(artifactData.size());
-        mip.size = static_cast<std::uint64_t>(mipPayload.size());
-        artifactMips.push_back(mip);
-        artifactData.insert(artifactData.end(), mipPayload.begin(), mipPayload.end());
-
-        if (mipIndex + 1 < mipCount)
-        {
-            rgba = DownsampleRGBA8(rgba.data(), mipWidth, mipHeight,settings->srgbColor,objectNormal,linearCoverage);
-            mipWidth = std::max(1, mipWidth / 2);
-            mipHeight = std::max(1, mipHeight / 2);
-            if(colorCoverage && mipWidth>=atlasColumns && mipHeight>=atlasRows)
-                PreserveAlphaCoverage(rgba,mipWidth,mipHeight,atlasColumns,atlasRows,.5f,coverage);
-            if(objectNormal||linearCoverage)DilateCoveredAttributes(rgba,mipWidth,mipHeight,atlasColumns,atlasRows);
-        }
+        result.status = VansTextureCookStatus::Failed;
+        result.error += ": " + sourcePath.u8string();
+        return result;
     }
 
     VansTextureArtifact::Header header;
-    header.format = outputFormat;
-    header.width = static_cast<std::uint32_t>(width);
-    header.height = static_cast<std::uint32_t>(height);
-    header.mipCount = static_cast<std::uint32_t>(artifactMips.size());
+    header.format = encoded.format;
+    header.width = encoded.width;
+    header.height = encoded.height;
+    header.mipCount = static_cast<std::uint32_t>(encoded.mips.size());
     header.inputKey = inputKey;
     header.tableOffset = VansTextureArtifact::HeaderBytes;
-    header.dataOffset = header.tableOffset + artifactMips.size() * VansTextureArtifact::MipEntryBytes;
-    header.dataSize = artifactData.size();
-
-    if (!PublishArtifact(artifact.path, header, artifactMips, artifactData, result.error))
+    header.dataOffset = header.tableOffset + encoded.mips.size() * VansTextureArtifact::MipEntryBytes;
+    header.dataSize = encoded.data.size();
+    if (!PublishArtifact(artifact.path, header, encoded.mips, encoded.data, result.error))
     {
         result.status = VansTextureCookStatus::Failed;
         return result;

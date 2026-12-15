@@ -505,7 +505,7 @@ bool TestShaderStageSharingContract()
         manager.Clear();
         fs::remove_all(sources);
         Check(!fs::exists(sources), "Source removal failed");
-        Vans::VansShaderArtifactCache::ConfigureCookedRuntime(cooked);
+        Check(Vans::VansShaderArtifactCache::ConfigureCookedRuntime(cooked), "Failed to read cooked shader manifest");
         const auto compiles = artifactCache.GetStats().compiles;
         for (const auto& selection : frozenCook)
         {

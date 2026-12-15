@@ -85,7 +85,6 @@ namespace VansGraphics { class VansAtmosphereSystem; }
 namespace VansGraphics { class VansNearMediaSystem; }
 namespace VansGraphics { class VansVolumetricCloudSystem; }
 namespace VansGraphics { class VansRainRenderSystem; }
-namespace VansGraphics { struct VansAtmosphereQualityConfig; }
 
 namespace VansGraphics { class VansMesh; }
 
@@ -455,9 +454,9 @@ namespace VansGraphics
 
 		VansVKDevice* GetRuntimeResourceDevice() const { return m_RuntimeResourceDevice; }
 
-		void LoadProjectAudioResources(const std::vector<Vans::VansSceneAudioResourceRequest>& audios);
+		bool LoadProjectAudioResources(const std::vector<Vans::VansSceneAudioResourceRequest>& audios);
 
-		void LoadProjectVideoResources(const std::vector<Vans::VansSceneVideoResourceRequest>& videos);
+		bool LoadProjectVideoResources(const std::vector<Vans::VansSceneVideoResourceRequest>& videos);
 
         bool PrepareWorldShadowShaders(std::string& error);
         VansGraphicsShader& GetWorldShadowShader() const { return *m_WorldShadowShader; }
@@ -1119,10 +1118,7 @@ namespace VansGraphics
 
 		void ShutdownEnvironmentRendering();
 
-		bool ReinitializeEnvironmentRendering(
-			const VansAtmosphereQualityConfig& quality,
-			std::uint32_t renderWidth,
-			std::uint32_t renderHeight);
+		bool ReinitializeEnvironmentRendering(VansVKDevice& device);
 
 		VansAtmosphereSystem* GetAtmosphereSystem() const
 		{
@@ -1163,6 +1159,7 @@ namespace VansGraphics
 
 	private:
 
+		bool BindEnvironmentDescriptors(VansVKDevice& device);
 		VansSkeletonAnchorRegistry m_SkeletonAnchorRegistry;
 		Vans::VansTransformGraph m_TransformGraph;
 

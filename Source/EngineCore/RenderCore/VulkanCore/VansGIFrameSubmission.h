@@ -55,10 +55,8 @@ namespace VansGraphics
         }
 
         static VansFrameSubmitNode BuildTrace(VkCommandBuffer command, VkFence fence,
-            std::vector<VansSubmitResourceAccess> videoUploads)
+            std::vector<VansSubmitResourceAccess> videoUploads, VkPipelineStageFlags stages)
         {
-            constexpr VkPipelineStageFlags stages =
-                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR;
             VansFrameSubmitNode node;
             node.name = TraceName;
             node.queue = VansQueueRole::Compute;

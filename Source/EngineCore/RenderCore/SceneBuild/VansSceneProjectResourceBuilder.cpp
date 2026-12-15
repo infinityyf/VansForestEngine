@@ -1,3 +1,4 @@
+#include "../../IOCore/VansReadFile.h"
 #include "VansSceneProjectResourceBuilder.h"
 #include "../VansGraphicsDevice.h"
 #include "../VansShaderManager.h"
@@ -50,29 +51,20 @@ VkSamplerAddressMode ParseSamplerAddressMode(const std::string& value, VkSampler
     return fallback;
 }
 
-VansTexture::TextureLoadDesc BuildTextureLoadDesc(
-    const std::string& path,
-    bool isSRGB,
-    bool useCompress = true,
-    bool needMip = true,
-    const std::string& precision = "low8",
-    int importChannel = 4,
-    const std::string& addressMode = "repeat",
-    const std::string& cookedPath = {},
-	bool retainRgba8Pixels = false,
-	std::uint32_t maxResidentDimension = 0)
+VansTexture::TextureLoadDesc BuildTextureLoadDesc(const Vans::VansSceneTextureResourceRequest& request)
 {
-    VansTexture::TextureLoadDesc desc{};
-    desc.path = path;
-    desc.cookedPath = cookedPath;
-    desc.isSRGB = isSRGB;
-    desc.useCompress = useCompress;
-    desc.needMip = needMip;
-    desc.precision = ParseTexturePrecision(precision, LOW_PRES_8);
-    desc.importChannel = importChannel;
-    desc.addressMode = ParseSamplerAddressMode(addressMode, VK_SAMPLER_ADDRESS_MODE_REPEAT);
-	desc.retainRgba8Pixels = retainRgba8Pixels;
-	desc.maxResidentDimension = maxResidentDimension;
+    VansTexture::TextureLoadDesc desc;
+    desc.path = request.path;
+    desc.cookedPath = request.artifactPath;
+    desc.isSRGB = request.srgb;
+    desc.useCompress = request.useCompress;
+    desc.needMip = request.needMip;
+    desc.precision = ParseTexturePrecision(request.precision, LOW_PRES_8);
+    desc.importChannel = request.importChannel;
+    desc.addressMode = ParseSamplerAddressMode(request.addressMode, VK_SAMPLER_ADDRESS_MODE_REPEAT);
+    desc.retainRgba8Pixels = request.retainRgba8Pixels;
+    desc.maxResidentDimension = request.maxResidentDimension;
+    desc.mips = request.mips;
     return desc;
 }
 
@@ -102,11 +94,6 @@ std::optional<Vans::VansTextureArtifactEnsureResult> EnsureEditorTextureArtifact
     if (!database)
         return std::nullopt;
     return database->EnsureTextureArtifact(guid);
-}
-
-void LoadTexture2DFromDesc(VansTexture& texture, VansVKDevice& device, const VansTexture::TextureLoadDesc& desc)
-{
-    texture.LoadTexture(device.GetCommandBuffer(), desc);
 }
 
 std::filesystem::path ResolvePathUnderPrefix(const std::string& pathPrefix, const std::string& path)
@@ -150,7 +137,7 @@ bool VansSceneProjectResourceBuilder::LoadMeshes(VansScene& scene,
 		const auto* cacheFile = &resolved.artifactFile;
 		const auto* source = sceneMesh.sourceFingerprint ? &*sceneMesh.sourceFingerprint : nullptr;
 		const bool importTangent = sceneMesh.uploadGpu;
-		const bool rayTracing = sceneMesh.uploadGpu && sceneMesh.supportRayTracing;
+		const bool rayTracing = sceneMesh.uploadGpu && sceneMesh.supportRayTracing && vkDevice->SupportsRayTracing();
 		VkDevice meshDevice = sceneMesh.uploadGpu ? device : VK_NULL_HANDLE;
 		VkQueue meshQueue = sceneMesh.uploadGpu ? vkDevice->GetGraphicsQueue() : VK_NULL_HANDLE;
 		auto* commands = sceneMesh.uploadGpu ? &vkDevice->GetCommandBuffer() : nullptr;
@@ -537,17 +524,9 @@ bool VansSceneProjectResourceBuilder::PrepareTexturesAtIdle(VansScene& scene,
         {
         case TEXTURE_2D:
         {
-            VansTexture::TextureLoadDesc desc = BuildTextureLoadDesc(
-                texturePath,
-                isSRGB,
-                sceneTexture.useCompress,
-                sceneTexture.needMip,
-                sceneTexture.precision,
-                sceneTexture.importChannel,
-                sceneTexture.addressMode,
-                resolved.artifactFile ? resolved.artifactPath.string() : std::string{},
-				sceneTexture.retainRgba8Pixels,
-				sceneTexture.maxResidentDimension);
+            auto desc = BuildTextureLoadDesc(sceneTexture);
+            desc.path = texturePath;
+            desc.cookedPath = resolved.artifactFile ? resolved.artifactPath.string() : std::string{};
             desc.cookedFile = std::move(resolved.artifactFile);
             // 首次发布必须已有原纹理的语义尾链，不能让世界 GI 先捕获默认白图。
             // 流送注册仍使用作者原始上限，后续可见时能够升级完整细节。
@@ -578,7 +557,7 @@ bool VansSceneProjectResourceBuilder::PrepareTexturesAtIdle(VansScene& scene,
 				imageOptions.budgetDenied = &budgetDenied;
 			}
 			if (resolved.artifactAvailable &&
-				texture->TryPrepareCookedBatchUpload(device, desc, pending->upload, pending->storage, imageOptions))
+				texture->TryPrepareMipChainUpload(device, desc, pending->upload, pending->storage, imageOptions))
             {
                 texture->SetName(sceneTexture.name);
                 pending->texture = std::move(texture);
@@ -594,7 +573,8 @@ bool VansSceneProjectResourceBuilder::PrepareTexturesAtIdle(VansScene& scene,
 			}
             desc.cookedFile = {};
             desc.cookedPath.clear();
-            LoadTexture2DFromDesc(*texture, device, desc);
+            if (!texture->LoadTexture(device.GetCommandBuffer(), desc))
+                return false;
             texture->GetImage().SetAllocationDiagnosticName(("Texture/Source2D/" + sceneTexture.assetGuid).c_str());
             ++sourceFallbackCount;
             break;
@@ -699,10 +679,22 @@ void VansSceneTextureUsageCollector::Observe(const VansRenderNode& node,
             handles[count++] = handle;
     if (count == 0)
         return;
-    const auto importance = TextureStreamImportanceForBounds(bounds, m_View, *m_Frustum);
-    if (importance > 0.0f)
-        for (std::size_t i = 0; i < count; ++i)
-            m_Output.push_back({handles[i], (std::numeric_limits<std::uint32_t>::max)(), importance});
+    float maxScale = 0.0f;
+    const auto generation = node.GetTransformBindingGeneration();
+    if (generation && Vans::VansTransformStore::IsAllocated(node.m_TransformID) &&
+        Vans::VansTransformStore::GetGeneration(node.m_TransformID) == generation)
+    {
+        const auto scale = glm::abs(Vans::VansTransformStore::Read(node.m_TransformID).m_Scale);
+        maxScale = (std::max)({scale.x, scale.y, scale.z});
+    }
+    auto demand = ProjectTextureDemand(bounds, m_View, *m_Frustum,
+        node.m_Mesh ? node.m_Mesh->TextureUnitsPerUV() : glm::vec2(0.0f), maxScale);
+    if (!demand.dimension) return;
+    for (std::size_t i = 0; i < count; ++i)
+    {
+        demand.texture = handles[i];
+        m_Output.push_back(demand);
+    }
 }
 
 namespace
@@ -871,7 +863,7 @@ VansTexture* VansSceneProjectResourceBuilder::LoadOrGetTexture(VansScene& scene,
         return existing;
 
     // Check if the file exists on disk
-    if (!std::filesystem::exists(absPath))
+    if (!Vans::VansContentIsFile(absPath))
     {
         VANS_LOG_WARN("[LoadOrGetTexture] Texture file not found: " << absPath);
         return nullptr;
@@ -885,34 +877,31 @@ VansTexture* VansSceneProjectResourceBuilder::LoadOrGetTexture(VansScene& scene,
         return nullptr;
     }
 
-    VansTexture* texture = new VansTexture();
+    Vans::VansSceneTextureResourceRequest request;
+    request.path = absPath;
+    if (const auto record = Vans::VansProjectManager::Get().FindAssetRecordByPath(path);
+        record && record->textureImport.available)
+    {
+        request.ApplyImportSettings(record->textureImport);
+        if (!record->sourcePath.empty())
+            request.path = record->sourcePath.string();
+        // An explicit color-space override needs its own mip filtering, not a differently encoded cache.
+        if (request.srgb == isSRGB)
+        {
+            const auto cache = EnsureEditorTextureArtifact(record->guid.ToString());
+            if (!cache || cache->HasArtifact())
+                request.artifactPath = (cache ? cache->artifactPath : record->artifactPath).string();
+        }
+    }
+    request.srgb = isSRGB;
+    auto texture = std::make_unique<VansTexture>();
     texture->m_TextureType = TEXTURE_2D;
-    std::string cookedPath;
-	std::string sourcePath = absPath;
-	std::uint32_t maxResidentDimension = 0;
-	if (const auto record = Vans::VansProjectManager::Get().FindAssetRecordByPath(std::filesystem::path(absPath)))
-	{
-		maxResidentDimension = record->textureImport.maxResidentDimension;
-		if (const auto cacheResult = EnsureEditorTextureArtifact(record->guid.ToString()))
-		{
-			if (cacheResult->HasArtifact())
-				cookedPath = cacheResult->artifactPath.string();
-		}
-		else
-		{
-			cookedPath = record->artifactPath.string();
-		}
-		if (!record->sourcePath.empty())
-			sourcePath = record->sourcePath.string();
-	}
-	LoadTexture2DFromDesc(*texture, *vkDevice,
-		BuildTextureLoadDesc(sourcePath, isSRGB, true, true, "low8", 4, "repeat", cookedPath,
-			false, maxResidentDimension));
+    auto desc = BuildTextureLoadDesc(request);
+    if (!texture->LoadTexture(vkDevice->GetCommandBuffer(), desc))
+        return nullptr;
     texture->SetName(texName);
-    scene.AddTextureAsset(texture);
-
-    VANS_LOG("[LoadOrGetTexture] Loaded texture: " << texName << " from " << absPath);
-    return texture;
+    scene.AddTextureAsset(texture.get());
+    return texture.release();
 }
 
 }

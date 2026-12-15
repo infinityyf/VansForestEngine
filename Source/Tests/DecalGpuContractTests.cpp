@@ -139,8 +139,7 @@ bool TestDecalGpuContract()
         Require(vkBindBufferMemory(gpu.device, gpu.buffer, gpu.memory, 0), "bind output memory");
         VkDescriptorSetLayoutBinding binding{0, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
         auto* descriptors = VansVKDescriptorManager::GetInstance();
-        VkCommandBuffer unused{};
-        descriptors->BindDevice(physical, gpu.device, unused);
+        descriptors->BindDevice(physical, gpu.device);
         if (!descriptors->CreateDesciptorSetLayout({binding}, gpu.setLayout))
             throw std::runtime_error("create shared descriptor layout");
         // 在真实 GPU 提交前释放其他实例，证明共享布局仍能正确创建管线和绑定。

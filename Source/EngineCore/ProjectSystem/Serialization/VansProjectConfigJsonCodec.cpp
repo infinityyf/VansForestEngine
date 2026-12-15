@@ -25,6 +25,33 @@ namespace Vans
 
 			config.assetsRoot = "Assets";
 			config.importedArtifactRoot = "Library/Artifacts";
+			config.packaging = {};
+			if (root.contains("packaging"))
+			{
+				const auto& settings = root.at("packaging");
+				if (!settings.is_object())
+				{
+					error = "/packaging must be an object";
+					return false;
+				}
+				for (auto it = settings.begin(); it != settings.end(); ++it)
+				{
+					if (it.key() == "zstdLevel" && it->is_number_integer() &&
+						*it >= 1 && *it <= VansPackageSettings::MaxZstdLevel)
+						config.packaging.zstdLevel = it->get<int>();
+					else if (it.key() == "losslessWav" && it->is_boolean())
+						config.packaging.losslessWav = it->get<bool>();
+					else if (it.key() == "runtimeProfile" && (*it == "full" || *it == "compact"))
+						config.packaging.runtimeProfile = *it == "compact" ?
+							VansRuntimeProfile::Compact : VansRuntimeProfile::Full;
+					else
+					{
+						error = "Invalid /packaging/" + it.key() +
+							" (expected zstdLevel 1..19, losslessWav boolean or runtimeProfile full/compact)";
+						return false;
+					}
+				}
+			}
 			config.runtimeAssetBindings.clear();
 			if (root.contains("assetDatabase") && root["assetDatabase"].is_object())
 			{
@@ -98,6 +125,11 @@ namespace Vans
 		root["assetDatabase"] = {
 			{ "assetsRoot", config.assetsRoot },
 			{ "importedArtifactRoot", config.importedArtifactRoot }
+		};
+		root["packaging"] = {
+			{ "zstdLevel", config.packaging.zstdLevel },
+			{ "losslessWav", config.packaging.losslessWav },
+			{ "runtimeProfile", config.packaging.runtimeProfile == VansRuntimeProfile::Compact ? "compact" : "full" }
 		};
 		root["runtimeAssetBindings"] = config.runtimeAssetBindings;
 		root["renderSettings"] = config.renderSettings;

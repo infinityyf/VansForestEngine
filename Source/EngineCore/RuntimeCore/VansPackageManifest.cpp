@@ -60,7 +60,12 @@ bool VansPackageManifestIO::Validate(const VansPackageManifest& manifest, std::s
         error = "Package scene must be a portable relative path";
         return false;
     }
-    if (!IsPortableRelativePath(manifest.resourcePlan, true))
+    if (!IsPortableRelativePath(manifest.contentArchive, false))
+    {
+        error = "Package contentArchive must be a portable relative path";
+        return false;
+    }
+    if (!IsPortableRelativePath(manifest.resourcePlan, false))
     {
         error = "Package resourcePlan must be a portable relative path";
         return false;
@@ -109,6 +114,7 @@ VansPackageManifestLoadResult VansPackageManifestIO::Load(const std::filesystem:
         result.manifest.generatedAt = root.value("generatedAt", std::string{});
         result.manifest.binaryRoot = root.value("binaryRoot", std::string{ "Binaries/Windows" });
         result.manifest.scene = root.value("scene", std::string{});
+        result.manifest.contentArchive = root.at("contentArchive").get<std::string>();
         result.manifest.resourcePlan = root.value("resourcePlan", std::string{});
         result.manifest.resourcePlanReport = root.value("resourcePlanReport", std::string{});
 		result.manifest.shaderArtifacts = root.value("shaderArtifacts", std::string{});
@@ -146,8 +152,8 @@ bool VansPackageManifestIO::Save(
     root["generatedAt"] = manifest.generatedAt;
     root["binaryRoot"] = manifest.binaryRoot;
     root["scene"] = manifest.scene;
-    if (!manifest.resourcePlan.empty())
-        root["resourcePlan"] = manifest.resourcePlan;
+    root["contentArchive"] = manifest.contentArchive;
+    root["resourcePlan"] = manifest.resourcePlan;
     if (!manifest.resourcePlanReport.empty())
         root["resourcePlanReport"] = manifest.resourcePlanReport;
 	root["shaderArtifacts"] = manifest.shaderArtifacts;

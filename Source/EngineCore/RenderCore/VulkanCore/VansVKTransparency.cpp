@@ -141,8 +141,8 @@ bool VansVKDevice::ValidateTransparencyConfig(const VansTransparencyConfig& conf
     error.clear();
     if (config.captureBudgetMiB == 0u)
     { error = "Transparency capture budget must be positive"; return false; }
-    if (config.enabled && (!IsInitialized() || m_DeviceFeatures2.features.fragmentStoresAndAtomics != VK_TRUE ||
-        m_DeviceFeatures2.features.geometryShader != VK_TRUE))
+    if (config.enabled && (!IsInitialized() || GetDeviceFeatures().fragmentStoresAndAtomics != VK_TRUE ||
+        GetDeviceFeatures().geometryShader != VK_TRUE))
     { error = "Transparency capture requires fragment stores/atomics and primitive identities"; return false; }
     return true;
 }

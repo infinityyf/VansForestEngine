@@ -29,6 +29,7 @@
 #include "../EngineCore/EditorCore/VansAssetDocumentTypeRegistry.h"
 #include "../EngineCore/SceneCore/VansAssetObjectBootstrapper.h"
 #include "../EngineCore/SceneCore/VansPackagedResourcePlan.h"
+#include "../EngineCore/RuntimeCore/VansPackageManifest.h"
 #include "../EngineCore/SceneCore/Serialization/VansVegetationConfigCodec.h"
 
 #include <algorithm>
@@ -1119,27 +1120,18 @@ bool RunPcgProjectContractTests(const char* projectPath)
 	{
 		VansPackagedResourcePlan package;
 		std::string error;
-		if (!Check(VansPackagedResourcePlanIO::Load(packagePlanPath, project, package, error), error)) return false;
-		for (const auto& indexed : package.assetIndex)
-		{
-			VansAssetRecord record;
-			if (!Check(VansAssetGuid::TryParse(indexed.guid, record.guid), "Invalid packaged GUID")) return false;
-			record.type = VansAssetDatabase::ParseSerializedType(indexed.type);
-			record.state = indexed.missing ? VansAssetState::Missing : VansAssetState::Discovered;
-			record.artifactPath = indexed.artifactPath;
-			record.metaPath = indexed.metaPath;
-			record.sourceHash = indexed.sourceHash;
-			record.metaHash = indexed.metaHash;
-			record.artifactFormat = indexed.artifactFormat == "source" ? VansAssetArtifactFormat::Source :
-				indexed.artifactFormat == "imported" ? VansAssetArtifactFormat::Imported : VansAssetArtifactFormat::None;
-			if (record.artifactFormat == VansAssetArtifactFormat::Source) record.sourcePath = record.artifactPath;
-			// 包验收只使用发布索引，禁止扫描作者文件掩盖丢失的 Mask 像素依赖。
+        const auto manifest = VansPackageManifestIO::Load(project / "ForestPackage.json");
+        VansDirectoryMount mount;
+        if (!manifest || VansMountPackage(project, manifest.manifest.contentArchive, mount) ||
+            !Check(VansPackagedResourcePlanIO::Load(manifest.manifest.resourcePlan, mount, package, error), error) ||
+            !Check(VansPackagedResourcePlanIO::PrepareRuntime(package, records, error), error)) return false;
+        for (const auto& record : records)
+        {
 			const bool pcgDefinition = record.type == VansAssetType::VegetationConfig ||
 				record.type == VansAssetType::PlantType || record.type == VansAssetType::PcgMask ||
 				record.type == VansAssetType::Terrain || record.type == VansAssetType::PcgSpline;
-			if (pcgDefinition && !Check(indexed.sourcePath.empty() && indexed.authoringPath.empty(),
+			if (pcgDefinition && !Check(record.authoringPath.empty() && record.sourcePath == record.artifactPath,
 				"Packaged PCG authoring path leaked")) return false;
-			records.push_back(std::move(record));
 		}
 	}
 	else

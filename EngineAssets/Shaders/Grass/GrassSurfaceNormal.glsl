@@ -1,5 +1,6 @@
 #ifndef GRASS_SURFACE_NORMAL_GLSL
 #define GRASS_SURFACE_NORMAL_GLSL
+#include "../Common/TangentNormal.glsl"
 vec3 GrassUnitVector(vec3 value,vec3 fallback)
 {
     float lengthSquared=dot(value,value);
@@ -34,7 +35,7 @@ mat3 GrassTangentFrame(vec3 normal,vec3 dpdx,vec3 dpdy,vec2 duvdx,vec2 duvdy)
 vec3 GrassMappedNormal(mat3 frame,vec3 encoded,float strength,bool backFace)
 {
     // 当前纹理输入为 linear RGB XYZ 法线，正反面共用同一张薄片法线贴图。
-    vec3 detail=encoded*2.0-1.0;
+    vec3 detail=VansDecodeTangentNormal(encoded);
     detail.xy*=strength;
     vec3 normal=GrassUnitVector(frame*GrassUnitVector(detail,vec3(0,0,1)),frame[2]);
     return backFace?-normal:normal;

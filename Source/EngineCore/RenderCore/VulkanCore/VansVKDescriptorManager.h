@@ -8,7 +8,8 @@
 #include "VansDescriptorSetLayouts.h"
 #include <cstdint>
 #include <unordered_map>
-#include <unordered_set>
+#include <deque>
+#include <memory>
 #include <vector>
 #include <map>
 #include <mutex>
@@ -98,41 +99,29 @@ namespace VansGraphics
 
 	class VansVKDescriptorManager
 	{
-	public:
-
-	private:
-
-		//各个类似的描述符在这个pool中的最大数量，不是在一个set中的
-		uint32_t m_MaxSetsCount = 800 * 100;
-		uint32_t m_MaxSamplerDescCount = 20000;
-		uint32_t m_MaxCombinedSamplerDescCount = 20000;
-		uint32_t m_MaxSampledImageDescCount = 20000;
-		uint32_t m_MaxStorageImageDescCount = 20000;
-		uint32_t m_MaxUniformTexelDescCount = 20000;
-		uint32_t m_MaxStorageTexelDescCount = 20000;
-		uint32_t m_MaxUniformBufferDescCount = 20000;
-		uint32_t m_MaxStorageBufferDescCount = 20000;
-		uint32_t m_MaxUniformBufferDynamicDescCount = 20000;
-		uint32_t m_MaxStorageBufferDynamicDescCount = 20000;
-		uint32_t m_MaxInputAttachDescCount = 800;
-		uint32_t m_MaxAccelerationStructureDescCount = 16;
-
-		std::vector<VkDescriptorPoolSize> m_DescriptorPoolSizes = 
-		{
-			{ VK_DESCRIPTOR_TYPE_SAMPLER, m_MaxSamplerDescCount},
-			{ VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, m_MaxCombinedSamplerDescCount },
-			{ VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, m_MaxSampledImageDescCount },
-			{ VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, m_MaxStorageImageDescCount },
-			{ VK_DESCRIPTOR_TYPE_UNIFORM_TEXEL_BUFFER, m_MaxUniformTexelDescCount },
-			{ VK_DESCRIPTOR_TYPE_STORAGE_TEXEL_BUFFER, m_MaxStorageTexelDescCount },
-			{ VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, m_MaxUniformBufferDescCount },
-			{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, m_MaxStorageBufferDescCount },
-			{ VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER_DYNAMIC, m_MaxUniformBufferDynamicDescCount },
-			{ VK_DESCRIPTOR_TYPE_STORAGE_BUFFER_DYNAMIC, m_MaxStorageBufferDynamicDescCount },
-			{ VK_DESCRIPTOR_TYPE_INPUT_ATTACHMENT, m_MaxInputAttachDescCount },
-			{ VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR, m_MaxAccelerationStructureDescCount },
-		};
-	private:
+    private:
+        using Counts = std::map<VkDescriptorType, uint32_t>;
+        struct Layout
+        {
+            std::shared_ptr<const Counts> descriptors;
+            bool updateAfterBind, shared;
+        };
+        struct Pool
+        {
+            VkDescriptorPool handle;
+            Counts remaining;
+            uint32_t sets;
+            bool updateAfterBind;
+        };
+        struct Allocation
+        {
+            Pool* pool;
+            std::shared_ptr<const Counts> descriptors;
+            VansDescriptorLifetimeRole role;
+        };
+        std::deque<Pool> m_Pools;
+        std::unordered_map<VkDescriptorSetLayout, Layout> m_Layouts;
+        std::unordered_map<VkDescriptorSet, Allocation> m_Allocations;
 		//待更新的各种类型的descinfo
 		std::vector<BufferDescriptorInfo> m_BufferDescInfos;
 		std::vector<ImageDescriptorInfo> m_ImageDescInfos;
@@ -150,8 +139,6 @@ namespace VansGraphics
 		VkPhysicalDevice m_PhysicalDevice;
 
 		VkDevice m_LogicalDevice;
-
-		VkCommandBuffer m_CommandBuffer;
 
 	public:
 		static VansVKDescriptorManager* GetInstance()
@@ -206,51 +193,19 @@ namespace VansGraphics
 			uint32_t srcArrayElement = 0);
 		void CommitDescriptorUpdates();
 
-		void BindDevice(VkPhysicalDevice& physicDevice, VkDevice& logicalDevice, VkCommandBuffer& commandBuffer)
-		{
-			m_PhysicalDevice = physicDevice;
-			m_LogicalDevice = logicalDevice;
-			m_CommandBuffer = commandBuffer;
-		}
-
-		void CreateDescriptorPool(bool free_individual_sets);
-	
-		//释放梭有这个pool里的sets
-		//如果pool创建的flag包含：VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT
-		//除了free这个pool，只能通过reset来释放其中的set
-		bool ResetDescriptorPool();
-
-		void DestroyDescriptorPool();
-
-		VkDescriptorPool GetDescriptorPool()
-		{
-			return m_DescriptorPool;
-		}
+        void BindDevice(VkPhysicalDevice physical, VkDevice logical)
+        {
+            m_PhysicalDevice = physical;
+            m_LogicalDevice = logical;
+        }
+        void DestroyDescriptorPool();
 		VansDescriptorPoolDiagnostics GetDiagnostics() const;
 	private:
 
-		VkDescriptorPool m_DescriptorPool = VK_NULL_HANDLE;
-		VkDescriptorPool m_UpdateAfterBindDescriptorPool = VK_NULL_HANDLE;
-		VkDescriptorPoolCreateFlags m_DescriptorPoolFlags = 0;
-		std::vector<VkDescriptorPool> m_DescriptorPools;
-		std::vector<VkDescriptorPool> m_UpdateAfterBindDescriptorPools;
-		std::unordered_set<VkDescriptorSetLayout> m_UpdateAfterBindLayouts;
-		std::unordered_map<VkDescriptorSet, VkDescriptorPool> m_DescriptorSetPools;
-		std::unordered_map<VkDescriptorSet, VansDescriptorLifetimeRole> m_DescriptorSetRoles;
 		// 布局只描述接口，按完整结构共享并保持到设备销毁；实例仅拥有 descriptor set。
 		std::map<std::vector<uint64_t>, VkDescriptorSetLayout> m_SharedLayouts;
-		std::unordered_set<VkDescriptorSetLayout> m_SharedLayoutHandles;
 		uint64_t m_LayoutCacheHits = 0;
 		mutable std::mutex m_LayoutMutex;
-
-		bool CreateDescriptorPoolHandle(VkDescriptorPoolCreateFlags flags, VkDescriptorPool& outPool);
-		bool UsesUpdateAfterBindPool(const std::vector<VkDescriptorSetLayout>& descriptorSetLayouts) const;
-		bool AllocateDescriptorSetFromPool(
-			VkDescriptorPool descriptorPool,
-			const std::vector<VkDescriptorSetLayout>& descriptorSetLayouts,
-			std::vector<VkDescriptorSet>& descriptorSets,
-			VkResult& outResult,
-			VansDescriptorLifetimeRole lifetimeRole);
 
 	public:
 

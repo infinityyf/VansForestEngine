@@ -1,5 +1,6 @@
 #ifndef VANS_PCG_PROJECTED_DECAL_GLSL
 #define VANS_PCG_PROJECTED_DECAL_GLSL
+#include "../Common/TangentNormal.glsl"
 
 #include "PcgDecalSurface.glsl"
 
@@ -73,8 +74,8 @@ bool VansSamplePcgRoadDecal(VansPcgDecalTriangle triangle, VansPcgDecalProjectio
     int firstTexture = materialIndex * 5;
     sampled.albedo = colorFactor * textureGrad(globalPBRTextures[nonuniformEXT(firstTexture)],
         projected.uv, projected.uvDx, projected.uvDy).rgb;
-    sampled.tangentNormal = textureGrad(globalPBRTextures[nonuniformEXT(firstTexture + 1)],
-        projected.uv, projected.uvDx, projected.uvDy).xyz * 2.0 - 1.0;
+    sampled.tangentNormal = VansDecodeTangentNormal(textureGrad(globalPBRTextures[nonuniformEXT(firstTexture + 1)],
+        projected.uv, projected.uvDx, projected.uvDy).xyz);
     sampled.roughness = roughnessFactor * textureGrad(globalPBRTextures[nonuniformEXT(firstTexture + 3)],
         projected.uv, projected.uvDx, projected.uvDy).r;
     sampled.coverage = smoothstep(0.0, 0.06, projected.uv.x) *

@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <new>
+#include <mutex>
 #include <stdexcept>
 #include <system_error>
 #include <utility>
@@ -10,6 +11,9 @@ namespace Vans
 {
 namespace
 {
+// The runtime owns one content namespace. Keep it independent of the process CWD.
+std::mutex contentMutex;
+std::weak_ptr<VansDirectoryMountState> activeContent;
 thread_local VansBlockingIOStats* g_BlockingIOStats = nullptr;
 
 class VansBlockingIOCall
@@ -116,6 +120,7 @@ std::string VansIOError::Message() const
     case VansIOErrorCode::Cancelled: return "File request cancelled";
     case VansIOErrorCode::WouldBlock: return "File request capacity exhausted";
     case VansIOErrorCode::ShuttingDown: return "File request scope is closed";
+    case VansIOErrorCode::CorruptData: return "Corrupt package index or data block";
     case VansIOErrorCode::IOError: return "File I/O failed";
     }
     return "Unknown file I/O error";
@@ -153,6 +158,11 @@ VansIOError VansEncodePath(const std::filesystem::path& path, std::string& utf8)
 VansIOError VansResolveEntry(const VansDirectoryMountState& mount,
     const std::filesystem::path& entry, std::filesystem::path& path)
 {
+    if (mount.pak)
+    {
+        path = mount.root / entry;
+        return {};
+    }
     const VansBlockingIOCall observe;
     std::error_code error;
     path = std::filesystem::weakly_canonical(mount.root / entry, error);
@@ -163,6 +173,76 @@ VansIOError VansResolveEntry(const VansDirectoryMountState& mount,
     return {};
 }
 
+bool VansDirectoryMount::BindContentRoot() const
+{
+    std::lock_guard<std::mutex> lock(contentMutex);
+    if (!m_State || !m_State->pak || !m_Prefix.empty() || !m_State->accepting || !activeContent.expired())
+        return false;
+    activeContent = m_State;
+    return true;
+}
+
+bool VansRouteContent(const std::filesystem::path& path, VansDirectoryMount& mount, std::filesystem::path& entry)
+{
+    std::shared_ptr<VansDirectoryMountState> state;
+    {
+        std::lock_guard<std::mutex> lock(contentMutex);
+        state = activeContent.lock();
+    }
+    if (!state)
+        return false;
+    std::error_code ec;
+    auto absolute = (path.is_absolute() ? path : std::filesystem::absolute(path, ec)).lexically_normal();
+    if (ec)
+        return false;
+    auto part = absolute.begin();
+    for (const auto& component : state->root)
+    {
+        if (part == absolute.end())
+            return false;
+#ifdef _WIN32
+        if (_wcsicmp(part->c_str(), component.c_str()) != 0)
+#else
+        if (*part != component)
+#endif
+            return false;
+        ++part;
+    }
+    entry.clear();
+    for (; part != absolute.end(); ++part)
+        if (!part->empty())
+            entry /= *part;
+    mount.m_State = std::move(state);
+    return true;
+}
+
+bool VansIsReadOnlyContent(const std::filesystem::path& path)
+{
+    VansDirectoryMount mount;
+    std::filesystem::path entry;
+    return VansRouteContent(path, mount, entry);
+}
+
+bool VansContentIsFile(const std::filesystem::path& path)
+{
+    VansDirectoryMount mount;
+    std::filesystem::path entry;
+    if (VansRouteContent(path, mount, entry))
+        return mount.ContainsPacked(entry);
+    std::error_code ec;
+    return std::filesystem::is_regular_file(path, ec);
+}
+
+bool VansContentIsDirectory(const std::filesystem::path& path)
+{
+    VansDirectoryMount mount;
+    std::filesystem::path entry;
+    if (VansRouteContent(path, mount, entry))
+        return mount.ContainsDirectory(entry);
+    std::error_code ec;
+    return std::filesystem::is_directory(path, ec);
+}
+
 VansIOError VansMountDirectory(const std::filesystem::path& root, VansDirectoryMount& mount)
 {
     mount = {};
@@ -170,6 +250,17 @@ VansIOError VansMountDirectory(const std::filesystem::path& root, VansDirectoryM
         return {VansIOErrorCode::InvalidPath};
     const VansBlockingIOCall observe;
     std::error_code error;
+    std::filesystem::path prefix;
+    if (VansRouteContent(root, mount, prefix))
+    {
+        if (!mount.ContainsDirectory(prefix))
+        {
+            mount = {};
+            return {VansIOErrorCode::NotFound};
+        }
+        mount.m_Prefix = std::move(prefix);
+        return {};
+    }
     auto canonical = std::filesystem::canonical(root, error);
     if (error)
         return MapPathError(error);
@@ -213,6 +304,8 @@ VansIOError VansDirectoryMount::Locate(const std::filesystem::path& entry, VansC
         return {VansIOErrorCode::ShuttingDown};
     if (const auto error = VansNormalizeContentEntry(entry, locator.m_Entry))
         return error;
+    if (!m_Prefix.empty())
+        locator.m_Entry = m_Prefix / locator.m_Entry;
     locator.m_Mount = m_State;
     return {};
 }
@@ -230,7 +323,9 @@ VansIOError VansDirectoryMount::OpenRead(const std::filesystem::path& entry, Van
 
 std::filesystem::path VansDirectoryMount::Root() const
 {
-    return m_State ? m_State->root : std::filesystem::path{};
+    if (!m_State)
+        return {};
+    return m_Prefix.empty() ? m_State->root : m_State->root / m_Prefix;
 }
 
 VansIOError VansDirectoryMount::ResolvePath(const std::filesystem::path& entry, std::filesystem::path& path) const
@@ -256,8 +351,12 @@ VansIOError VansDirectoryMount::ReadAll(const std::filesystem::path& entry, std:
 
 void VansDirectoryMount::StopAccepting() const noexcept
 {
-    if (m_State)
-        m_State->accepting.store(false);
+    if (!m_State)
+        return;
+    std::lock_guard<std::mutex> lock(contentMutex);
+    m_State->accepting.store(false);
+    if (activeContent.lock() == m_State)
+        activeContent.reset();
 }
 
 VansReadFileMetadata VansReadFileLease::Metadata() const noexcept
@@ -268,6 +367,10 @@ VansReadFileMetadata VansReadFileLease::Metadata() const noexcept
 VansIOError VansOpenRead(const std::filesystem::path& path, VansReadFileLease& file)
 {
     file = {};
+    VansDirectoryMount mount;
+    std::filesystem::path entry;
+    if (VansRouteContent(path, mount, entry))
+        return mount.OpenRead(entry, file);
     std::string utf8;
     if (const auto error = VansEncodePath(path, utf8))
         return error;
@@ -297,6 +400,16 @@ VansIOError VansOpenRead(const VansContentLocator& locator, VansReadFileLease& f
         return {VansIOErrorCode::InvalidPath};
     if (!locator.m_Mount->accepting.load())
         return {VansIOErrorCode::ShuttingDown};
+    if (locator.m_Mount->pak)
+    {
+        auto state = std::make_shared<VansReadFileState>();
+        if (VansBindPacked(*locator.m_Mount, locator.m_Entry, *state))
+        {
+            file.m_State = std::move(state);
+            return {};
+        }
+        return {VansIOErrorCode::NotFound};
+    }
     std::filesystem::path path;
     if (const auto error = VansResolveEntry(*locator.m_Mount, locator.m_Entry, path))
         return error;
@@ -320,6 +433,8 @@ VansIOError VansReadAt(const VansReadFileLease& file, std::uint64_t offset, void
         return {VansIOErrorCode::InvalidRange};
     if (size == 0)
         return {};
+    if (file.m_State->packed)
+        return VansReadPacked(file.m_State->packed, offset, destination, size);
 
     const VansBlockingIOCall observe;
     auto* bytes = static_cast<char*>(destination);

@@ -3,6 +3,7 @@
 #extension GL_EXT_nonuniform_qualifier : require
 
 layout(early_fragment_tests) in;
+#include "../../Common/TangentNormal.glsl"
 #include "../../Common/CameraData.glsl"
 #include "../../Common/VansDrawSubmission.glsl"
 #include "../../Common/MotionVector.glsl"
@@ -52,7 +53,7 @@ void main()
     float roughness = roughnessParam * texture(globalPBRTextures[nonuniformEXT(materialIndex * 5 + 3)], frag_uv, MaterialMipBias).r;
     float ao = aoParam * texture(globalPBRTextures[nonuniformEXT(materialIndex * 5 + 4)], frag_uv, MaterialMipBias).r;
 
-    normal_sample = normal_sample * 2.0 - 1.0;
+    normal_sample = VansDecodeTangentNormal(normal_sample);
     mat3 TBN = mat3(normalize(tangent_ws), normalize(bitangent_ws), normalize(normal_ws));
     vec3 normal = normalize(TBN * normal_sample);
     // Material-owned two-sided passes must shade the visible side of thin surfaces.

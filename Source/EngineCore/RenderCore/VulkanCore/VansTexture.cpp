@@ -6,11 +6,9 @@
 #include "../../AssetCore/Importers/VansTextureCooker.h"
 #include "../../AssetCore/VansTextureResidentMip.h"
 #include "../../IOCore/VansReadFile.h"
-#include "../../Util/VansJobSystem.h"
 #include "../../Util/VansLog.h"
 #include "../../Util/VansProfiler.h"
 #include <atomic>
-#include <iostream>
 #include <vector>
 #include <algorithm>
 #include <cstdio>
@@ -22,8 +20,6 @@
 #include <unordered_map>
 
 #include <../../STBImge/stb_image.h>
-
-#include <../../STBImge/stb_dxt.h>
 
 namespace VansGraphics
 {
@@ -85,38 +81,31 @@ namespace VansGraphics
 		int importChannel,
 		VkFormat& result)
 	{
+		const auto expected = Vans::VansTextureArtifact::SelectFormat(
+			importChannel, isSRGB, useCompress, cookedFormat == Vans::VansCookedTextureFormat::BC1);
+		if (cookedFormat != expected)
+			return false;
 		switch (cookedFormat)
 		{
 		case Vans::VansCookedTextureFormat::BC1:
-			if (!useCompress || (importChannel != 3 && importChannel != 4)) return false;
 			result = isSRGB ? VK_FORMAT_BC1_RGB_SRGB_BLOCK : VK_FORMAT_BC1_RGB_UNORM_BLOCK;
 			return true;
 		case Vans::VansCookedTextureFormat::BC4:
-			if (!useCompress || importChannel != 1 || isSRGB) return false;
 			result = VK_FORMAT_BC4_UNORM_BLOCK;
 			return true;
 		case Vans::VansCookedTextureFormat::BC5:
-			if (!useCompress || importChannel != 2 || isSRGB) return false;
 			result = VK_FORMAT_BC5_UNORM_BLOCK;
 			return true;
 		case Vans::VansCookedTextureFormat::BC3:
-			if (!useCompress || importChannel != 4)
-				return false;
 			result = isSRGB ? VK_FORMAT_BC3_SRGB_BLOCK : VK_FORMAT_BC3_UNORM_BLOCK;
 			return true;
 		case Vans::VansCookedTextureFormat::RGBA8:
-			if (useCompress || importChannel != 4)
-				return false;
 			result = isSRGB ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
 			return true;
 		case Vans::VansCookedTextureFormat::R8:
-			if (useCompress || importChannel != 1)
-				return false;
 			result = isSRGB ? VK_FORMAT_R8_SRGB : VK_FORMAT_R8_UNORM;
 			return true;
 		case Vans::VansCookedTextureFormat::RG8:
-			if (useCompress || importChannel != 2)
-				return false;
 			result = isSRGB ? VK_FORMAT_R8G8_SRGB : VK_FORMAT_R8G8_UNORM;
 			return true;
 		default:
@@ -127,44 +116,6 @@ namespace VansGraphics
 	// =====================================================================
 	// 静态工具函数
 	// =====================================================================
-
-	//BC块压缩：将一个4x4 RGBA8块压缩为BC1(8字节)或BC3(16字节)
-	static void CompressBlock(uint8_t* outDst, const uint8_t rgba4x4[16 * 4], bool hasAlpha)
-	{
-		stb_compress_dxt_block(outDst, rgba4x4, hasAlpha ? 1 : 0, /*mode=*/0);
-	}
-
-	//2x2 box降采样（RGBA8）
-	static std::vector<uint8_t> Downsample2x2_RGBA8(const uint8_t* src, int w, int h)
-	{
-		int outW = std::max(1, w / 2);
-		int outH = std::max(1, h / 2);
-		std::vector<uint8_t> dst(size_t(outW) * size_t(outH) * 4);
-
-		auto sample = [&](int x, int y) -> const uint8_t* {
-			x = std::min(std::max(x, 0), w - 1);
-			y = std::min(std::max(y, 0), h - 1);
-			return &src[(y * w + x) * 4];
-		};
-
-		for (int y = 0; y < outH; ++y)
-		{
-			for (int x = 0; x < outW; ++x)
-			{
-				const uint8_t* p00 = sample(x * 2 + 0, y * 2 + 0);
-				const uint8_t* p10 = sample(x * 2 + 1, y * 2 + 0);
-				const uint8_t* p01 = sample(x * 2 + 0, y * 2 + 1);
-				const uint8_t* p11 = sample(x * 2 + 1, y * 2 + 1);
-
-				uint8_t* d = &dst[(y * outW + x) * 4];
-				d[0] = uint8_t((p00[0] + p10[0] + p01[0] + p11[0]) >> 2);
-				d[1] = uint8_t((p00[1] + p10[1] + p01[1] + p11[1]) >> 2);
-				d[2] = uint8_t((p00[2] + p10[2] + p01[2] + p11[2]) >> 2);
-				d[3] = uint8_t((p00[3] + p10[3] + p01[3] + p11[3]) >> 2);
-			}
-		}
-		return dst;
-	}
 
 	static std::vector<uint8_t> DownsampleSourceMip(
 		const void* source, int width, int height, int channels, int bytesPerChannel)
@@ -226,64 +177,6 @@ namespace VansGraphics
 			}
 		}
 		return output;
-	}
-
-	static size_t CalculateBlockCompressedDataSize(
-		int width,
-		int height,
-		int blockWidth,
-		int blockHeight,
-		int bytesPerBlock)
-	{
-		const int blocksX = (width + blockWidth - 1) / blockWidth;
-		const int blocksY = (height + blockHeight - 1) / blockHeight;
-		return static_cast<size_t>(blocksX) * static_cast<size_t>(blocksY) * static_cast<size_t>(bytesPerBlock);
-	}
-
-	//将单层RGBA8数据压缩为BC块格式
-	static std::vector<uint8_t> CompressMipToBC(
-		const uint8_t* rgba,
-		int w,
-		int h,
-		int blockWidth,
-		int blockHeight,
-		int bytesPerBlock,
-		bool hasAlpha)
-	{
-		int blocksX = (w + blockWidth - 1) / blockWidth;
-		int blocksY = (h + blockHeight - 1) / blockHeight;
-		std::vector<uint8_t> compressed(size_t(blocksX) * size_t(blocksY) * size_t(bytesPerBlock));
-
-		auto fetch = [&](int x, int y) -> const uint8_t* {
-			x = std::min(std::max(x, 0), w - 1);
-			y = std::min(std::max(y, 0), h - 1);
-			return &rgba[(y * w + x) * 4];
-		};
-
-		uint8_t blockRGBA[16 * 4];
-		uint8_t* dstPtr = compressed.data();
-
-		for (int by = 0; by < blocksY; ++by)
-		{
-			for (int bx = 0; bx < blocksX; ++bx)
-			{
-				for (int ty = 0; ty < blockHeight; ++ty)
-				{
-					for (int tx = 0; tx < blockWidth; ++tx)
-					{
-						const uint8_t* s = fetch(bx * blockWidth + tx, by * blockHeight + ty);
-						int idx = (ty * blockWidth + tx) * 4;
-						blockRGBA[idx + 0] = s[0];
-						blockRGBA[idx + 1] = s[1];
-						blockRGBA[idx + 2] = s[2];
-						blockRGBA[idx + 3] = s[3];
-					}
-				}
-				CompressBlock(dstPtr, blockRGBA, hasAlpha);
-				dstPtr += bytesPerBlock;
-			}
-		}
-		return compressed;
 	}
 
 	struct RGBA8LayerUploadView
@@ -440,43 +333,6 @@ namespace VansGraphics
 		}
 	}
 
-	VansTexture::TextureContentIntent VansTexture::DetermineTextureContentIntent(bool isSRGB, TexturePrecision precision)
-	{
-		if (precision == HDR_PRES_16 || precision == HIGH_PRES_32)
-		{
-			return TextureContentIntent::HDRData;
-		}
-
-		return isSRGB
-			? TextureContentIntent::Color
-			: TextureContentIntent::LinearData;
-	}
-
-	VansTexture::TextureCompressionProfile VansTexture::ChooseCompressionProfile(
-		int sourceChannels, int bytesPerChannel,
-		bool isSRGB, bool useCompress, TexturePrecision precision)
-	{
-		TextureCompressionProfile profile{};
-		const bool canUseBC3 =
-			useCompress
-			&& precision == LOW_PRES_8
-			&& sourceChannels == 4
-			&& bytesPerChannel == 1;
-
-		if (canUseBC3)
-		{
-			profile.mode = TextureCompressionMode::BC3;
-			profile.format = isSRGB ? VK_FORMAT_BC3_SRGB_BLOCK : VK_FORMAT_BC3_UNORM_BLOCK;
-			profile.blockWidth = 4;
-			profile.blockHeight = 4;
-			profile.bytesPerBlock = 16;
-			profile.hasAlpha = true;
-			profile.forceFullMipChain = true;
-		}
-
-		return profile;
-	}
-
 	int VansTexture::CalculateMipLevels(int width, int height, bool generateMip)
 	{
 		if (!generateMip)
@@ -485,149 +341,6 @@ namespace VansGraphics
 		}
 
 		return 1 + static_cast<int>(std::floor(std::log2(std::max(width, height))));
-	}
-
-	VansTexture::TextureUploadPlan VansTexture::BuildTextureUploadPlan(
-		int width, int height, int sourceChannels, int bytesPerChannel,
-		bool isSRGB, bool useCompress, bool needMip, TexturePrecision precision)
-	{
-		TextureUploadPlan uploadPlan{};
-		uploadPlan.contentIntent = DetermineTextureContentIntent(isSRGB, precision);
-		uploadPlan.sourceChannels = sourceChannels;
-		uploadPlan.bytesPerChannel = bytesPerChannel;
-		const TextureCompressionProfile compressionProfile = ChooseCompressionProfile(
-			sourceChannels, bytesPerChannel,
-			isSRGB, useCompress, precision);
-
-		if (compressionProfile.mode != TextureCompressionMode::None)
-		{
-			// Preserve the previous compression behavior: RGBA8 uploads use BC3
-			// and build the full compressed mip chain on the CPU.
-			uploadPlan.format = compressionProfile.format;
-			uploadPlan.mipLevels = CalculateMipLevels(width, height, compressionProfile.forceFullMipChain);
-			uploadPlan.compressionMode = compressionProfile.mode;
-			uploadPlan.mipGeneration = TextureMipGeneration::CPUCompressedChain;
-			uploadPlan.compressedBlockWidth = compressionProfile.blockWidth;
-			uploadPlan.compressedBlockHeight = compressionProfile.blockHeight;
-			uploadPlan.compressedBytesPerBlock = compressionProfile.bytesPerBlock;
-			uploadPlan.compressedHasAlpha = compressionProfile.hasAlpha;
-			uploadPlan.imageUsage =
-				VK_IMAGE_USAGE_SAMPLED_BIT
-				| VK_IMAGE_USAGE_TRANSFER_DST_BIT
-				| VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-		}
-		else
-		{
-			uploadPlan.format = ChooseFormat(sourceChannels, precision, isSRGB);
-			uploadPlan.mipLevels = CalculateMipLevels(width, height, needMip);
-			uploadPlan.compressionMode = TextureCompressionMode::None;
-			uploadPlan.mipGeneration = uploadPlan.mipLevels > 1
-				? TextureMipGeneration::GPUBlit
-				: TextureMipGeneration::None;
-			uploadPlan.imageUsage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-			if (uploadPlan.mipGeneration == TextureMipGeneration::GPUBlit)
-			{
-				uploadPlan.imageUsage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
-			}
-		}
-
-		return uploadPlan;
-	}
-
-	VansTexture::TextureUploadRequest VansTexture::BuildTextureUploadRequest(
-		const void* sourceData,
-		int width, int height,
-		bool isSRGB, bool useCompress, bool needMip,
-		TexturePrecision precision,
-		int sourceChannels, int bytesPerChannel,
-		VkSamplerAddressMode addressMode)
-	{
-		TextureUploadRequest request{};
-		request.sourceData = sourceData;
-		request.width = width;
-		request.height = height;
-		request.plan = BuildTextureUploadPlan(
-			width, height, sourceChannels, bytesPerChannel,
-			isSRGB, useCompress, needMip, precision);
-		request.sourceDataSize = CalculateTextureDataSize(
-			width, height, sourceChannels, bytesPerChannel);
-		request.addressMode = addressMode;
-		return request;
-	}
-
-	size_t VansTexture::CalculateTextureDataSize(int width, int height, int channels, int bytesPerChannel)
-	{
-		return static_cast<size_t>(width)
-			* static_cast<size_t>(height)
-			* static_cast<size_t>(channels)
-			* static_cast<size_t>(bytesPerChannel);
-	}
-
-	bool VansTexture::IsValidTextureUploadRequest(const TextureUploadRequest& request)
-	{
-		if (request.sourceData == nullptr
-			|| request.width <= 0
-			|| request.height <= 0
-			|| request.sourceDataSize == 0
-			|| request.plan.format == VK_FORMAT_UNDEFINED
-			|| request.plan.mipLevels <= 0)
-		{
-			return false;
-		}
-
-		if (request.plan.compressionMode == TextureCompressionMode::BC3)
-		{
-			return request.plan.sourceChannels == 4
-				&& request.plan.bytesPerChannel == 1
-				&& request.plan.compressedBlockWidth > 0
-				&& request.plan.compressedBlockHeight > 0
-				&& request.plan.compressedBytesPerBlock > 0;
-		}
-
-		return request.plan.compressionMode == TextureCompressionMode::None;
-	}
-
-	const char* VansTexture::ToString(TextureCompressionMode mode)
-	{
-		switch (mode)
-		{
-		case TextureCompressionMode::None:
-			return "None";
-		case TextureCompressionMode::BC3:
-			return "BC3";
-		}
-
-		return "Unknown";
-	}
-
-	const char* VansTexture::ToString(TextureMipGeneration mode)
-	{
-		switch (mode)
-		{
-		case TextureMipGeneration::None:
-			return "None";
-		case TextureMipGeneration::GPUBlit:
-			return "GPUBlit";
-		case TextureMipGeneration::CPUCompressedChain:
-			return "CPUCompressedChain";
-		}
-
-		return "Unknown";
-	}
-
-	const char* VansTexture::ToString(TextureContentIntent intent)
-	{
-		switch (intent)
-		{
-		case TextureContentIntent::Color:
-			return "Color";
-		case TextureContentIntent::LinearData:
-			return "LinearData";
-		case TextureContentIntent::HDRData:
-			return "HDRData";
-		}
-
-		return "Unknown";
 	}
 
 	// ----- 文件读取 -----
@@ -639,19 +352,34 @@ namespace VansGraphics
 			return nullptr;
 		const auto* data = reinterpret_cast<const stbi_uc*>(bytes.data());
 		const int size = static_cast<int>(bytes.size());
+		if (import_channel < 1 || import_channel > 4)
+			return nullptr;
+		const int decodedChannels = import_channel < 3 ? 4 : import_channel;
+		void* pixels = nullptr;
 		switch (texture_precision)
 		{
 		case HIGH_PRES_32:
 		case HDR_PRES_16:
 			bytes_per_channel = 4;
-			return stbi_loadf_from_memory(data, size, &width, &height, &num_components, import_channel);
+			pixels = stbi_loadf_from_memory(data, size, &width, &height, &num_components, decodedChannels);
+			break;
 		case MID_PRES_16:
 			bytes_per_channel = 2;
-			return stbi_load_16_from_memory(data, size, &width, &height, &num_components, import_channel);
+			pixels = stbi_load_16_from_memory(data, size, &width, &height, &num_components, decodedChannels);
+			break;
 		default:
 			bytes_per_channel = 1;
-			return stbi_load_from_memory(data, size, &width, &height, &num_components, import_channel);
+			pixels = stbi_load_from_memory(data, size, &width, &height, &num_components, decodedChannels);
+			break;
 		}
+		if (pixels && decodedChannels != import_channel)
+		{
+			auto* dst = static_cast<std::uint8_t*>(pixels);
+			const auto stride = size_t(import_channel) * bytes_per_channel;
+			for (size_t i = 1; i < size_t(width) * height; ++i)
+				std::memcpy(dst + i * stride, dst + i * decodedChannels * bytes_per_channel, stride);
+		}
+		return pixels;
 	}
 
 	// ----- 通用辅助方法 -----
@@ -690,40 +418,6 @@ namespace VansGraphics
 			VK_IMAGE_LAYOUT_UNDEFINED,
 			0,
 			VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT);
-	}
-
-	bool VansTexture::UploadTexture(VansVKCommandBuffer& command_buffer, const TextureUploadRequest& request)
-	{
-		if (!IsValidTextureUploadRequest(request))
-		{
-			RecordTextureUploadFailure();
-			VANS_LOG_ERROR("Invalid texture upload request.");
-			return false;
-		}
-
-		switch (request.plan.compressionMode)
-		{
-		case TextureCompressionMode::BC3:
-			return UploadCompressedTexture(
-				command_buffer,
-				static_cast<const uint8_t*>(request.sourceData),
-				request.width,
-				request.height,
-				request.plan,
-				request.addressMode);
-		case TextureCompressionMode::None:
-			return UploadUncompressedTexture(
-				command_buffer,
-				request.sourceData,
-				request.sourceDataSize,
-				request.width,
-				request.height,
-				request.plan,
-				request.addressMode);
-		}
-
-		VANS_LOG_ERROR("Unsupported texture compression mode.");
-		return false;
 	}
 
 	// ----- mip 链生成 -----
@@ -857,109 +551,34 @@ namespace VansGraphics
 		m_Image.SetTrackedImageLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 	}
 
-	bool VansTexture::UploadCompressedTexture(VansVKCommandBuffer& command_buffer, const uint8_t* srcData, int width, int height, const TextureUploadPlan& uploadPlan, VkSamplerAddressMode addressMode)
+	bool VansTexture::UploadRawTexture(VansVKCommandBuffer& command_buffer, const void* data, size_t dataSize,
+		int width, int height, VkFormat format, int levels, VkSamplerAddressMode addressMode,
+		VkImageUsageFlags additionalUsage)
 	{
-		VansVKDevice* vkDevice = dynamic_cast<VansVKDevice*>(m_GraphicsDevice);
+		auto* vkDevice = dynamic_cast<VansVKDevice*>(m_GraphicsDevice);
+		if (!vkDevice || !data || !dataSize || dataSize > (std::numeric_limits<int>::max)() ||
+			width <= 0 || height <= 0 || format == VK_FORMAT_UNDEFINED || levels <= 0)
+		{
+			RecordTextureUploadFailure();
+			return false;
+		}
 		VkDevice device = vkDevice->GetLogicDevice();
 		VkQueue queue = vkDevice->GetGraphicsQueue();
-
-		//创建GPU Image
-		VkExtent3D extent = { (uint32_t)width, (uint32_t)height, 1 };
-		m_Image.CreateVulkanImage(device, extent, uploadPlan.format, uploadPlan.mipLevels, 1,
-			VK_IMAGE_TYPE_2D, uploadPlan.imageUsage,
-			VK_SAMPLE_COUNT_1_BIT, false, true, true, addressMode);
-
-		//CPU端逐级降采样 + 压缩 + 上传
-		std::vector<uint8_t> mipRGBA(srcData, srcData + width * height * 4);
-		int mipW = width, mipH = height;
-
-		for (int m = 0; m < uploadPlan.mipLevels; ++m)
-		{
-			std::vector<uint8_t> compressed = CompressMipToBC(
-				mipRGBA.data(),
-				mipW,
-				mipH,
-				uploadPlan.compressedBlockWidth,
-				uploadPlan.compressedBlockHeight,
-				uploadPlan.compressedBytesPerBlock,
-				uploadPlan.compressedHasAlpha);
-			const size_t expectedCompressedSize = CalculateBlockCompressedDataSize(
-				mipW,
-				mipH,
-				uploadPlan.compressedBlockWidth,
-				uploadPlan.compressedBlockHeight,
-				uploadPlan.compressedBytesPerBlock);
-		if (compressed.size() != expectedCompressedSize)
-		{
-			RecordTextureUploadFailure();
-			VANS_LOG_ERROR("Compressed mip size mismatch.");
-			return false;
-		}
-
-			VkExtent3D mipExtent = { (uint32_t)mipW, (uint32_t)mipH, 1 };
-			VkOffset3D offset = { 0, 0, 0 };
-			if (!vkDevice->SetDeviceImageData(m_Image, command_buffer, compressed.data(),
-				0, static_cast<int>(compressed.size()), offset, mipExtent, m, 0,
-			VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL))
-		{
-			RecordTextureUploadFailure();
-			VANS_LOG_ERROR("Compressed texture upload failed at mip " << m << ".");
-			return false;
-		}
-
-			//降采样生成下一级
-			if (m + 1 < uploadPlan.mipLevels)
-			{
-				mipRGBA = Downsample2x2_RGBA8(mipRGBA.data(), mipW, mipH);
-				mipW = std::max(1, mipW / 2);
-				mipH = std::max(1, mipH / 2);
-			}
-		}
-
-		//全部mip -> SHADER_READ_ONLY
-		if (!command_buffer.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT))
-		{
-			RecordTextureUploadFailure();
-			VANS_LOG_ERROR("Failed to begin compressed texture final layout command buffer.");
-			return false;
-		}
-		m_Image.SetImageMemoryBarrier(command_buffer, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-			{
-				m_Image.GetImage(),
-				VK_ACCESS_TRANSFER_WRITE_BIT,
-				VK_ACCESS_SHADER_READ_BIT,
-				VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-				VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-				VK_QUEUE_FAMILY_IGNORED,
-				VK_QUEUE_FAMILY_IGNORED,
-				m_Image.GetImageAspect()
-			});
-		if (!SubmitAndWait(command_buffer, queue, device))
+		VkImageUsageFlags usage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | additionalUsage;
+		if (levels > 1)
+			usage |= VK_IMAGE_USAGE_TRANSFER_SRC_BIT;
+		VkExtent3D extent = { uint32_t(width), uint32_t(height), 1 };
+		if (!m_Image.CreateVulkanImage(device, extent, format, levels, 1,
+			VK_IMAGE_TYPE_2D, usage, VK_SAMPLE_COUNT_1_BIT, false, true, true, addressMode))
 		{
 			RecordTextureUploadFailure();
 			return false;
 		}
-		return true;
-	}
-
-	// ----- 非压缩贴图上传 -----
-
-	bool VansTexture::UploadUncompressedTexture(VansVKCommandBuffer& command_buffer, const void* data, size_t dataSize, int width, int height, const TextureUploadPlan& uploadPlan, VkSamplerAddressMode addressMode)
-	{
-		VansVKDevice* vkDevice = dynamic_cast<VansVKDevice*>(m_GraphicsDevice);
-		VkDevice device = vkDevice->GetLogicDevice();
-		VkQueue queue = vkDevice->GetGraphicsQueue();
-
-		//创建GPU Image
-		VkExtent3D extent = { (uint32_t)width, (uint32_t)height, 1 };
-		m_Image.CreateVulkanImage(device, extent, uploadPlan.format, uploadPlan.mipLevels, 1,
-			VK_IMAGE_TYPE_2D, uploadPlan.imageUsage,
-			VK_SAMPLE_COUNT_1_BIT, false, true, true, addressMode);
 
 		//上传mip 0
 		VkOffset3D offset = { 0, 0, 0 };
 		if (!vkDevice->SetDeviceImageData(m_Image, command_buffer, const_cast<void*>(data), 0, static_cast<int>(dataSize), offset, extent, 0, 0,
-			uploadPlan.mipGeneration == TextureMipGeneration::GPUBlit
+			levels > 1
 				? VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL
 				: VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL))
 		{
@@ -968,7 +587,11 @@ namespace VansGraphics
 			return false;
 		}
 
-		//生成mip链或直接转换layout
+		if (levels == 1)
+		{
+			m_Image.SetTrackedImageLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+			return true;
+		}
 		if (!command_buffer.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT))
 		{
 			RecordTextureUploadFailure();
@@ -976,15 +599,7 @@ namespace VansGraphics
 			return false;
 		}
 
-		if (uploadPlan.mipGeneration == TextureMipGeneration::GPUBlit)
-		{
-			GenerateMipmaps(command_buffer, width, height, uploadPlan.mipLevels);
-		}
-		else
-		{
-			m_Image.SetTrackedImageLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-		}
-
+		GenerateMipmaps(command_buffer, width, height, levels);
 		if (!SubmitAndWait(command_buffer, queue, device))
 		{
 			RecordTextureUploadFailure();
@@ -997,54 +612,57 @@ namespace VansGraphics
 	// 公开接口
 	// =====================================================================
 
-	void VansTexture::LoadTexture(VansVKCommandBuffer& command_buffer, std::string texture_path, bool isSRGB, bool useCompress, bool need_mip, TexturePrecision texture_precision, int import_channel, VkSamplerAddressMode addressMode)
-	{
-		TextureLoadDesc loadDesc{};
-		loadDesc.path = std::move(texture_path);
-		loadDesc.isSRGB = isSRGB;
-		loadDesc.useCompress = useCompress;
-		loadDesc.needMip = need_mip;
-		loadDesc.precision = texture_precision;
-		loadDesc.importChannel = import_channel;
-		loadDesc.addressMode = addressMode;
-		LoadTexture(command_buffer, loadDesc);
-	}
-
-	void VansTexture::LoadTexture(VansVKCommandBuffer& command_buffer, const TextureLoadDesc& loadDesc)
+	bool VansTexture::LoadTexture(VansVKCommandBuffer& commandBuffer, const TextureLoadDesc& loadDesc)
 	{
 		m_RetainedRgba8Image = {};
 		m_CookedImageFile.reset();
-		if (!loadDesc.cookedPath.empty() && LoadCookedTexture(command_buffer, loadDesc))
-			return;
+		if (loadDesc.precision == LOW_PRES_8)
+		{
+			auto* device = dynamic_cast<VansVKDevice*>(m_GraphicsDevice);
+			VansTextureMipChainUpload upload;
+			std::vector<std::uint8_t> storage;
+			if (!device || !TryPrepareMipChainUpload(*device, loadDesc, upload, storage))
+			{
+				RecordTextureUploadFailure();
+				VANS_LOG_ERROR("Cannot prepare texture: " << loadDesc.path);
+				return false;
+			}
+			if (device->SubmitTextureMipChainUploadBatch(commandBuffer, { std::move(upload) }))
+				return true;
+			m_Image.DestroyVulkanImage(device->GetLogicDevice());
+			m_CookedImageFile.reset();
+			m_RetainedRgba8Image = {};
+			m_TextureWidth = m_TextureHeight = 0;
+			RecordTextureUploadFailure();
+			VANS_LOG_ERROR("Texture mip chain upload failed: " << loadDesc.path);
+			return false;
+		}
+		if (loadDesc.retainRgba8Pixels || !loadDesc.cookedPath.empty() || loadDesc.cookedFile ||
+			loadDesc.importChannel < 1 || loadDesc.importChannel > 4)
+		{
+			VANS_LOG_ERROR("Invalid high precision texture request: " << loadDesc.path);
+			return false;
+		}
 
-		// 1. 读取文件
 		int width = 0, height = 0, num_components = 0, bytes_per_channel = 1;
-		void* pixel_data = ReadTextureFile(
+		std::unique_ptr<void, decltype(&stbi_image_free)> pixel_data(ReadTextureFile(
 			loadDesc.path,
 			loadDesc.precision,
 			bytes_per_channel,
 			width,
 			height,
 			num_components,
-			loadDesc.importChannel);
+			loadDesc.importChannel), stbi_image_free);
 
 		if (!pixel_data || width <= 0 || height <= 0 || num_components <= 0)
 		{
 			VANS_LOG_ERROR("Could not read image!");
-			return;
+			return false;
 		}
 
-		if (loadDesc.importChannel != 0)
-			num_components = loadDesc.importChannel;
-		if (num_components < 1 || num_components > 4 ||
-			(bytes_per_channel != 1 && bytes_per_channel != 2 && bytes_per_channel != 4))
-		{
-			VANS_LOG_ERROR("[VansTexture] Unsupported source texture layout: " << loadDesc.path);
-			stbi_image_free(pixel_data);
-			return;
-		}
+		num_components = loadDesc.importChannel;
 		std::vector<uint8_t> residentPixels;
-		const void* uploadPixels = pixel_data;
+		const void* uploadPixels = pixel_data.get();
 		const std::uint32_t firstMip = Vans::SelectTextureResidentMip(
 			static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(height),
 			loadDesc.maxResidentDimension);
@@ -1057,25 +675,6 @@ namespace VansGraphics
 			height = std::max(1, height / 2);
 		}
 
-		if (loadDesc.retainRgba8Pixels)
-		{
-			if (loadDesc.precision != LOW_PRES_8 || bytes_per_channel != 1 || num_components != 4)
-			{
-				VANS_LOG_ERROR("[VansTexture] Retained CPU image requires low8 RGBA source: "
-					<< loadDesc.path);
-				stbi_image_free(pixel_data);
-				return;
-			}
-			const std::size_t pixelBytes =
-				static_cast<std::size_t>(width) * static_cast<std::size_t>(height) * 4u;
-			m_RetainedRgba8Image.encoding = loadDesc.isSRGB ? Vans::VansColorEncoding::SRGB : Vans::VansColorEncoding::Linear;
-			m_RetainedRgba8Image.width = width;
-			m_RetainedRgba8Image.height = height;
-			m_RetainedRgba8Image.pixels.assign(
-				static_cast<const std::uint8_t*>(uploadPixels),
-				static_cast<const std::uint8_t*>(uploadPixels) + pixelBytes);
-		}
-
 		m_TextureWidth = width;
 		m_TextureHeight = height;
 
@@ -1085,85 +684,65 @@ namespace VansGraphics
 		std::vector<std::uint16_t> halfPixels;
 		if (loadDesc.precision == HDR_PRES_16)
 		{
-			if (bytes_per_channel != 4) { stbi_image_free(pixel_data); return; }
+			if (bytes_per_channel != 4) { return false; }
 			const auto count=static_cast<size_t>(width)*height*num_components;
 			const auto* source=static_cast<const float*>(uploadPixels);
 			halfPixels.resize(count);
 			for (size_t i=0;i<count;++i)
 			{
 				if (!std::isfinite(source[i]))
-				{ VANS_LOG_ERROR("Non-finite HDR texture sample: " << loadDesc.path); stbi_image_free(pixel_data); return; }
+				{ VANS_LOG_ERROR("Non-finite HDR texture sample: " << loadDesc.path); return false; }
 				halfPixels[i]=glm::packHalf1x16(std::clamp(source[i],-65504.0f,65504.0f));
 			}
 			uploadPixels=halfPixels.data(); bytes_per_channel=2;
 		}
 
-		// 2. 生成数据驱动上传请求：格式、压缩路径、mip 策略和数据大小集中在这里决定。
-		const TextureUploadRequest uploadRequest = BuildTextureUploadRequest(
-			uploadPixels,
-			width, height,
-			loadDesc.isSRGB, loadDesc.useCompress, loadDesc.needMip,
-			loadDesc.precision,
-			num_components, bytes_per_channel,
-			loadDesc.addressMode);
-
-		if (!UploadTexture(command_buffer, uploadRequest))
-		{
-			VANS_LOG_ERROR("Texture upload failed: " << loadDesc.path);
-		}
-
-		stbi_image_free(pixel_data);
+		return UploadRawTexture(commandBuffer, uploadPixels, size_t(width) * height * num_components * bytes_per_channel,
+			width, height, ChooseFormat(num_components, loadDesc.precision, loadDesc.isSRGB),
+			CalculateMipLevels(width, height, loadDesc.needMip), loadDesc.addressMode);
 	}
 
-	static bool ReadCookedTextureData(const VansTexture::TextureLoadDesc& desc,
+	static bool ReadTextureMipChain(const VansTexture::TextureLoadDesc& desc,
 		Vans::VansCookedTextureData& cooked, std::string& error)
 	{
-		return desc.cookedFile
-			? Vans::VansTextureCooker::LoadArtifact(desc.cookedFile, desc.cookedPath, cooked, error, desc.maxResidentDimension)
-			: Vans::VansTextureCooker::LoadArtifact(desc.cookedPath, cooked, error, desc.maxResidentDimension);
-	}
+		if (desc.cookedFile)
+			return Vans::VansTextureCooker::LoadArtifact(desc.cookedFile, desc.cookedPath, cooked, error, desc.maxResidentDimension);
+		if (!desc.cookedPath.empty())
+			return Vans::VansTextureCooker::LoadArtifact(desc.cookedPath, cooked, error, desc.maxResidentDimension);
 
-	bool VansTexture::LoadCookedTexture(VansVKCommandBuffer& commandBuffer, const TextureLoadDesc& loadDesc)
-	{
-		auto* device = dynamic_cast<VansVKDevice*>(m_GraphicsDevice);
-		if (!device)
-			return false;
-
-		VansTextureMipChainUpload upload;
-		std::vector<std::uint8_t> storage;
-		if (!TryPrepareCookedBatchUpload(*device, loadDesc, upload, storage))
+		std::string bytes;
+		if (!ReadStbImageFile(desc.path, bytes))
 		{
-			VANS_LOG_WARN("[VansTexture] Cooked texture unavailable: " << loadDesc.cookedPath);
+			error = "Cannot read source image";
 			return false;
 		}
-
-		if (!device->SubmitTextureMipChainUploadBatch(commandBuffer, { std::move(upload) }))
-		{
-			m_Image.DestroyVulkanImage(device->GetLogicDevice());
-			m_CookedImageFile.reset();
-			m_TextureWidth = 0;
-			m_TextureHeight = 0;
-			VANS_LOG_WARN("[VansTexture] Cooked texture upload failed: " << loadDesc.cookedPath);
-			return false;
-		}
-		VANS_LOG("[VansTexture] Loaded cooked texture: " << loadDesc.cookedPath);
-		return true;
+		Vans::VansTextureAssetImportSettings settings;
+		settings.linear = !desc.isSRGB;
+		settings.compressed = desc.useCompress;
+		settings.mipmapped = desc.needMip;
+		settings.channelCount = desc.importChannel;
+		settings.maxResidentDimension = desc.maxResidentDimension;
+		settings.mips = desc.mips;
+		return Vans::VansTextureCooker::EncodeSource(bytes, settings, cooked, error);
 	}
 
-	bool VansTexture::TryPrepareCookedBatchUpload(
+	bool VansTexture::TryPrepareMipChainUpload(
 		VansVKDevice& vkDevice,
 		const TextureLoadDesc& loadDesc,
 		VansTextureMipChainUpload& upload,
 		std::vector<std::uint8_t>& uploadStorage,
 		VansVKImageCreationOptions imageOptions)
 	{
-		if (loadDesc.cookedPath.empty())
+		if (loadDesc.precision != LOW_PRES_8)
 			return false;
 
 		Vans::VansCookedTextureData cooked;
 		std::string error;
-		if (!ReadCookedTextureData(loadDesc, cooked, error))
+		if (!ReadTextureMipChain(loadDesc, cooked, error))
+		{
+			VANS_LOG_WARN("[VansTexture] " << error << " (" << loadDesc.path << ")");
 			return false;
+		}
 		VkFormat format = VK_FORMAT_UNDEFINED;
 		if (!ResolveCookedTextureFormat(cooked.format, loadDesc.isSRGB,
 			loadDesc.useCompress, loadDesc.importChannel, format) ||
@@ -1198,7 +777,9 @@ namespace VansGraphics
 			return false;
 		}
 
-        m_Image.SetAllocationDiagnosticName(("Texture/Cooked/"+loadDesc.cookedPath).c_str());
+		const auto label = loadDesc.cookedPath.empty() ? "Texture/Source/" + loadDesc.path
+		                                                : "Texture/Cooked/" + loadDesc.cookedPath;
+		m_Image.SetAllocationDiagnosticName(label.c_str());
 		std::vector<VkBufferImageCopy> regions;
 		regions.reserve(cooked.mips.size());
 		for (std::size_t mipIndex = 0; mipIndex < cooked.mips.size(); ++mipIndex)
@@ -1371,16 +952,7 @@ namespace VansGraphics
 		m_TextureWidth = width;
 		m_TextureHeight = height;
 		m_TextureSlice = 1;
-		TextureUploadRequest uploadRequest{};
-		uploadRequest.sourceData = data;
-		uploadRequest.sourceDataSize = dataSize;
-		uploadRequest.width = width;
-		uploadRequest.height = height;
-		uploadRequest.plan.format = format;
-		uploadRequest.plan.mipLevels = 1;
-		uploadRequest.plan.imageUsage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | additionalUsage;
-		uploadRequest.addressMode = addressMode;
-		if (!UploadTexture(command_buffer, uploadRequest))
+		if (!UploadRawTexture(command_buffer, data, dataSize, width, height, format, 1, addressMode, additionalUsage))
 		{
 			VANS_LOG_ERROR("Texture memory upload failed.");
 		}

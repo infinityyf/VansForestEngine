@@ -1,4 +1,5 @@
-﻿#include "VansSkinnedMeshLoader.h"
+﻿#include "../IOCore/VansReadFile.h"
+#include "VansSkinnedMeshLoader.h"
 #include "VansPoseMath.h"
 #include "../AssetCore/Importers/VansAssimpFileReader.h"
 #include "../AssetCore/Importers/VansAssimpSkeletonTopology.h"
@@ -1499,7 +1500,7 @@ bool VansGraphics::VansSkinnedMeshLoader::ExtractExternAnimationClips(
 		return false;
 	}
 
-	if (!std::filesystem::is_regular_file(externFbxPath))
+	if (!Vans::VansContentIsFile(externFbxPath))
 	{
 		VANS_LOG_ERROR("[VansSkinnedMeshLoader] Extern animation file not found: " << externFbxPath);
 		return false;

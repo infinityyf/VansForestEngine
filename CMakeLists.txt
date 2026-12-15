@@ -16,20 +16,24 @@ include(ForestSourceGroups)
 
 forest_collect_engine_sources()
 add_subdirectory(Source/EngineCore/IOCore)
+include(ForestRuntimeDependencies)
 include(ForestPcgSplineCompiler)
 include(ForestModelLod)
 
 include(ForestEngineAssets)
 
-add_library(ForestRuntimeCore STATIC
+add_library(ForestRuntimeCommon STATIC
     ${FOREST_RUNTIME_CORE_SOURCES}
 )
-add_library(Forest::RuntimeCore ALIAS ForestRuntimeCore)
 
-forest_apply_common_settings(ForestRuntimeCore)
-forest_apply_source_groups(ForestRuntimeCore)
+forest_apply_common_settings(ForestRuntimeCommon)
+forest_apply_source_groups(ForestRuntimeCommon)
+if(MSVC)
+    target_link_options(ForestRuntimeCommon INTERFACE "$<$<NOT:$<CONFIG:Debug>>:/DELAYLOAD:amd_fidelityfx_vk.dll>")
+    target_link_libraries(ForestRuntimeCommon INTERFACE "$<$<NOT:$<CONFIG:Debug>>:delayimp>")
+endif()
 
-target_link_libraries(ForestRuntimeCore
+target_link_libraries(ForestRuntimeCommon
     PUBLIC
         Forest::IOCore
         ForestThirdParty
@@ -37,6 +41,13 @@ target_link_libraries(ForestRuntimeCore
         "$<$<CONFIG:Debug>:${FOREST_EXTERNAL_DIR}/Graphics/Vulkan/1.4.321.1/Lib/spirv-cross-cored.lib>"
         "$<$<NOT:$<CONFIG:Debug>>:${FOREST_EXTERNAL_DIR}/Graphics/Vulkan/1.4.321.1/Lib/spirv-cross-core.lib>"
 )
+
+# 完整工具链与精简播放器共用同一份引擎代码。只在最终链接时选择后端。
+add_library(ForestRuntimeCore STATIC ${FOREST_UPSCALER_BACKEND_SOURCES} ${FOREST_MEDIA_FULL_SOURCES})
+add_library(Forest::RuntimeCore ALIAS ForestRuntimeCore)
+forest_apply_common_settings(ForestRuntimeCore)
+forest_apply_source_groups(ForestRuntimeCore)
+target_link_libraries(ForestRuntimeCore PUBLIC ForestRuntimeCommon ForestStreamline avformat avcodec swscale)
 
 add_library(ForestPackagingCore STATIC
     ${FOREST_PACKAGING_CORE_SOURCES}
@@ -48,6 +59,7 @@ forest_apply_source_groups(ForestPackagingCore)
 target_include_directories(ForestPackagingCore PRIVATE "${FOREST_ENGINE_ASSET_GENERATED_DIR}")
 
 target_link_libraries(ForestPackagingCore
+    PRIVATE ForestZstd
     PUBLIC
         ForestRuntimeCore
 )
@@ -106,7 +118,7 @@ target_link_libraries(ForestEditor
         ForestEditorCore
 )
 
-add_dependencies(ForestEditor ForestRuntimeFiles ForestEngineBuiltInAssets)
+add_dependencies(ForestEditor ForestEngineBuiltInAssets)
 
 add_executable(ForestPackageTool
     Source/Application/ForestPackageToolEntry.cpp
@@ -124,8 +136,6 @@ target_link_libraries(ForestPackageTool
     PRIVATE
         ForestPackagingCore
 )
-
-add_dependencies(ForestPackageTool ForestRuntimeFiles)
 
 add_executable(ForestAssetTool
     Source/Application/ForestAssetToolEntry.cpp
@@ -150,26 +160,35 @@ set_target_properties(ForestGameLauncher PROPERTIES OUTPUT_NAME "ForestGameLaunc
 
 add_dependencies(ForestGameLauncher ForestRuntimeFiles)
 
-add_library(ForestRuntime SHARED
-    ${FOREST_RUNTIME_EXPORT_SOURCES}
-)
+# dr_flac 0.13.5, mackron/dr_libs dfbebc36e7a17a0f9511798c1bd77d96f0e74413 (MIT-0).
+file(SHA256 "${FOREST_EXTERNAL_DIR}/dr_flac/dr_flac.h" dr_flac_hash)
+if(NOT dr_flac_hash STREQUAL "bd569c910a7c465e481fd50af84e2871e81e2154e30ac510d98f953cc0d5a546")
+    message(FATAL_ERROR "Unexpected dr_flac source checksum")
+endif()
 
-forest_apply_common_settings(ForestRuntime)
-set_target_properties(ForestRuntime PROPERTIES OUTPUT_NAME "ForestRuntime")
-
-target_compile_definitions(ForestRuntime
-    PRIVATE
-        FOREST_RUNTIME_EXPORTS=1
-)
-
-target_link_libraries(ForestRuntime
-    PRIVATE
-        ForestRuntimeCore
-)
-
-add_dependencies(ForestRuntime ForestRuntimeFiles)
+add_library(ForestRuntime SHARED ${FOREST_RUNTIME_EXPORT_SOURCES})
+target_link_libraries(ForestRuntime PRIVATE ForestRuntimeCore)
+add_library(ForestCookedAudio STATIC ${FOREST_MEDIA_FLAC_SOURCES})
+forest_apply_common_settings(ForestCookedAudio)
+target_include_directories(ForestCookedAudio PRIVATE "${FOREST_EXTERNAL_DIR}/dr_flac")
+target_link_libraries(ForestCookedAudio PRIVATE ForestThirdParty Forest::IOCore)
+add_library(ForestRuntimeCompact SHARED ${FOREST_RUNTIME_EXPORT_SOURCES} ${FOREST_UPSCALER_BACKEND_SOURCES})
+target_link_libraries(ForestRuntimeCompact PRIVATE ForestRuntimeCommon ForestCookedAudio)
+foreach(runtime ForestRuntime ForestRuntimeCompact)
+    target_sources(${runtime} PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/${runtime}Dependencies-$<CONFIG>.rc")
+    forest_apply_common_settings(${runtime})
+    target_compile_definitions(${runtime} PRIVATE FOREST_RUNTIME_EXPORTS=1)
+    add_dependencies(${runtime} ForestRuntimeFiles)
+endforeach()
 
 enable_testing()
+foreach(mode Full Compact)
+    add_executable(ForestCookedAudio${mode}Test ${FOREST_COOKED_AUDIO_TEST_SOURCES})
+    forest_apply_common_settings(ForestCookedAudio${mode}Test)
+    add_dependencies(ForestCookedAudio${mode}Test ForestRuntimeFiles)
+endforeach()
+target_link_libraries(ForestCookedAudioFullTest PRIVATE ForestRuntimeCore)
+target_link_libraries(ForestCookedAudioCompactTest PRIVATE ForestRuntimeCommon ForestCookedAudio)
 
 add_executable(ForestContractTests
     ${FOREST_CONTRACT_TEST_SOURCES}
@@ -192,7 +211,7 @@ add_executable(ForestPluginContractTests ${FOREST_PLUGIN_TEST_SOURCES})
 forest_apply_common_settings(ForestPluginContractTests)
 target_link_libraries(ForestPluginContractTests PRIVATE ForestRuntimeCore)
 add_dependencies(ForestPluginContractTests ForestPlugins)
-add_dependencies(ForestContractTests ForestPluginContractTests)
+add_dependencies(ForestContractTests ForestPluginContractTests ForestCookedAudioFullTest ForestCookedAudioCompactTest)
 add_test(NAME ForestPluginContractTests COMMAND python
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/Tests/Fixtures/Plugins/loopback.py"
     "$<TARGET_FILE:ForestPluginContractTests>")
@@ -215,15 +234,19 @@ set_tests_properties(ForestProfilerDisabledContract PROPERTIES LABELS "contract;
 add_custom_target(ForestGamePackageBinaries
     DEPENDS
         ForestRuntime
+        ForestRuntimeCompact
         ForestGameLauncher
 )
+
+# CLI 和编辑器均可直接发起项目打包，单独构建任一入口时也要提供匹配的播放器。
+add_dependencies(ForestPackageTool ForestGamePackageBinaries)
+add_dependencies(ForestEditor ForestGamePackageBinaries)
 
 add_custom_target(ForestEngineComplete ALL
     DEPENDS
         ForestEditor
         ForestPackageTool
         ForestAssetTool
-        ForestGamePackageBinaries
         ForestContractTests
         ForestProfilerDisabledContract
 )

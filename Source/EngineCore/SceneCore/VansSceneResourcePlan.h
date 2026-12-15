@@ -3,8 +3,10 @@
 #include "../AssetCore/VansSkeletalMeshImportSettings.h"
 #include "../AssetCore/VansRenderPassAsset.h"
 #include "../AssetCore/VansTextureStreamingPolicy.h"
+#include "../AssetCore/VansTextureImportSettings.h"
 #include "../Util/VansFileFingerprint.h"
 
+#include "../IOCore/VansReadFile.h"
 #include <optional>
 
 #include <cstdint>
@@ -26,7 +28,6 @@ struct VansSceneMeshResourceRequest
 	float scaleFactor = 1.0f;
 	bool loadMultiMesh = false;
 	VansSkeletalMeshImportSettings skeletalImport;
-	bool cookedOnly = false;
 	// GPU surface vertices include the packed tangent frame; CPU-only geometry does not.
 	bool uploadGpu = true;
 	std::optional<VansFileFingerprint> sourceFingerprint;
@@ -47,8 +48,20 @@ struct VansSceneTextureResourceRequest
 	int importChannel = 4;
 	std::string addressMode = "repeat";
 	bool retainRgba8Pixels = false;
-	bool cookedOnly = false;
 	VansTextureStreamFallback streamFallback = VansTextureStreamFallback::None;
+	VansTextureMipSettings mips;
+
+	void ApplyImportSettings(const VansTextureAssetImportSettings& settings)
+	{
+		srgb = !settings.linear;
+		useCompress = settings.compressed;
+		needMip = settings.mipmapped;
+		maxResidentDimension = settings.maxResidentDimension;
+		precision = settings.precision;
+		importChannel = settings.channelCount;
+		addressMode = settings.addressMode;
+		mips = settings.mips;
+	}
 };
 
 struct VansSceneAudioResourceRequest
@@ -69,6 +82,7 @@ struct VansSceneAudioResourceRequest
 	float reverbSend = 0.0f;
 	std::string bus = "SFX";
 	float lowpassHighFrequencyGain = 1.0f;
+	VansReadFileLease input; // Runtime only. Never serialized.
 };
 
 struct VansSceneVideoResourceRequest
@@ -79,6 +93,7 @@ struct VansSceneVideoResourceRequest
 	bool loop = true;
 	bool autoplay = false;
 	bool srgb = true;
+	VansReadFileLease input; // Runtime only. Never serialized.
 };
 
 struct VansSceneShaderResourceRequest

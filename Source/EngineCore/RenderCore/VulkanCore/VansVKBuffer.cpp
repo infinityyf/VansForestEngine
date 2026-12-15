@@ -242,5 +242,5 @@ VkDeviceAddress VansGraphics::VansVKBuffer::GetDeviceAddress(VkDevice& logical_d
 	VkBufferDeviceAddressInfoKHR address_info{};
 	address_info.sType = VK_STRUCTURE_TYPE_BUFFER_DEVICE_ADDRESS_INFO_KHR;
 	address_info.buffer = m_VansVKBuffer;
-	return VansGraphics::vkGetBufferDeviceAddressKHR(logical_device, &address_info);
+	return VansGraphics::vkGetBufferDeviceAddress(logical_device, &address_info);
 }

@@ -5,6 +5,9 @@
 #include <cstdint>
 #include <string>
 #include <string_view>
+#include <map>
+#include <optional>
+#include <vector>
 
 namespace Vans
 {
@@ -25,10 +28,11 @@ namespace Vans
 		std::string scenePath;
 		std::string binarySourceDirectory;
 		bool includeEngineAssets = true;
-		bool includeLibrary = true;
 		bool includeBinaries = true;
 		bool overwriteExisting = true;
 		bool prewarmResourceCaches = true;
+		std::vector<std::string> deploymentFiles;
+		std::map<std::string, std::string> scriptInputs;
 	};
 
 	struct VansGamePackageResult
@@ -46,5 +50,8 @@ namespace Vans
 	{
 	public:
 		static VansGamePackageResult Build(const VansGamePackageRequest& request);
+        static VansGamePackageResult Freeze(const VansGamePackageRequest& request);
+        static VansGamePackageResult PackFrozen(const std::string& frozenRoot, const std::string& output,
+            bool overwrite, std::optional<int> levelOverride = std::nullopt);
 	};
 }

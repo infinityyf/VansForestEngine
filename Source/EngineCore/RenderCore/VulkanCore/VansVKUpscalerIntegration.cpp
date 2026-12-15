@@ -239,7 +239,64 @@ namespace VansGraphics
 		return true;
 	}
 
-	bool VansVKDevice::RecordFSRFallbackUpscale(VansVKCommandBuffer& commandBuffer)
+	void VansVKDevice::RecordTemporalUpscale(VansVKCommandBuffer& command)
+	{
+		VANS_PROFILE_SCOPE("Vulkan::RecordTemporalUpscale", Vans::ProfileCategory::CommandRecord);
+		VANS_GPU_SCOPE(command.GetVKCommandBuffer(), "Temporal Upscale");
+		const auto& config = m_UpscalerManager.GetEffectiveConfig();
+		const bool dlss = m_DLSSEnabled && config.backend == VansUpscalerBackend::DLSS;
+		if (dlss || m_FSREnabled)
+		{
+			// DLSS 还会在计算前清空输出，需覆盖传输写入。
+			const auto layout = m_UpscalerOutputImage.GetImageLayout();
+			const bool fresh = layout == VK_IMAGE_LAYOUT_UNDEFINED;
+			VansRenderGraphVulkanSyncRecorder::RecordImageTransition(command, m_UpscalerOutputImage,
+				fresh ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : dlss ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT :
+					VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT | VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | (dlss ? VK_PIPELINE_STAGE_TRANSFER_BIT : 0u),
+				fresh ? 0u : dlss ? VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT :
+					VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+				VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | (dlss ? VK_ACCESS_TRANSFER_WRITE_BIT : 0u),
+				layout, VK_IMAGE_LAYOUT_GENERAL);
+			bool dispatched = false;
+			if (PrepareTemporalUpscaleResources(command))
+			{
+				if (dlss)
+				{
+					VansStreamlineDLSSDispatch input;
+					dispatched = BuildDLSSDispatch(input) && m_DLSSController.Dispatch(input);
+					command.InvalidateExternalBindings();
+				}
+				else
+				{
+					VansFSRFrameInput input;
+					if (BuildFSRFrameInput(input))
+					{
+						RecordFSRMasks(command, input);
+						dispatched = m_FSRController.DispatchUpscale(command.GetVKCommandBuffer(), input);
+						if (dispatched) RestoreFSRDepthLayout(command);
+					}
+				}
+			}
+			if (dispatched)
+			{
+				m_RecordedTemporalFrameNumber = CurrentFrameContext().frameNumber;
+				return;
+			}
+			m_UpscalerManager.GetHistory().RequestReset(VansUpscalerResetReason::DispatchFault);
+			if (dlss)
+			{
+				m_UpscalerManager.ActivateRuntimeFallback(VansUpscalerBackend::FSR, config.quality,
+					VansUpscalerFallbackReason::DispatchFailed, "DLSS dispatch failed; switching to FSR");
+				m_UpscalerConfigDirty = true;
+			}
+			else VANS_LOG_ERROR("[FSR] Upscale failed; temporal reset remains pending");
+		}
+		if (!CopyNativeOutput(command))
+			VANS_LOG_ERROR("[Upscaler] Native output copy failed");
+	}
+
+	bool VansVKDevice::CopyNativeOutput(VansVKCommandBuffer& commandBuffer)
 	{
 		auto* renderPassManager = VansRenderPassManager::GetInstance();
 		if (renderPassManager == nullptr)
@@ -867,13 +924,8 @@ namespace VansGraphics
 		renderPassManager->SetupVansWaterGBufferPass(m_VansVKLogicDevice, m_MaintenanceGraphicsCommandBuffer,
             m_VansVKGraphicsQueue, renderExtent);
 		PrepareResolutionDependentRenderingData(*renderPassManager);
-		if (!m_Scene->ReinitializeEnvironmentRendering(
-			m_AtmosphereQualityConfig,
-			renderExtent.width,
-			renderExtent.height))
-		{
-			VANS_LOG_ERROR("[Atmosphere] Failed to rebuild view-dependent resources");
-		}
+		if (!m_Scene->ReinitializeEnvironmentRendering(*this))
+			throw std::runtime_error("Failed to rebuild view-dependent environment resources");
 		if (auto* waterSystem = m_Scene->GetWaterSystem())
 		{
 			waterSystem->ReinitializeResolutionResources(
@@ -922,8 +974,10 @@ namespace VansGraphics
 
 		VansUpscalerCapabilitySet capabilities;
 		capabilities.off = GetUpscalerCapabilities(VansUpscalerBackend::Off);
-		capabilities.fsr = GetUpscalerCapabilities(VansUpscalerBackend::FSR);
-		capabilities.dlss = GetUpscalerCapabilities(VansUpscalerBackend::DLSS);
+		if (requestedConfig.backend != VansUpscalerBackend::Off)
+			capabilities.fsr = GetUpscalerCapabilities(VansUpscalerBackend::FSR);
+		if (requestedConfig.backend == VansUpscalerBackend::DLSS)
+			capabilities.dlss = GetUpscalerCapabilities(VansUpscalerBackend::DLSS);
 		if (!allowFsrFallback && requestedConfig.backend == VansUpscalerBackend::FSR &&
 			(!capabilities.fsr.deviceSupported || !capabilities.fsr.Supports(requestedConfig.quality)))
 		{
@@ -1117,6 +1171,8 @@ namespace VansGraphics
 		try
 		{
 			CommitPendingUpscalerConfig(preparedOutput);
+			if (project && m_Scene && !m_Scene->ReinitializeEnvironmentRendering(*this))
+				throw std::runtime_error("Environment quality update failed");
 		}
 		catch (const std::exception& failure)
 		{
@@ -1138,6 +1194,8 @@ namespace VansGraphics
 			std::string recoveryError;
 			if (!HasDeviceLost() && !ProcessPendingUpscalerConfig(recoveryError))
 				error += ". Previous render output could not be restored: " + recoveryError;
+			if (project && m_Scene && !HasDeviceLost() && !m_Scene->ReinitializeEnvironmentRendering(*this))
+				error += ". Previous environment resources could not be restored";
 			return result(false, std::move(error));
 		}
 		return result(true);

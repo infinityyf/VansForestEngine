@@ -1,5 +1,6 @@
 #ifndef TERRAIN_SURFACE_GLSL
 #define TERRAIN_SURFACE_GLSL
+#include "../Common/TangentNormal.glsl"
 
 #include "TerrainSplatWeights.glsl"
 
@@ -40,7 +41,7 @@ TerrainSurface TerrainEvaluateSurface(vec2 uv, vec2 uvDx, vec2 uvDy)
         totalWeight += weight;
         surface.albedo += textureGrad(terrainAlbedos[i], layerUv, layerDx, layerDy).rgb * weight;
         surface.tangentNormal +=
-            (textureGrad(terrainNormals[i], layerUv, layerDx, layerDy).rgb * 2.0 - 1.0) * weight;
+            (VansDecodeTangentNormal(textureGrad(terrainNormals[i], layerUv, layerDx, layerDy).rgb)) * weight;
         surface.roughness += (1.0 - mask.a) * weight;
         surface.ao += mask.g * weight;
     }

@@ -32,6 +32,10 @@ namespace VansGraphics
 			std::uint32_t renderWidth,
 			std::uint32_t renderHeight);
 		void Shutdown();
+		bool Matches(const VansAtmosphereQualityConfig& quality, std::uint32_t width, std::uint32_t height) const
+		{
+			return m_Initialized && m_RenderWidth == width && m_RenderHeight == height && m_Quality.Key() == quality.Key();
+		}
 		bool ReinitializeViewResources(
 			const VansAtmosphereQualityConfig& quality,
 			std::uint32_t renderWidth,

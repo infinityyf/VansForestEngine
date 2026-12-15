@@ -40,6 +40,7 @@ public:
         const std::filesystem::path& projectRoot,VansAssetGuid splineGuid);
     static VansDerivedArtifactLocation ImportedRuntimeCache(
         const std::filesystem::path& artifactRoot,VansAssetType type,VansAssetGuid assetGuid);
+    static VansDerivedArtifactLocation FrozenPackages(const std::filesystem::path& artifactRoot);
     static VansDerivedArtifactLocation ProjectBuiltInArtifactRoot(
         const std::filesystem::path& artifactRoot);
     static VansDerivedArtifactLocation ProjectFileFingerprints(

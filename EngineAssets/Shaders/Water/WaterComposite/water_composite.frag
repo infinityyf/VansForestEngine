@@ -36,8 +36,6 @@ layout(set = 1, binding = 12) uniform sampler2DArrayShadow cascadeShadowMap;
 
 vec3 SampleRefractedScene(vec2 baseUV, vec2 uvOffset, float dispersion, float colorLod)
 {
-    if (p.effectFlags.y == 0)
-        uvOffset = vec2(0.0);
     vec2 rUV = clamp(baseUV + uvOffset * (1.0 + dispersion * 0.012), vec2(0.001), vec2(0.999));
     vec2 gUV = clamp(baseUV + uvOffset, vec2(0.001), vec2(0.999));
     vec2 bUV = clamp(baseUV + uvOffset * (1.0 - dispersion * 0.012), vec2(0.001), vec2(0.999));
@@ -72,13 +70,13 @@ void main()
     vec3 Fview = PBRW_FresnelSchlick(F0, NdotV);
     vec3 transmissionWeight = vec3(1.0) - Fview;
 
-    vec4 ssr = texelFetch(waterReflection, pixel, 0);
+    vec4 ssr = p.effectFlags.x != 0 ? texelFetch(waterReflection, pixel, 0) : vec4(0.0);
     vec3 R = reflect(-V, N);
     ReflectionProbeSample probe = SampleReflectionProbes(W, N, R, roughness);
     vec3 sky = SampleSkySpecularCube(PreConvSpecularEnvironment, R,
         roughness * float(textureQueryLevels(PreConvSpecularEnvironment) - 1));
     vec3 reflectedRadiance = mix(sky, probe.specular, probe.coverage);
-    float ssrConfidence = p.effectFlags.x != 0 ? clamp(ssr.a, 0.0, 1.0) : 0.0;
+    float ssrConfidence = clamp(ssr.a, 0.0, 1.0);
     
     reflectedRadiance = mix(reflectedRadiance, ssr.rgb, ssrConfidence);
     vec2 envBRDF = texture(BRDFLUT, vec2(NdotV, 1.0 - roughness)).rg;
@@ -95,20 +93,26 @@ void main()
         N, V, L, F0, roughness, p.surfaceParams.w) *
         directIrradiance * surfaceVisibility * SampleSurfaceLightCookie(0, W);
 
-    vec4 refractionData = texelFetch(waterRefractionData, pixel, 0);
-    float refractionPathLength = clamp(
-        max(refractionData.z - surface.w, 0.0), 0.0, p.volumeParams.x);
-    vec3 sigmaS = max(texelFetch(waterGBufScatter, pixel, 0).rgb, vec3(0.0));
-    ivec2 sceneColorSize = textureSize(sceneColor, 0);
-    float sceneColorMaxMip = min(
-        p.colorMipParams1.y, float(textureQueryLevels(sceneColor) - 1));
-    float refractionColorLod = PBRW_ComputeColorMipLod(
-        refractionPathLength, sigmaS, roughness, surface.w,
-        float(sceneColorSize.y), p.projMatrix[1][1],
-        p.colorMipParams0.x, p.colorMipParams0.y,
-        p.colorMipParams0.w, sceneColorMaxMip);
-    vec3 refractedScene = SampleRefractedScene(
-        screenUV, refractionData.xy, p.refractionParams.z, refractionColorLod);
+    vec3 refractedScene;
+    if (p.effectFlags.y == 0)
+        refractedScene = textureLod(sceneColor, screenUV, 0.0).rgb;
+    else
+    {
+        vec4 refractionData = texelFetch(waterRefractionData, pixel, 0);
+        float refractionPathLength = clamp(
+            max(refractionData.z - surface.w, 0.0), 0.0, p.volumeParams.x);
+        vec3 sigmaS = max(texelFetch(waterGBufScatter, pixel, 0).rgb, vec3(0.0));
+        ivec2 sceneColorSize = textureSize(sceneColor, 0);
+        float sceneColorMaxMip = min(
+            p.colorMipParams1.y, float(textureQueryLevels(sceneColor) - 1));
+        float refractionColorLod = PBRW_ComputeColorMipLod(
+            refractionPathLength, sigmaS, roughness, surface.w,
+            float(sceneColorSize.y), p.projMatrix[1][1],
+            p.colorMipParams0.x, p.colorMipParams0.y,
+            p.colorMipParams0.w, sceneColorMaxMip);
+        refractedScene = SampleRefractedScene(
+            screenUV, refractionData.xy, p.refractionParams.z, refractionColorLod);
+    }
     vec3 volumeDiffuse = textureLod(waterVolumeColor, screenUV, 0.0).rgb;
     vec3 volumeT = textureLod(waterVolumeTransmittance, screenUV, 0.0).rgb;
 

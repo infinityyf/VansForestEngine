@@ -31,6 +31,8 @@
 #include "../../AssetCore/VansAssetDatabase.h"
 #include "../../AssetCore/VansRenderPassAsset.h"
 #include "../../AssetCore/VansTextureResidentMip.h"
+#include "../../AssetCore/VansTextureImportSettings.h"
+#include "../../AssetCore/VansTextureUsage.h"
 #include "../../MaterialCore/VansClothMaterialParameters.h"
 #include "../../AssetCore/VansMaterialAuthoringAsset.h"
 #include "../../AssetCore/Serialization/VansSerializedValueAccess.h"
@@ -4363,7 +4365,7 @@ void VansInspectorWindow::Impl::DrawAsset(Vans::EditorAPI::IEngineEditorAPI& api
         const Vans::VansSerializedValue metaRoot = m_AssetDocuments->metaDocument.SerializedRootSnapshot();
         const bool audioMeta = IsAudioMetaRoot(metaRoot);
         const auto* settingsValue = Vans::FindObjectField(metaRoot, "settings");
-        if (settingsValue || audioMeta)
+        if (settingsValue || audioMeta || selectedType == Vans::VansAssetType::Texture)
         {
             auto editedSettings = settingsValue ? *settingsValue : Vans::VansSerializedValue::Object({});
             if (audioMeta)
@@ -4371,13 +4373,66 @@ void VansInspectorWindow::Impl::DrawAsset(Vans::EditorAPI::IEngineEditorAPI& api
                 FillAudioImportDefaults(editedSettings);
                 DrawAudioAssetPreview(selected, editedSettings);
             }
+            bool usageChanged = false;
+            std::string usageName;
             if (selectedType == Vans::VansAssetType::Texture)
-                EnsureSerializedField(editedSettings, "maxResidentDimension",
-                    Vans::VansSerializedValue::Int(0));
+            {
+                using Value = Vans::VansSerializedValue;
+                const Vans::VansTextureAssetImportSettings defaults;
+                if (const auto* field = Vans::FindObjectField(editedSettings, "usage"))
+                    usageName = field->stringValue;
+                Vans::EraseSerializedObjectField(editedSettings, "usage");
+                const bool showUsage = MatchesPropertyLabel("Texture Usage", propertyQuery) ||
+                    MatchesPropertyLabel("Import Settings", propertyQuery);
+                hasMatchingProperty |= showUsage;
+                if (showUsage && ImGui::BeginCombo("Texture Usage", usageName.empty() ? "custom" : usageName.c_str()))
+                {
+                    if (ImGui::Selectable("custom", usageName.empty()) && !usageName.empty())
+                    {
+                        usageName.clear();
+                        usageChanged = true;
+                    }
+                    for (const auto& preset : Vans::TextureUsages)
+                        if (ImGui::Selectable(preset.name, usageName == preset.name) && usageName != preset.name)
+                        {
+                            usageName = preset.name;
+                            usageChanged = true;
+                        }
+                    ImGui::EndCombo();
+                }
+                const auto* usage = Vans::FindTextureUsage(usageName);
+                if (usageChanged)
+                {
+                    for (const auto* key : Vans::TextureUsageFields)
+                        Vans::EraseSerializedObjectField(editedSettings, key);
+                    if (usage)
+                    {
+                        Vans::SetSerializedObjectField(editedSettings, "useCompress", Value::Bool(usage->compressed));
+                    }
+                }
+                if (!usage)
+                {
+                    EnsureSerializedField(editedSettings, "importChannel", Value::Int(defaults.channelCount));
+                    EnsureSerializedField(editedSettings, "mipFilter", Value::String(defaults.mips.filter));
+                    if (!Vans::FindObjectField(editedSettings, "sRGB"))
+                        EnsureSerializedField(editedSettings, "colorSpace", Value::String("sRGB"));
+                }
+                else if (showUsage)
+                    ImGui::TextDisabled("%s   %d channels   Mip: %s",
+                        usage->linear ? "Linear" : "sRGB", usage->channels, usage->filter);
+                EnsureSerializedField(editedSettings, "maxResidentDimension", Value::Int(defaults.maxResidentDimension));
+                EnsureSerializedField(editedSettings, "needMip", Value::Bool(defaults.mipmapped));
+                if (!usage) EnsureSerializedField(editedSettings, "precision", Value::String(defaults.precision));
+                else Vans::EraseSerializedObjectField(editedSettings, "precision");
+                if (usageName == "normalXYZ") Vans::EraseSerializedObjectField(editedSettings, "useCompress");
+                else EnsureSerializedField(editedSettings, "useCompress", Value::Bool(usage ? usage->compressed : defaults.compressed));
+            }
             const bool showImportSettings = MatchesSerializedProperty("Import Settings", editedSettings, propertyQuery);
             hasMatchingProperty |= showImportSettings;
             const bool edited = DrawSerializedValue("Import Settings", editedSettings, "/meta/settings",
-                false, {}, {}, propertyQuery);
+                false, {}, {}, propertyQuery) || usageChanged;
+            if (edited && !usageName.empty())
+                Vans::SetSerializedObjectField(editedSettings, "usage", Vans::VansSerializedValue::String(usageName));
             if (showImportSettings && selectedType == Vans::VansAssetType::Texture &&
                 m_TextureSourceWidth > 0 && m_TextureSourceHeight > 0)
             {

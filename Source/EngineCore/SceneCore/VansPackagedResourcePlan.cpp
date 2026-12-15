@@ -1,4 +1,7 @@
 #include "VansPackagedResourcePlan.h"
+#include "../AssetCore/VansAssetDatabase.h"
+#include "../AssetCore/Storage/VansAssetMetaStorage.h"
+#include "../AssetCore/Storage/VansFileStorage.h"
 #include "../AssetCore/Serialization/VansSerializedValueJsonAdapter.h"
 
 #include <cctype>
@@ -53,16 +56,6 @@ namespace
 			if (!ec)
 				return NormalizePathString(relativePath);
 		}
-		return NormalizePathString(path);
-	}
-
-	std::string ResolveStoredPath(const std::string& value, const fs::path& contentRoot)
-	{
-		if (value.empty())
-			return {};
-		fs::path path(value);
-		if (!path.is_absolute())
-			path = contentRoot / path;
 		return NormalizePathString(path);
 	}
 
@@ -150,30 +143,25 @@ namespace
 		return settings;
 	}
 
-	Json EncodeMesh(const VansSceneMeshResourceRequest& request, const fs::path& contentRoot)
+	Json EncodeMesh(const VansSceneMeshResourceRequest& request)
 	{
 		Json json;
 		json["name"] = request.name;
 		json["assetGuid"] = request.assetGuid;
-		json["path"] = request.path;
-		json["artifactPath"] = MakeStoredPath(request.artifactPath, contentRoot);
 		json["supportRayTracing"] = request.supportRayTracing;
 		json["uploadGpu"] = request.uploadGpu;
 		json["needCpuData"] = request.needCpuData;
 		json["scaleFactor"] = request.scaleFactor;
 		json["loadMultiMesh"] = request.loadMultiMesh;
 		json["skeletalImport"] = EncodeSkeletalImport(request.skeletalImport);
-		json["cookedOnly"] = request.cookedOnly;
 		return json;
 	}
 
-	VansSceneMeshResourceRequest DecodeMesh(const Json& json, const fs::path& contentRoot)
+	VansSceneMeshResourceRequest DecodeMesh(const Json& json)
 	{
 		VansSceneMeshResourceRequest request;
 		request.name = json.value("name", "");
 		request.assetGuid = json.at("assetGuid").get<std::string>();
-		request.path = json.value("path", "");
-		request.artifactPath = ResolveStoredPath(json.value("artifactPath", ""), contentRoot);
 		request.supportRayTracing = json.value("supportRayTracing", request.supportRayTracing);
 		request.uploadGpu = json.at("uploadGpu").get<bool>();
 		request.needCpuData = json.value("needCpuData", request.needCpuData);
@@ -182,17 +170,14 @@ namespace
 		request.scaleFactor = json.value("scaleFactor", request.scaleFactor);
 		request.loadMultiMesh = json.value("loadMultiMesh", request.loadMultiMesh);
 		request.skeletalImport = DecodeSkeletalImport(json.at("skeletalImport"));
-		request.cookedOnly = json.value("cookedOnly", request.cookedOnly);
 		return request;
 	}
 
-	Json EncodeTexture(const VansSceneTextureResourceRequest& request, const fs::path& contentRoot)
+	Json EncodeTexture(const VansSceneTextureResourceRequest& request)
 	{
 		Json json;
 		json["name"] = request.name;
 		json["assetGuid"] = request.assetGuid;
-		json["path"] = request.path;
-		json["artifactPath"] = MakeStoredPath(request.artifactPath, contentRoot);
 		json["textureType"] = request.textureType;
 		json["srgb"] = request.srgb;
 		json["useCompress"] = request.useCompress;
@@ -203,17 +188,14 @@ namespace
 		json["addressMode"] = request.addressMode;
 		json["retainRgba8Pixels"] = request.retainRgba8Pixels;
 		json["streamFallback"] = static_cast<int>(request.streamFallback);
-		json["cookedOnly"] = request.cookedOnly;
 		return json;
 	}
 
-	VansSceneTextureResourceRequest DecodeTexture(const Json& json, const fs::path& contentRoot)
+	VansSceneTextureResourceRequest DecodeTexture(const Json& json)
 	{
 		VansSceneTextureResourceRequest request;
 		request.name = json.value("name", "");
 		request.assetGuid = json.at("assetGuid").get<std::string>();
-		request.path = json.value("path", "");
-		request.artifactPath = ResolveStoredPath(json.value("artifactPath", ""), contentRoot);
 		request.textureType = json.value("textureType", request.textureType);
 		request.srgb = json.value("srgb", request.srgb);
 		request.useCompress = json.value("useCompress", request.useCompress);
@@ -227,7 +209,6 @@ namespace
 		if (fallback < 0 || fallback > static_cast<int>(VansTextureStreamFallback::Black))
 			throw std::runtime_error("Invalid texture stream fallback in resource plan");
 		request.streamFallback = static_cast<VansTextureStreamFallback>(fallback);
-		request.cookedOnly = json.value("cookedOnly", request.cookedOnly);
 		return request;
 	}
 
@@ -236,7 +217,6 @@ namespace
 		Json json;
 		json["name"] = request.name;
 		json["assetGuid"] = request.assetGuid;
-		json["path"] = request.path;
 		json["playMode"] = request.playMode;
 		json["loop"] = request.loop;
 		json["autoPlay"] = request.autoPlay;
@@ -258,7 +238,6 @@ namespace
 		VansSceneAudioResourceRequest request;
 		request.name = json.value("name", "");
 		request.assetGuid = json.at("assetGuid").get<std::string>();
-		request.path = json.value("path", "");
 		request.playMode = json.value("playMode", request.playMode);
 		request.loop = json.value("loop", request.loop);
 		request.autoPlay = json.value("autoPlay", request.autoPlay);
@@ -281,7 +260,6 @@ namespace
 		Json json;
 		json["name"] = request.name;
 		json["assetGuid"] = request.assetGuid;
-		json["path"] = request.path;
 		json["loop"] = request.loop;
 		json["autoplay"] = request.autoplay;
 		json["srgb"] = request.srgb;
@@ -293,7 +271,6 @@ namespace
 		VansSceneVideoResourceRequest request;
 		request.name = json.value("name", "");
 		request.assetGuid = json.at("assetGuid").get<std::string>();
-		request.path = json.value("path", "");
 		request.loop = json.value("loop", request.loop);
 		request.autoplay = json.value("autoplay", request.autoplay);
 		request.srgb = json.value("srgb", request.srgb);
@@ -363,14 +340,12 @@ namespace
 		Json json;
 		json["guid"] = record.guid;
 		json["type"] = record.type;
-		json["sourcePath"] = MakeStoredPath(record.sourcePath, contentRoot);
 		json["authoringPath"] = MakeStoredPath(record.authoringPath, contentRoot);
 		json["artifactPath"] = MakeStoredPath(record.artifactPath, contentRoot);
 		json["metaPath"] = MakeStoredPath(record.metaPath, contentRoot);
 		json["artifactFormat"] = record.artifactFormat;
 		json["sourceHash"] = record.sourceHash;
 		json["metaHash"] = record.metaHash;
-		json["maxResidentDimension"] = record.maxResidentDimension;
 		json["missing"] = record.missing;
 		return json;
 	}
@@ -381,14 +356,12 @@ namespace
 		VansPackagedAssetIndexRecord record;
 		record.guid = json.value("guid", "");
 		record.type = json.value("type", "");
-		record.sourcePath = ResolveIndexedEntry(json.value("sourcePath", ""), mount, pathKeys);
 		record.authoringPath = ResolveIndexedEntry(json.value("authoringPath", ""), mount, pathKeys);
 		record.artifactPath = ResolveIndexedEntry(json.value("artifactPath", ""), mount, pathKeys);
 		record.metaPath = ResolveIndexedEntry(json.at("metaPath").get<std::string>(), mount, pathKeys);
 		record.artifactFormat = json.at("artifactFormat").get<std::string>();
 		record.sourceHash = json.value("sourceHash", static_cast<std::uint64_t>(0));
 		record.metaHash = json.value("metaHash", static_cast<std::uint64_t>(0));
-		record.maxResidentDimension = json.value("maxResidentDimension", record.maxResidentDimension);
 		record.missing = json.value("missing", record.missing);
 		return record;
 	}
@@ -417,11 +390,11 @@ bool VansPackagedResourcePlanIO::Save(
 
 		resourcePlan["meshes"] = Json::array();
 		for (const auto& mesh : plan.resourcePlan.meshes)
-			resourcePlan["meshes"].push_back(EncodeMesh(mesh, sourceContentRoot));
+			resourcePlan["meshes"].push_back(EncodeMesh(mesh));
 
 		resourcePlan["textures"] = Json::array();
 		for (const auto& texture : plan.resourcePlan.textures)
-			resourcePlan["textures"].push_back(EncodeTexture(texture, sourceContentRoot));
+			resourcePlan["textures"].push_back(EncodeTexture(texture));
 
 		resourcePlan["shaders"] = Json::array();
 		for (const auto& shader : plan.resourcePlan.shaders)
@@ -446,7 +419,7 @@ bool VansPackagedResourcePlanIO::Save(
 		for (const auto& record : plan.assetIndex)
 		{
 			Json encoded = EncodeAssetIndexRecord(record, sourceContentRoot);
-			for (const char* field : { "sourcePath", "authoringPath", "artifactPath", "metaPath" })
+			for (const char* field : { "authoringPath", "artifactPath", "metaPath" })
 				ValidateIndexedEntry(encoded.at(field).get<std::string>(), pathKeys);
 			root["assetIndex"].push_back(std::move(encoded));
 		}
@@ -476,34 +449,6 @@ bool VansPackagedResourcePlanIO::Save(
 }
 
 bool VansPackagedResourcePlanIO::Load(
-	const fs::path& path,
-	const fs::path& packageContentRoot,
-	VansPackagedResourcePlan& outPlan,
-	std::string& error)
-{
-	VansDirectoryMount contentMount;
-	if (const auto mountError = VansMountDirectory(packageContentRoot, contentMount))
-	{
-		error = mountError.Message();
-		return false;
-	}
-	std::error_code ec;
-	const auto absolutePath = fs::absolute(path, ec);
-	if (ec)
-	{
-		error = "Cannot resolve packaged resource plan: " + ec.message();
-		return false;
-	}
-	const auto absoluteRoot = fs::absolute(packageContentRoot, ec);
-	if (ec)
-	{
-		error = "Cannot resolve packaged content root: " + ec.message();
-		return false;
-	}
-	return Load(absolutePath.lexically_relative(absoluteRoot), contentMount, outPlan, error);
-}
-
-bool VansPackagedResourcePlanIO::Load(
 	const fs::path& entry,
 	const VansDirectoryMount& contentMount,
 	VansPackagedResourcePlan& outPlan,
@@ -527,7 +472,6 @@ bool VansPackagedResourcePlanIO::Load(
 
 		VansPackagedResourcePlan loaded;
 		loaded.contentMount = contentMount;
-		const auto packageContentRoot = contentMount.Root();
 		const Json& resourcePlan = root.at("resourcePlan");
 		loaded.resourcePlan.materialGuids = resourcePlan.at("materialGuids").get<std::vector<std::string>>();
 		std::unordered_set<std::string> materialGuids;
@@ -569,9 +513,9 @@ bool VansPackagedResourcePlanIO::Load(
 			resourcePlan.value("loadRegisteredShaders", loaded.resourcePlan.loadRegisteredShaders);
 
 		for (const auto& mesh : resourcePlan.value("meshes", Json::array()))
-			loaded.resourcePlan.meshes.push_back(DecodeMesh(mesh, packageContentRoot));
+			loaded.resourcePlan.meshes.push_back(DecodeMesh(mesh));
 		for (const auto& texture : resourcePlan.value("textures", Json::array()))
-			loaded.resourcePlan.textures.push_back(DecodeTexture(texture, packageContentRoot));
+			loaded.resourcePlan.textures.push_back(DecodeTexture(texture));
 		for (const auto& shader : resourcePlan.value("shaders", Json::array()))
 			loaded.resourcePlan.shaders.push_back(DecodeShader(shader));
 		for (const auto& audio : resourcePlan.value("audios", Json::array()))
@@ -582,7 +526,7 @@ bool VansPackagedResourcePlanIO::Load(
 		loaded.runtimeAssetBindings =
 			root.value("runtimeAssetBindings", std::map<std::string, std::string>{});
 		ContentPathKeys pathKeys;
-		for (const auto& record : root.value("assetIndex", Json::array()))
+		for (const auto& record : root.at("assetIndex"))
 			loaded.assetIndex.push_back(DecodeAssetIndexRecord(record, contentMount, pathKeys));
 
 		outPlan = std::move(loaded);
@@ -593,5 +537,106 @@ bool VansPackagedResourcePlanIO::Load(
 		error = exception.what();
 		return false;
 	}
+}
+
+bool VansPackagedResourcePlanIO::PrepareRuntime(VansPackagedResourcePlan& plan,
+    std::vector<VansAssetRecord>& records, std::string& error)
+{
+    const auto& mount = plan.contentMount;
+    const auto root = mount.Root();
+    std::vector<VansAssetRecord> candidate;
+    std::unordered_map<std::string, std::size_t> byGuid;
+    std::unordered_set<std::string> paths;
+    try
+    {
+        for (const auto& item : plan.assetIndex)
+        {
+            VansAssetRecord record;
+            if (!VansAssetGuid::TryParse(item.guid, record.guid) || record.guid.ToString() != item.guid ||
+                !byGuid.emplace(item.guid, candidate.size()).second)
+                throw std::runtime_error("Invalid or duplicate package GUID: " + item.guid);
+            record.type = VansAssetDatabase::ParseSerializedType(item.type);
+            if (record.type == VansAssetType::Unknown)
+                throw std::runtime_error("Invalid asset type " + item.type + " for " + item.guid);
+            record.state = item.missing ? VansAssetState::Missing : VansAssetState::Discovered;
+            record.authoringPath = item.authoringPath;
+            record.artifactPath = item.artifactPath;
+            record.sourceHash = item.sourceHash;
+            record.metaHash = item.metaHash;
+            if (item.artifactFormat == "imported")
+                record.artifactFormat = VansAssetArtifactFormat::Imported;
+            else if (item.artifactFormat == "source")
+            {
+                record.artifactFormat = VansAssetArtifactFormat::Source;
+                record.sourcePath = record.artifactPath;
+            }
+            else if (item.artifactFormat == "gaf-cooked")
+                record.artifactFormat = VansAssetArtifactFormat::Cooked;
+            else if (item.artifactFormat != "none")
+                throw std::runtime_error("Invalid artifactFormat for " + item.guid + ": " + item.artifactFormat);
+            if ((record.artifactFormat == VansAssetArtifactFormat::None) != record.artifactPath.empty() ||
+                (item.missing && !record.artifactPath.empty()) ||
+                (!record.artifactPath.empty() && !paths.insert(item.artifactPath).second))
+                throw std::runtime_error("Missing or conflicting artifactPath for " + item.guid);
+            if (!record.artifactPath.empty())
+            {
+                const auto relative = record.artifactPath.lexically_relative(root);
+                const bool directory = record.artifactFormat == VansAssetArtifactFormat::Source &&
+                    record.type == VansAssetType::Texture && mount.ContainsDirectory(relative);
+                if (!directory && !mount.ContainsPacked(relative))
+                    throw std::runtime_error("Missing packaged artifact: " + item.artifactPath);
+                if (record.artifactFormat == VansAssetArtifactFormat::Imported &&
+                    !((record.type == VansAssetType::Model && relative.extension() == ".vmesh") ||
+                      (record.type == VansAssetType::Audio && relative.extension() == ".flac") ||
+                      (record.type == VansAssetType::Texture && relative.extension() == ".vtex")))
+                    throw std::runtime_error("Invalid imported entry " + item.artifactPath);
+            }
+            if (!item.missing)
+            {
+                const fs::path path(item.metaPath);
+                const auto entry = path.lexically_relative(root);
+                VansReadFileLease file;
+                VansFileReadSnapshot input;
+                auto snapshot = std::make_shared<VansAssetMetaReadSnapshot>();
+                std::string issue;
+                if (!mount.ContainsPacked(entry) || mount.OpenRead(entry, file) ||
+                    !VansAssetMetaStorage::Load(file, path, snapshot->meta, issue, &input) ||
+                    snapshot->meta.guid != record.guid || input.fingerprint.contentHash != record.metaHash ||
+                    !snapshot->meta.HasObjectSettings())
+                    throw std::runtime_error("Invalid metadata for " + item.guid + " at " + item.metaPath + " " + issue);
+                if (record.type == VansAssetType::Texture &&
+                    !ReadTextureImportSettings(snapshot->meta, record.textureImport, issue))
+                    throw std::runtime_error("Invalid packaged texture settings for " + item.guid + ": " + issue);
+                snapshot->fingerprint = input.fingerprint;
+                record.metaSnapshot = std::move(snapshot);
+            }
+            candidate.push_back(std::move(record));
+        }
+        const auto require = [&](const std::string& guid, VansAssetType type)
+        {
+            const auto it = byGuid.find(guid);
+            if (it == byGuid.end() || candidate[it->second].type != type || candidate[it->second].artifactPath.empty())
+                throw std::runtime_error("Missing or incompatible required package asset: " + guid);
+        };
+        for (const auto& entry : plan.resourcePlan.meshes) require(entry.assetGuid, VansAssetType::Model);
+        for (auto& entry : plan.resourcePlan.textures)
+        {
+            require(entry.assetGuid, VansAssetType::Texture);
+            entry.mips = candidate[byGuid.at(entry.assetGuid)].textureImport.mips;
+        }
+        for (const auto& entry : plan.resourcePlan.audios) require(entry.assetGuid, VansAssetType::Audio);
+        for (const auto& entry : plan.resourcePlan.videos) require(entry.assetGuid, VansAssetType::Video);
+        for (const auto& entry : plan.resourcePlan.shaders) require(entry.assetGuid, VansAssetType::Shader);
+        for (const auto& guid : plan.resourcePlan.materialGuids) require(guid, VansAssetType::Material);
+        for (const auto& binding : plan.runtimeAssetBindings) require(binding.second, VansAssetType::Model);
+        records = std::move(candidate);
+        plan.assetIndex = {};
+        return true;
+    }
+    catch (const std::exception& ex)
+    {
+        error = ex.what();
+        return false;
+    }
 }
 }

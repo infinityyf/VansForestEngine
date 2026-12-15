@@ -257,7 +257,7 @@ bool VansPlantBillboardBuilder::Build(VansAssetDatabase& database,const VansPlan
                 if(!VansAssetGuid::TryParse(text,guid))throw std::runtime_error("Invalid billboard texture reference.");
                 const auto texture=database.Find(guid);if(!texture)throw std::runtime_error("Billboard source texture is unavailable.");input(texture->sourcePath);input(texture->metaPath);
                 VansAssetMeta textureMeta;VansTextureAssetImportSettings settings;
-                if(!VansAssetMetaStorage::Load(texture->metaPath,textureMeta,error)||!VansAssetDatabase::ReadTextureImportSettings(textureMeta,settings,error))return false;image.srgb=!settings.linear;
+                if(!VansAssetMetaStorage::Load(texture->metaPath,textureMeta,error)||!ReadTextureImportSettings(textureMeta,settings,error))return false;image.srgb=!settings.linear;
                 std::string bytes;if(!VansFileStorage::ReadAllBytes(texture->sourcePath,bytes,error,(std::numeric_limits<int>::max)()))return false;
                 int channels;auto* data=stbi_load_from_memory(reinterpret_cast<const unsigned char*>(bytes.data()),int(bytes.size()),&image.width,&image.height,&channels,4);
                 if(!data)throw std::runtime_error("Could not decode billboard source texture: "+texture->sourcePath.string());image.pixels.assign(data,data+size_t(image.width)*image.height*4);stbi_image_free(data);
@@ -368,11 +368,11 @@ bool VansPlantBillboardBuilder::Build(VansAssetDatabase& database,const VansPlan
             stage(name+".meta",Json{{"guid",guid.ToString()},{"importer",VansAssetDatabase::ImporterFor(type)},{"version",1},{"settings",settings},{"subAssets",Json::object()}}.dump(2));return guid;};
         std::array<VansAssetGuid,3> textures;const char* names[]={"BaseColorOpacity.png","NormalOS.png","MaterialPremultiplied.png"};
         for(int map=0;map<3;++map)textures[map]=resource(names[map],Png(atlases[map]),VansAssetType::Texture,
-            Json{{"colorSpace",map==0?"sRGB":"linear"},{"needMip",true},{"useCompress",true},{"importChannel",4},{"normalMap",false},
-                {"mipFilter",map==0?"colorCoverage":map==1?"normalCoverage":"box"},{"mipAtlasColumns",8},{"mipAtlasRows",8}});
+            Json{{"usage",map==0?"baseColorCutout":map==1?"normalCoverage":"packedMask"},
+                {"needMip",true},{"useCompress",true},{"mipAtlasColumns",8},{"mipAtlasRows",8}});
         for(int map=0;map<2;++map)resource(map==0?"VisibilityPositive.png":"VisibilityNegative.png",Png(visibilityAtlases[map],VisibilityAtlasSize),VansAssetType::Texture,
-            Json{{"colorSpace","linear"},{"needMip",true},{"useCompress",false},{"importChannel",4},{"normalMap",false},
-                {"mipFilter","attributeCoverage"},{"mipAtlasColumns",8},{"mipAtlasRows",8}});
+            Json{{"usage","attributeCoverage"},{"needMip",true},{"useCompress",false},
+                {"mipAtlasColumns",8},{"mipAtlasRows",8}});
         std::vector<Vertex> quad={{{-radius,-radius,0},{0,0,1},{0,1},{}},{{radius,-radius,0},{0,0,1},{1,1},{}},{{radius,radius,0},{0,0,1},{1,0},{}},{{-radius,radius,0},{0,0,1},{0,0},{}}};
         resource("Billboard.glb",EncodeGlb(quad,{0,1,2,0,2,3}),VansAssetType::Model,Json{{"loadMultiMesh",false},{"scaleFactor",1},{"generateTangents",true},{"buildRayTracingData",false},{"keepCpuMeshData",false}});
         VansMaterialAuthoringAsset generated;generated.guid=built.material.ToString();generated.materialType="tree";generated.parameters=CreatePbrMaterialAuthoringParameters(1,1,1,1,1,1);

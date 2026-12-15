@@ -398,7 +398,7 @@ bool TestClothMaterialLiveEditGpuContract(const char* projectPath,const char* re
             meta->SetSerializedSettings(VansSerializedValue::Object({
                 {"colorSpace",VansSerializedValue::String(i==0?"sRGB":"linear")},
                 {"importChannel",VansSerializedValue::Int(i<2?4:i==5?2:1)}}));
-            Require(VansAssetDatabase::ReadTextureImportSettings(*meta,record.textureImport,error),"test import metadata parse");
+            Require(ReadTextureImportSettings(*meta,record.textureImport,error),"test import metadata parse");
             Require(database->RegisterMemoryAsset(record,error),"test texture registration");
             Require(repository.Publish<VansAssetMeta>(record.guid,record.type,i+1,meta,{},error).IsValid(),"test texture metadata publication");
             metadata[i]=std::move(meta);

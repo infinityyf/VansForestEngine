@@ -1,5 +1,6 @@
 #ifndef VANS_HAIR_SURFACE_GLSL
 #define VANS_HAIR_SURFACE_GLSL
+#include "../Common/TangentNormal.glsl"
 
 #define VANS_SURFACE_COOKIES
 #include "../Common/CameraData.glsl"
@@ -30,7 +31,7 @@ vec3 EvaluateHairSurfaceRadiance(vec2 fragUV, vec3 normalWS, vec3 tangentWS,
     vec3 B=cross(N,T)*handedness;
     if(hairParams.scattering.w>0.0)
     {
-        vec3 nTS=texture(hairNormal,fragUV).xyz*2.0-1.0;
+        vec3 nTS=VansDecodeTangentNormal(texture(hairNormal,fragUV).xyz);
         nTS.xy*=hairParams.scattering.w;
         N=HairSafeNormalize(mat3(T,B,N)*nTS,N);
     }

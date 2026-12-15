@@ -177,7 +177,7 @@ bool VansEditorRuntimeHost::StartGraphicsSystem()
 	m_EditorAPI->BindRuntime(m_Scene.get(), m_Device.get());
 	VANS_LOG("[ForestEngine] Scene system initialized");
 
-	RegisterEngineShaders(m_Device->SupportsRayQuery());
+	RegisterEngineShaders(m_Device->GetShaderTarget());
 	m_ShadersRegistered = true;
 	if (!VansSceneProjectResourceBuilder::LoadShadersFromRegistry(
 			*m_Scene, Vans::VansProjectManager::Get().GetPathResolver().GetEngineRoot(),

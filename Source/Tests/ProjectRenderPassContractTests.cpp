@@ -376,12 +376,14 @@ bool RunProjectRenderPassAssetContractTests()
 
     const auto temp = std::filesystem::temp_directory_path() / ("ForestProjectPassContract_" + VansAssetGuid::New().ToString());
     struct Cleanup { std::filesystem::path path; ~Cleanup() { std::error_code ec; std::filesystem::remove(path, ec); } } cleanup{temp};
+    VansDirectoryMount packageMount;
+    if (VansMountDirectory(temp.parent_path(), packageMount)) return false;
     VansPackagedResourcePlan plan, restored;
     plan.resourcePlan.projectRenderPasses.push_back({record.guid, fixture});
     VansSceneShaderResourceRequest shaderRequest;shaderRequest.name="MRT";shaderRequest.colorAttachmentCount=3;
     shaderRequest.colorAttachmentBlends={"alpha","alpha","max"};plan.resourcePlan.shaders.push_back(shaderRequest);
     if (!Check(VansPackagedResourcePlanIO::Save(temp, plan, temp.parent_path(), error), error.c_str()) ||
-        !Check(VansPackagedResourcePlanIO::Load(temp, temp.parent_path(), restored, error), error.c_str()) ||
+        !Check(VansPackagedResourcePlanIO::Load(temp.filename(), packageMount, restored, error), error.c_str()) ||
         !Check(restored.resourcePlan.projectRenderPasses.size() == 1 && restored.resourcePlan.projectRenderPasses[0].guid == record.guid &&
             EncodeSerializedValueJson<Json>(WriteRenderPassAsset(restored.resourcePlan.projectRenderPasses[0].definition)) == json,
             "packaged runtime definition must survive without authoring filesystem access")) return false;

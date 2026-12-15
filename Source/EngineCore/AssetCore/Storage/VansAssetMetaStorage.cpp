@@ -3,6 +3,7 @@
 #include "../Serialization/VansAssetMetaJsonCodec.h"
 #include "../Serialization/VansSerializedValueJsonAdapter.h"
 #include "VansJsonFileStorage.h"
+#include "../../IOCore/VansReadFile.h"
 
 #include <nlohmann/json.hpp>
 
@@ -16,10 +17,22 @@ bool VansAssetMetaStorage::Load(
     std::string& error,
     VansFileReadSnapshot* snapshot)
 {
+    VansReadFileLease file;
+    if (auto issue = VansOpenRead(metaPath, file))
+    {
+        error = metaPath.u8string() + ": " + issue.Message();
+        return false;
+    }
+    return Load(file, metaPath, result, error, snapshot);
+}
+
+bool VansAssetMetaStorage::Load(const VansReadFileLease& file, const std::filesystem::path& metaPath,
+    VansAssetMeta& result, std::string& error, VansFileReadSnapshot* snapshot)
+{
     try
     {
         nlohmann::ordered_json root;
-        if (!VansJsonFileStorage::Read(metaPath, root, error, snapshot))
+        if (!VansJsonFileStorage::Read(file, metaPath, root, error, snapshot))
             return false;
         return VansAssetMetaJsonCodec::Decode(
             DecodeSerializedValueJson(root), metaPath, result, error);

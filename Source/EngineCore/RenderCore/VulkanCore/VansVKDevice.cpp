@@ -16,7 +16,8 @@
 #include "../VansShaderManager.h"
 #include "../VansRenderThreadTransaction.h"
 #include "../VansScene.h"
-#include "../VansRenderBootstrapSettings.h"
+#include "../VansGBufferLayout.h"
+#include <algorithm>
 #include "../../AssetCore/Importers/Shader/VansShaderCompiler.h"
 #include "../../Interfaces/INativeWindowProvider.h"
 #include "../../RuntimeCore/VansThreadContract.h"
@@ -255,14 +256,6 @@ namespace VansGraphics
 		texture.ExchangeStreamedImage(candidate);
 	}
 
-	std::vector<const char*> RayTracingDeviceExtensions =
-	{
-		VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME,
-		VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME,
-		VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME,
-		VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME,
-	};
-
 	//get call avaliable extensions
 	bool VansVKDevice::CheckAvaliableInstanceExtensions(std::vector<VkExtensionProperties>& available_extensions)
 	{
@@ -285,26 +278,6 @@ namespace VansGraphics
 		return true;
 	}
 
-	bool VansVKDevice::CheckAvaliableInstanceLayer(std::vector<VkLayerProperties>& available_layers)
-	{
-		uint32_t layer_count;
-		VkResult result = VK_SUCCESS;
-		result = VansGraphics::vkEnumerateInstanceLayerProperties(&layer_count, nullptr);
-		if ((result != VK_SUCCESS) || (layer_count == 0))
-		{
-			VANS_LOG_ERROR("Could not get the number of Instance layers.");
-			return false;
-		}
-		available_layers.resize(layer_count);
-		result = VansGraphics::vkEnumerateInstanceLayerProperties(&layer_count, available_layers.data());
-		if ((result != VK_SUCCESS) || (layer_count == 0))
-		{
-			VANS_LOG_ERROR("Could not enumerate Instance extensions.");
-			return false;
-		}
-		return true;
-	}
-
 	bool VansVKDevice::IsExtensionSupported(const std::vector<VkExtensionProperties>& available_extensions, char const* desire_extension)
 	{
 		for (auto& extension : available_extensions)
@@ -316,20 +289,6 @@ namespace VansGraphics
 			}
 		}
 		VANS_LOG_WARN("Extension named '" << desire_extension << "' is not supported.");
-		return false;
-	}
-
-	bool VansVKDevice::IsLayersSupported(const std::vector<VkLayerProperties>& available_layers, char const* desire_layer)
-	{
-		for (auto& layer : available_layers)
-		{
-			if (strcmp(layer.layerName, desire_layer) == 0)
-			{
-				VANS_LOG("Layer named '" << desire_layer << "' is supported.");
-				return true;
-			}
-		}
-		VANS_LOG_WARN("Layer named '" << desire_layer << "' is not supported.");
 		return false;
 	}
 
@@ -357,133 +316,6 @@ namespace VansGraphics
 			VANS_LOG_ERROR("Could not enumerate device extensions.");
 			return false;
 		}
-		return true;
-	}
-
-	bool VansVKDevice::CheckAvalialeDeviceQueue(VkPhysicalDevice device, uint32_t& queue_family_index, VkQueueFlags desired_capabilty)
-	{
-
-		//check queue famliy
-		uint32_t queue_families_count = 0;
-		VansGraphics::vkGetPhysicalDeviceQueueFamilyProperties(device, &queue_families_count, nullptr);
-		if (queue_families_count == 0)
-		{
-			VANS_LOG_ERROR("Could not get the number of queue families.");
-			return false;
-		}
-
-		std::vector<VkQueueFamilyProperties> queue_families;
-		queue_families.resize(queue_families_count);
-		VansGraphics::vkGetPhysicalDeviceQueueFamilyProperties(device, &queue_families_count, &queue_families[0]);
-		if (queue_families_count == 0)
-		{
-			VANS_LOG_ERROR("Could not acquire properties of queue families.");
-			return false;
-		}
-
-		auto queueSupportsDesiredCapability = [&](uint32_t index)
-		{
-			if (queue_families[index].queueCount == 0)
-			{
-				return false;
-			}
-
-			if ((queue_families[index].queueFlags & desired_capabilty) != desired_capabilty)
-			{
-				return false;
-			}
-
-			if ((desired_capabilty & VK_QUEUE_GRAPHICS_BIT) != 0)
-			{
-				VkBool32 present_surface_support = VK_FALSE;
-				VkResult result = VansGraphics::vkGetPhysicalDeviceSurfaceSupportKHR(device, index, m_VansVKSurface.m_VansVKPresentSurface, &present_surface_support);
-				if (result != VK_SUCCESS || present_surface_support != VK_TRUE)
-				{
-					return false;
-				}
-			}
-
-			return true;
-		};
-
-		// Prefer a dedicated compute family (different from graphics family) when requesting compute.
-		if ((desired_capabilty & VK_QUEUE_COMPUTE_BIT) != 0)
-		{
-			for (uint32_t index = 0; index < static_cast<uint32_t>(queue_families.size()); ++index)
-			{
-				if (!queueSupportsDesiredCapability(index))
-				{
-					continue;
-				}
-
-				if (index != m_GraphicsQueueFamilyIndex)
-				{
-					queue_family_index = index;
-					return true;
-				}
-			}
-		}
-
-		// Fallback: pick the first valid family.
-		for (uint32_t index = 0; index < static_cast<uint32_t>(queue_families.size()); ++index)
-		{
-			if (!queueSupportsDesiredCapability(index))
-			{
-				continue;
-			}
-
-			queue_family_index = index;
-			return true;
-		}
-		return false;
-	}
-
-	bool VansVKDevice::CheckPhysicDeviceFeature(VkPhysicalDevice device, bool rayQueryExtension)
-	{
-		// Vulkan 1.1/1.2 promoted features must be requested through the versioned
-		// feature structs only. Chaining their legacy extension structs alongside
-		// VkPhysicalDeviceVulkan12Features is invalid and can corrupt driver state.
-		m_DeviceFeatures2 = {};
-		m_Features11 = {};
-		m_Features12 = {};
-        m_RayQueryFeature = {};
-        m_RayQueryFeature.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR;
-		m_Features12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
-		m_Features12.pNext = nullptr;
-
-		m_Features11.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES;
-		m_Features11.pNext = &m_Features12;
-
-		if (kVansRenderBootstrapSettings.requestRayTracing)
-		{
-			m_RaytracingFeature.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR;
-			m_RaytracingFeature.pNext = rayQueryExtension ? &m_RayQueryFeature : nullptr;
-
-			m_AcceralteFeature.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR;
-			m_AcceralteFeature.pNext = &m_RaytracingFeature;
-
-			m_Features12.pNext = &m_AcceralteFeature;
-		}
-
-		m_DeviceFeatures2.pNext = &m_Features11;
-		m_DeviceFeatures2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
-
-
-		m_AccelerationProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR;
-		m_AccelerationProps.pNext = nullptr;
-
-		m_RayTracingProperties.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR;
-		m_RayTracingProperties.pNext = &m_AccelerationProps;
-
-		m_DeviceProperties2.pNext = &m_RayTracingProperties;
-		m_DeviceProperties2.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2;
-		//set the feature we need for create device
-		VansGraphics::vkGetPhysicalDeviceFeatures2(device, &m_DeviceFeatures2);
-		VansGraphics::vkGetPhysicalDeviceProperties2(device, &m_DeviceProperties2);
-		// Keep the legacy core-properties accessor in sync with the Properties2 query.
-		// Several systems use GetDeviceProperties() for Vulkan limits such as buffer
-		// alignment and cubemap-array capacity.
-		m_DeviceProperties = m_DeviceProperties2.properties;
 		return true;
 	}
 
@@ -567,11 +399,6 @@ namespace VansGraphics
 	VkDeviceAddress VansVKDevice::GetAccelerationAddress(VkAccelerationStructureDeviceAddressInfoKHR* addressInfo)
 	{
 		return VansGraphics::vkGetAccelerationStructureDeviceAddressKHR(m_VansVKLogicDevice, addressInfo);
-	}
-
-	VkDeviceAddress VansVKDevice::GetBufferAddress(VkBufferDeviceAddressInfo* bufferInfo)
-	{
-		return VansGraphics::vkGetBufferDeviceAddressKHR(m_VansVKLogicDevice, bufferInfo);
 	}
 
 	void VansVKDevice::GetAccelerationStructureBuildSizes(VkAccelerationStructureBuildGeometryInfoKHR* buildInfo, uint32_t* maxPrimitiveCounts, VkAccelerationStructureBuildSizesInfoKHR* buildSizeInfo)
@@ -698,7 +525,7 @@ namespace VansGraphics
 			GetPhysicalDevice(),
 			GetGraphicsQueueFamilyIndex(),
 			GetComputeQueueFamilyIndex(),
-			m_Features12.hostQueryReset == VK_TRUE,
+			m_HostQueryReset,
 			m_CalibratedTimestampsEnabled,
 			GetInstance());
 #endif
@@ -806,10 +633,14 @@ namespace VansGraphics
 		return true;
 	}
 
-	bool VansVKDevice::CreateVulkanInstance(std::vector<char const*>& desired_extensions, std::vector<char const*>& desired_layers)
+	bool VansVKDevice::CreateVulkanInstance(std::vector<char const*>& desired_extensions)
 	{
 		uint32_t apiVersion = 0;
-		VansGraphics::vkEnumerateInstanceVersion(&apiVersion);
+        if (VansGraphics::vkEnumerateInstanceVersion(&apiVersion) != VK_SUCCESS || apiVersion < VK_API_VERSION_1_2)
+        {
+            VANS_LOG_ERROR("[Vulkan] Vulkan 1.2 loader required");
+            return false;
+        }
 		VANS_LOG("Vulkan API version: " << VK_VERSION_MAJOR(apiVersion) << "." << VK_VERSION_MINOR(apiVersion) << "." << VK_VERSION_PATCH(apiVersion));
 
 		std::vector<VkExtensionProperties> available_extensions;
@@ -839,21 +670,6 @@ namespace VansGraphics
 		}
 #endif
 
-		//检查layers
-		std::vector<VkLayerProperties> avaliable_layers;
-		if (!CheckAvaliableInstanceLayer(avaliable_layers))
-		{
-			return false;
-		}
-
-		for (auto& layer : desired_layers)
-		{
-			if (!IsLayersSupported(avaliable_layers, layer))
-			{
-				return false;
-			}
-		}
-
 		//application info
 		VkApplicationInfo application_info =
 		{
@@ -872,8 +688,7 @@ namespace VansGraphics
 			 nullptr, // instance pNext
 			 0,
 			 &application_info,
-			 static_cast<uint32_t>(desired_layers.size()),
-			 desired_layers.size() > 0 ? &desired_layers[0] : nullptr,
+             0, nullptr,
 			 static_cast<uint32_t>(desired_extensions.size()),
 			 desired_extensions.size() > 0 ? &desired_extensions[0] : nullptr
 		};
@@ -894,186 +709,182 @@ namespace VansGraphics
 		return true;
 	}
 
-	bool VansVKDevice::CreateVulkanLogicDevice(std::vector<char const*>& desired_extensions)
-	{
-		m_PresentCompletionEnabled = false;
-		if (m_RequirePresentCompletion)
-			desired_extensions.push_back(VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME);
-		m_CalibratedTimestampsEnabled = false;
-		uint32_t devices_count = 0;
-		VkResult result = VK_SUCCESS;
-		result = VansGraphics::vkEnumeratePhysicalDevices(m_VansVKInstance, &devices_count, nullptr);
-		if ((result != VK_SUCCESS) || (devices_count == 0))
-		{
-			VANS_LOG_ERROR("Could not get the number of available physical devices.");
-			return false;
-		}
+    bool VansVKDevice::CreateVulkanLogicDevice()
+    {
+        uint32_t count = 0;
+        if (vkEnumeratePhysicalDevices(m_VansVKInstance, &count, nullptr) != VK_SUCCESS || !count)
+            return false;
+        std::vector<VkPhysicalDevice> devices(count);
+        if (vkEnumeratePhysicalDevices(m_VansVKInstance, &count, devices.data()) != VK_SUCCESS)
+            return false;
+        devices.resize(count);
 
-		std::vector<VkPhysicalDevice> available_devices;
-		available_devices.resize(devices_count);
-		result = VansGraphics::vkEnumeratePhysicalDevices(m_VansVKInstance, &devices_count, &available_devices[0]);
-		if ((result != VK_SUCCESS) || (devices_count == 0))
-		{
-			VANS_LOG_ERROR("Could not enumerate physical devices.");
-			return false;
-		}
+        // 优先保留原有可用的光追设备。所有候选失败后才尝试不带 AS 的 SSGI。
+        constexpr const char* rtExtensions[] = {VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME,
+            VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME};
+        for (bool trace : {true, false})
+        for (VkPhysicalDevice device : devices)
+        {
+            VkPhysicalDeviceProperties properties{};
+            vkGetPhysicalDeviceProperties(device, &properties);
+            const auto& limits = properties.limits;
+            if (properties.apiVersion < VK_API_VERSION_1_2 || limits.maxColorAttachments < VansGBufferColorAttachmentCount ||
+                limits.maxFragmentOutputAttachments < VansGBufferColorAttachmentCount)
+                continue;
+            std::vector<VkExtensionProperties> available;
+            if (!CheckAvaliableDeviceExtensions(device, available)) continue;
+            const auto supports = [&](const char* name) {
+                return std::any_of(available.begin(), available.end(), [&](const auto& e) { return !std::strcmp(e.extensionName, name); });
+            };
+            std::vector<const char*> required{VK_KHR_SWAPCHAIN_EXTENSION_NAME};
+            if (supports("VK_KHR_portability_subset")) continue; // 现有采样器依赖完整 Vulkan 语义。
+            if (m_RequirePresentCompletion) required.push_back(VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME);
+            if (trace) required.insert(required.end(), std::begin(rtExtensions), std::end(rtExtensions));
+            if (!std::all_of(required.begin(), required.end(), supports)) continue;
 
-		//select desire device
-		for (auto& device : available_devices)
-		{
-			//check device extension
-			std::vector<VkExtensionProperties> available_extensions;
-			if (!CheckAvaliableDeviceExtensions(device, available_extensions))
-			{
-				continue;
-			}
+            VkPhysicalDeviceRayQueryFeaturesKHR query{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_QUERY_FEATURES_KHR};
+            VkPhysicalDeviceRayTracingPipelineFeaturesKHR pipeline{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_FEATURES_KHR};
+            VkPhysicalDeviceAccelerationStructureFeaturesKHR acceleration{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
+            VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT maintenance{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT};
+            VkPhysicalDeviceVulkan12Features v12{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES};
+            VkPhysicalDeviceVulkan11Features v11{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_1_FEATURES, &v12};
+            VkPhysicalDeviceFeatures2 features{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &v11};
+            if (trace)
+            {
+                if (supports(VK_KHR_RAY_QUERY_EXTENSION_NAME)) pipeline.pNext = &query;
+                acceleration.pNext = &pipeline;
+                v12.pNext = &acceleration;
+            }
+            if (m_RequirePresentCompletion)
+            {
+                maintenance.pNext = v12.pNext;
+                v12.pNext = &maintenance;
+            }
+            vkGetPhysicalDeviceFeatures2(device, &features);
+            if ((m_RequirePresentCompletion && !maintenance.swapchainMaintenance1) ||
+                (trace && (!acceleration.accelerationStructure || !pipeline.rayTracingPipeline || !v12.bufferDeviceAddress)))
+                continue;
+            if (!v12.descriptorBindingSampledImageUpdateAfterBind || !v12.descriptorBindingPartiallyBound ||
+                !v12.runtimeDescriptorArray || !v12.shaderSampledImageArrayNonUniformIndexing ||
+                !features.features.shaderStorageImageExtendedFormats || !features.features.imageCubeArray)
+            {
+                VANS_LOG_WARN("[Vulkan] Missing baseline descriptor or image features on " << properties.deviceName);
+                continue;
+            }
+            // 只请求实际使用的索引更新方式，避免无关的 buffer UAB 与 robustBufferAccess 互斥。
+            v12.descriptorBindingUniformBufferUpdateAfterBind = v12.descriptorBindingStorageBufferUpdateAfterBind = VK_FALSE;
+            v12.descriptorBindingUniformTexelBufferUpdateAfterBind = v12.descriptorBindingStorageTexelBufferUpdateAfterBind = VK_FALSE;
+            v12.bufferDeviceAddressCaptureReplay = v12.bufferDeviceAddressMultiDevice = VK_FALSE;
+            v12.bufferDeviceAddress = trace;
+            acceleration.accelerationStructureCaptureReplay = acceleration.accelerationStructureHostCommands = VK_FALSE;
+            pipeline.rayTracingPipelineShaderGroupHandleCaptureReplay = VK_FALSE;
+            pipeline.rayTracingPipelineShaderGroupHandleCaptureReplayMixed = VK_FALSE;
 
-			bool allExtensionsSupport = true;
-			for (auto& extension : desired_extensions)
-			{
-				if (!IsExtensionSupported(available_extensions, extension))
-				{
-					allExtensionsSupport = false;
-					break;
-				}
-			}
-			if (!allExtensionsSupport)
-			{
-				continue;
-			}
+            uint32_t familyCount = 0;
+            vkGetPhysicalDeviceQueueFamilyProperties(device, &familyCount, nullptr);
+            std::vector<VkQueueFamilyProperties> families(familyCount);
+            vkGetPhysicalDeviceQueueFamilyProperties(device, &familyCount, families.data());
+            uint32_t graphics = VK_QUEUE_FAMILY_IGNORED;
+            for (uint32_t i = 0; i < familyCount; ++i)
+            {
+                constexpr auto both = VK_QUEUE_GRAPHICS_BIT | VK_QUEUE_COMPUTE_BIT;
+                if (!families[i].queueCount || (families[i].queueFlags & both) != both) continue;
+                VkBool32 present = VK_FALSE;
+                if (vkGetPhysicalDeviceSurfaceSupportKHR(device, i, m_VansVKSurface.m_VansVKPresentSurface, &present) == VK_SUCCESS && present)
+                {
+                    graphics = i;
+                    break;
+                }
+            }
+            if (graphics == VK_QUEUE_FAMILY_IGNORED) continue;
+            if (HasWindowPresentation() && !m_VansVKSurface.CheckVulkanSurfaceFormat(
+                device, m_VansVKSurface.m_VansSwapChainCreateParams.desired_surface_format)) continue;
+            uint32_t compute = graphics;
+            for (uint32_t i = 0; i < familyCount; ++i)
+                if (i != graphics && families[i].queueCount && (families[i].queueFlags & VK_QUEUE_COMPUTE_BIT))
+                {
+                    compute = i;
+                    break;
+                }
+            const float priority = 1.0f;
+            const VkDeviceQueueCreateInfo queues[] = {
+                {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, graphics, 1, &priority},
+                {VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO, nullptr, 0, compute, 1, &priority}};
 
-
-			// 按宿主显式请求启用呈现完成栅栏；默认设备路径不增加扩展要求。
-			VkPhysicalDeviceSwapchainMaintenance1FeaturesEXT maintenance{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SWAPCHAIN_MAINTENANCE_1_FEATURES_EXT};
-			if (m_RequirePresentCompletion)
-			{
-				VkPhysicalDeviceFeatures2 available{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2};
-				available.pNext = &maintenance;
-				vkGetPhysicalDeviceFeatures2(device, &available);
-				if (!maintenance.swapchainMaintenance1) continue;
-				maintenance.pNext = &m_DeviceFeatures2;
-			}
-
-			//check feature
-			if (!CheckPhysicDeviceFeature(device, IsExtensionSupported(available_extensions, VK_KHR_RAY_QUERY_EXTENSION_NAME)))
-			{
-				continue;
-			}
-
-			//check queuefamily type support
-			if (!CheckAvalialeDeviceQueue(device, m_GraphicsQueueFamilyIndex, VK_QUEUE_GRAPHICS_BIT| VK_QUEUE_COMPUTE_BIT))
-			{
-				continue;
-			}
-
-			if (!CheckAvalialeDeviceQueue(device, m_ComputeQueueFamilyIndex, VK_QUEUE_COMPUTE_BIT))
-			{
-				continue;
-			}
-
-			m_SharingQueueFamilyIndices.clear();
-			m_SharingQueueFamilyIndices.push_back(m_GraphicsQueueFamilyIndex);
-			if (m_ComputeQueueFamilyIndex != m_GraphicsQueueFamilyIndex)
-			{
-				m_SharingQueueFamilyIndices.push_back(m_ComputeQueueFamilyIndex);
-			}
-			// Ordinary buffers/images are consumed by graphics and compute queues.
-			// The present queue only owns swapchain images and is not selected yet here;
-			// adding it used to append an uninitialized family index to every resource.
-
-			// Record every queue family required by the renderer.
-			std::vector<QueueInfo> queue_infos;
-			queue_infos.push_back({ m_GraphicsQueueFamilyIndex, { 1.0f } });
-			if (m_GraphicsQueueFamilyIndex != m_ComputeQueueFamilyIndex)
-			{
-				queue_infos.push_back({ m_ComputeQueueFamilyIndex, { 1.0f } });
-			}
-
-			m_VansVKPhysicalDevice = device;
-			VkPhysicalDeviceProperties selectedProperties{};
-			VansGraphics::vkGetPhysicalDeviceProperties(device, &selectedProperties);
-			//create queue
-			std::vector<VkDeviceQueueCreateInfo> queue_create_infos;
-			for (auto& info : queue_infos)
-			{
-				queue_create_infos.push_back(
-				{
-					VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO,
-					nullptr,
-					0,
-					info.FamilyIndex,
-					static_cast<uint32_t>(info.Priorities.size()),
-					info.Priorities.size() > 0 ? &info.Priorities[0] : nullptr
-				});
-			};
-
-			// Timestamp queries are comparable across submissions only when a
-			// calibrated timestamps extension is enabled on this logical device.
-			std::vector<char const*> enabled_extensions = desired_extensions;
-            if (SupportsRayQuery())
-                enabled_extensions.push_back(VK_KHR_RAY_QUERY_EXTENSION_NAME);
-			bool memoryBudgetEnabled = IsExtensionSupported(available_extensions, VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
-			if (memoryBudgetEnabled)
-				enabled_extensions.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
-			const char* calibratedExtension = nullptr;
+            const char* calibrated = nullptr;
 #if VANS_PROFILER_ENABLED
-			if (IsExtensionSupported(available_extensions, VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME))
-				calibratedExtension = VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME;
-			else if (IsExtensionSupported(available_extensions, VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME))
-				calibratedExtension = VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME;
+            if (supports(VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME)) calibrated = VK_KHR_CALIBRATED_TIMESTAMPS_EXTENSION_NAME;
+            else if (supports(VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME)) calibrated = VK_EXT_CALIBRATED_TIMESTAMPS_EXTENSION_NAME;
 #endif
-			if (calibratedExtension != nullptr)
-				enabled_extensions.push_back(calibratedExtension);
+            bool budget = supports(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+            auto enabled = required;
+            if (query.rayQuery) enabled.push_back(VK_KHR_RAY_QUERY_EXTENSION_NAME);
+            else pipeline.pNext = nullptr;
+            if (budget) enabled.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
+            if (calibrated) enabled.push_back(calibrated);
+            VkDevice logical = VK_NULL_HANDLE;
+            const auto create = [&]() {
+                VkDeviceCreateInfo info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &features};
+                info.queueCreateInfoCount = graphics == compute ? 1u : 2u;
+                info.pQueueCreateInfos = queues;
+                info.enabledExtensionCount = static_cast<uint32_t>(enabled.size());
+                info.ppEnabledExtensionNames = enabled.data();
+                const auto result = vkCreateDevice(device, &info, nullptr, &logical);
+                if (result == VK_SUCCESS && logical) return true;
+                VANS_LOG_WARN("[Vulkan] " << properties.deviceName << " RT=" << trace << " Query=" << query.rayQuery
+                    << " budget=" << budget << " calibrated=" << bool(calibrated) << " create failed: " << result);
+                logical = VK_NULL_HANDLE;
+                return false;
+            };
+            if (!create())
+            {
+                if (enabled.size() == required.size()) continue;
+                enabled = required;
+                pipeline.pNext = nullptr;
+                query.rayQuery = VK_FALSE;
+                calibrated = nullptr;
+                budget = false;
+                if (!create()) continue;
+            }
+            if (!LoadVulkanDeviceLevelFunctions(logical) || !LoadVulkanDeviceLevelFunctionFromExtension(logical, enabled))
+            {
+                if (auto destroy = reinterpret_cast<PFN_vkDestroyDevice>(vkGetDeviceProcAddr(logical, "vkDestroyDevice")))
+                    destroy(logical, nullptr);
+                continue;
+            }
 
-			//create logical device
-			VkDeviceCreateInfo device_create_info =
-			{
-				 VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO,
-				 m_RequirePresentCompletion ? static_cast<void*>(&maintenance) : static_cast<void*>(&m_DeviceFeatures2),
-				 0,
-				 static_cast<uint32_t>(queue_create_infos.size()),
-				 queue_create_infos.size() > 0 ? &queue_create_infos[0] : nullptr,
-				 0,
-				 nullptr,
-				 static_cast<uint32_t>(enabled_extensions.size()),
-				 enabled_extensions.empty() ? nullptr : enabled_extensions.data(),
-				 nullptr
-			};
-
-			m_VansVKLogicDevice = VK_NULL_HANDLE;
-			VkResult result = VansGraphics::vkCreateDevice(device, &device_create_info, nullptr, &m_VansVKLogicDevice);
-			if ((result != VK_SUCCESS || m_VansVKLogicDevice == VK_NULL_HANDLE) &&
-				enabled_extensions.size() > desired_extensions.size())
-			{
-				enabled_extensions.resize(desired_extensions.size());
-                m_RayQueryFeature.rayQuery = VK_FALSE;
-                m_RaytracingFeature.pNext = nullptr;
-				device_create_info.enabledExtensionCount = static_cast<uint32_t>(enabled_extensions.size());
-				device_create_info.ppEnabledExtensionNames = enabled_extensions.data();
-				m_VansVKLogicDevice = VK_NULL_HANDLE;
-				result = VansGraphics::vkCreateDevice(device, &device_create_info, nullptr, &m_VansVKLogicDevice);
-				calibratedExtension = nullptr;
-				memoryBudgetEnabled = false;
-			}
-			if ((result != VK_SUCCESS) || (m_VansVKLogicDevice == VK_NULL_HANDLE))
-			{
-				VANS_LOG_WARN("[VansVKDevice] Could not create logical device for "
-					<< selectedProperties.deviceName << " (VkResult=" << result
-					<< "); trying the next compatible physical device.");
-				m_VansVKLogicDevice = VK_NULL_HANDLE;
-				continue;
-			}
-
-			m_CalibratedTimestampsEnabled = calibratedExtension != nullptr;
-			m_MemoryBudgetEnabled = memoryBudgetEnabled;
-			m_PresentCompletionEnabled = m_RequirePresentCompletion;
-			VANS_LOG("[VansVKDevice] Selected physical device: " << selectedProperties.deviceName);
-			return true;
-		}
-		m_VansVKPhysicalDevice = VK_NULL_HANDLE;
-		VANS_LOG_ERROR("Could not create a logical device on any compatible physical device.");
-		return false;
-	}
+            // 不保留局部 pNext 链。只发布本次创建且入口装载成功的设备和能力。
+            m_VansVKLogicDevice = logical;
+            m_VansVKPhysicalDevice = device;
+            m_DeviceProperties = properties;
+            m_EnabledFeatures = features.features;
+            m_ShaderTarget = {trace, query.rayQuery == VK_TRUE};
+            m_IndirectRayTracing = trace && pipeline.rayTracingPipelineTraceRaysIndirect;
+            m_HostQueryReset = v12.hostQueryReset;
+            m_TimelineSemaphore = v12.timelineSemaphore;
+            m_GraphicsQueueFamilyIndex = graphics;
+            m_ComputeQueueFamilyIndex = compute;
+            m_SharingQueueFamilyIndices = {graphics};
+            if (compute != graphics) m_SharingQueueFamilyIndices.push_back(compute);
+            m_CalibratedTimestampsEnabled = calibrated != nullptr;
+            m_MemoryBudgetEnabled = budget;
+            m_PresentCompletionEnabled = m_RequirePresentCompletion;
+            if (trace)
+            {
+                m_AccelerationProps.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_PROPERTIES_KHR;
+                m_RayTracingProperties = {VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_RAY_TRACING_PIPELINE_PROPERTIES_KHR, &m_AccelerationProps};
+                VkPhysicalDeviceProperties2 rt{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2, &m_RayTracingProperties};
+                vkGetPhysicalDeviceProperties2(device, &rt);
+                m_RayTracingProperties.pNext = nullptr;
+            }
+            VANS_LOG("[VansVKDevice] Selected physical device: " << properties.deviceName << " driver=" << properties.driverVersion
+                << " GI=" << (trace ? "RT+SSGI" : "SSGI") << " Query=" << SupportsRayQuery() << " indirect=" << m_IndirectRayTracing
+                << " queues=" << graphics << "/" << compute << " timeline=" << m_TimelineSemaphore << " budget=" << budget);
+            return true;
+        }
+        VANS_LOG_ERROR("[Vulkan] No compatible Vulkan 1.2 device for the active surface");
+        return false;
+    }
 
 	bool VansVKDevice::CreateAsyncFrameCommands(VansAsyncFrameCommands& commands)
 	{
@@ -1084,6 +895,7 @@ namespace VansGraphics
 		};
 		for (const auto& entry : commands.Entries())
 		{
+            if (entry.requiresRayTracing && !SupportsRayTracing()) continue;
 			const uint32_t queueFamily = entry.queue == VansQueueRole::Graphics
 				? m_GraphicsQueueFamilyIndex : m_ComputeQueueFamilyIndex;
 			if (!entry.buffer.CreateVulkanCommandBuffer(*this, queueFamily, params) ||
@@ -1117,7 +929,7 @@ namespace VansGraphics
 		m_QueueCapabilities.hasDedicatedAsyncComputeQueue =
 			m_ComputeQueueFamilyIndex != VK_QUEUE_FAMILY_IGNORED &&
 			m_ComputeQueueFamilyIndex != m_GraphicsQueueFamilyIndex;
-		if (m_Features12.timelineSemaphore == VK_TRUE &&
+		if (m_TimelineSemaphore &&
 			!m_FrameQueueTimelines.Initialize(m_VansVKLogicDevice,
 				m_VansVKGraphicsQueue, m_VansVKComputeQueue))
 		{
@@ -1165,8 +977,7 @@ namespace VansGraphics
 			VANS_LOG_ERROR("Failed to initialize VMA allocator.");
 			return false;
 		}
-		VansVKDescriptorManager::GetInstance()->BindDevice(m_VansVKPhysicalDevice, m_VansVKLogicDevice, m_MaintenanceGraphicsCommandBuffer.GetVKCommandBuffer());
-		VansVKDescriptorManager::GetInstance()->CreateDescriptorPool(true);
+        VansVKDescriptorManager::GetInstance()->BindDevice(m_VansVKPhysicalDevice, m_VansVKLogicDevice);
 
         // 这里只做 CPU 写入和 transfer source，不创建未使用的 shader texel view；让 VMA 按真实访问选择上传内存。
 		if (!m_StageBuffer.CreatVulkanBuffer(m_VansVKLogicDevice, 1024 * 1024 * 512, VK_FORMAT_UNDEFINED, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) ||
@@ -1304,15 +1115,7 @@ namespace VansGraphics
 			desired_instance_extrensions.push_back(VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME);
 		}
 
-		std::vector<char const*> desired_instance_layers =
-		{
-		};
-
-		// RenderDoc's Vulkan layer is injected by RenderDoc itself. Requiring
-		// VK_LAYER_RENDERDOC_Capture here makes ordinary debug launches fail on
-		// machines without RenderDoc and incorrectly disables capture with RT on.
-
-		if (!CreateVulkanInstance(desired_instance_extrensions, desired_instance_layers))
+		if (!CreateVulkanInstance(desired_instance_extrensions))
 		{
 			return false;
 		}
@@ -1351,33 +1154,8 @@ namespace VansGraphics
 				static_cast<GLFWwindow*>(m_NativeWindowProvider->GetNativeWindowHandle()))));
 #endif
 
-		std::vector<char const*> desired_device_extrensions =
-		{
-			VK_KHR_SWAPCHAIN_EXTENSION_NAME,
-			VK_KHR_MAINTENANCE1_EXTENSION_NAME,
-			VK_KHR_BUFFER_DEVICE_ADDRESS_EXTENSION_NAME,
-			VK_KHR_GET_MEMORY_REQUIREMENTS_2_EXTENSION_NAME,
-		};
-
-		if (kVansRenderBootstrapSettings.requestRayTracing)
-		{
-			desired_device_extrensions.insert(desired_device_extrensions.end(), RayTracingDeviceExtensions.begin(), RayTracingDeviceExtensions.end());
-		}
-
-		if (!CreateVulkanLogicDevice(desired_device_extrensions))
-		{
+		if (!CreateVulkanLogicDevice())
 			return false;
-		}
-
-		if (!LoadVulkanDeviceLevelFunctions(m_VansVKLogicDevice))
-		{
-			return false;
-		}
-
-		if (!LoadVulkanDeviceLevelFunctionFromExtension(m_VansVKLogicDevice, desired_device_extrensions))
-		{
-			return false;
-		}
 		VansStreamlineRuntime::Get().RefreshDeviceCapabilities(m_VansVKPhysicalDevice);
 
 		// Pipeline cache persistence is an optional optimization. Failure must not

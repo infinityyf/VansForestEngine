@@ -1,4 +1,5 @@
 #pragma once
+#include "../IOCore/VansReadFile.h"
 #include <string>
 #include <vector>
 #include <thread>
@@ -32,7 +33,7 @@ namespace VansEngine
         VansAudioNode(const VansAudioNode&)            = delete;
         VansAudioNode& operator=(const VansAudioNode&) = delete;
 
-        bool Open(const VansAudioProperties& props);
+        bool Open(const VansAudioProperties& props, Vans::VansReadFileLease input = {});
         void Close();
 
         VansAudioVoiceKind GetKind() const override
@@ -71,6 +72,7 @@ namespace VansEngine
         };
         // Callers serialize decode/reset through m_DecoderMutex.
         AudioPCMChunk DecodeNextChunk();
+        Vans::VansReadFileLease m_Input;
         bool OpenStatic();
         bool EnsureStreamingReady();
         bool OpenStreaming();

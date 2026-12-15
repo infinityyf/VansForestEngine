@@ -1,6 +1,7 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 layout(early_fragment_tests) in;
+#include "../../Common/TangentNormal.glsl"
 #include "../../Common/CameraData.glsl"
 #include "../../Common/VansDrawSubmission.glsl"
 #include "../../Common/MotionVector.glsl"
@@ -55,7 +56,7 @@ void main()
     float thinnessWeight = clamp(skinMaterial.profileLUT.y, 0.0, 1.0);
     roughness = clamp(roughness * roughnessMap, 0.045, 1.0);
 
-    normal_sample = normal_sample * 2.0 - 1.0;
+    normal_sample = VansDecodeTangentNormal(normal_sample);
     normal_sample.rg *= normalStrength;
     mat3 TBN = mat3(normalize(tangent_ws), normalize(bitangent_ws), normalize(normal_ws));
     vec3 normal = normalize(TBN * normal_sample);

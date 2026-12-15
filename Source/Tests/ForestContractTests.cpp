@@ -52,6 +52,8 @@ bool RunOfficeMaleLocalAnimatorProjectContract(const std::string&, const std::st
 #include "../EngineCore/AssetCore/VansSkinProfile.h"
 #include "../EngineCore/AssetCore/VansSkeletalMeshImportSettings.h"
 #include "../EngineCore/AssetCore/Importers/VansTextureCooker.h"
+#include "../EngineCore/AssetCore/VansTextureUsage.h"
+#include "../EngineCore/RenderCore/VansRenderBounds.h"
 #include "../EngineCore/AssetCore/Importers/VansTextureMipSource.h"
 #include "../EngineCore/RenderCore/TextureStreaming/VansTextureStreaming.h"
 #include "../EngineCore/AssetCore/VansTextureResidentMip.h"
@@ -147,6 +149,7 @@ bool RunOfficeMaleLocalAnimatorProjectContract(const std::string&, const std::st
 #include <glm/gtc/matrix_transform.hpp>
 #include "../EngineCore/RenderCore/BRDFData/VansLight.h"
 #include "../EngineCore/RuntimeCore/VansPackageManifest.h"
+#include "../EngineCore/PackagingCore/VansRuntimePackagePlan.h"
 #include "../EngineCore/RuntimeCore/VansCharacterMotion.h"
 #include "../EngineCore/RuntimeCore/VansCharacterLocomotionResolver.h"
 #include "../EngineCore/SceneCore/Serialization/VansMotionMatchingConfigCodec.h"
@@ -3039,8 +3042,54 @@ bool InstallTestGraphSet(
 		std::move(layers), std::move(graphSets), "graph-set-default", {}, {}, error);
 }
 
+bool TestRuntimePackageProfiles()
+{
+    using namespace Vans;
+    using Backend = VansGraphics::VansUpscalerBackend;
+    std::string error;
+    VansProjectConfig config;
+    using Codec = VansProjectConfigJsonCodec;
+    auto settings = Codec::EncodeProjectConfig(config);
+    settings["packaging"].erase("runtimeProfile");
+    if (!Expect(Codec::DecodeProjectConfig(settings, config, error) &&
+        config.packaging.runtimeProfile == VansRuntimeProfile::Full, "Missing profile must preserve full player")) return false;
+    settings["packaging"]["runtimeProfile"] = "compact";
+    if (!Expect(Codec::DecodeProjectConfig(settings, config, error) &&
+        Codec::EncodeProjectConfig(config)["packaging"]["runtimeProfile"] == "compact",
+        "Compact profile round trip failed")) return false;
+    settings["packaging"]["runtimeProfile"] = "unknown";
+    if (!Expect(!Codec::DecodeProjectConfig(settings, config, error), "Unknown runtime profile accepted")) return false;
+
+    VansRuntimePackagePlan result;
+    VansPackagedResourcePlan content;
+    const auto compact = [&] {
+        return result.Resolve(VansRuntimeProfile::Compact, Backend::FSR, content, {}, error);
+    };
+    auto& audio = content.resourcePlan.audios.emplace_back();
+    audio.assetGuid = "music";
+    auto& asset = content.assetIndex.emplace_back();
+    asset.guid = audio.assetGuid;
+    asset.type = "audio";
+    asset.artifactPath = "Audio/music.flac";
+    asset.artifactFormat = "imported";
+    if (!Expect(compact(), "Cooked FLAC rejected")) return false;
+    if (!Expect(!result.Resolve(VansRuntimeProfile::Compact, Backend::DLSS, content, {}, error),
+        "Compact DLSS conflict accepted")) return false;
+    audio.playMode = "streaming";
+    if (!Expect(!compact(), "Compact streaming accepted")) return false;
+    audio.playMode = "static";
+    asset.artifactFormat = "source";
+    if (!Expect(!compact(), "Source audio disguised as cooked audio")) return false;
+    asset.artifactFormat = "imported";
+    content.resourcePlan.videos.emplace_back();
+    return Expect(!compact(), "Compact video accepted") &&
+        Expect(result.Resolve(VansRuntimeProfile::Full, Backend::DLSS, content, {}, error),
+            "Full runtime restricted by compact policy");
+}
+
 bool TestPackageManifestRoundTrip()
 {
+    if (!TestRuntimePackageProfiles()) return false;
 	VansGraphics::VansSceneResourceArtifactPrewarmResult inconsistentPrewarm;
 	inconsistentPrewarm.errors.push_back("failure without a mirrored counter");
 	if (!Expect(!inconsistentPrewarm.Succeeded(),
@@ -3632,12 +3681,13 @@ bool TestAssetPolicies()
 		return false;
 	shaderRequest.artifactRoot = shaderLayout.path;
 	const fs::path cookedShaderRoot = temporary.path / "Package/Content/Library/Artifacts/Shaders";
-	Vans::VansShaderArtifactCache::ConfigureCookedRuntime(cookedShaderRoot);
+	if (!Expect(!Vans::VansShaderArtifactCache::ConfigureCookedRuntime(cookedShaderRoot), "Missing shader manifest accepted"))
+		return false;
 	const auto authoringShader = shaderCache.Prepare(shaderRequest, false);
 	const auto packagedShader = shaderCache.LoadCooked(shaderRequest);
 	Vans::VansShaderArtifactCache::ResetRuntimeConfiguration();
 	if (!Expect(authoringShader.artifactRoot == shaderLayout.path.lexically_normal() &&
-		packagedShader.artifactRoot == cookedShaderRoot.lexically_normal() &&
+		packagedShader.artifactRoot.empty() &&
 		!packagedShader.success && !Vans::VansShaderArtifactCache::IsCookedOnlyMode(),
 		"Shader authoring and cooked reads did not keep their own artifact roots"))
 		return false;
@@ -3735,8 +3785,8 @@ bool TestAssetPolicies()
 
     // 固定字节合同独立于读写 codec，防止两端一起改变磁盘布局而测试仍通过。
     const std::uint8_t expectedPrefix[] = {
-        'V', 'A', 'N', 'S', 'T', 'E', 'X', 0,
-        2, 0, 0, 0, 5, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0
+        'F', 'O', 'R', 'E', 'S', 'T', '_', 'T', 'E', 'X', 0, 0,
+        5, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0, 0, 0, 0, 0
     };
     std::uint8_t prefix[sizeof(expectedPrefix)]{};
     if (!Expect(!Vans::VansReadAt(firstFile, 0, prefix, sizeof(prefix)) &&
@@ -3847,37 +3897,146 @@ bool TestAssetPolicies()
         "BC3 slice planning must handle a row wider than the budget and preserve edge extents"))
         return false;
 
-    // 经过真实 cook/codec，覆盖 NPOT 末块和独立 R/G 数据编码；Vulkan 上传由原生场景验收。
-    const auto verifyBlockFormat=[&](int channels,unsigned char alpha,Vans::VansCookedTextureFormat expected,std::size_t bytes)
+    // Asymmetric channels catch accidental luminance/alpha conversion by image decoders.
+    using TextureFormat = Vans::VansCookedTextureFormat;
+    const auto verifyEncoding = [&](int channels, unsigned char alpha, bool compress,
+        TextureFormat expected, bool mips = true, int limit = 0)
     {
-        const auto path=temporary.path/"BlockChannels.tga";
+        const auto path = temporary.path / "BlockChannels.tga";
+        const std::uint8_t header[] = {0,0,2,0,0,0,0,0,0,0,0,0,5,0,3,0,32,0x28};
+        const std::uint8_t pixel[] = {64,0,255,alpha};
+        std::string source(reinterpret_cast<const char*>(header), sizeof(header));
+        for (int i = 0; i < 15; ++i)
+            source.append(reinterpret_cast<const char*>(pixel), sizeof(pixel));
+        std::ofstream(path, std::ios::binary | std::ios::trunc).write(source.data(), source.size());
+        Vans::VansAssetMeta meta;
+        meta.guid = layoutGuid;
+        meta.importer = "TextureImporter";
+        using Value = Vans::VansSerializedValue;
+        meta.SetSerializedSettings(Value::Object({
+            {"colorSpace", Value::String("linear")}, {"useCompress", Value::Bool(compress)},
+            {"importChannel", Value::Int(channels)}, {"needMip", Value::Bool(mips)},
+            {"maxResidentDimension", Value::Int(limit)}}));
+        Vans::VansFileFingerprint fingerprint;
+        Vans::VansTextureAssetImportSettings settings;
+        Vans::VansCookedTextureData data, direct;
+        std::string error;
+        if (!Vans::ComputeFileFingerprint(path, fingerprint, &error) ||
+            !Vans::ReadTextureImportSettings(meta, settings, error) ||
+            !Vans::VansTextureCooker::EncodeSource(source, settings, direct, error))
+            return false;
+        const auto cooked = Vans::VansTextureCooker::CookIfNeeded(path, meta, artifactRoot, fingerprint);
+        if (!Vans::VansTextureCooker::LoadArtifact(cooked.artifactPath, data, error, limit) ||
+            data.format != expected || direct.format != expected || data.data != direct.data ||
+            data.width != (limit ? 2u : 5u) || data.height != (limit ? 1u : 3u) ||
+            data.mips.size() != (mips ? (limit ? 2u : 3u) : 1u) || data.mips.size() != direct.mips.size())
+            return false;
+        if (compress)
         {
-            const std::uint8_t header[]={0,0,2,0,0,0,0,0,0,0,0,0,5,0,3,0,32,0x28};
-            const std::uint8_t pixel[]={64,0,255,alpha};
-            std::ofstream file(path,std::ios::binary|std::ios::trunc);file.write(reinterpret_cast<const char*>(header),sizeof(header));
-            for(int i=0;i<15;++i)file.write(reinterpret_cast<const char*>(pixel),sizeof(pixel));
+            const bool shortBlock = expected == TextureFormat::BC1 || expected == TextureFormat::BC4;
+            if (data.data.size() != (shortBlock ? 8u : 16u) * (data.mips.size() + (limit ? 0 : 1)))
+                return false;
+            if (channels <= 2 && (data.data[0] != 255 || data.data[1] != 255)) return false;
+            if (channels == 2 && (data.data[8] != 0 || data.data[9] != 0)) return false;
         }
-        Vans::VansAssetMeta meta;meta.guid=layoutGuid;meta.importer="TextureImporter";
-        meta.SetSerializedSettings(Vans::VansSerializedValue::Object({
-            {"colorSpace",Vans::VansSerializedValue::String("linear")},{"precision",Vans::VansSerializedValue::String("low8")},
-            {"useCompress",Vans::VansSerializedValue::Bool(true)},{"importChannel",Vans::VansSerializedValue::Int(channels)}}));
-        Vans::VansFileFingerprint fingerprint;std::string error;
-        if(!Vans::ComputeFileFingerprint(path,fingerprint,&error))return false;
-        const auto cooked=Vans::VansTextureCooker::CookIfNeeded(path,meta,artifactRoot,fingerprint);
-        Vans::VansCookedTextureData data;
-        if(cooked.status!=Vans::VansTextureCookStatus::Cooked||
-            !Vans::VansTextureCooker::LoadArtifact(cooked.artifactPath,data,error)||data.format!=expected||
-            data.width!=5||data.height!=3||data.mips.size()!=3||data.data.size()!=bytes)return false;
-        if(expected==Vans::VansCookedTextureFormat::BC4 && (data.data[0]!=255||data.data[1]!=255))return false;
-        if(expected==Vans::VansCookedTextureFormat::BC5 && (data.data[0]!=255||data.data[1]!=255||data.data[8]!=0||data.data[9]!=0))return false;
-        return Vans::VansTextureCooker::CookIfNeeded(path,meta,artifactRoot,fingerprint).status==Vans::VansTextureCookStatus::UpToDate;
+        else
+        {
+            if (data.data[0] != 255 || (channels >= 2 && data.data[1] != 0)) return false;
+            if (channels >= 3 && (data.data[2] != 64 || data.data[3] != (channels == 3 ? 255 : alpha))) return false;
+        }
+        return Vans::VansTextureCooker::CookIfNeeded(path, meta, artifactRoot, fingerprint).status ==
+            Vans::VansTextureCookStatus::UpToDate;
     };
-    if(!Expect(verifyBlockFormat(1,255,Vans::VansCookedTextureFormat::BC4,32)&&
-        verifyBlockFormat(2,255,Vans::VansCookedTextureFormat::BC5,64)&&
-        verifyBlockFormat(3,128,Vans::VansCookedTextureFormat::BC1,32)&&
-        verifyBlockFormat(4,255,Vans::VansCookedTextureFormat::BC1,32)&&
-        verifyBlockFormat(4,128,Vans::VansCookedTextureFormat::BC3,64),
-        "Channel-specific block formats lost independent data, alpha, NPOT edges or cache reuse"))return false;
+    if (!Expect(verifyEncoding(1, 255, true, TextureFormat::BC4) &&
+        verifyEncoding(2, 255, true, TextureFormat::BC5) &&
+        verifyEncoding(3, 128, true, TextureFormat::BC1) &&
+        verifyEncoding(4, 255, true, TextureFormat::BC1) &&
+        verifyEncoding(4, 128, true, TextureFormat::BC3) &&
+        verifyEncoding(4, 128, true, TextureFormat::BC3, false) &&
+        verifyEncoding(4, 128, true, TextureFormat::BC3, false, 2) &&
+        verifyEncoding(4, 128, true, TextureFormat::BC3, true, 2) &&
+        verifyEncoding(1, 128, false, TextureFormat::R8) &&
+        verifyEncoding(2, 128, false, TextureFormat::RG8) &&
+        verifyEncoding(3, 128, false, TextureFormat::RGBA8) &&
+        verifyEncoding(4, 128, false, TextureFormat::RGBA8) &&
+        Vans::VansTextureArtifact::SelectFormat(1, true, true) == TextureFormat::Unknown &&
+        Vans::VansTextureArtifact::SelectFormat(2, true, true) == TextureFormat::Unknown,
+        "Source and cooked encoders must agree on channels, alpha, NPOT edges and resident mips"))
+        return false;
+    {
+        using Value = Vans::VansSerializedValue;
+        Vans::VansAssetMeta meta;
+        Vans::VansTextureAssetImportSettings settings;
+        std::string error;
+        const auto usage = [&](const char* name)
+        {
+            meta.SetSerializedSettings(Value::Object({{"usage", Value::String(name)}}));
+            return Vans::ReadTextureImportSettings(meta, settings, error);
+        };
+        if (!Expect(!usage("detect") && usage("baseColor") && !settings.linear &&
+            usage("roughness") && settings.linear && settings.channelCount == 1 &&
+            usage("fiberDirection") && settings.channelCount == 2 && settings.mips.filter == "box" &&
+            Vans::TextureUsageMatchesSlot("metallicSpecular", "metal", "pbr") &&
+            !Vans::TextureUsageMatchesSlot("normal", "normal", "decal") &&
+            Vans::TextureUsageMatchesSlot("normalCoverage", "normal", "decal") &&
+            !Vans::TextureUsageMatchesSlot("roughness", "normal", "pbr"),
+            "Explicit texture usage must define data layout and compatible material slots")) return false;
+        meta.SetSerializedSettings(Value::Object({{"usage", Value::String("normal")}, {"sRGB", Value::Bool(true)}}));
+        if (!Expect(!Vans::ReadTextureImportSettings(meta, settings, error), "Conflicting usage fields must fail"))
+            return false;
+
+        const std::uint8_t header[] = {0,0,2,0,0,0,0,0,0,0,0,0,2,0,2,0,32,0x28};
+        std::string source(reinterpret_cast<const char*>(header), sizeof(header));
+        for (int i = 0; i < 4; ++i)
+        {
+            const std::uint8_t pixel[] = {191,128,static_cast<std::uint8_t>(i < 2 ? 191 : 64),
+                static_cast<std::uint8_t>(i < 2 ? 0 : 255)};
+            source.append(reinterpret_cast<const char*>(pixel), sizeof(pixel));
+        }
+        Vans::VansCookedTextureData data;
+        if (!Expect(usage("normal") && settings.linear && settings.channelCount == 2 &&
+            Vans::VansTextureCooker::EncodeSource(source, settings, data, error) && data.format == TextureFormat::BC5,
+            "Normal usage must encode two linear BC5 components")) return false;
+        settings.compressed = false;
+        if (!Expect(Vans::VansTextureCooker::EncodeSource(source, settings, data, error) &&
+            data.format == TextureFormat::RG8 && data.data.size() == 10 &&
+            data.data[0] >= 217 && data.data[0] <= 219 && data.data[8] >= 127 && data.data[8] <= 128 &&
+            usage("normalXYZ") && Vans::VansTextureCooker::EncodeSource(source, settings, data, error) &&
+            data.data.size() == 20 && data.data[18] == 255 && data.data[19] == 255,
+            "Normalize source vectors and renormalize mips independently of tangent source alpha")) return false;
+        source[12] = 3;
+        source[14] = 1;
+        source.resize(18);
+        for (int x = 0; x < 3; ++x)
+        {
+            const std::uint8_t pixel[] = {128,128,static_cast<std::uint8_t>(x == 0 ? 255 : 0),255};
+            source.append(reinterpret_cast<const char*>(pixel), sizeof(pixel));
+        }
+        if (!Expect(Vans::VansTextureCooker::EncodeSource(source, settings, data, error) &&
+            data.mips.size() == 2 && data.data[data.mips.back().offset] < 5,
+            "Odd-width normal mips must include the last source texel")) return false;
+    }
+    {
+        using namespace VansGraphics;
+        const auto units = TextureUnitsPerUV({{0,0,0},{2,0,0},{0,1,0}}, {0,0,-4,0,0,1}, {0,1,2});
+        VansRenderViewSnapshot view;
+        view.viewportWidth = view.viewportHeight = 1024;
+        view.projection = glm::perspectiveRH_ZO(1.0f, 1.0f, view.nearClip, view.farClip);
+        const VansRenderClipFrustum frustum(view.projection);
+        const auto boundsAt = [](float z) {
+            return MakeRenderBoundsFromLocalAABB({-1,-1,z-0.1f}, {1,1,z+0.1f}, glm::mat4(1));
+        };
+        const auto nearDemand = ProjectTextureDemand(boundsAt(-2), view, frustum, units, 1);
+        const auto farDemand = ProjectTextureDemand(boundsAt(-20), view, frustum, units, 1);
+        if (!Expect(units.x == 0.5f && units.y == 1.0f && farDemand.dimension > 0 &&
+            nearDemand.dimension > farDemand.dimension * 8 && nearDemand.vertical > nearDemand.dimension &&
+            nearDemand.LongEdge(2048, 512) == nearDemand.vertical * 4 &&
+            farDemand.LongEdge(0, 0) == farDemand.vertical &&
+            ProjectTextureDemand(boundsAt(-20), view, frustum, units, 3).dimension > farDemand.dimension * 2 &&
+            ProjectTextureDemand(boundsAt(5), view, frustum, units, 1).dimension == 0 &&
+            ProjectTextureDemand(boundsAt(-2), view, frustum, glm::vec2(0), 1).dimension == UINT32_MAX,
+            "Stream demand must track mirrored UV density, aspect, depth, visibility and missing UVs")) return false;
+    }
     const auto gammaPath=temporary.path/"GammaMips.tga";
     {
         const std::uint8_t header[]={0,0,2,0,0,0,0,0,0,0,0,0,2,0,2,0,32,0x28};
@@ -4248,6 +4407,10 @@ bool TestAssetPolicies()
         while (deferred.PublishedMip(otherId) != 1 && std::chrono::steady_clock::now() < upgradeBudgetDeadline) budgetFrame();
         if (!Expect(deferred.PublishedMip(otherId) == 1,
             "Releasing the dormant tail must restore budget for the other texture's upgrade")) return false;
+        budgetDemand.clear();
+        for (int frame = 0; frame < 40; ++frame) budgetFrame();
+        if (!Expect(deferred.PublishedMip(otherId) == 2, "Inactive textures must release budget above the tail"))
+            return false;
     }
 
     Vans::VansAssetDatabase reopenedDatabase(assetsRoot, artifactRoot);
@@ -5617,10 +5780,10 @@ bool TestLocalVolumetricFogRuntimePreviewProjectionContract()
 bool TestLocalVolumetricFogFieldDependencyContract()
 {
 	Vans::VansAssetMeta defaultTextureMeta;
-	std::uint32_t defaultCap = 1;
+	Vans::VansTextureAssetImportSettings defaultImport;
 	std::string capError;
-	if (!Expect(Vans::ReadTextureMaxResidentDimension(defaultTextureMeta, defaultCap, capError) &&
-		defaultCap == 0 &&
+	if (!Expect(Vans::ReadTextureImportSettings(defaultTextureMeta, defaultImport, capError) &&
+		defaultImport.maxResidentDimension == 0 &&
 		Vans::SelectTextureResidentMip(8192, 4096, 2048) == 2 &&
 		Vans::SelectTextureResidentMip(5000, 3000, 2048) == 2 &&
 		Vans::SelectTextureResidentMip(2048, 1024, 2048) == 0,
@@ -5629,8 +5792,8 @@ bool TestLocalVolumetricFogFieldDependencyContract()
 	defaultTextureMeta.SetSerializedSettings(Vans::VansSerializedValue::Object({
 		{ "maxResidentDimension", Vans::VansSerializedValue::Int(-1) }
 	}));
-	if (!Expect(!Vans::ReadTextureMaxResidentDimension(
-		defaultTextureMeta, defaultCap, capError),
+	if (!Expect(!Vans::ReadTextureImportSettings(
+		defaultTextureMeta, defaultImport, capError),
 		"Negative texture resident mip cap was accepted"))
 		return false;
 	TemporaryDirectory temporary;
@@ -5798,7 +5961,7 @@ bool TestLocalVolumetricFogFieldDependencyContract()
 	const Vans::VansResolvedAsset packagedTexture = packagedResolver.Resolve(
 		textureGuid.ToString(), Vans::VansAssetType::Texture);
 	if (!Expect(packagedTexture.valid && packagedTexture.artifactAvailable &&
-		packagedTexture.readPath == ensured.artifactPath,
+		packagedTexture.artifactPath == ensured.artifactPath,
 		"Packaged Local Fog field texture did not resolve to its cooked-only artifact"))
 	{
 		return false;
@@ -24889,7 +25052,7 @@ bool TestIndexedAssetResolutionContract()
 
     Vans::VansAssetResolver editor(Vans::VansAssetAccessMode::Editor, records);
     const Vans::VansResolvedAsset editorSource = editor.Resolve(guid.ToString(), Vans::VansAssetType::Model);
-    if (!Expect(editorSource.valid && editorSource.readPath == sourcePath,
+    if (!Expect(editorSource.valid && editorSource.sourcePath == sourcePath,
         "Editor resolver did not use the indexed source when cache was absent"))
         return false;
 
@@ -24907,7 +25070,7 @@ bool TestIndexedAssetResolutionContract()
     }
     Vans::VansAssetResolver package(Vans::VansAssetAccessMode::Package, records, { packageMount });
     const Vans::VansResolvedAsset packaged = package.Resolve(guid.ToString(), Vans::VansAssetType::Model);
-    if (!Expect(packaged.valid && packaged.readPath == artifactPath,
+    if (!Expect(packaged.valid && packaged.artifactPath == artifactPath,
         "Package resolver did not read the indexed cache artifact"))
         return false;
     return Expect(!package.Resolve("missing-guid", Vans::VansAssetType::Model).valid,
@@ -24933,7 +25096,6 @@ bool TestPackagedAudioResourcePlanRoundTrip()
 	indexedTexture.artifactPath = "Library/Artifacts/Textures/c2dbb215-b844-41df-b789-c6f51f81868b.vtex";
 	indexedTexture.metaPath = "Library/Artifacts/Metadata/c2dbb215-b844-41df-b789-c6f51f81868b.meta";
 	indexedTexture.artifactFormat = "imported";
-	indexedTexture.maxResidentDimension = 2048;
 	plan.assetIndex.push_back(indexedTexture);
 	Vans::VansSceneTextureResourceRequest residentTexture;
 	residentTexture.name = "ResidentTexture";
@@ -24964,7 +25126,10 @@ bool TestPackagedAudioResourcePlanRoundTrip()
         return false;
 
     Vans::VansPackagedResourcePlan loaded;
-    if (!Expect(Vans::VansPackagedResourcePlanIO::Load(planPath, temporary.path, loaded, error), error.c_str()))
+    Vans::VansDirectoryMount packageMount;
+    if (Vans::VansMountDirectory(temporary.path, packageMount))
+        return false;
+    if (!Expect(Vans::VansPackagedResourcePlanIO::Load(planPath.lexically_relative(temporary.path), packageMount, loaded, error), error.c_str()))
         return false;
     if (!Expect(loaded.resourcePlan.audios.size() == 1, "Packaged audio resource count changed"))
         return false;
@@ -24973,8 +25138,7 @@ bool TestPackagedAudioResourcePlanRoundTrip()
 			(temporary.path / indexedAsset.metaPath).lexically_normal().generic_string(),
 		"Packaged asset metadata path did not round-trip into the package root"))
 		return false;
-	if (!Expect(loaded.assetIndex[1].maxResidentDimension == 2048 &&
-		loaded.resourcePlan.textures.size() == 1 &&
+	if (!Expect(loaded.resourcePlan.textures.size() == 1 &&
 		loaded.resourcePlan.textures.front().maxResidentDimension == 2048,
 		"Texture resident mip limit did not round-trip through the package plan"))
 		return false;
@@ -25000,7 +25164,7 @@ bool TestPackagedAudioResourcePlanRoundTrip()
         error.find("casing conflicts") != std::string::npos,
         "Package writer accepted two case spellings for one entry"))
         return false;
-    return Expect(Vans::VansPackagedResourcePlanIO::Load(planPath, temporary.path, loaded, error) &&
+    return Expect(Vans::VansPackagedResourcePlanIO::Load(planPath.lexically_relative(temporary.path), packageMount, loaded, error) &&
         loaded.contentMount, "Rejected plan save disturbed the previously written mounted plan");
 }
 
@@ -34379,6 +34543,7 @@ bool TestReflectionProbePagesGpuContract();
 bool TestReflectionProbePublicationGpuContract();
 bool TestReflectionProbeResourcesGpuContract();
 bool TestGIProbeResourcesGpuContract(bool sourceOverlayOnly=false);
+bool TestTextureUploadGpuContract();
 bool TestGIFixedWorldLayoutCacheGpuContract();
 bool TestGIDirectionalResourcesGpuContract();
 bool TestGIWorldForestSourceGpuContract(const char* fixturePath, const char* outputPath);
@@ -34642,6 +34807,7 @@ bool TestVehicleRoadSupport()
 }
 
 bool RunIOCoreContractTests();
+bool RunPackedReadContract(const char* archive, const char* entry, const char* source);
 
 bool RunTreeWindNeighborhoodContractTests()
 {
@@ -34694,6 +34860,8 @@ bool RunTreeWindNeighborhoodContractTests()
 int main(int argc, char** argv)
 {
     if(argc==2 && std::string(argv[1])=="--tree-wind-neighborhood")return RunTreeWindNeighborhoodContractTests()?0:1;
+    if (argc == 5 && std::string(argv[1]) == "--io-package")
+        return RunPackedReadContract(argv[2], argv[3], argv[4]) ? 0 : 1;
     if (argc == 2 && std::string(argv[1]) == "--io-core")
         return RunIOCoreContractTests() ? 0 : 1;
 	if (argc == 2 && std::string(argv[1]) == "--shadow-sort-benchmark")
@@ -34821,6 +34989,8 @@ int main(int argc, char** argv)
         return TestSkyCaptureSettingsContract() && TestSkyLightingGpuContract() ? 0 : 198;
 	if (argc == 2 && std::string(argv[1]) == "--gi-world")
 		return TestGIWorldContract() ? 0 : 201;
+	if (argc == 2 && std::string(argv[1]) == "--texture-upload-gpu")
+		return TestTextureUploadGpuContract() ? 0 : 197;
 	if (argc == 2 && std::string(argv[1]) == "--gi-probe-resources-gpu")
 		return TestGIProbeResourcesGpuContract() ? 0 : 197;
     if (argc == 2 && std::string(argv[1]) == "--gi-fixed-world-layout-cache-gpu")

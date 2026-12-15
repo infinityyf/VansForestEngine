@@ -51,8 +51,7 @@ namespace VansGraphics
 		info.pVulkanFunctions = &vkFns;
 		// Bound unused tails in large-heap blocks under texture-heavy scene residency.
 		info.preferredLargeHeapBlockSize = 64ull * 1024 * 1024;
-		info.flags = VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT
-		           | VMA_ALLOCATOR_CREATE_KHR_DEDICATED_ALLOCATION_BIT;
+    info.flags = device.SupportsRayTracing() ? VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT : 0u;
 		if (memoryBudgetEnabled)
 			info.flags |= VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT;
 

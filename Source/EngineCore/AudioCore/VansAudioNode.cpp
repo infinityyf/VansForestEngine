@@ -37,8 +37,9 @@ VansAudioNode::~VansAudioNode()
 // ===========================================================================
 // Open dispatches to static or streaming setup by play mode.
 // ===========================================================================
-bool VansAudioNode::Open(const VansAudioProperties& props)
+bool VansAudioNode::Open(const VansAudioProperties& props, Vans::VansReadFileLease input)
 {
+    m_Input = std::move(input);
     InitializeVoice(props);
     m_HardwareVoiceSuspended = false;
     m_LogicalPlaying = false;
@@ -56,6 +57,8 @@ bool VansAudioNode::Open(const VansAudioProperties& props)
               ? OpenStatic()
               : true;
 
+    if (!ok || m_Properties.m_PlayMode == VansAudioPlayMode::Static)
+        m_Input = {};
     if (!ok)
     {
         ReleaseSource();
@@ -73,7 +76,7 @@ bool VansAudioNode::OpenStatic()
     VansMediaDecodeSession decoder;
     std::string error;
     const int targetChannels = m_Properties.m_Spatial ? 1 : 2;
-    if (!decoder.OpenAudio(m_Properties.m_FilePath, targetChannels, 48000, error))
+    if (!decoder.OpenAudio(m_Properties.m_FilePath, targetChannels, 48000, error, nullptr, m_Input))
     {
         VANS_LOG_ERROR("[VansAudioNode] Static decode failed: " << m_Properties.m_FilePath << " (" << error << ")");
         return false;
@@ -137,7 +140,7 @@ bool VansAudioNode::OpenStreaming()
     m_Decoder = std::make_unique<VansMediaDecodeSession>();
     std::string error;
     const int targetChannels = m_Properties.m_Spatial ? 1 : 2;
-    if (!m_Decoder->OpenAudio(m_Properties.m_FilePath, targetChannels, 48000, error, &m_StopDecode))
+    if (!m_Decoder->OpenAudio(m_Properties.m_FilePath, targetChannels, 48000, error, &m_StopDecode, m_Input))
     {
         VANS_LOG_ERROR("[VansAudioNode] Streaming open failed: " << m_Properties.m_FilePath << " (" << error << ")");
         m_Decoder.reset();

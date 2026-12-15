@@ -1,5 +1,6 @@
 #include "VansRenderPassCatalog.h"
 
+#include <algorithm>
 #include <cstring>
 
 namespace VansGraphics
@@ -111,6 +112,10 @@ namespace VansGraphics
 			desc.enabled = VansRenderPassCatalog::IsPassEnabled(entry.condition, features);
 			desc.reads = entry.reads;
 			desc.writes = entry.writes;
+            if (!features.usesRayTracingGI)
+                desc.reads.erase(std::remove_if(desc.reads.begin(), desc.reads.end(), [](const auto& read) {
+                    return read.name == "RayTracingGI";
+                }), desc.reads.end());
             if(features.usesFixedWorldGI && std::strcmp(entry.name,VansRenderPassNames::GITrace)==0)
             {
                 desc.reads.push_back({"GBuffer2",VansRenderResourceUsage::SampledRead});
@@ -310,19 +315,19 @@ namespace VansGraphics
                       { "GBuffer1", VansRenderResourceUsage::SampledRead },
                       { "GBuffer2", VansRenderResourceUsage::SampledRead } },
                     { { "GTAO", VansRenderResourceUsage::StorageWrite } }, { "GTAO edge-aware denoise" } },
-				{ VansRenderPassNames::GITrace, VansRenderQueueClass::Compute, false, true, VansRenderPassCondition::Always,
+				{ VansRenderPassNames::GITrace, VansRenderQueueClass::Compute, false, true, VansRenderPassCondition::RayTracingGI,
 					{ { "TLAS", VansRenderResourceUsage::AccelerationStructureBuildRead },
                       { "VideoTextures", VansRenderResourceUsage::SampledRead } },
 					{ { "GITraceHits", VansRenderResourceUsage::StorageWrite },
 					  { "GIWorldGeometry", VansRenderResourceUsage::StorageWrite } },
 					{ "BLAS/TLAS", "Ray tracing dispatch" } },
-				{ VansRenderPassNames::AmbientSkyCache, VansRenderQueueClass::Compute, false, true, VansRenderPassCondition::Always,
+				{ VansRenderPassNames::AmbientSkyCache, VansRenderQueueClass::Compute, false, true, VansRenderPassCondition::RayTracingGI,
 					{ { "GIWorldGeometry", VansRenderResourceUsage::StorageRead } },
 					{ { "AmbientSkyCacheX", VansRenderResourceUsage::StorageWrite },
 					  { "AmbientSkyCacheY", VansRenderResourceUsage::StorageWrite },
 					  { "AmbientSkyCacheZ", VansRenderResourceUsage::StorageWrite } },
 					{ "Sky transmittance from current world geometry" } },
-                { VansRenderPassNames::GIProbeUpdate, VansRenderQueueClass::Compute, false, true, VansRenderPassCondition::Always,
+                { VansRenderPassNames::GIProbeUpdate, VansRenderQueueClass::Compute, false, true, VansRenderPassCondition::RayTracingGI,
                     { { "GITraceHits", VansRenderResourceUsage::StorageRead },
                       { "CascadeShadowDepth", VansRenderResourceUsage::SampledRead },
                       { "PunctualShadowAtlas0", VansRenderResourceUsage::SampledRead },
@@ -627,6 +632,8 @@ namespace VansGraphics
 	{
 		switch (condition)
 		{
+		case VansRenderPassCondition::RayTracingGI:
+			return features.usesRayTracingGI;
 		case VansRenderPassCondition::Always:
 			return true;
 		case VansRenderPassCondition::HasPunctualShadowJobs:

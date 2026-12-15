@@ -2,6 +2,7 @@
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_nonuniform_qualifier : require
 
+#include "../../Common/TangentNormal.glsl"
 #include "../../Common/CameraData.glsl"
 #include "../../Common/MotionVector.glsl"
 #include "../../Common/OpaqueTemporalHint.glsl"
@@ -54,7 +55,7 @@ void main()
     PublishOpaqueTemporalHint(temporalHint);
 
     vec3 albedo = albedoParam * albedoSample.rgb;
-    vec3 normalSample = texture(globalPBRTextures[materialIndex * 5 + 1], frag_uv, MaterialMipBias).rgb * 2.0 - 1.0;
+    vec3 normalSample = VansDecodeTangentNormal(texture(globalPBRTextures[materialIndex * 5 + 1], frag_uv, MaterialMipBias).rgb);
     float metallic = metallicParam * texture(globalPBRTextures[materialIndex * 5 + 2], frag_uv, MaterialMipBias).r;
 
     vec4 roughnessSample = texture(globalPBRTextures[materialIndex * 5 + 3], frag_uv, MaterialMipBias);

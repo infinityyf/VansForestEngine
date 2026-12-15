@@ -1,5 +1,5 @@
 #include "VansMediaDecodeSession.h"
-#include "../IOCore/VansReadFile.h"
+#include "Private/VansAudioResampler.h"
 
 #include <algorithm>
 #include <cerrno>
@@ -13,7 +13,6 @@ extern "C"
 #include <libavutil/avutil.h>
 #include <libavutil/channel_layout.h>
 #include <libavutil/mem.h>
-#include <libswresample/swresample.h>
 #include <libswscale/swscale.h>
 }
 
@@ -38,7 +37,7 @@ struct VansMediaDecodeState
     AVIOContext* m_Input = nullptr;
     AVFormatContext* m_Format = nullptr;
     AVCodecContext* m_Codec = nullptr;
-    SwrContext* m_Resampler = nullptr;
+    VansAudioResampler m_Resampler;
     SwsContext* m_Scaler = nullptr;
     AVFrame* m_Frame = nullptr;
     AVPacket* m_Packet = nullptr;
@@ -208,9 +207,11 @@ bool OpenStream(
     const std::filesystem::path& filePath,
     AVMediaType mediaType,
     std::string& error,
-    const std::atomic<bool>* stopRequested)
+    const std::atomic<bool>* stopRequested, const Vans::VansReadFileLease& input)
 {
-    if (const auto openError = Vans::VansOpenRead(filePath, state.m_InputFile))
+    if (input)
+        state.m_InputFile = input;
+    else if (const auto openError = Vans::VansOpenRead(filePath, state.m_InputFile))
     {
         error = openError.Message();
         return false;
@@ -330,7 +331,7 @@ bool VansMediaDecodeSession::OpenAudio(
     int targetChannels,
     int targetSampleRate,
     std::string& error,
-    const std::atomic<bool>* stopRequested)
+    const std::atomic<bool>* stopRequested, const Vans::VansReadFileLease& input)
 {
     Close();
     error.clear();
@@ -339,7 +340,7 @@ bool VansMediaDecodeSession::OpenAudio(
         error = "Audio media path is empty";
         return false;
     }
-    if (!OpenStream(*m_State, filePath, AVMEDIA_TYPE_AUDIO, error, stopRequested))
+    if (!OpenStream(*m_State, filePath, AVMEDIA_TYPE_AUDIO, error, stopRequested, input))
     {
         Close();
         return false;
@@ -352,22 +353,9 @@ bool VansMediaDecodeSession::OpenAudio(
         ? targetSampleRate
         : m_State->m_Codec->sample_rate;
 
-    AVChannelLayout targetLayout = {};
-    av_channel_layout_default(&targetLayout, targetChannels);
-    const int resampleResult = swr_alloc_set_opts2(
-        &m_State->m_Resampler,
-        &targetLayout,
-        AV_SAMPLE_FMT_S16,
-        targetSampleRate,
-        &m_State->m_Codec->ch_layout,
-        m_State->m_Codec->sample_fmt,
-        m_State->m_Codec->sample_rate,
-        0,
-        nullptr);
-    av_channel_layout_uninit(&targetLayout);
-    if (resampleResult < 0 || !m_State->m_Resampler || swr_init(m_State->m_Resampler) < 0)
+    if (!m_State->m_Resampler.Open(m_State->m_Codec->ch_layout, m_State->m_Codec->sample_fmt,
+        m_State->m_Codec->sample_rate, targetChannels, targetSampleRate, error))
     {
-        error = "Audio resampler initialization failed";
         Close();
         return false;
     }
@@ -380,7 +368,7 @@ bool VansMediaDecodeSession::OpenAudio(
 bool VansMediaDecodeSession::OpenVideo(
     const std::filesystem::path& filePath,
     std::string& error,
-    const std::atomic<bool>* stopRequested)
+    const std::atomic<bool>* stopRequested, const Vans::VansReadFileLease& input)
 {
     Close();
     error.clear();
@@ -389,7 +377,7 @@ bool VansMediaDecodeSession::OpenVideo(
         error = "Video media path is empty";
         return false;
     }
-    if (!OpenStream(*m_State, filePath, AVMEDIA_TYPE_VIDEO, error, stopRequested))
+    if (!OpenStream(*m_State, filePath, AVMEDIA_TYPE_VIDEO, error, stopRequested, input))
     {
         Close();
         return false;
@@ -410,8 +398,6 @@ void VansMediaDecodeSession::Close()
 
     if (m_State->m_Scaler)
         sws_freeContext(m_State->m_Scaler);
-    if (m_State->m_Resampler)
-        swr_free(&m_State->m_Resampler);
     if (m_State->m_Packet)
         av_packet_free(&m_State->m_Packet);
     if (m_State->m_Frame)
@@ -467,8 +453,7 @@ VansMediaDecodeStatus VansMediaDecodeSession::DecodeAudioChunk(
 {
     samples.clear();
     error.clear();
-    if (!IsOpen() || m_State->m_StreamKind != VansMediaStreamKind::Audio ||
-        !m_State->m_Resampler)
+    if (!IsOpen() || m_State->m_StreamKind != VansMediaStreamKind::Audio)
     {
         error = "Audio media session is not open";
         return VansMediaDecodeStatus::Failed;
@@ -489,25 +474,11 @@ VansMediaDecodeStatus VansMediaDecodeSession::DecodeAudioChunk(
             return VansMediaDecodeStatus::Failed;
         const bool draining = status == VansMediaDecodeStatus::EndOfStream;
         const int inputSamples = draining ? 0 : m_State->m_Frame->nb_samples;
-        const int outputCapacity = swr_get_out_samples(m_State->m_Resampler, inputSamples);
-        if (outputCapacity < 0)
-        {
-            error = "Audio resampler could not size its output";
-            return VansMediaDecodeStatus::Failed;
-        }
-        const std::size_t oldSize = samples.size();
-        samples.resize(oldSize + static_cast<std::size_t>(outputCapacity) * m_State->m_Channels);
-        std::uint8_t* output = reinterpret_cast<std::uint8_t*>(samples.data() + oldSize);
-        const int converted = swr_convert(m_State->m_Resampler, &output, outputCapacity,
+        const int converted = m_State->m_Resampler.Append(
             draining ? nullptr : const_cast<const std::uint8_t**>(m_State->m_Frame->extended_data),
-            inputSamples);
+            inputSamples, samples, error);
         av_frame_unref(m_State->m_Frame);
-        if (converted < 0)
-        {
-            error = "Audio resampler conversion failed";
-            return VansMediaDecodeStatus::Failed;
-        }
-        samples.resize(oldSize + static_cast<std::size_t>(converted) * m_State->m_Channels);
+        if (converted < 0) return VansMediaDecodeStatus::Failed;
         if (draining && converted == 0)
             return VansMediaDecodeStatus::EndOfStream;
         if (samples.size() >= targetSamples)
@@ -602,11 +573,7 @@ bool VansMediaDecodeSession::Seek(double seconds, std::string& error)
     }
 
     avcodec_flush_buffers(m_State->m_Codec);
-    if (m_State->m_Resampler && swr_init(m_State->m_Resampler) < 0)
-    {
-        error = "Audio resampler reset failed";
-        return false;
-    }
+    if (!m_State->m_Resampler.Reset(error)) return false;
     ResetDecodeProgress(*m_State);
     return true;
 }

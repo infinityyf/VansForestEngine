@@ -1,6 +1,7 @@
 #pragma once
 
 #include "VansAssetMeta.h"
+#include "VansTextureImportSettings.h"
 #include "../Util/VansFileFingerprint.h"
 
 #include <atomic>
@@ -92,17 +93,6 @@ enum class VansAssetArtifactFormat
     Imported,
     Source,
 	Cooked
-};
-
-struct VansTextureAssetImportSettings
-{
-	bool available = false;
-	bool linear = false;
-	bool compressed = true;
-	bool mipmapped = false;
-	int channelCount = 0;
-	std::string precision = "low8";
-	std::uint32_t maxResidentDimension = 0;
 };
 
 struct VansAssetMetaReadSnapshot
@@ -223,8 +213,6 @@ public:
     std::uint64_t CatalogRevision() const { return m_CatalogRevision.load(std::memory_order_acquire); }
     const std::filesystem::path& AssetsRoot() const { return m_AssetsRoot; }
     const std::filesystem::path& ArtifactRoot() const { return m_ArtifactRoot; }
-	static bool ReadTextureImportSettings(const VansAssetMeta& meta,
-		VansTextureAssetImportSettings& settings, std::string& error);
     static bool ReadMetadata(const VansAssetRecord& record,
         std::shared_ptr<const VansAssetMetaReadSnapshot>& snapshot, std::string& error);
 

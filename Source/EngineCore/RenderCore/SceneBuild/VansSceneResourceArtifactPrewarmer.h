@@ -7,11 +7,14 @@
 #include <filesystem>
 #include <string>
 #include <vector>
+#include <unordered_set>
 
 namespace VansGraphics
 {
 struct VansSceneResourceArtifactPrewarmResult
 {
+    std::unordered_set<std::string> sourceMeshes;
+    std::unordered_set<std::string> sourceTextures;
     std::uint32_t meshChecked = 0;
     std::uint32_t meshCooked = 0;
     std::uint32_t meshUpToDate = 0;
@@ -37,6 +40,6 @@ public:
         const std::filesystem::path& projectRoot,
         Vans::VansAssetDatabase& database,
         Vans::VansAssetDatabase& builtInAssetDatabase,
-        const Vans::VansSceneResourceBuildPlan& resourcePlan);
+        const Vans::VansSceneResourceBuildPlan& resourcePlan, bool allowCook = true);
 };
 }

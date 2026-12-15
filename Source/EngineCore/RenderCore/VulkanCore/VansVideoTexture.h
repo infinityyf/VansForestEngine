@@ -1,4 +1,5 @@
 #pragma once
+#include "../../IOCore/VansReadFile.h"
 #include "VansTexture.h"
 #include "VansVKDevice.h"
 #include <string>
@@ -63,7 +64,7 @@ namespace VansGraphics
                   const std::string& filePath,
                   bool loop     = true,
                   bool autoPlay = true,
-                  bool isSrgb   = true);
+                  bool isSrgb   = true, const Vans::VansReadFileLease& input = {});
 
         void Close();
 

@@ -10,13 +10,14 @@
 namespace VansGraphics
 {
 
-void VansVideoManager::Load(const std::vector<Vans::VansSceneVideoResourceRequest>& videos,
+bool VansVideoManager::Load(const std::vector<Vans::VansSceneVideoResourceRequest>& videos,
                             VansVKDevice* device)
 {
+    bool success = true;
     if (!device)
     {
         VANS_LOG_ERROR("[VansVideoManager] Load failed: device is null");
-        return;
+        return false;
     }
 
     for (const auto& entry : videos)
@@ -30,16 +31,11 @@ void VansVideoManager::Load(const std::vector<Vans::VansSceneVideoResourceReques
         if (name.empty() || relPath.empty())
         {
             VANS_LOG_WARN("[VansVideoManager] name or path is empty, skipped");
+            success = false;
             continue;
         }
 
         const std::string absPath = std::filesystem::path(relPath).lexically_normal().string();
-
-        if (!std::filesystem::exists(absPath))
-        {
-            VANS_LOG_ERROR("[VansVideoManager] Video file not found: " << absPath);
-            continue;
-        }
 
         auto named = m_Videos.find(name);
         auto* previous = named == m_Videos.end() ? nullptr : named->second.get();
@@ -47,13 +43,15 @@ void VansVideoManager::Load(const std::vector<Vans::VansSceneVideoResourceReques
         if (oldAssetIndex != InvalidRuntimeIndex && GetByRuntimeIndex(oldAssetIndex) != previous)
         {
             VANS_LOG_ERROR("[VansVideoManager] Video asset GUID has multiple names: " << entry.assetGuid);
+            success = false;
             continue;
         }
 
         auto videoTex = std::make_unique<VansVideoTexture>();
-        if (!videoTex->Open(device, absPath, loop, autoplay, srgb))
+        if (!videoTex->Open(device, absPath, loop, autoplay, srgb, entry.input))
         {
             VANS_LOG_ERROR("[VansVideoManager] Failed to open video: " << absPath);
+            success = false;
             continue;
         }
 
@@ -78,6 +76,7 @@ void VansVideoManager::Load(const std::vector<Vans::VansSceneVideoResourceReques
             m_VideosByAssetGuid.emplace(entry.assetGuid, index);
         VANS_LOG("[VansVideoManager] Loaded video texture: name=" << name << " path=" << absPath);
     }
+    return success;
 }
 
 // ===========================================================================

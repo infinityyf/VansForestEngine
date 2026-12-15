@@ -56,6 +56,7 @@ namespace Vans::EditorAPI
 			bool compressed = true;
 			bool mipmapped = false;
 			int channelCount = 0;
+			std::string usage;
 			std::string precision = "low8";
 			std::uint32_t maxResidentDimension = 0;
 		};

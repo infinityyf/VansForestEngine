@@ -27,6 +27,7 @@
 #include "../EngineCore/SceneCore/VansPackagedResourcePlan.h"
 #include "../EngineCore/SceneCore/VansSceneDocumentLoader.h"
 #include "../EngineCore/ScriptCore/VansScriptContext.h"
+#include "../EngineCore/ScriptCore/VansLuaFileReader.h"
 #include "../EngineCore/Util/VansInputManager.h"
 #include "../EngineCore/Util/VansJobSystem.h"
 #include "../EngineCore/Util/VansLog.h"
@@ -64,50 +65,6 @@ void ReleaseActiveRuntime(VansRuntimeHost* runtime)
 		g_ActiveRuntime = nullptr;
 }
 
-Vans::VansAssetArtifactFormat ArtifactFormatFromString(const std::string& value)
-{
-	if (value == "imported")
-		return Vans::VansAssetArtifactFormat::Imported;
-	if (value == "source")
-		return Vans::VansAssetArtifactFormat::Source;
-	if (value == "cooked" || value == "gaf-cooked")
-		return Vans::VansAssetArtifactFormat::Cooked;
-	return Vans::VansAssetArtifactFormat::None;
-}
-
-std::vector<Vans::VansAssetRecord> BuildRuntimeAssetRecords(
-	const std::vector<Vans::VansPackagedAssetIndexRecord>& assetIndex)
-{
-	std::vector<Vans::VansAssetRecord> records;
-	records.reserve(assetIndex.size());
-	for (const Vans::VansPackagedAssetIndexRecord& indexRecord : assetIndex)
-	{
-		Vans::VansAssetGuid guid;
-		if (!Vans::VansAssetGuid::TryParse(indexRecord.guid, guid))
-			continue;
-
-		Vans::VansAssetRecord record;
-		record.guid = guid;
-		record.type = Vans::VansAssetDatabase::ParseSerializedType(indexRecord.type);
-		record.state = indexRecord.missing ? Vans::VansAssetState::Missing : Vans::VansAssetState::Discovered;
-		record.sourcePath = indexRecord.sourcePath;
-		record.authoringPath = indexRecord.authoringPath;
-		record.artifactPath = indexRecord.artifactPath;
-		record.metaPath = indexRecord.metaPath;
-		record.artifactFormat = ArtifactFormatFromString(indexRecord.artifactFormat);
-		if (record.sourcePath.empty() && record.artifactFormat == Vans::VansAssetArtifactFormat::Source)
-			record.sourcePath = record.artifactPath;
-		record.sourceHash = indexRecord.sourceHash;
-		record.metaHash = indexRecord.metaHash;
-		if (record.type == Vans::VansAssetType::Texture)
-		{
-			record.textureImport.available = true;
-			record.textureImport.maxResidentDimension = indexRecord.maxResidentDimension;
-		}
-		records.push_back(std::move(record));
-	}
-	return records;
-}
 } // namespace
 
 VansRuntimeHost::VansRuntimeHost() = default;
@@ -303,14 +260,13 @@ bool VansRuntimeHost::LoadPackage(const char* manifestPath)
 	const Vans::VansPackageManifest& packageManifest = manifestLoad.manifest;
 	const std::string& scene = packageManifest.scene;
 	VansDirectoryMount contentMount;
-	if (const auto mountError = VansMountDirectory(manifest.parent_path(), contentMount))
+	if (const auto mountError = VansMountPackage(manifest.parent_path(), fs::u8path(packageManifest.contentArchive), contentMount))
 	{
 		SetError("Cannot mount package content: " + mountError.Message());
 		return false;
 	}
 	const fs::path contentRoot = contentMount.Root();
 	const fs::path shaderArtifactEntry = fs::u8path(packageManifest.shaderArtifacts);
-	const fs::path shaderArtifactRoot = contentRoot / shaderArtifactEntry;
 	const auto requireEntry = [&](const fs::path& entry, const char* description)
 	{
 		VansReadFileLease file;
@@ -321,12 +277,18 @@ bool VansRuntimeHost::LoadPackage(const char* manifestPath)
 		}
 		return true;
 	};
-	const std::string& resourcePlan = packageManifest.resourcePlan;
-	if (!requireEntry(shaderArtifactEntry / "cooked-shader-manifest.json", "Cannot open packaged shader artifact index") ||
-		!requireEntry("ForestProject.json", "Cannot open packaged project configuration") ||
-		!requireEntry(fs::u8path(scene), "Cannot open packaged scene") ||
-		(!resourcePlan.empty() && !requireEntry(fs::u8path(resourcePlan), "Cannot open packaged resource plan")))
-		return false;
+    if (!requireEntry("ForestProject.json", "Cannot open packaged project configuration") ||
+        !requireEntry(fs::u8path(scene), "Cannot open packaged scene"))
+        return false;
+    auto plan = std::make_unique<VansPackagedResourcePlan>();
+    std::vector<VansAssetRecord> records;
+    std::string planError;
+    if (!VansPackagedResourcePlanIO::Load(fs::u8path(packageManifest.resourcePlan), contentMount, *plan, planError) ||
+        !VansPackagedResourcePlanIO::PrepareRuntime(*plan, records, planError))
+    {
+        SetError("Cannot load packaged resource plan: " + planError);
+        return false;
+    }
 
 	if (!ClaimActiveRuntime(this))
 	{
@@ -334,12 +296,24 @@ bool VansRuntimeHost::LoadPackage(const char* manifestPath)
 		return false;
 	}
 	VansRuntimePhaseGuard packageGuard(
-		[this]
+		[this, &contentMount]
 		{
 			VansShaderArtifactCache::ResetRuntimeConfiguration();
+			contentMount.StopAccepting();
 			ReleaseActiveRuntime(this);
 		});
-	Vans::VansShaderArtifactCache::ConfigureCookedRuntime(shaderArtifactRoot);
+    if (!contentMount.BindContentRoot())
+    {
+        SetError("Cannot bind the package content namespace");
+        return false;
+    }
+    fs::path shaderRoot;
+    if (contentMount.ResolvePath(shaderArtifactEntry, shaderRoot) ||
+        !VansShaderArtifactCache::ConfigureCookedRuntime(shaderRoot))
+    {
+        SetError("Missing or invalid packaged shader manifest: " + shaderArtifactEntry.u8string());
+        return false;
+    }
 
 	Vans::VansProjectManager& projectManager = Vans::VansProjectManager::Get();
 	std::string engineRootError;
@@ -352,21 +326,31 @@ bool VansRuntimeHost::LoadPackage(const char* manifestPath)
 	openRequest.m_ProjectRootPath = contentRoot.string();
 	openRequest.m_Options.m_UpdateRecentProjects = false;
 	openRequest.m_Options.m_LoadProjectSettings = true;
-	openRequest.m_Options.m_AssetLoadMode = resourcePlan.empty()
-		? VansProjectAssetLoadMode::Objects : VansProjectAssetLoadMode::None;
+	openRequest.m_Options.m_AssetLoadMode = VansProjectAssetLoadMode::None;
 	openRequest.m_Options.m_AssetPolicy = VansAssetOperationPolicy::ReadOnly();
 	if (!projectManager.OpenProject(openRequest).m_Opened)
 	{
 		SetError("Cannot open packaged project: " + contentRoot.string());
 		return false;
 	}
+    VansAssetObjectRepository staged;
+    const auto bootstrap = VansAssetObjectBootstrapper::Publish(records, staged, {},
+        projectManager.GetProjectSettings().GetNavigationSettings());
+    if (!bootstrap || !projectManager.GetAssetObjectRepository().ReplaceWith(staged, planError))
+    {
+        projectManager.CloseProject();
+        SetError("Packaged configuration asset bootstrap failed: " + (!bootstrap ? bootstrap.errors.front() : planError));
+        return false;
+    }
+    projectManager.SetPackagedAssetRecords(std::move(records));
 	projectManager.GetSceneManager().SetCurrentScene(scene);
 
 	m_State = VansRuntimeLifecycleState::ProjectReady;
+	m_BinaryRoot = contentRoot.parent_path() / fs::u8path(packageManifest.binaryRoot);
 	m_ContentMount = std::move(contentMount);
 	m_PackageReadLease = std::move(packageReadLease);
 	m_LoadedScene = scene;
-	m_ResourcePlan = resourcePlan;
+	m_ResourcePlan = std::move(plan);
 	m_ProjectRoot = projectManager.GetProjectRootPath();
 	m_LastError.clear();
 	packageGuard.Commit();
@@ -424,7 +408,7 @@ bool VansRuntimeHost::OpenWindow(int width, int height, const char* title)
 	::m_Scene = m_Scene.get();
 	m_RenderSystem = std::make_unique<VansGraphics::VansRenderSystem>(*m_Device, *m_Scene, true);
 
-	::RegisterEngineShaders(m_Device->SupportsRayQuery());
+	::RegisterEngineShaders(m_Device->GetShaderTarget());
 	if (!VansGraphics::VansSceneProjectResourceBuilder::LoadShadersFromRegistry(
 			*m_Scene, Vans::VansProjectManager::Get().GetPathResolver().GetEngineRoot(),
 			m_Device->GetLogicDevice()))
@@ -499,29 +483,6 @@ bool VansRuntimeHost::LoadCurrentScene()
 	Vans::VansProjectManager& projectManager = Vans::VansProjectManager::Get();
 	const fs::path sceneEntry = fs::u8path(m_LoadedScene);
 	const fs::path scenePath = m_ContentMount.Root() / sceneEntry;
-	// Prefab 解析依赖包内配置仓库，必须先发布索引中的内存资产。
-	Vans::VansPackagedResourcePlan packagePlan;
-	if (!m_ResourcePlan.empty())
-	{
-		std::string planError;
-		if (!Vans::VansPackagedResourcePlanIO::Load(
-			fs::u8path(m_ResourcePlan), m_ContentMount, packagePlan, planError))
-		{
-			SetError("Cannot load packaged resource plan: " + planError);
-			return false;
-		}
-		std::vector<Vans::VansAssetRecord> packagedAssetRecords = BuildRuntimeAssetRecords(packagePlan.assetIndex);
-		projectManager.SetPackagedAssetRecords(packagedAssetRecords);
-		const Vans::VansAssetObjectBootstrapResult bootstrap =
-			Vans::VansAssetObjectBootstrapper::Publish(packagedAssetRecords,
-				projectManager.GetAssetObjectRepository(), {},
-				projectManager.GetProjectSettings().GetNavigationSettings());
-		if (!bootstrap)
-		{
-			SetError("Packaged configuration asset bootstrap failed: " + bootstrap.errors.front());
-			return false;
-		}
-	}
 	VansReadFileLease sceneFile;
 	if (const auto sceneError = m_ContentMount.OpenRead(sceneEntry, sceneFile))
 	{
@@ -550,28 +511,11 @@ bool VansRuntimeHost::LoadCurrentScene()
 	for (const auto& diagnostic : diagnostics)
 		VANS_LOG_WARN("[SceneDocument] " << diagnostic.propertyPointer << " " << diagnostic.message);
 	VansRuntimePhaseGuard sceneGuard([this] { RollbackSceneSession(); });
-	if (!m_ResourcePlan.empty())
-	{
-		if (!m_Scene->LoadPackagedProjectAssets(projectManager, packagePlan, m_Device.get()))
-		{
-			SetError("Packaged project asset loading failed for scene: " + scenePath.string());
-			return false;
-		}
-	}
-	else
-	{
-		Vans::VansAssetDatabase* database = projectManager.GetAssetDatabase();
-		if (!database)
-		{
-			SetError("Packaged project has no asset database");
-			return false;
-		}
-		if (!m_Scene->LoadProjectAssets(projectManager, document->Root(), scenePath, m_Device.get()))
-		{
-			SetError("Project asset loading failed for scene: " + scenePath.string());
-			return false;
-		}
-	}
+    if (!m_Scene->LoadPackagedProjectAssets(projectManager, *m_ResourcePlan, m_Device.get()))
+    {
+        SetError("Packaged project asset loading failed for scene: " + scenePath.string());
+        return false;
+    }
 
 	std::string uiThemeError;
 	if (!VansRuntime::VansUISystem::Get().ApplyGlobalThemeFromMemory(uiThemeError))
@@ -585,6 +529,7 @@ bool VansRuntimeHost::LoadCurrentScene()
 
 	m_ScriptContext = std::make_unique<VansScriptContext>();
 	m_ScriptContext->VansScriptSetup();
+	VansSetLuaProjectBinaryRoot(m_ScriptContext->GetLuaState(), m_BinaryRoot);
 	VANS_LOG("[ForestRuntime] Runtime script context ready");
 
     VansGraphics::VansPreparedSceneContent prepared;
@@ -765,7 +710,8 @@ void VansRuntimeHost::Shutdown()
 
 	ShutdownGraphics();
 	m_LoadedScene.clear();
-	m_ResourcePlan.clear();
+	m_ResourcePlan.reset();
+	m_BinaryRoot.clear();
 	m_ProjectRoot.clear();
 	m_LastError.clear();
 	Vans::VansProjectManager::Get().CloseProject();

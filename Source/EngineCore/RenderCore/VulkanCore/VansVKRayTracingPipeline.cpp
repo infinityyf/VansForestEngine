@@ -17,7 +17,7 @@ namespace VansGraphics
 	{
 		if (!m_Scene) return false;
         VansVKSSGI candidate;
-        const bool directional = settings.mode == VansGIMode::FixedWorldDDGI;
+        const bool directional = SupportsRayTracing() && settings.mode == VansGIMode::FixedWorldDDGI;
         const bool replacingSSGI = !m_SSGI.shader ||
             m_SSGI.directional != directional ||
             m_SSGI.partitioned != (directional && !settings.fullAngularScreenReference) ||
@@ -52,7 +52,7 @@ namespace VansGraphics
 		try
 		{
 			const auto& applied = rayTracingContext.GetAppliedSettings();
-			const bool screenHistoryChanged = settings.mode == VansGIMode::FixedWorldDDGI &&
+			const bool screenHistoryChanged = m_SSGI.directional &&
                 (applied.fullAngularWorldFallbackReference != settings.fullAngularWorldFallbackReference ||
                     applied.screenProbeHardwareTraceDistance != settings.screenProbeHardwareTraceDistance);
 			const bool rebuild = forceRebuild ||
@@ -71,7 +71,7 @@ namespace VansGraphics
 			}
             else
             {
-                const bool desiredIrradiance=settings.mode==VansGIMode::FixedWorldDDGI &&
+                const bool desiredIrradiance=m_SSGI.directional &&
                     !settings.fullAngularWorldFallbackReference;
                 const bool changePrograms=m_SSGI.irradianceWorldFallback!=desiredIrradiance;
                 VansVKSSGI::ProgramSelection selection;

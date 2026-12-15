@@ -516,11 +516,10 @@ void VansGraphics::VansRayTracing::InitializeSceneResources(VansVKDevice* device
 	const auto& instanceMaterials=geometry.materials;
 	const auto& instanceGIEmission=geometry.emission;
 
-    // No RT geometry in the scene – nothing to set up.
-    m_State->hasHardwareGeometry = blasMeshCount != 0 && !instanceData.empty();
-    if (!m_State->hasHardwareGeometry && !settings.world.enabled)
+    m_State->hasHardwareGeometry = device->SupportsRayTracing() && blasMeshCount != 0 && !instanceData.empty();
+    if (!device->SupportsRayTracing() || (!m_State->hasHardwareGeometry && !settings.world.enabled))
     {
-        VANS_LOG_WARN("[CreateRayTracingResource] No ray-tracing geometry found, skipping RT resource creation.");
+        VANS_LOG("[GI] Screen-space GI only, no acceleration structures or probe updates");
         m_State->m_RTResourcesReady = false;
         InitializeEmptyGIResources(*device, *commandBuffer);
         return;

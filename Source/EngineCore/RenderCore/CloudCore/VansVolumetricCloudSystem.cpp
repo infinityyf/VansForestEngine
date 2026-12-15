@@ -421,8 +421,6 @@ bool VansVolumetricCloudSystem::Reinitialize(const VansCloudShadowQualityConfig&
 {
 	if (!m_Device || !m_Scene)
 		return false;
-	VansVKDevice* device = m_Device;
-	device->WaitForDevice();
 	DestroyDescriptors();
 	DestroyViewResources();
 	m_Quality = quality;

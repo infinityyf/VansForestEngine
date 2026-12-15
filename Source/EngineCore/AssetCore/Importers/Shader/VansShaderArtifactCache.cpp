@@ -17,6 +17,7 @@
 #include <mutex>
 #include <sstream>
 #include <unordered_set>
+#include <unordered_map>
 
 #if defined(_WIN32)
 #include <windows.h>
@@ -27,11 +28,16 @@ namespace Vans
 	namespace
 	{
 		using json = nlohmann::json;
-		constexpr std::uint32_t kArtifactSchemaVersion = 1;
 		constexpr std::uint64_t kMaxStageBytes = 64ull * 1024ull * 1024ull;
 		constexpr std::uint64_t kMaxShaderManifestBytes = 16ull * 1024ull * 1024ull;
 		std::mutex g_ArtifactWriteMutex;
-		std::filesystem::path g_RuntimeCookedArtifactRoot;
+		VansDirectoryMount g_CookedMount;
+        struct CookedProgram
+        {
+            std::string key;
+            std::uint64_t hash;
+        };
+        std::unordered_map<std::string, CookedProgram> g_CookedPrograms;
 
 		std::filesystem::path NormalizePath(const std::filesystem::path& path)
 		{
@@ -176,7 +182,7 @@ namespace Vans
 				return false;
 			try
 			{
-				if (manifest.value("schema", 0u) != kArtifactSchemaVersion ||
+				if (manifest.size() != 5 || !manifest.at("compiler").is_string() ||
 					manifest.value("programId", std::string{}) != programId ||
 					manifest.value("artifactKey", std::string{}) != artifactKey ||
 					!manifest.contains("stages") || !manifest["stages"].is_array() || manifest["stages"].empty() ||
@@ -218,7 +224,7 @@ namespace Vans
 			{
 				artifactKey = active.value("artifactKey", std::string{});
 				binaryHash = active.value("binaryHash", 0ull);
-				return active.value("schema", 0u) == kArtifactSchemaVersion &&
+				return active.size() == 3 &&
 					active.value("programId", std::string{}) == programId &&
 					IsArtifactPathComponent(artifactKey) && binaryHash != 0;
 			}
@@ -341,13 +347,7 @@ namespace Vans
 		VansDirectoryMount artifactMount;
 		VansMountDirectory(prepared.artifactRoot, artifactMount);
 		const auto snapshot = m_Compiler.CaptureInputs(request);
-		// Include the serialized object format in the object namespace. The
-		// compiler fingerprint describes its own inputs independently of storage.
-		const auto& sourceFingerprint = snapshot.Fingerprint();
-		const auto format = std::to_string(kArtifactSchemaVersion);
-		const auto artifactKey = sourceFingerprint.empty() ? std::string{} :
-			HashToHex(HashBytes(sourceFingerprint.data(), sourceFingerprint.size(),
-				HashBytes(format.data(), format.size())));
+		const auto& artifactKey = snapshot.Fingerprint();
 		const bool forceRecompile = std::getenv("FORESTENGINE_SHADER_FORCE_RECOMPILE") != nullptr;
 
 		if (!artifactKey.empty() && !forceRecompile &&
@@ -403,17 +403,18 @@ namespace Vans
 	VansShaderArtifactPrepareResult VansShaderArtifactCache::LoadCooked(const VansShaderCompileRequest& request)
 	{
 		VansShaderArtifactPrepareResult cooked;
-		VansDirectoryMount mount;
-		if (!g_RuntimeCookedArtifactRoot.empty() &&
-			!VansMountDirectory(g_RuntimeCookedArtifactRoot, mount) &&
-			TryLoadActive(request, g_RuntimeCookedArtifactRoot, mount, cooked))
+        const auto found = g_CookedPrograms.find(request.programId);
+        if (found != g_CookedPrograms.end() &&
+            TryLoadArtifact(request, g_CookedMount.Root(), g_CookedMount, found->second.key, cooked) &&
+            cooked.binaryHash == found->second.hash)
 		{
 			cooked.cacheHit = true;
 			m_Hits.fetch_add(1, std::memory_order_relaxed);
 			VANS_LOG("[ShaderArtifact] Cooked hit '" << request.programId << "'");
 			return cooked;
 		}
-		cooked.artifactRoot = g_RuntimeCookedArtifactRoot;
+		cooked = {};
+		cooked.artifactRoot = g_CookedMount.Root();
 		cooked.compileResult.diagnostics.emplace_back(
 			"Required cooked shader artifact is missing for '" + request.programId + "'");
 		m_Misses.fetch_add(1, std::memory_order_relaxed);
@@ -497,7 +498,6 @@ namespace Vans
 		std::string& error) const
 	{
 		json manifest;
-		manifest["schema"] = kArtifactSchemaVersion;
 		manifest["programId"] = request.programId;
 		manifest["artifactKey"] = artifactKey;
 		manifest["compiler"] = compilerFingerprint;
@@ -544,7 +544,6 @@ namespace Vans
 			return false;
 #endif
 		json active = {
-			{ "schema", kArtifactSchemaVersion },
 			{ "programId", selection.programId },
 			{ "artifactKey", selection.artifactKey },
 			{ "binaryHash", selection.binaryHash }
@@ -586,7 +585,6 @@ namespace Vans
 		}
 
 		json cookedManifest;
-		cookedManifest["schema"] = kArtifactSchemaVersion;
 		cookedManifest["programs"] = json::array();
 		std::error_code ec;
 		std::filesystem::create_directories(output, ec);
@@ -607,19 +605,13 @@ namespace Vans
 				error = "Missing or invalid selected shader object for '" + program.programId + "'";
 				return false;
 			}
-			if (!PublishShaderObject(output, program.programId, program.artifactKey,
+			// The compiler location and include graph are editor inputs, never runtime dependencies.
+            const auto tool = object.manifest.at("compiler").get<std::string>();
+            object.manifest["compiler"] = HashToHex(HashBytes(tool.data(), tool.size()));
+            object.manifest["dependencies"] = json::array();
+            if (!PublishShaderObject(output, program.programId, program.artifactKey,
 				object.manifest, object.stages, error))
 				return false;
-			const auto destinationProgramRoot = ProgramRoot(output, program.programId);
-			const json active = {
-				{ "schema", kArtifactSchemaVersion }, { "programId", program.programId },
-				{ "artifactKey", program.artifactKey }, { "binaryHash", program.binaryHash }
-			};
-			if (!VansJsonFileStorage::WriteAtomic(destinationProgramRoot / "active.json", active, error))
-			{
-				error = "Failed publishing cooked active manifest for '" + program.programId + "': " + error;
-				return false;
-			}
 			cookedManifest["programs"].push_back({
 				{ "programId", program.programId }, { "artifactKey", program.artifactKey },
 				{ "binaryHash", program.binaryHash }
@@ -646,16 +638,41 @@ namespace Vans
 
 	bool VansShaderArtifactCache::IsCookedOnlyMode()
 	{
-		return !g_RuntimeCookedArtifactRoot.empty();
+		return static_cast<bool>(g_CookedMount);
 	}
 
-	void VansShaderArtifactCache::ConfigureCookedRuntime(const std::filesystem::path& artifactRoot)
-	{
-		g_RuntimeCookedArtifactRoot = NormalizePath(artifactRoot);
-	}
+    bool VansShaderArtifactCache::ConfigureCookedRuntime(const std::filesystem::path& artifactRoot)
+    {
+        VansDirectoryMount mount;
+        json manifest;
+        if (VansMountDirectory(artifactRoot, mount) ||
+            !ReadJsonFile(mount, "cooked-shader-manifest.json", manifest))
+            return false;
+        decltype(g_CookedPrograms) programs;
+        try
+        {
+            if (manifest.size() != 1 || !manifest.at("programs").is_array() ||
+                manifest.at("programs").empty())
+                return false;
+            for (const auto& item : manifest.at("programs"))
+            {
+                const auto id = item.at("programId").get<std::string>();
+                CookedProgram entry{item.at("artifactKey").get<std::string>(), item.at("binaryHash").get<std::uint64_t>()};
+                if (id.empty() || !IsArtifactPathComponent(entry.key) || !entry.hash ||
+                    !programs.emplace(id, std::move(entry)).second)
+                    return false;
+            }
+        }
+        catch (const json::exception&) { return false; }
+        g_CookedMount = std::move(mount);
+        g_CookedPrograms = std::move(programs);
+        return true;
+    }
 
 	void VansShaderArtifactCache::ResetRuntimeConfiguration()
 	{
-		g_RuntimeCookedArtifactRoot.clear();
+		g_CookedMount.StopAccepting();
+		g_CookedMount = {};
+		g_CookedPrograms.clear();
 	}
 }

@@ -11,18 +11,17 @@
 
 namespace Vans
 {
+struct VansAssetRecord;
 struct VansPackagedAssetIndexRecord
 {
 	std::string guid;
 	std::string type;
-	std::string sourcePath;
 	std::string authoringPath;
 	std::string artifactPath;
 	std::string metaPath;
 	std::string artifactFormat;
 	std::uint64_t sourceHash = 0;
 	std::uint64_t metaHash = 0;
-	std::uint32_t maxResidentDimension = 0;
 	bool missing = false;
 };
 
@@ -37,18 +36,14 @@ struct VansPackagedResourcePlan
 class VansPackagedResourcePlanIO
 {
 public:
+    static bool PrepareRuntime(VansPackagedResourcePlan& plan, std::vector<VansAssetRecord>& records,
+        std::string& error);
 	static const char* DefaultRelativePath();
 
 	static bool Save(
 		const std::filesystem::path& path,
 		const VansPackagedResourcePlan& plan,
 		const std::filesystem::path& sourceContentRoot,
-		std::string& error);
-
-	static bool Load(
-		const std::filesystem::path& path,
-		const std::filesystem::path& packageContentRoot,
-		VansPackagedResourcePlan& outPlan,
 		std::string& error);
 
 	static bool Load(

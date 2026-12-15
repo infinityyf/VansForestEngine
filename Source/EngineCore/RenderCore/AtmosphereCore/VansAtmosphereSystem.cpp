@@ -685,10 +685,10 @@ bool VansAtmosphereSystem::ReinitializeViewResources(
 {
 	if (!m_Initialized || !m_Device)
 		return false;
-	m_Device->WaitForDevice();
+	if (m_Quality.Key() != quality.Key())
+		return Initialize(*m_Device, *m_Scene, quality, renderWidth, renderHeight);
 	DestroyDescriptorResources();
 	DestroyViewResources();
-	m_Quality = quality;
 	m_RenderWidth = renderWidth;
 	m_RenderHeight = renderHeight;
 	if (!CreateViewResources() || !CreateDescriptorResources())

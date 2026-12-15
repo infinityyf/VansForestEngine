@@ -886,14 +886,9 @@ namespace VansGraphics
 		static constexpr uint32_t TLAS_0 = 0;
 	}
 
-	// ====================================================================
-	// Universal stage flags for Set 0 bindings
-	// We use broad stage flags for global descriptors to prevent "shader cannot read data"
-	// issues when a new shader stage decides to access a global UBO/SSBO.
-	static constexpr VkShaderStageFlags GLOBAL_STAGES =
-		VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT |
-		VK_SHADER_STAGE_COMPUTE_BIT | VK_SHADER_STAGE_RAYGEN_BIT_KHR |
-		VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR |
+        // RT 管线使用独立布局，全局表仅由光栅与计算管线消费。
+        static constexpr VkShaderStageFlags GLOBAL_STAGES =
+            VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT |
 		VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT |
 		VK_SHADER_STAGE_TESSELLATION_EVALUATION_BIT;
 
@@ -968,7 +963,6 @@ namespace VansGraphics
 		static bool CreateAndAllocate_GIRTPreview(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t setCount = 1);
 		static bool CreateAndAllocate_GIPointLight(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t setCount = 1);
 		static bool CreateAndAllocate_GIVisibilityUpdate(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t setCount = 1);
-		static void CreateAndAllocate_RayTracing(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t setCount = 1);
 		static void CreateAndAllocate_SkinTexture(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t setCount = 1);
 		static void CreateAndAllocate_ClothTexture(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t setCount = 1);
 		static void CreateAndAllocate_HairTexture(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t setCount = 1);

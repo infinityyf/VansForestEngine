@@ -1,5 +1,7 @@
 #include "../EngineCore/PackagingCore/VansGamePackageBuilder.h"
 
+#include "../EngineCore/ProjectSystem/VansPackageSettings.h"
+#include <charconv>
 #include <filesystem>
 #include <iostream>
 #include <string>
@@ -16,18 +18,11 @@ namespace
 #define FOREST_ENGINE_SOURCE_ROOT ""
 #endif
 
-	struct PackageToolOptions
-	{
-		std::string projectRootPath;
-		std::string scenePath;
-		std::string engineRootPath = FOREST_ENGINE_SOURCE_ROOT;
-		std::string binarySourceDirectory;
-		Vans::VansGamePackagePlatform platform = Vans::VansGamePackagePlatform::Windows;
-		bool includeEngineAssets = true;
-		bool includeLibrary = true;
-		bool includeBinaries = true;
-		bool overwriteExisting = true;
-		bool prewarmResourceCaches = true;
+	struct PackageToolOptions : Vans::VansGamePackageRequest
+    {
+        std::string frozen, output;
+        bool freezeOnly = false;
+        std::optional<int> levelOverride;
 		bool showHelp = false;
 	};
 
@@ -48,12 +43,15 @@ namespace
 			<< "ForestPackageTool\n"
 			<< "Usage:\n"
 			<< "  ForestPackageTool --project <projectRoot> [--scene <scenePath>] [options]\n\n"
-			<< "Options:\n"
+			<< "  ForestPackageTool --pack-frozen <folder> --output <folder> [--store | --zstd-level 1..19] [--no-overwrite]\n"
+            << "  --freeze-only            Publish inputs under the configured artifact root.\n"
+            << "  --deploy <project-file>  Include a platform DLL or notice in the frozen set.\n"
+            << "  --script <entry> <file>  Select a deployment input for an existing script.\n"
+            << "Options:\n"
 			<< "  --platform Windows       Target platform.\n"
 			<< "  --engine-root <path>     Engine source root containing EngineAssets.\n"
 			<< "  --binary-dir <path>      Directory containing ForestGameLauncher.exe and ForestRuntime.dll.\n"
 			<< "  --no-engine-assets       Do not copy EngineAssets.\n"
-			<< "  --no-library             Omit the cooked project resource plan and its artifacts.\n"
 			<< "  --no-cache-prewarm       Do not build missing cooked resource caches before packaging.\n"
 			<< "  --no-binaries            Do not copy launcher/runtime binaries.\n"
 			<< "  --no-overwrite           Fail if the package output already exists.\n"
@@ -84,7 +82,59 @@ namespace
 			{
 				options.showHelp = true;
 			}
-			else if (arg == "--project")
+			else if (arg == "--freeze-only")
+                options.freezeOnly = true;
+            else if (arg == "--store" || arg == "--zstd-level")
+            {
+                if (options.levelOverride)
+                {
+                    error = "Specify only one frozen compression override";
+                    return false;
+                }
+                int level = 0;
+                if (arg == "--zstd-level")
+                {
+                    const auto value = requireValue("--zstd-level");
+                    if (!value) return false;
+                    const std::string_view text(value);
+                    const auto end = text.data() + text.size();
+                    const auto parsed = std::from_chars(text.data(), end, level);
+                    if (parsed.ec != std::errc{} || parsed.ptr != end || level < 1 || level > Vans::VansPackageSettings::MaxZstdLevel)
+                    {
+                        error = "--zstd-level requires an integer from 1 to 19";
+                        return false;
+                    }
+                }
+                options.levelOverride = level;
+            }
+            else if (arg == "--pack-frozen")
+            {
+                if (const auto value = requireValue("--pack-frozen"))
+                    options.frozen = value;
+            }
+            else if (arg == "--output")
+            {
+                if (const auto value = requireValue("--output"))
+                    options.output = value;
+            }
+            else if (arg == "--deploy")
+            {
+                if (const auto value = requireValue("--deploy"))
+                    options.deploymentFiles.emplace_back(value);
+            }
+            else if (arg == "--script")
+            {
+                const auto entry = requireValue("--script");
+                if (!entry) return false;
+                const auto file = requireValue("--script");
+                if (!file) return false;
+                if (!options.scriptInputs.emplace(entry, file).second)
+                {
+                    error = "Duplicate script entry";
+                    return false;
+                }
+            }
+            else if (arg == "--project")
 			{
 				if (const char* value = requireValue("--project"))
 					options.projectRootPath = value;
@@ -119,10 +169,6 @@ namespace
 			{
 				options.includeEngineAssets = false;
 			}
-			else if (arg == "--no-library")
-			{
-				options.includeLibrary = false;
-			}
 			else if (arg == "--no-cache-prewarm")
 			{
 				options.prewarmResourceCaches = false;
@@ -153,6 +199,7 @@ namespace
 int main(int argc, char** argv)
 {
 	PackageToolOptions options;
+    options.engineRootPath = FOREST_ENGINE_SOURCE_ROOT;
 	options.binarySourceDirectory = GetExecutableDirectory(argc > 0 ? argv[0] : "").string();
 
 	std::string error;
@@ -169,33 +216,26 @@ int main(int argc, char** argv)
 		return 0;
 	}
 
-	if (options.projectRootPath.empty())
-	{
-		std::cerr << "[ForestPackageTool] --project is required" << std::endl;
-		PrintUsage();
-		return 2;
-	}
-
-	Vans::VansGamePackageRequest request;
-	request.platform = options.platform;
-	request.projectRootPath = options.projectRootPath;
-	request.engineRootPath = options.engineRootPath;
-	request.scenePath = options.scenePath;
-	request.binarySourceDirectory = options.binarySourceDirectory;
-	request.includeEngineAssets = options.includeEngineAssets;
-	request.includeLibrary = options.includeLibrary;
-	request.includeBinaries = options.includeBinaries;
-	request.overwriteExisting = options.overwriteExisting;
-	request.prewarmResourceCaches = options.prewarmResourceCaches;
-
-	const Vans::VansGamePackageResult result = Vans::VansGamePackageBuilder::Build(request);
-	if (!result)
+	const bool pack = !options.frozen.empty();
+    if (pack ? (options.output.empty() || options.freezeOnly || !options.projectRootPath.empty() ||
+                !options.scenePath.empty() || !options.deploymentFiles.empty() || !options.scriptInputs.empty() ||
+                !options.includeBinaries || !options.includeEngineAssets || !options.prewarmResourceCaches) :
+               (options.projectRootPath.empty() || options.levelOverride || !options.output.empty()))
+    {
+        PrintUsage();
+        return 2;
+    }
+    const auto result = pack ?
+        Vans::VansGamePackageBuilder::PackFrozen(options.frozen, options.output, options.overwriteExisting, options.levelOverride) :
+        options.freezeOnly ? Vans::VansGamePackageBuilder::Freeze(options) :
+        Vans::VansGamePackageBuilder::Build(options);
+    if (!result)
 	{
 		std::cerr << "[ForestPackageTool] Package failed: " << result.message << std::endl;
 		return 4;
 	}
 
-	std::cout << "Package built successfully" << std::endl;
+	std::cout << result.message << std::endl;
 	std::cout << "Output: " << result.outputPath << std::endl;
 	std::cout << "Copied files: " << result.copiedFileCount << std::endl;
 	std::cout << "Missing cooked artifacts: " << result.missingCookedArtifactCount << std::endl;

@@ -60,117 +60,20 @@ VansGraphics::VansVKDescriptorManager::VansVKDescriptorManager()
 {
 }
 
-bool VansGraphics::VansVKDescriptorManager::CreateDescriptorPoolHandle(VkDescriptorPoolCreateFlags flags, VkDescriptorPool& outPool)
-{
-	VkDescriptorPoolCreateInfo descriptor_pool_create_info =
-	{
-		 VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO,
-		 nullptr,
-		 flags,
-		 m_MaxSetsCount,
-		 static_cast<uint32_t>(m_DescriptorPoolSizes.size()),
-		 m_DescriptorPoolSizes.data()
-	};
-
-	VkResult result = VansGraphics::vkCreateDescriptorPool(m_LogicalDevice, &descriptor_pool_create_info, nullptr, &outPool);
-	if (VK_SUCCESS != result)
-	{
-		VANS_LOG_ERROR("Could not create a descriptor pool.");
-		outPool = VK_NULL_HANDLE;
-		return false;
-	}
-
-	return true;
-}
-
-bool VansGraphics::VansVKDescriptorManager::UsesUpdateAfterBindPool(const std::vector<VkDescriptorSetLayout>& descriptorSetLayouts) const
-{
-	std::lock_guard<std::mutex> lock(m_LayoutMutex);
-	for (VkDescriptorSetLayout layout : descriptorSetLayouts)
-	{
-		if (m_UpdateAfterBindLayouts.find(layout) != m_UpdateAfterBindLayouts.end())
-		{
-			return true;
-		}
-	}
-
-	return false;
-}
-
-bool VansGraphics::VansVKDescriptorManager::AllocateDescriptorSetFromPool(
-	VkDescriptorPool descriptorPool,
-	const std::vector<VkDescriptorSetLayout>& descriptorSetLayouts,
-	std::vector<VkDescriptorSet>& descriptorSets,
-	VkResult& outResult,
-	VansDescriptorLifetimeRole lifetimeRole)
-{
-	if (descriptorPool == VK_NULL_HANDLE)
-	{
-		outResult = VK_ERROR_INITIALIZATION_FAILED;
-		return false;
-	}
-
-	VkDescriptorSetAllocateInfo descriptor_set_allocate_info =
-	{
-		 VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO,
-		 nullptr,
-		 descriptorPool,
-		 static_cast<uint32_t>(descriptorSetLayouts.size()),
-		 descriptorSetLayouts.data()
-	};
-
-	descriptorSets.assign(descriptorSetLayouts.size(), VK_NULL_HANDLE);
-	outResult = VansGraphics::vkAllocateDescriptorSets(m_LogicalDevice, &descriptor_set_allocate_info, descriptorSets.data());
-	if (outResult != VK_SUCCESS)
-	{
-		descriptorSets.clear();
-		return false;
-	}
-
-	for (VkDescriptorSet descriptorSet : descriptorSets)
-	{
-		if (descriptorSet != VK_NULL_HANDLE)
-		{
-			m_DescriptorSetPools[descriptorSet] = descriptorPool;
-			m_DescriptorSetRoles[descriptorSet] = lifetimeRole;
-		}
-	}
-
-	return true;
-}
-
-void VansGraphics::VansVKDescriptorManager::CreateDescriptorPool(bool free_individual_sets)
-{
-	// Standard descriptors should not inherit UPDATE_AFTER_BIND. The dedicated
-	// update-after-bind pool is selected only for layouts that explicitly ask for it.
-	m_DescriptorPoolFlags = free_individual_sets ? VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT : 0u;
-	CreateDescriptorPoolHandle(m_DescriptorPoolFlags, m_DescriptorPool);
-	if (m_DescriptorPool != VK_NULL_HANDLE)
-	{
-		m_DescriptorPools.push_back(m_DescriptorPool);
-	}
-	CreateDescriptorPoolHandle(
-		m_DescriptorPoolFlags | VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT,
-		m_UpdateAfterBindDescriptorPool);
-	if (m_UpdateAfterBindDescriptorPool != VK_NULL_HANDLE)
-	{
-		m_UpdateAfterBindDescriptorPools.push_back(m_UpdateAfterBindDescriptorPool);
-	}
-}
-
 VansGraphics::VansDescriptorPoolDiagnostics VansGraphics::VansVKDescriptorManager::GetDiagnostics() const
 {
 	std::lock_guard<std::mutex> lock(m_LayoutMutex);
 	VansDescriptorPoolDiagnostics diagnostics{};
-	diagnostics.standardPoolCount = static_cast<uint32_t>(m_DescriptorPools.size());
-	diagnostics.updateAfterBindPoolCount = static_cast<uint32_t>(m_UpdateAfterBindDescriptorPools.size());
-	diagnostics.trackedDescriptorSetCount = static_cast<uint32_t>(m_DescriptorSetPools.size());
-	diagnostics.updateAfterBindLayoutCount = static_cast<uint32_t>(m_UpdateAfterBindLayouts.size());
+    for (const auto& pool : m_Pools)
+        ++(pool.updateAfterBind ? diagnostics.updateAfterBindPoolCount : diagnostics.standardPoolCount);
+    diagnostics.trackedDescriptorSetCount = static_cast<uint32_t>(m_Allocations.size());
+    for (const auto& entry : m_Layouts)
+        diagnostics.updateAfterBindLayoutCount += entry.second.updateAfterBind;
 	diagnostics.sharedLayoutCount = static_cast<uint32_t>(m_SharedLayouts.size());
 	diagnostics.layoutCacheHits = m_LayoutCacheHits;
-	for (const auto& descriptorRole : m_DescriptorSetRoles)
+	for (const auto& descriptorRole : m_Allocations)
 	{
-		switch (descriptorRole.second)
+		switch (descriptorRole.second.role)
 		{
 		case VansDescriptorLifetimeRole::GlobalPersistent:
 			++diagnostics.globalPersistentSetCount;
@@ -195,66 +98,17 @@ VansGraphics::VansDescriptorPoolDiagnostics VansGraphics::VansVKDescriptorManage
 	return diagnostics;
 }
 
-bool VansGraphics::VansVKDescriptorManager::ResetDescriptorPool()
-{
-	for (VkDescriptorPool descriptorPool : m_DescriptorPools)
-	{
-		if (descriptorPool == VK_NULL_HANDLE)
-		{
-			continue;
-		}
-		VkResult result = VansGraphics::vkResetDescriptorPool(m_LogicalDevice, descriptorPool, 0);
-		if (VK_SUCCESS != result) {
-			VANS_LOG_ERROR("Error occurred during descriptor pool reset.");
-			return false;
-		}
-	}
-	for (VkDescriptorPool descriptorPool : m_UpdateAfterBindDescriptorPools)
-	{
-		if (descriptorPool == VK_NULL_HANDLE)
-		{
-			continue;
-		}
-		VkResult result = VansGraphics::vkResetDescriptorPool(m_LogicalDevice, descriptorPool, 0);
-		if (VK_SUCCESS != result) {
-			VANS_LOG_ERROR("Error occurred during update-after-bind descriptor pool reset.");
-			return false;
-		}
-	}
-	m_DescriptorSetPools.clear();
-	m_DescriptorSetRoles.clear();
-	return true;
-}
-
 void VansGraphics::VansVKDescriptorManager::DestroyDescriptorPool()
 {
-	std::lock_guard<std::mutex> lock(m_LayoutMutex);
-	for (VkDescriptorPool descriptorPool : m_UpdateAfterBindDescriptorPools)
-	{
-		if (descriptorPool != VK_NULL_HANDLE)
-		{
-			VansGraphics::vkDestroyDescriptorPool(m_LogicalDevice, descriptorPool, nullptr);
-		}
-	}
-	for (VkDescriptorPool descriptorPool : m_DescriptorPools)
-	{
-		if (descriptorPool != VK_NULL_HANDLE)
-		{
-			VansGraphics::vkDestroyDescriptorPool(m_LogicalDevice, descriptorPool, nullptr);
-		}
-	}
-	m_UpdateAfterBindDescriptorPools.clear();
-	m_DescriptorPools.clear();
-	m_UpdateAfterBindDescriptorPool = VK_NULL_HANDLE;
-	m_DescriptorPool = VK_NULL_HANDLE;
-	m_UpdateAfterBindLayouts.clear();
-	m_DescriptorSetPools.clear();
-	m_DescriptorSetRoles.clear();
-	// 此处沿用设备关闭时已等待 GPU、释放管线的边界，只销毁一次共享布局。
-	for (const auto& entry : m_SharedLayouts)
-		VansGraphics::vkDestroyDescriptorSetLayout(m_LogicalDevice, entry.second, nullptr);
-	m_SharedLayouts.clear();
-	m_SharedLayoutHandles.clear();
+    std::lock_guard<std::mutex> lock(m_LayoutMutex);
+    for (const auto& pool : m_Pools)
+        vkDestroyDescriptorPool(m_LogicalDevice, pool.handle, nullptr);
+    m_Allocations.clear();
+    m_Pools.clear();
+    for (const auto& entry : m_Layouts)
+        vkDestroyDescriptorSetLayout(m_LogicalDevice, entry.first, nullptr);
+    m_Layouts.clear();
+    m_SharedLayouts.clear();
 	m_LayoutCacheHits = 0;
 }
 
@@ -318,15 +172,12 @@ bool VansGraphics::VansVKDescriptorManager::CreateDesciptorSetLayoutWithFlags(
 		VANS_LOG_ERROR("Could not create descriptor set layout with binding flags.");
 		return false;
 	}
-	if ((layoutFlags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT) != 0)
-	{
-		m_UpdateAfterBindLayouts.insert(descriptor_set_layout);
-	}
-	if (shareable)
-	{
-		m_SharedLayouts.emplace(std::move(key), descriptor_set_layout);
-		m_SharedLayoutHandles.insert(descriptor_set_layout);
-	}
+    auto counts = std::make_shared<Counts>();
+    for (const auto& binding : bindings)
+        (*counts)[binding.descriptorType] += binding.descriptorCount;
+    m_Layouts.emplace(descriptor_set_layout, Layout{counts,
+        (layoutFlags & VK_DESCRIPTOR_SET_LAYOUT_CREATE_UPDATE_AFTER_BIND_POOL_BIT) != 0, shareable});
+    if (shareable) m_SharedLayouts.emplace(std::move(key), descriptor_set_layout);
 	return true;
 }
 
@@ -335,9 +186,10 @@ void VansGraphics::VansVKDescriptorManager::ReleaseDescriptorSetLayout(VkDescrip
 	std::lock_guard<std::mutex> lock(m_LayoutMutex);
 	if (VK_NULL_HANDLE != descriptor_set_layout) 
 	{
-		if (m_SharedLayoutHandles.count(descriptor_set_layout) == 0)
-		{
-			m_UpdateAfterBindLayouts.erase(descriptor_set_layout);
+        auto found = m_Layouts.find(descriptor_set_layout);
+        if (found != m_Layouts.end() && !found->second.shared)
+        {
+            m_Layouts.erase(found);
 			VansGraphics::vkDestroyDescriptorSetLayout(m_LogicalDevice, descriptor_set_layout, nullptr);
 		}
 		descriptor_set_layout = VK_NULL_HANDLE;
@@ -345,112 +197,118 @@ void VansGraphics::VansVKDescriptorManager::ReleaseDescriptorSetLayout(VkDescrip
 }
 
 bool VansGraphics::VansVKDescriptorManager::AllocateDescriptorSet(
-	const std::vector<VkDescriptorSetLayout>& discriptor_set_layout,
-	std::vector<VkDescriptorSet>& descriptor_sets,
-	VansDescriptorLifetimeRole lifetimeRole)
+    const std::vector<VkDescriptorSetLayout>& layouts, std::vector<VkDescriptorSet>& sets,
+    VansDescriptorLifetimeRole lifetimeRole)
 {
-	if (discriptor_set_layout.empty())
-	{
-		descriptor_sets.clear();
-		return true;
-	}
+    sets.clear();
+    if (layouts.empty()) return true;
+    std::lock_guard<std::mutex> lock(m_LayoutMutex);
+    Counts required;
+    bool update = false;
+    for (auto layout : layouts)
+    {
+        const auto found = m_Layouts.find(layout);
+        if (found == m_Layouts.end()) return false;
+        update |= found->second.updateAfterBind;
+        for (const auto& [type, count] : *found->second.descriptors)
+        {
+            if (count > UINT32_MAX - required[type]) return false;
+            required[type] += count;
+        }
+    }
+    if (required.count(VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR))
+        lifetimeRole = VansDescriptorLifetimeRole::RayTracingPersistent;
 
-	const bool useUpdateAfterBindPool = UsesUpdateAfterBindPool(discriptor_set_layout);
-	std::vector<VkDescriptorPool>& descriptorPools = useUpdateAfterBindPool
-		? m_UpdateAfterBindDescriptorPools
-		: m_DescriptorPools;
-	const VkDescriptorPoolCreateFlags poolFlags = useUpdateAfterBindPool
-		? (m_DescriptorPoolFlags | VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT)
-		: m_DescriptorPoolFlags;
+    // 一次 vkAllocateDescriptorSets 的所有布局必须能同时放入同一个池。
+    const auto batch = static_cast<uint32_t>(layouts.size());
+    const auto allocate = [&](Pool& pool)
+    {
+        VkDescriptorSetAllocateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO, nullptr,
+            pool.handle, batch, layouts.data()};
+        sets.resize(batch);
+        const auto result = vkAllocateDescriptorSets(m_LogicalDevice, &info, sets.data());
+        if (result != VK_SUCCESS)
+        {
+            sets.clear();
+            return result;
+        }
+        pool.sets -= batch;
+        for (const auto& [type, count] : required) pool.remaining.at(type) -= count;
+        for (size_t i = 0; i < batch; ++i)
+            m_Allocations.emplace(sets[i], Allocation{&pool, m_Layouts.at(layouts[i]).descriptors, lifetimeRole});
+        return result;
+    };
+    for (auto& pool : m_Pools)
+    {
+        if (pool.updateAfterBind != update || pool.sets < batch) continue;
+        if (std::any_of(required.begin(), required.end(), [&](const auto& need) {
+            const auto found = pool.remaining.find(need.first);
+            return found == pool.remaining.end() || found->second < need.second;
+        })) continue;
+        const auto result = allocate(pool);
+        if (result == VK_SUCCESS) return true;
+        if (result != VK_ERROR_OUT_OF_POOL_MEMORY && result != VK_ERROR_FRAGMENTED_POOL)
+        {
+            VANS_LOG_ERROR("[Descriptors] Allocation failed: " << result);
+            return false;
+        }
+    }
 
-	VkResult lastResult = VK_SUCCESS;
-	for (VkDescriptorPool descriptorPool : descriptorPools)
-	{
-		if (AllocateDescriptorSetFromPool(descriptorPool, discriptor_set_layout, descriptor_sets, lastResult, lifetimeRole))
-		{
-			return true;
-		}
-		if (lastResult != VK_ERROR_OUT_OF_POOL_MEMORY && lastResult != VK_ERROR_FRAGMENTED_POOL)
-		{
-			VANS_LOG_ERROR("Could not allocate descriptor sets. VkResult=" << static_cast<int>(lastResult));
-			return false;
-		}
-	}
-
-	VkDescriptorPool newPool = VK_NULL_HANDLE;
-	if (!CreateDescriptorPoolHandle(poolFlags, newPool) || newPool == VK_NULL_HANDLE)
-	{
-		VANS_LOG_ERROR("Could not grow descriptor pool chain.");
-		return false;
-	}
-
-	descriptorPools.push_back(newPool);
-	if (useUpdateAfterBindPool && m_UpdateAfterBindDescriptorPool == VK_NULL_HANDLE)
-	{
-		m_UpdateAfterBindDescriptorPool = newPool;
-	}
-	else if (!useUpdateAfterBindPool && m_DescriptorPool == VK_NULL_HANDLE)
-	{
-		m_DescriptorPool = newPool;
-	}
-
-	if (AllocateDescriptorSetFromPool(newPool, discriptor_set_layout, descriptor_sets, lastResult, lifetimeRole))
-	{
-		return true;
-	}
-
-	VANS_LOG_ERROR("Could not allocate descriptor sets from a newly grown descriptor pool. VkResult=" << static_cast<int>(lastResult));
-	return false;
+    Pool pool{VK_NULL_HANDLE, required, (std::max)(batch, 1024u), update};
+    std::vector<VkDescriptorPoolSize> sizes;
+    for (auto& [type, count] : pool.remaining)
+    {
+        count = (std::max)(count, type == VK_DESCRIPTOR_TYPE_ACCELERATION_STRUCTURE_KHR ? 16u : 2048u);
+        sizes.push_back({type, count});
+    }
+    VkDescriptorPoolCreateInfo info{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    info.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
+    if (update) info.flags |= VK_DESCRIPTOR_POOL_CREATE_UPDATE_AFTER_BIND_BIT;
+    info.maxSets = pool.sets;
+    info.poolSizeCount = static_cast<uint32_t>(sizes.size());
+    info.pPoolSizes = sizes.data();
+    auto result = vkCreateDescriptorPool(m_LogicalDevice, &info, nullptr, &pool.handle);
+    if (result == VK_SUCCESS)
+    {
+        m_Pools.push_back(std::move(pool));
+        result = allocate(m_Pools.back());
+        if (result == VK_SUCCESS) return true;
+        vkDestroyDescriptorPool(m_LogicalDevice, m_Pools.back().handle, nullptr);
+        m_Pools.pop_back();
+    }
+    VANS_LOG_ERROR("[Descriptors] Cannot allocate batch of " << batch << " sets, UAB=" << update << " result=" << result);
+    return false;
 }
 
-bool VansGraphics::VansVKDescriptorManager::DestroyDescriptorSet(std::vector<VkDescriptorSet>& descriptor_sets)
+bool VansGraphics::VansVKDescriptorManager::DestroyDescriptorSet(std::vector<VkDescriptorSet>& sets)
 {
-	if (descriptor_sets.empty())
-		return true;
-
-	std::unordered_map<VkDescriptorPool, std::vector<VkDescriptorSet>> setsByPool;
-	for (VkDescriptorSet descriptorSet : descriptor_sets)
-	{
-		if (descriptorSet == VK_NULL_HANDLE)
-		{
-			continue;
-		}
-
-		auto iter = m_DescriptorSetPools.find(descriptorSet);
-		VkDescriptorPool ownerPool = iter != m_DescriptorSetPools.end()
-			? iter->second
-			: m_DescriptorPool;
-		setsByPool[ownerPool].push_back(descriptorSet);
-	}
-
-	for (auto& poolSets : setsByPool)
-	{
-		if (poolSets.first == VK_NULL_HANDLE || poolSets.second.empty())
-		{
-			continue;
-		}
-
-		VkResult result = VansGraphics::vkFreeDescriptorSets(
-			m_LogicalDevice,
-			poolSets.first,
-			static_cast<uint32_t>(poolSets.second.size()),
-			poolSets.second.data());
-		if (VK_SUCCESS != result)
-		{
-			VANS_LOG_ERROR("Error occurred during freeing descriptor sets.");
-			return false;
-		}
-
-		for (VkDescriptorSet descriptorSet : poolSets.second)
-		{
-			m_DescriptorSetPools.erase(descriptorSet);
-			m_DescriptorSetRoles.erase(descriptorSet);
-		}
-	}
-	descriptor_sets.clear();
-	return true;
+    std::lock_guard<std::mutex> lock(m_LayoutMutex);
+    std::unordered_map<Pool*, std::vector<VkDescriptorSet>> groups;
+    for (auto set : sets)
+    {
+        if (!set) continue;
+        auto found = m_Allocations.find(set);
+        if (found == m_Allocations.end()) return false;
+        groups[found->second.pool].push_back(set);
+    }
+    for (auto& [pool, group] : groups)
+    {
+        if (vkFreeDescriptorSets(m_LogicalDevice, pool->handle, static_cast<uint32_t>(group.size()), group.data()) != VK_SUCCESS)
+        {
+            VANS_LOG_ERROR("[Descriptors] Failed to free descriptor sets");
+            return false;
+        }
+        for (auto set : group)
+        {
+            for (const auto& [type, count] : *m_Allocations.at(set).descriptors)
+                pool->remaining.at(type) += count;
+            ++pool->sets;
+            m_Allocations.erase(set);
+        }
+    }
+    sets.clear();
+    return true;
 }
-
 void VansGraphics::VansVKDescriptorManager::WriteImageDescriptor(
 	VkDescriptorSet dstSet,
 	uint32_t binding,

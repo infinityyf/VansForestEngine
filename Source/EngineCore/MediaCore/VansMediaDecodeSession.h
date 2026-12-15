@@ -1,4 +1,5 @@
 #pragma once
+#include "../IOCore/VansReadFile.h"
 
 #include <atomic>
 #include <cstdint>
@@ -38,9 +39,9 @@ public:
         int targetChannels,
         int targetSampleRate,
         std::string& error,
-        const std::atomic<bool>* stopRequested = nullptr);
+        const std::atomic<bool>* stopRequested = nullptr, const Vans::VansReadFileLease& input = {});
     bool OpenVideo(const std::filesystem::path& filePath, std::string& error,
-        const std::atomic<bool>* stopRequested = nullptr);
+        const std::atomic<bool>* stopRequested = nullptr, const Vans::VansReadFileLease& input = {});
     void Close();
 
     bool IsOpen() const;

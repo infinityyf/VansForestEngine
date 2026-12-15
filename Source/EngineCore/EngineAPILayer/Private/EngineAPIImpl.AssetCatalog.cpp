@@ -321,13 +321,14 @@ namespace Vans::EditorAPI
 			const auto meta = Vans::VansProjectManager::Get().GetAssetObjectRepository()
 				.ResolveLatest<Vans::VansAssetMeta>(guid);
 			std::string error;
-			if (meta) Vans::VansAssetDatabase::ReadTextureImportSettings(*meta, import, error);
+			if (meta) Vans::ReadTextureImportSettings(*meta, import, error);
 		}
 		resolution.textureImport.available = import.available;
 		resolution.textureImport.linear = import.linear;
 		resolution.textureImport.compressed = import.compressed;
 		resolution.textureImport.mipmapped = import.mipmapped;
 		resolution.textureImport.channelCount = import.channelCount;
+		resolution.textureImport.usage = import.usage;
 		resolution.textureImport.precision = import.precision;
 		resolution.textureImport.maxResidentDimension = import.maxResidentDimension;
 		return resolution;

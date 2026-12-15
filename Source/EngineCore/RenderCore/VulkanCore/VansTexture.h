@@ -4,6 +4,7 @@
 #include "../VansAsset.h"
 #include "../../Util/VansColorEncoding.h"
 #include "../../IOCore/VansReadFile.h"
+#include "../../AssetCore/VansTextureImportSettings.h"
 #include <atomic>
 #include <cstddef>
 #include <cstdint>
@@ -89,6 +90,7 @@ namespace VansGraphics
 			VkSamplerAddressMode addressMode = VK_SAMPLER_ADDRESS_MODE_REPEAT;
 			bool retainRgba8Pixels = false;
 			std::uint32_t maxResidentDimension = 0;
+			Vans::VansTextureMipSettings mips;
 			Vans::VansReadFileLease cookedFile;
 		};
 
@@ -101,23 +103,14 @@ namespace VansGraphics
 		static void ResetUploadFailureCount();
 
 		//读取texture数据
-		void LoadTexture(VansVKCommandBuffer& command_buffer, const TextureLoadDesc& loadDesc);
-		bool TryPrepareCookedBatchUpload(
+		bool LoadTexture(VansVKCommandBuffer& commandBuffer, const TextureLoadDesc& loadDesc);
+		bool TryPrepareMipChainUpload(
 			VansVKDevice& vkDevice,
 			const TextureLoadDesc& loadDesc,
 			VansTextureMipChainUpload& upload,
 			std::vector<std::uint8_t>& uploadStorage,
 			VansVKImageCreationOptions imageOptions = {});
 
-		void LoadTexture(VansVKCommandBuffer& command_buffer, 
-			std::string texture_path, 
-			bool isSRGB = true, 
-			bool useCompress = false, 
-			bool need_mip = false, 
-			TexturePrecision texture_precesion = LOW_PRES_8, 
-			int import_channel = 4,
-			VkSamplerAddressMode addressMode = VK_SAMPLER_ADDRESS_MODE_REPEAT);
-		
 		// 返回实际上传像素的内容指纹；加载失败抛出异常。
 		std::uint64_t LoadCubeTexture(VansVKCommandBuffer& command_buffer, std::string texture_path, bool isSRGB = true, std::uint32_t maxResidentDimension = 0);
 
@@ -204,85 +197,8 @@ namespace VansGraphics
 		static bool ResolveCookedTextureFormat(Vans::VansCookedTextureFormat format,
 			bool isSRGB, bool useCompress, int importChannel, VkFormat& result);
 
-		enum class TextureCompressionMode
-		{
-			None,
-			BC3
-		};
-
-		enum class TextureMipGeneration
-		{
-			None,
-			GPUBlit,
-			CPUCompressedChain
-		};
-
-		enum class TextureContentIntent
-		{
-			Color,
-			LinearData,
-			HDRData
-		};
-
-		struct TextureUploadPlan
-		{
-			VkFormat format = VK_FORMAT_UNDEFINED;
-			TextureContentIntent contentIntent = TextureContentIntent::Color;
-			int sourceChannels = 4;
-			int bytesPerChannel = 1;
-			int mipLevels = 1;
-			TextureCompressionMode compressionMode = TextureCompressionMode::None;
-			TextureMipGeneration mipGeneration = TextureMipGeneration::None;
-			int compressedBlockWidth = 4;
-			int compressedBlockHeight = 4;
-			int compressedBytesPerBlock = 0;
-			bool compressedHasAlpha = false;
-			VkImageUsageFlags imageUsage = VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
-		};
-
-		struct TextureUploadRequest
-		{
-			const void* sourceData = nullptr;
-			size_t sourceDataSize = 0;
-			int width = 0;
-			int height = 0;
-			TextureUploadPlan plan{};
-			VkSamplerAddressMode addressMode = VK_SAMPLER_ADDRESS_MODE_REPEAT;
-		};
-
-		struct TextureCompressionProfile
-		{
-			TextureCompressionMode mode = TextureCompressionMode::None;
-			VkFormat format = VK_FORMAT_UNDEFINED;
-			int blockWidth = 4;
-			int blockHeight = 4;
-			int bytesPerBlock = 0;
-			bool hasAlpha = false;
-			bool forceFullMipChain = false;
-		};
-
-		// 格式选择（统一替代原有三个CheckTexture*Format方法）
 		static VkFormat ChooseFormat(int channel, TexturePrecision precision, bool isSRGB = false);
-		static TextureContentIntent DetermineTextureContentIntent(bool isSRGB, TexturePrecision precision);
-		static TextureCompressionProfile ChooseCompressionProfile(
-			int sourceChannels, int bytesPerChannel,
-			bool isSRGB, bool useCompress, TexturePrecision precision);
 		static int CalculateMipLevels(int width, int height, bool generateMip);
-		static TextureUploadPlan BuildTextureUploadPlan(
-			int width, int height, int sourceChannels, int bytesPerChannel,
-			bool isSRGB, bool useCompress, bool needMip, TexturePrecision precision);
-		static TextureUploadRequest BuildTextureUploadRequest(
-			const void* sourceData,
-			int width, int height,
-			bool isSRGB, bool useCompress, bool needMip,
-			TexturePrecision precision,
-			int sourceChannels, int bytesPerChannel,
-			VkSamplerAddressMode addressMode);
-		static size_t CalculateTextureDataSize(int width, int height, int channels, int bytesPerChannel);
-		static bool IsValidTextureUploadRequest(const TextureUploadRequest& request);
-		static const char* ToString(TextureCompressionMode mode);
-		static const char* ToString(TextureMipGeneration mode);
-		static const char* ToString(TextureContentIntent intent);
 
 		// 文件读取
 		void* ReadTextureFile(const std::string& texture_path, TexturePrecision texture_precision, int& bytes_per_channel, int& width, int& height, int& num_components, int import_channel);
@@ -304,10 +220,9 @@ namespace VansGraphics
 		void FinalizeUploadedLayer(VansVKCommandBuffer& command_buffer, int width, int height, int layerIndex);
 
 		// 上传路径
-		bool UploadTexture(VansVKCommandBuffer& command_buffer, const TextureUploadRequest& request);
-		bool LoadCookedTexture(VansVKCommandBuffer& command_buffer, const TextureLoadDesc& loadDesc);
-		bool UploadCompressedTexture(VansVKCommandBuffer& command_buffer, const uint8_t* srcData, int width, int height, const TextureUploadPlan& uploadPlan, VkSamplerAddressMode addressMode = VK_SAMPLER_ADDRESS_MODE_REPEAT);
-		bool UploadUncompressedTexture(VansVKCommandBuffer& command_buffer, const void* data, size_t dataSize, int width, int height, const TextureUploadPlan& uploadPlan, VkSamplerAddressMode addressMode = VK_SAMPLER_ADDRESS_MODE_REPEAT);
+		bool UploadRawTexture(VansVKCommandBuffer& commandBuffer, const void* data, size_t size,
+			int width, int height, VkFormat format, int levels, VkSamplerAddressMode addressMode,
+			VkImageUsageFlags additionalUsage = 0);
 
 		int m_TextureWidth;
 		int m_TextureHeight;

@@ -25,7 +25,7 @@ struct VansResolvedAsset
 	std::filesystem::path authoringPath;
 	std::filesystem::path artifactPath;
 	VansReadFileLease artifactFile;
-	std::filesystem::path readPath;
+	VansReadFileLease sourceFile;
 	VansAssetArtifactFormat artifactFormat = VansAssetArtifactFormat::None;
 	bool indexed = false;
 	bool sourceAvailable = false;

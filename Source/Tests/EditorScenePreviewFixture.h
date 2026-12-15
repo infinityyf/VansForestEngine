@@ -104,7 +104,7 @@ struct ScenePreviewFixture
         scripts.SetActiveProjectRoot(project.GetProjectRootPath());
         scripts.AttachSceneWithoutRebuild(&scene);
         scene.InjectCamera(&camera);
-        RegisterEngineShaders(registerScreenProbeRayQuery);
+        RegisterEngineShaders({device.SupportsRayTracing(), registerScreenProbeRayQuery && device.SupportsRayQuery()});
         auto nativeDevice = device.GetLogicDevice();
         Check(VansSceneProjectResourceBuilder::LoadShadersFromRegistry(
             scene, project.GetPathResolver().GetEngineRoot(), nativeDevice), "Engine shader load failed");

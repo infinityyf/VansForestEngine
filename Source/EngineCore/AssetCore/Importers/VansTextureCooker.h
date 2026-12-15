@@ -2,6 +2,7 @@
 
 #include "VansTextureArtifact.h"
 #include "../VansAssetMeta.h"
+#include "../VansTextureImportSettings.h"
 
 #include <cstdint>
 #include <filesystem>
@@ -40,8 +41,12 @@ struct VansTextureCookResult
 class VansTextureCooker
 {
 public:
+    // The same low8 encoder supplies offline artifacts and source-backed uploads.
+    static bool EncodeSource(const std::string& bytes, const VansTextureAssetImportSettings& settings,
+        VansCookedTextureData& result, std::string& error);
+
     static std::uint64_t InputKey(const std::filesystem::path& sourcePath,
-        const VansAssetMeta& meta, std::uint64_t sourceHash);
+        const VansTextureAssetImportSettings& settings, std::uint64_t sourceHash);
     static bool IsArtifactCurrent(const std::filesystem::path& artifactPath, std::uint64_t inputKey);
 
     static VansTextureCookResult CookIfNeeded(

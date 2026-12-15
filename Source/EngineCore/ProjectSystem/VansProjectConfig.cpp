@@ -46,6 +46,7 @@ void VansProjectConfig::SetDefaults(const std::string& name)
 	defaultScene = "Scenes/MainScene.json";
 	assetsRoot = "Assets";
 	importedArtifactRoot = "Library/Artifacts";
+	packaging = {};
 	runtimeAssetBindings.clear();
 
 	assetDirectories = {

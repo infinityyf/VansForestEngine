@@ -1,6 +1,7 @@
 #include "VansEditorMaterialSchemaService.h"
 
 #include "../AssetCore/VansMaterialAuthoringAsset.h"
+#include "../AssetCore/VansTextureUsage.h"
 #include "../MaterialCore/VansClothMaterialParameters.h"
 #include "../AssetCore/Serialization/VansSerializedValueAccess.h"
 #include "../AssetCore/Serialization/VansSerializedValueJsonAdapter.h"
@@ -94,11 +95,17 @@ bool PrepareClothMaterialAuthoringEdit(EditorAPI::IAssetEditorAPI& api,
     if (!ReadMaterialAuthoringAsset(candidate, asset, error)) return false;
     // A material-type edit still uses the existing material parser. Cloth
     // display placeholders must not escape into the new material's source.
-    if (asset.materialType == "cloth")
     for (const auto& [slot, reference] : asset.textures.objectFields)
     {
         const std::string guid = ReadSerializedStringField(reference, "guid");
         const auto resolved = api.ResolveAssetGuid(guid);
+        if (asset.materialType != "cloth" && !resolved.textureImport.available) continue;
+        if (!TextureUsageMatchesSlot(resolved.textureImport.usage, slot, asset.materialType))
+        {
+            error = "Texture '" + slot + "' (" + guid + ") conflicts with usage '" + resolved.textureImport.usage + "'";
+            return false;
+        }
+        if (asset.materialType != "cloth") continue;
         const std::string context = "Cloth texture '" + slot + "' (" + guid + "): ";
         if (!resolved.found || resolved.asset.type != EditorAPI::AssetType::Texture)
         {
@@ -112,7 +119,7 @@ bool PrepareClothMaterialAuthoringEdit(EditorAPI::IAssetEditorAPI& api,
         }
         std::string reason;
         if (!ValidateClothTextureImport(slot, VansClothTextureImportSettings{
-            resolved.textureImport.linear, resolved.textureImport.channelCount}, reason))
+            resolved.textureImport.linear, resolved.textureImport.channelCount, resolved.textureImport.usage == "normal"}, reason))
         {
             error = context + reason;
             return false;

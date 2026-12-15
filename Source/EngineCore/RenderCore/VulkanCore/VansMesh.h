@@ -127,6 +127,7 @@ namespace VansGraphics
 		// CPU 几何消费者共享不可变快照；实际源数据变化后才重新分配。
 		bool CaptureTriangleMeshData(std::uint64_t maximumBytes,
 			std::shared_ptr<const Vans::VansTriangleMeshData>& data, std::string& error) const;
+		glm::vec2 TextureUnitsPerUV() const { return m_TextureUnitsPerUV; }
 		bool HasLocalBounds() const { return m_HasLocalBounds; }
 		glm::vec3 GetLocalBoundsMin() const { return m_LocalBoundsMin; }
 		glm::vec3 GetLocalBoundsMax() const { return m_LocalBoundsMax; }
@@ -170,6 +171,7 @@ namespace VansGraphics
 
 		// Per-vertex UV coordinates (2 floats per vertex: u, v). Kept on CPU when needCPUData=true.
 		std::vector<float> m_MeshRawTexCoordData;
+		glm::vec2 m_TextureUnitsPerUV{0.0f};
 
 		std::vector<int> m_MeshTriangleIndex;
 

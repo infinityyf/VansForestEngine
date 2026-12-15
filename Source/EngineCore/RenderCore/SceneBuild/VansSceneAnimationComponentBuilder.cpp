@@ -1,3 +1,4 @@
+#include "../../IOCore/VansReadFile.h"
 #include "VansSceneAnimationComponentBuilder.h"
 #include "../Animation/VansAnimationRenderBinding.h"
 
@@ -106,7 +107,7 @@ namespace VansGraphics
 			outPath = !record->artifactPath.empty() ? record->artifactPath : record->sourcePath;
 			if (!outPath.empty() && outPath.is_relative())
 				outPath = (std::filesystem::path(project.root) / outPath).lexically_normal();
-			if (outPath.empty() || !std::filesystem::exists(outPath))
+			if (outPath.empty() || !Vans::VansContentIsFile(outPath))
 			{
 				error = label + " GUID '" + guidText + "' has no readable runtime asset (hint: '" + pathHint + "')";
 				outPath.clear();

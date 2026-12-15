@@ -1522,17 +1522,6 @@ VkDescriptorImageInfo VansNearMediaSystem::GetCurrentInjectionDescriptor()
 		m_Injection[current].GetImageView(), VK_IMAGE_LAYOUT_GENERAL };
 }
 
-bool VansNearMediaSystem::Reinitialize(const VansNearMediaQualityConfig& quality,
-	std::uint32_t renderWidth, std::uint32_t renderHeight)
-{
-	if (!m_Device || !m_Scene)
-		return false;
-	VansVKDevice* device = m_Device;
-	VansScene* scene = m_Scene;
-	device->WaitForDevice();
-	return Initialize(*device, *scene, quality, renderWidth, renderHeight);
-}
-
 void VansNearMediaSystem::DestroyDescriptors()
 {
 	DestroyVolumetricParticleDescriptors();

@@ -1,3 +1,4 @@
+#include "../Common/TangentNormal.glsl"
 #include "ReflectionProbeCaptureMaterial.glsl"
 #include "ReflectionProbeCaptureLighting.glsl"
 #include "../BRDF/TreeLeafData.glsl"
@@ -96,7 +97,7 @@ void main()
         roughness = clamp(material.roughness *
             texture(globalPBRTextures[nonuniformEXT(mi * 5 + 3)], fragUV).r, 0.045, 1.0);
 
-        vec3 tangentNormal = texture(globalPBRTextures[nonuniformEXT(mi * 5 + 1)], fragUV).xyz * 2.0 - 1.0;
+        vec3 tangentNormal = VansDecodeTangentNormal(texture(globalPBRTextures[nonuniformEXT(mi * 5 + 1)], fragUV).xyz);
         vec3 T = worldTangent - N * dot(worldTangent, N);
         vec3 B = worldBitangent - N * dot(worldBitangent, N);
         float tangentLength2 = dot(T, T);

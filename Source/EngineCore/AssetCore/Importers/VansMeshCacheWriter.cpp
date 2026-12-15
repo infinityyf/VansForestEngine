@@ -21,6 +21,22 @@ namespace
 {
 using namespace Vans::MeshCacheFormat;
 
+bool MeshPayloadHash(const Vans::VansReadFileLease& file, std::uint64_t& hash)
+{
+    if (file.Size() <= sizeof(MeshCacheHeader))
+        return false;
+    std::array<char, 64 * 1024> buffer;
+    hash = Vans::VANS_FNV1A64_OFFSET_BASIS;
+    for (std::uint64_t pos = sizeof(MeshCacheHeader); pos < file.Size(); pos += buffer.size())
+    {
+        const auto length = std::min<std::uint64_t>(buffer.size(), file.Size() - pos);
+        if (Vans::VansReadAt(file, pos, buffer.data(), length))
+            return false;
+        hash = Vans::ContinueMemoryFnv1a64(hash, buffer.data(), length);
+    }
+    return true;
+}
+
 template<typename T>
 bool WritePod(std::ostream& out, const T& value)
 {
@@ -120,13 +136,11 @@ bool Vans::VansMeshCacheWriter::Open(const std::filesystem::path& cache, const V
 
     MeshCacheHeader header{};
     std::memcpy(header.magic, kMeshCacheMagic.data(), kMeshCacheMagic.size());
-    header.version = kMeshCacheVersion;
     header.flags = multiMesh ? kMeshCacheFlagMultiMesh : 0u;
     header.submeshCount = static_cast<std::uint32_t>(sections);
     header.importTangent = importTangent ? 1u : 0u;
     header.scaleFactor = scale;
     header.sourceSize = source.size;
-    header.sourceWriteTime = source.writeTime;
     header.sourceHash = source.contentHash;
     if (!WritePod(m_Output, header))
         return Report(error, "Could not write the mesh cache header");
@@ -183,6 +197,16 @@ bool Vans::VansMeshCacheWriter::Commit(std::string& error)
 {
     if (!m_Output.is_open() || m_Remaining)
         return Report(error, "Mesh cache sections were not completely written");
+    m_Output.flush();
+    std::uint64_t hash = 0;
+    {
+        VansReadFileLease input;
+        if (!m_Output || VansOpenRead(m_Temporary, input) || !MeshPayloadHash(input, hash))
+            return Report(error, "Could not verify mesh cache payload");
+    }
+    m_Output.seekp(offsetof(MeshCacheHeader, payloadHash));
+    if (!WritePod(m_Output, hash))
+        return Report(error, "Could not write mesh cache payload hash");
     m_Output.close();
     if (!m_Output)
         return Report(error, "Could not flush mesh cache");
@@ -195,39 +219,21 @@ bool Vans::VansMeshCacheWriter::Commit(std::string& error)
     return true;
 }
 
-bool Vans::IsMeshCacheCurrent(
-	const std::string& cachePath,
-	const std::string& sourcePath,
-	bool import_tangent,
-	bool expectMultiMesh,
-	float scaleFactor,
-	const Vans::VansFileFingerprint* verifiedSource)
+static bool IsMeshCacheCurrent(const std::string& cachePath, const Vans::VansFileFingerprint& source,
+    bool importTangent, bool multiMesh, float scale)
 {
-	if (cachePath.empty())
-		return false;
-
-	Vans::VansReadFileLease file;
-	if (Vans::VansOpenRead(cachePath, file))
-		return false;
-
-	Vans::VansFileFingerprint sourceStamp;
-	MeshCacheHeader header{};
-	return file.Size() > sizeof(header) &&
+    Vans::VansReadFileLease file;
+    MeshCacheHeader header{};
+    std::uint64_t hash = 0;
+    return !Vans::VansOpenRead(cachePath, file) &&
         !Vans::VansReadAt(file, 0, &header, sizeof(header)) &&
-		Vans::ComputeFileFingerprint(sourcePath, sourceStamp, nullptr, verifiedSource) &&
-		MeshCacheHeaderMatches(
-			header,
-			sourceStamp,
-			import_tangent,
-			expectMultiMesh,
-			scaleFactor,
-			false);
+        MeshCacheHeaderMatches(header, source, importTangent, multiMesh, scale, false) &&
+        MeshPayloadHash(file, hash) && header.payloadHash == hash;
 }
-
 
 Vans::VansMeshCacheBuildStatus Vans::BuildMeshCache(const std::string& sourcePath,
     bool importTangent, bool multiMesh, float scaleFactor, const VansSkeletalMeshImportSettings& skeletalImport,
-    const std::string& cachePath, std::string& error, const VansFileFingerprint* verifiedSource)
+    const std::string& cachePath, std::string& error, const VansFileFingerprint* verifiedSource, bool allowCook)
 {
     error.clear();
     if (cachePath.empty())
@@ -238,9 +244,16 @@ Vans::VansMeshCacheBuildStatus Vans::BuildMeshCache(const std::string& sourcePat
     VansFileFingerprint sourceStamp;
     if (!ComputeFileFingerprint(sourcePath, sourceStamp, &error, verifiedSource))
         return VansMeshCacheBuildStatus::Failed;
-    if (IsMeshCacheCurrent(cachePath, sourcePath, importTangent, multiMesh, scaleFactor, &sourceStamp))
+    if (IsMeshCacheCurrent(cachePath, sourceStamp, importTangent, multiMesh, scaleFactor))
         return VansMeshCacheBuildStatus::Current;
 
+    const auto missingCache = [&]()
+    {
+        error = "Missing or stale mesh cache in reuse-only mode: " + cachePath;
+        return VansMeshCacheBuildStatus::Failed;
+    };
+    if (!allowCook && !multiMesh)
+        return missingCache();
     VansMeshCacheWriter writer;
     const std::uint32_t stride = (importTangent ? 12u : 8u) * sizeof(std::uint16_t);
     if (multiMesh)
@@ -250,6 +263,8 @@ Vans::VansMeshCacheBuildStatus Vans::BuildMeshCache(const std::string& sourcePat
             return VansMeshCacheBuildStatus::Failed;
         if (!source.CanWriteStaticCache() || source.Animation().hasAnimation)
             return VansMeshCacheBuildStatus::NotEligible;
+        if (!allowCook)
+            return missingCache();
         if (!writer.Open(cachePath, sourceStamp, importTangent, true, scaleFactor, source.SectionCount(), error))
             return VansMeshCacheBuildStatus::Failed;
         for (std::size_t i = 0; i < source.SectionCount(); ++i)

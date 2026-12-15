@@ -1,6 +1,5 @@
 #include "VansAssetDatabase.h"
 #include "VansAssetObjectRepository.h"
-#include "VansTextureResidentMip.h"
 #include "VansDerivedArtifactLayout.h"
 #include "Importers/VansTextureCooker.h"
 #include "Storage/VansAssetMetaStorage.h"
@@ -173,7 +172,7 @@ struct VansAssetDatabase::ScanFingerprints
         if (!VansFileStorage::ReadAllBytes(path, bytes, error, MaxBytes))
             return;
         auto document = Json::parse(bytes, nullptr, false);
-        if (document.is_object() && document.contains("version") && document["version"] == 1 &&
+        if (document.is_object() && document.size() == 1 &&
             document.contains("files") && document["files"].is_object())
             previous = std::move(document["files"]);
     }
@@ -215,7 +214,7 @@ struct VansAssetDatabase::ScanFingerprints
         if (current == previous)
             return;
         VansScopedIOContext io(VansIODomain::Derived, "AssetDatabase.ScanFingerprints");
-        const auto bytes = Json{{"version", 1}, {"files", std::move(current)}}.dump();
+        const auto bytes = Json{{"files", std::move(current)}}.dump();
         std::string error;
         if (bytes.size() <= MaxBytes && !VansFileStorage::WriteAtomicBytes(path, bytes, error))
             VANS_LOG_WARN("[AssetDatabase] Cannot publish file fingerprint cache: " << error);
@@ -412,7 +411,7 @@ bool VansAssetDatabase::ReadRecord(const std::filesystem::path& sourcePath,
     if (!fingerprint(normalized, sourceFingerprint))
         return false;
     const auto textureInputKey = type == VansAssetType::Texture
-        ? VansTextureCooker::InputKey(normalized, meta, sourceFingerprint.contentHash)
+        ? VansTextureCooker::InputKey(normalized, textureImport, sourceFingerprint.contentHash)
         : 0;
 
     std::filesystem::path cookedArtifactPath;
@@ -503,8 +502,9 @@ bool VansAssetDatabase::ReadMetadata(const VansAssetRecord& record,
         VansFileFingerprint current;
         // 复验文件身份与 change time；稳定身份命中时不再读取或解码 Meta 内容。
         if (indexed.meta.guid != record.guid || indexed.fingerprint.contentHash != record.metaHash ||
-            !ComputeFileFingerprint(record.metaPath, current, &error, &indexed.fingerprint) ||
-            current.contentHash != record.metaHash)
+            (!record.metaPath.empty() &&
+                (!ComputeFileFingerprint(record.metaPath, current, &error, &indexed.fingerprint) ||
+                 current.contentHash != record.metaHash)))
         {
             if (error.empty())
                 error = "Asset metadata changed after indexing: " + record.metaPath.u8string();
@@ -518,6 +518,11 @@ bool VansAssetDatabase::ReadMetadata(const VansAssetRecord& record,
     VansFileReadSnapshot fileSnapshot;
     if (!VansAssetMetaStorage::Load(record.metaPath, decoded->meta, error, &fileSnapshot))
         return false;
+    if (decoded->meta.guid != record.guid || fileSnapshot.fingerprint.contentHash != record.metaHash)
+    {
+        error = "Metadata GUID or hash mismatch: " + record.metaPath.u8string();
+        return false;
+    }
     decoded->fingerprint = fileSnapshot.fingerprint;
     snapshot = std::move(decoded);
     return true;
@@ -607,30 +612,6 @@ bool VansAssetDatabase::PublishRefreshes(std::vector<VansAssetRecord> records,
     repository.m_Entries.merge(candidates.m_Entries);
     if (newPaths)
         m_CatalogRevision.fetch_add(1, std::memory_order_release);
-    return true;
-}
-
-bool VansAssetDatabase::ReadTextureImportSettings(const VansAssetMeta& meta,
-    VansTextureAssetImportSettings& settings, std::string& error)
-{
-    error.clear();
-    VansTextureAssetImportSettings parsed;
-    if (!ReadTextureMaxResidentDimension(meta, parsed.maxResidentDimension, error)) return false;
-    std::string colorSpace = meta.ReadStringSetting("colorSpace");
-    std::transform(colorSpace.begin(), colorSpace.end(), colorSpace.begin(),
-        [](unsigned char value) { return static_cast<char>(std::tolower(value)); });
-    if (!colorSpace.empty() && colorSpace != "linear" && colorSpace != "srgb")
-    {
-        error = "Texture colorSpace must be linear or sRGB";
-        return false;
-    }
-    parsed.available = true;
-    parsed.linear = colorSpace.empty() ? !meta.ReadBoolSetting("sRGB", true) : colorSpace == "linear";
-    parsed.compressed = meta.ReadBoolSetting("useCompress", true);
-    parsed.mipmapped = meta.ReadBoolSetting("needMip", true);
-    parsed.channelCount = meta.ReadIntSetting("importChannel", 4);
-    parsed.precision = meta.ReadStringSetting("precision", "low8");
-    settings = std::move(parsed);
     return true;
 }
 

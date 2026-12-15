@@ -14,9 +14,10 @@ namespace VansEngine
 
 VansAudioManager::~VansAudioManager() = default;
 
-void VansAudioManager::Load(
+bool VansAudioManager::Load(
     const std::vector<Vans::VansSceneAudioResourceRequest>& audios)
 {
+    bool success = true;
     for (const Vans::VansSceneAudioResourceRequest& entry : audios)
     {
         const std::string& key = entry.assetGuid;
@@ -26,6 +27,7 @@ void VansAudioManager::Load(
         if (key.empty() || rel.empty())
         {
             VANS_LOG_WARN("[VansAudioManager] Load: assetGuid or path is empty, skipped");
+            success = false;
             continue;
         }
 
@@ -59,9 +61,10 @@ void VansAudioManager::Load(
         EditBus(props.m_BusName);
 
         auto node = std::make_unique<VansAudioNode>();
-        if (!node->Open(props))
+        if (!node->Open(props, entry.input))
         {
             VANS_LOG_ERROR("[VansAudioManager] VansAudioNode::Open failed: " << fullPath);
+            success = false;
             continue;
         }
 
@@ -69,6 +72,7 @@ void VansAudioManager::Load(
             << " (" << displayName << ") <- " << rel);
         m_Nodes[key] = std::move(node);
     }
+    return success;
 }
 
 VansAudioNode* VansAudioManager::Get(const std::string& assetGuid) const

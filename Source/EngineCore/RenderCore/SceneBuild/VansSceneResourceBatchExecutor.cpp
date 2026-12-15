@@ -186,8 +186,10 @@ bool VansSceneResourceBatchExecutor::ExecuteBatch(VansScene& scene,
 			return false;
 		}
 		audio.path = resolved.sourcePath.string();
+		audio.input = resolved.sourceFile;
 	}
-	scene.LoadProjectAudioResources(resolvedAudios);
+	if (!scene.LoadProjectAudioResources(resolvedAudios))
+		return false;
 	LogSceneLoadPhase("resource.audio", phaseStart);
 
 	phaseStart = SceneLoadClock::now();
@@ -202,8 +204,10 @@ bool VansSceneResourceBatchExecutor::ExecuteBatch(VansScene& scene,
 			return false;
 		}
 		video.path = resolved.sourcePath.string();
+		video.input = resolved.sourceFile;
 	}
-	scene.LoadProjectVideoResources(resolvedVideos);
+	if (!scene.LoadProjectVideoResources(resolvedVideos))
+		return false;
 	LogSceneLoadPhase("resource.video", phaseStart);
 
 	if (!shaders.empty())

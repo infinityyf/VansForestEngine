@@ -2,7 +2,7 @@
 #include "VansAssetDocumentTypeRegistry.h"
 
 #include "../AssetCore/VansAssetDatabase.h"
-#include "../AssetCore/VansTextureResidentMip.h"
+#include "../AssetCore/VansTextureImportSettings.h"
 #include "../AssetCore/Serialization/VansAssetMetaJsonCodec.h"
 #include "../AssetCore/Serialization/VansSerializedValueJsonAdapter.h"
 #include "../AssetCore/Storage/VansStagedFileTransaction.h"
@@ -198,11 +198,11 @@ VansAssetSaveResult VansEditorAssetSaveService::SaveDocuments(const VansEditorAs
 		if (metaDirty && type == VansAssetType::Texture)
 		{
 			VansAssetMeta meta;
-			std::uint32_t maxResidentDimension = 0;
+			VansTextureAssetImportSettings settings;
 			if (!VansAssetMetaJsonCodec::Decode(
 				document->metaDocument.SerializedRootSnapshot(), document->metaPath,
 				meta, document->lastError) ||
-				!ReadTextureMaxResidentDimension(meta, maxResidentDimension, document->lastError))
+				!ReadTextureImportSettings(meta, settings, document->lastError))
 			{
 				return failSave(document->metaPath, document->lastError);
 			}

@@ -110,7 +110,7 @@ void Trace(const std::string& name, const VansSceneAssetDependencyBuildResult& r
     for (const auto& t : result.resourcePlan.textures)
         trace["requests"].push_back({t.name, t.assetGuid, t.path, t.artifactPath, t.textureType,
             t.srgb, t.useCompress, t.needMip, t.maxResidentDimension, t.precision,
-            t.importChannel, t.addressMode, t.retainRgba8Pixels, t.cookedOnly});
+            t.importChannel, t.addressMode, t.retainRgba8Pixels});
     std::cout << "[SceneDependencyTrace] " << trace.dump() << '\n';
 }
 
@@ -260,7 +260,7 @@ void CheckTextures()
                 !request->srgb && !request->useCompress && request->needMip &&
                 request->maxResidentDimension == 64 && request->precision == "low8" &&
                 request->importChannel == 4 && request->addressMode == "clamp" &&
-                request->retainRgba8Pixels == rect && !request->cookedOnly, "Texture request semantics changed");
+                request->retainRgba8Pixels == rect, "Texture request semantics changed");
         }
         else
         {

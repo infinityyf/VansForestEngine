@@ -3,6 +3,7 @@
 #include "UpscalingCore/VansUpscalerTypes.h"
 
 #include <cstdint>
+#include <tuple>
 
 namespace VansGraphics
 {
@@ -48,6 +49,13 @@ namespace VansGraphics
 		std::uint32_t multiScatteringSamples = 32;
 		std::uint32_t skyViewSamples = 32;
 		std::uint32_t farAerialSamplesPerSlice = 2;
+		auto Key() const
+		{
+			return std::tie(transmittanceWidth, transmittanceHeight, multiScatteringWidth, multiScatteringHeight,
+				skyViewWidth, skyViewHeight, farAerialTileSize, farAerialSlices,
+				farAerialMaxDistanceMeters, transmittanceSamples, multiScatteringSamples, skyViewSamples,
+				farAerialSamplesPerSlice);
+		}
 	};
 
 	struct VansNearMediaQualityConfig
@@ -62,6 +70,12 @@ namespace VansGraphics
 		// 统一近场介质沿光线的 Beer-Lambert 采样质量。
 		std::uint32_t lightTransmittanceSamples = 12;
 		float lightTransmittanceMaxDistanceMeters = 32.0f;
+		auto Key() const
+		{
+			return std::tie(tileSize, slices, nearDistanceMeters, farDistanceMeters,
+				sliceDistributionPower, temporalReprojection, historyWeight, lightTransmittanceSamples,
+				lightTransmittanceMaxDistanceMeters);
+		}
 	};
 
 	struct VansCloudShadowQualityConfig
@@ -72,6 +86,11 @@ namespace VansGraphics
 		float farCoverageMeters = 100000.0f;
 		std::uint32_t rayMarchSamples = 32;
 		float clipmapCrossFadeFraction = 0.1f;
+		auto Key() const
+		{
+			return std::tie(clipmapCount, resolution, nearCoverageMeters, farCoverageMeters,
+				rayMarchSamples, clipmapCrossFadeFraction);
+		}
 	};
 
 	// Renderer-owned configuration boundary shared by editor and packaged runtime.

@@ -9,12 +9,15 @@
 namespace Vans
 {
 struct VansFileReadSnapshot;
+class VansReadFileLease;
 
 class VansAssetMetaStorage
 {
 public:
     static bool Load(const std::filesystem::path& metaPath, VansAssetMeta& result, std::string& error,
         VansFileReadSnapshot* snapshot = nullptr);
+    static bool Load(const VansReadFileLease& file, const std::filesystem::path& metaPath, VansAssetMeta& result,
+        std::string& error, VansFileReadSnapshot* snapshot);
     static bool StageSave(
         const std::filesystem::path& metaPath,
         const VansAssetMeta& meta,

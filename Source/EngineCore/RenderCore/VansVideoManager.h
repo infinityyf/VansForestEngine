@@ -54,7 +54,7 @@ namespace VansGraphics
         //     "autoplay" : false,            // scene load autoplay policy
         //     "srgb"     : true              // 可选，默认 true
         //   }
-        void Load(const std::vector<Vans::VansSceneVideoResourceRequest>& videos,
+        bool Load(const std::vector<Vans::VansSceneVideoResourceRequest>& videos,
                   VansVKDevice* device);
 
         // ── 单条查找 ──────────────────────────────────────────────────────────

@@ -1,5 +1,6 @@
 #include "VansClothMaterialParameters.h"
-#include "../AssetCore/VansAssetDatabase.h"
+#include "../AssetCore/VansTextureImportSettings.h"
+#include "../AssetCore/VansAssetMeta.h"
 #include "../AssetCore/Serialization/VansSerializedValueAccess.h"
 #include <cmath>
 #include <set>
@@ -155,8 +156,8 @@ bool ValidateClothTextureImport(const std::string& slot,
         return false;
     }
     const int channels = settings.channelCount;
-    const int requiredChannels = slot == "basecolor" || slot == "normal" ? 3 :
-        slot == "fiberDirection" ? 2 : 1;
+    const int requiredChannels = slot == "basecolor" || (slot == "normal" && !settings.tangentXY) ? 3 :
+        slot == "fiberDirection" || slot == "normal" ? 2 : 1;
     if ((channels != 1 && channels != 2 && channels != 4) || channels < requiredChannels)
     {
         error = "Cloth texture slot '" + slot + "' requires at least " +
@@ -170,9 +171,9 @@ bool ValidateClothTextureImport(const std::string& slot, const VansAssetMeta& me
     std::string& error)
 {
     VansTextureAssetImportSettings import;
-    if (!VansAssetDatabase::ReadTextureImportSettings(meta, import, error)) return false;
+    if (!ReadTextureImportSettings(meta, import, error)) return false;
     return ValidateClothTextureImport(slot,
-        VansClothTextureImportSettings{import.linear, import.channelCount}, error);
+        VansClothTextureImportSettings{import.linear, import.channelCount, import.usage == "normal"}, error);
 }
 
 bool GetClothMaterialScalarRange(const std::string& name, float& minimum, float& maximum)

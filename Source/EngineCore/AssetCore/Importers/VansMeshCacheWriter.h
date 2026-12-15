@@ -51,11 +51,8 @@ private:
     bool m_MultiMesh = false;
 };
 
-bool IsMeshCacheCurrent(const std::string& cachePath, const std::string& sourcePath,
-    bool importTangent, bool expectMultiMesh, float scaleFactor,
-    const VansFileFingerprint* verifiedSource = nullptr);
-
 VansMeshCacheBuildStatus BuildMeshCache(const std::string& sourcePath, bool importTangent,
     bool multiMesh, float scaleFactor, const VansSkeletalMeshImportSettings& skeletalImport,
-    const std::string& cachePath, std::string& error, const VansFileFingerprint* verifiedSource = nullptr);
+    const std::string& cachePath, std::string& error, const VansFileFingerprint* verifiedSource = nullptr,
+    bool allowCook = true);
 }

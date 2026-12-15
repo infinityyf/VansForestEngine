@@ -14,7 +14,6 @@ local function distance(a, b)
 end
 function M.LocalAnimatorEditorVerify:on_start()
     self.anim = assert(self:get_object():get_anim_comp(), 'Original animation component missing')
-    self.anim:set_float('TieDemoWeight', 1) -- Runtime parameter only; body assets stay untouched.
     self.bodyMotion, self.faceMotion, self.frames = 0, 0, 0
     self.audio = assert(self:get_object():get_audio_comp(), 'Original audio component missing')
     self.loops = 0
@@ -27,6 +26,7 @@ function M.LocalAnimatorEditorVerify:on_update(dt)
     local state, tick = vans.timeline.state(timeline)
     if self.phase == 'start' then
         if not state then return end
+        self.anim:set_float('RiseSpeed', 1)
         assert(vans.timeline.play(timeline, true), 'Public dialogue Play rejected')
         vans.log(string.format('[LocalAnimatorEditor] PLAY dt=%.9f previousState=%s previousTick=%d', dt, state, tick))
         self.phase = 'playing'

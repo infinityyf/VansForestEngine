@@ -8,6 +8,7 @@ namespace VansGraphics
 	enum class VansRenderPassCondition
 	{
 		Always,
+		RayTracingGI,
 		HasPunctualShadowJobs,
 		HasWater,
         HasHair,

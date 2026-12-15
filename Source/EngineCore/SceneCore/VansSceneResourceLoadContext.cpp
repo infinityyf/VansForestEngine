@@ -123,7 +123,8 @@ VansResolvedSceneResourcePath VansSceneResourceLoadContext::ResolveIndexedPath(
 {
 	VansResolvedSceneResourcePath resolved;
 	const VansResolvedAsset indexed = m_AssetResolver.Resolve(assetGuid, expectedType);
-	resolved.sourcePath = IsPackagedRuntime() ? indexed.readPath : indexed.sourcePath;
+	resolved.sourcePath = IsPackagedRuntime() ? indexed.artifactPath : indexed.sourcePath;
+    resolved.sourceFile = IsPackagedRuntime() ? indexed.artifactFile : indexed.sourceFile;
 	if (!IsPackagedRuntime() && !editorSourcePath.empty())
 		resolved.sourcePath = ResolveProjectPath(editorSourcePath);
 	resolved.artifactPath = indexed.artifactFormat == VansAssetArtifactFormat::Imported
@@ -135,7 +136,6 @@ VansResolvedSceneResourcePath VansSceneResourceLoadContext::ResolveIndexedPath(
 		resolved.artifactPath = ResolveProjectPath(artifactPath);
 	resolved.cookedOnly = IsPackagedRuntime() &&
 		indexed.artifactFormat == VansAssetArtifactFormat::Imported;
-	resolved.sourceFallbackAllowed = !IsPackagedRuntime();
 	resolved.artifactAvailable = indexed.artifactAvailable;
 	resolved.sourceAvailable = IsPackagedRuntime() ? indexed.valid : indexed.sourceAvailable;
 	resolved.valid = indexed.valid;

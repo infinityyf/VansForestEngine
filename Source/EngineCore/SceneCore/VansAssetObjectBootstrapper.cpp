@@ -982,10 +982,8 @@ VansAssetObjectBootstrapResult VansAssetObjectBootstrapper::Publish(
 
 	for (const VansAssetRecord& record : records)
 	{
-		if (record.state == VansAssetState::Missing || record.metaPath.empty()) continue;
-		std::error_code existsError;
-		if (!std::filesystem::is_regular_file(record.metaPath, existsError)) continue;
-
+        if (record.state == VansAssetState::Missing || (record.metaPath.empty() && !record.metaSnapshot))
+            continue;
 		std::shared_ptr<const VansAssetMetaReadSnapshot> metaSnapshot;
 		std::string error;
 		if (!VansAssetDatabase::ReadMetadata(record, metaSnapshot, error) || !metaSnapshot->meta.HasObjectSettings())

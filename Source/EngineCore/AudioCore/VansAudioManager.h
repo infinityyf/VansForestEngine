@@ -88,7 +88,7 @@ namespace VansEngine
 
         // ── 项目级加载（LoadResources 中调用） ──────────────────────────────
         // audioArray: generated descriptors containing resolved path/playback settings.
-        void Load(const std::vector<Vans::VansSceneAudioResourceRequest>& audios);
+        bool Load(const std::vector<Vans::VansSceneAudioResourceRequest>& audios);
 
         // ── 按资产 GUID 查找，未找到返回 nullptr ─────────────────────────────
         VansAudioNode* Get(const std::string& assetGuid) const;

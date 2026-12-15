@@ -1,5 +1,6 @@
 #ifndef VANS_TRANSMISSION_GLASS_SURFACE_GLSL
 #define VANS_TRANSMISSION_GLASS_SURFACE_GLSL
+#include "../../Common/TangentNormal.glsl"
 #include "../../Common/CameraData.glsl"
 #include "../../Common/VansDrawSubmission.glsl"
 #define TILE_LIGHT
@@ -72,7 +73,7 @@ vec3 BuildNormal(vec3 N, vec3 T, vec3 B, int normalIndex, float normalScale)
     vec3 b = normalize(cross(n, t)) * handedness;
     if (normalIndex < 0) return n;
 
-    vec3 sampleN = texture(globalPBRTextures[nonuniformEXT(normalIndex)], fragUV, MaterialMipBias).xyz * 2.0 - 1.0;
+    vec3 sampleN = VansDecodeTangentNormal(texture(globalPBRTextures[nonuniformEXT(normalIndex)], fragUV, MaterialMipBias).xyz);
     sampleN.xy *= normalScale;
     return normalize(mat3(t, b, n) * sampleN);
 }

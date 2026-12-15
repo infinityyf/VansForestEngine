@@ -218,6 +218,12 @@ bool VansFileStorage::StageWriteBytes(
     error.clear();
 
     const VansIOContext context = VansIOAudit::CurrentContext();
+    if (VansIsReadOnlyContent(path))
+    {
+        error = "Cannot write into mounted content: " + path.generic_u8string();
+        VansIOAudit::Record(VansIOOperation::StageWrite, path, false);
+        return false;
+    }
     if (context.domain == VansIODomain::Authoring && !context.allowAuthoringWrite)
     {
         error = "Authoring write is not allowed in I/O context '" +

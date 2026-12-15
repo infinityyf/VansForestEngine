@@ -86,6 +86,7 @@ target_include_directories(ForestThirdParty
         "${FOREST_EXTERNAL_DIR}/openal/include"
 )
 
+add_library(ForestStreamline INTERFACE)
 if(FOREST_ENABLE_STREAMLINE_DLSS)
     set(FOREST_STREAMLINE_REQUIRED_FILES
         "${FOREST_EXTERNAL_DIR}/Streamline/include/sl.h"
@@ -99,10 +100,10 @@ if(FOREST_ENABLE_STREAMLINE_DLSS)
             )
         endif()
     endforeach()
-    target_include_directories(ForestThirdParty INTERFACE
+    target_include_directories(ForestStreamline INTERFACE
         "${FOREST_EXTERNAL_DIR}/Streamline/include"
     )
-    target_compile_definitions(ForestThirdParty INTERFACE VANS_HAS_STREAMLINE=1)
+    target_compile_definitions(ForestStreamline INTERFACE VANS_HAS_STREAMLINE=1)
 endif()
 
 target_link_directories(ForestThirdParty
@@ -120,10 +121,7 @@ target_link_directories(ForestThirdParty
 
 target_link_libraries(ForestThirdParty
     INTERFACE
-        avformat
-        avcodec
         avutil
-        swscale
         swresample
         PhysXFoundation_64
         PhysXCommon_64
@@ -190,5 +188,3 @@ target_include_directories(ForestExternalImGui
         "${FOREST_EXTERNAL_DIR}/GUI/ImGuiNode"
 )
 target_link_libraries(ForestExternalImGui PUBLIC ForestThirdParty)
-
-include("${CMAKE_CURRENT_LIST_DIR}/ForestRuntimeDependencies.cmake")

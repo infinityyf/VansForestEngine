@@ -4,6 +4,7 @@
 #include "../../AssetCore/Storage/VansFileStorage.h"
 #include "../../ProjectSystem/VansProjectManager.h"
 #include "../../Util/VansLog.h"
+#include "../../IOCore/VansReadFile.h"
 #include "../../Util/VansProfiler.h"
 
 #include <algorithm>
@@ -22,9 +23,7 @@ namespace VansGraphics
 {
 	namespace
 	{
-		constexpr std::array<char, 8> kCacheMagic = { 'F', 'E', 'P', 'C', 'C', '0', '1', '\0' };
-		constexpr uint32_t kCacheSchemaVersion = 1;
-		constexpr uint32_t kPipelineAbiVersion = 1;
+		constexpr std::array<char, 8> kCacheMagic = { 'F', 'E', 'P', 'I', 'P', 'E', 'S', '\0' };
 		constexpr uint64_t kMaxPayloadSize = 256ull * 1024ull * 1024ull;
 		constexpr uint64_t kFlushCreateThreshold = 8;
 		constexpr auto kFlushDebounce = std::chrono::seconds(2);
@@ -33,19 +32,15 @@ namespace VansGraphics
 		struct CacheFileHeader
 		{
 			char magic[8] = {};
-			uint32_t schemaVersion = 0;
-			uint32_t headerSize = 0;
 			uint64_t payloadSize = 0;
 			uint64_t payloadHash = 0;
 			uint32_t vendorId = 0;
 			uint32_t deviceId = 0;
 			uint32_t driverVersion = 0;
-			uint32_t pipelineAbiVersion = 0;
 			uint32_t buildConfiguration = 0;
 			uint8_t pipelineCacheUUID[VK_UUID_SIZE] = {};
-			uint8_t reserved[12] = {};
 		};
-		static_assert(sizeof(CacheFileHeader) == 80, "Pipeline cache file header layout changed");
+		static_assert(sizeof(CacheFileHeader) == 56, "Pipeline cache file header layout changed");
 
 		std::mutex g_ServiceRegistryMutex;
 		std::unordered_map<VkDevice, VansPipelineCacheService*> g_ServiceRegistry;
@@ -150,9 +145,7 @@ namespace VansGraphics
 		std::vector<uint8_t> initialData;
 		uint64_t initialPayloadHash = 0;
 		const bool cacheFileExists = std::filesystem::is_regular_file(m_CacheFilePath, ec) && !ec;
-		const bool loaded = cacheFileExists && ReadCacheFile(initialData, initialPayloadHash, true);
-		if (cacheFileExists && !loaded)
-			QuarantineInvalidCacheFile();
+		bool loaded = cacheFileExists && ReadCacheFile(initialData, initialPayloadHash, true);
 
 		{
 			std::lock_guard<std::mutex> lock(m_Mutex);
@@ -161,7 +154,7 @@ namespace VansGraphics
 				if (!initialData.empty())
 				{
 					VANS_LOG_WARN("[PipelineCache] Driver rejected cached data; retrying with an empty cache");
-					QuarantineInvalidCacheFile();
+					loaded = false;
 					initialData.clear();
 				}
 				if (!CreateCacheLocked(initialData, m_Cache))
@@ -409,13 +402,10 @@ namespace VansGraphics
 
 		const bool headerValid =
 			std::memcmp(header.magic, kCacheMagic.data(), kCacheMagic.size()) == 0 &&
-			header.schemaVersion == kCacheSchemaVersion &&
-			header.headerSize == sizeof(CacheFileHeader) &&
 			header.payloadSize > 0 && header.payloadSize <= kMaxPayloadSize &&
 			header.vendorId == m_Identity.vendorId &&
 			header.deviceId == m_Identity.deviceId &&
 			header.driverVersion == m_Identity.driverVersion &&
-			header.pipelineAbiVersion == kPipelineAbiVersion &&
 			header.buildConfiguration == CurrentBuildConfiguration() &&
 			std::memcmp(header.pipelineCacheUUID, m_Identity.pipelineCacheUUID, VK_UUID_SIZE) == 0 &&
 			static_cast<uint64_t>(bytes.size()) == sizeof(CacheFileHeader) + header.payloadSize;
@@ -586,8 +576,6 @@ namespace VansGraphics
 
 		CacheFileHeader header{};
 		std::memcpy(header.magic, kCacheMagic.data(), kCacheMagic.size());
-		header.schemaVersion = kCacheSchemaVersion;
-		header.headerSize = sizeof(CacheFileHeader);
 		header.payloadSize = payload.size();
 		header.payloadHash = HashBytes(payload.data(), payload.size());
 		// 新 VkPipeline 对象不代表驱动缓存有新内容；已有相同快照无需反复完整写盘。
@@ -600,7 +588,6 @@ namespace VansGraphics
 		header.vendorId = m_Identity.vendorId;
 		header.deviceId = m_Identity.deviceId;
 		header.driverVersion = m_Identity.driverVersion;
-		header.pipelineAbiVersion = kPipelineAbiVersion;
 		header.buildConfiguration = CurrentBuildConfiguration();
 		std::memcpy(header.pipelineCacheUUID, m_Identity.pipelineCacheUUID, VK_UUID_SIZE);
 
@@ -637,19 +624,6 @@ namespace VansGraphics
 		m_LastMutation = std::chrono::steady_clock::now();
 	}
 
-	void VansPipelineCacheService::QuarantineInvalidCacheFile() const
-	{
-		std::error_code ec;
-		if (!std::filesystem::is_regular_file(m_CacheFilePath, ec) || ec)
-			return;
-		const auto timestamp = std::chrono::system_clock::now().time_since_epoch().count();
-		const std::filesystem::path quarantinePath =
-			m_CacheFilePath.string() + ".invalid-" + std::to_string(timestamp);
-		std::filesystem::rename(m_CacheFilePath, quarantinePath, ec);
-		if (!ec)
-			VANS_LOG_WARN("[PipelineCache] Quarantined invalid cache as " << quarantinePath.string());
-	}
-
 	std::filesystem::path VansPipelineCacheService::ResolveCacheFilePath(const CacheIdentity& identity)
 	{
 		std::filesystem::path root;
@@ -659,8 +633,18 @@ namespace VansGraphics
 		}
 		else if (Vans::VansProjectManager::Get().IsProjectLoaded())
 		{
-			root = std::filesystem::path(Vans::VansProjectManager::Get().GetProjectRootPath()) /
-				"Library" / "PipelineCache" / "Vulkan";
+            const auto project = std::filesystem::path(Vans::VansProjectManager::Get().GetProjectRootPath());
+            if (Vans::VansIsReadOnlyContent(project))
+            {
+                const auto key = project.lexically_normal().generic_u8string();
+                const auto hash = HashBytes(reinterpret_cast<const uint8_t*>(key.data()), key.size());
+                const auto local = _wgetenv(L"LOCALAPPDATA");
+                std::error_code ec;
+                const auto user = local && *local ? std::filesystem::path(local) : std::filesystem::temp_directory_path(ec);
+                root = user / "ForestEngine" / "PipelineCache" / std::to_string(hash) / "Vulkan";
+            }
+            else
+                root = project / "Library" / "PipelineCache" / "Vulkan";
 		}
 		else
 		{
@@ -677,7 +661,7 @@ namespace VansGraphics
 		const char* configuration = "release";
 #endif
 		return root / deviceFolder.str() /
-			(std::string(configuration) + "-abi" + std::to_string(kPipelineAbiVersion) + ".bin");
+			(std::string(configuration) + ".bin");
 	}
 
 	uint64_t VansPipelineCacheService::HashBytes(const uint8_t* data, size_t size)
