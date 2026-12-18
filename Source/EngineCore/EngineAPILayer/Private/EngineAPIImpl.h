@@ -527,7 +527,6 @@ namespace Vans::EditorAPI
 		{
 			std::shared_ptr<VansRuntime::VansUIDocument> document;
 			UIDocumentSnapshot metadata;
-			bool previewRequested = false;
 		};
 		std::unordered_map<UIDocumentId, LoadedUIDocument> m_UIDocuments;
 		mutable VansLocalFogFieldPreviewService m_LocalFogFieldPreviewService;

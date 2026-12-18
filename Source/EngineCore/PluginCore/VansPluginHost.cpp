@@ -1,4 +1,5 @@
 #include "VansPluginHost.h"
+#include "../VansWindowsModulePath.h"
 #include <windows.h>
 #include <algorithm>
 #include <cstring>
@@ -43,7 +44,7 @@ namespace Vans
         staged.m_Modules.reserve(ids.size());
         for (const auto& id : ids)
         {
-            const auto file = binaries / RelativeBinary(id);
+            const auto file = VansWindowsModulePath((binaries / RelativeBinary(id)).native());
             auto& module = staged.m_Modules.emplace_back();
             HMODULE dll = LoadLibraryExW(file.c_str(), nullptr,
                 LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);

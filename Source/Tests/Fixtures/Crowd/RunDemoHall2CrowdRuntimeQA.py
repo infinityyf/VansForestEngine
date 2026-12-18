@@ -265,9 +265,9 @@ def main():
                     FORESTENGINE_AUTOPLAY_SECONDS=str(args.timeout-30), FORESTENGINE_AUTOCLOSE_SECONDS='0',
                     FORESTENGINE_AUTOPLAY_CAMERA_ROUTE=str(route))
                 wall_started = time.time()
-                logpath = engine / 'LOG/ForestEngine.log'
+                logpath = dest / 'stdout.log'
                 requested_close = False
-                with (dest / 'stdout.log').open('wb') as stdout, (dest / 'stderr.log').open('wb') as stderr:
+                with logpath.open('wb') as stdout, (dest / 'stderr.log').open('wb') as stderr:
                     process = subprocess.Popen([str(editor)], cwd=engine, env=environment, stdout=stdout, stderr=stderr,
                         stdin=subprocess.DEVNULL, creationflags=subprocess.CREATE_NO_WINDOW)
                     row.update(pid=process.pid, phase='running');publish()

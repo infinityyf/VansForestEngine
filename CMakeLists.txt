@@ -10,6 +10,7 @@ option(
 
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 
+option(FOREST_SHIPPING "Restrict player automation in Release builds" OFF)
 include(ForestBuildOptions)
 include(ForestThirdParty)
 include(ForestSourceGroups)
@@ -21,6 +22,8 @@ include(ForestPcgSplineCompiler)
 include(ForestModelLod)
 
 include(ForestEngineAssets)
+
+include(ForestUI)
 
 add_library(ForestRuntimeCommon STATIC
     ${FOREST_RUNTIME_CORE_SOURCES}
@@ -36,8 +39,10 @@ endif()
 target_link_libraries(ForestRuntimeCommon
     PUBLIC
         Forest::IOCore
+        ForestUICore
+        imm32
+        comctl32
         ForestThirdParty
-        ForestExternalNoesisVk
         "$<$<CONFIG:Debug>:${FOREST_EXTERNAL_DIR}/Graphics/Vulkan/1.4.321.1/Lib/spirv-cross-cored.lib>"
         "$<$<NOT:$<CONFIG:Debug>>:${FOREST_EXTERNAL_DIR}/Graphics/Vulkan/1.4.321.1/Lib/spirv-cross-core.lib>"
 )
@@ -49,6 +54,10 @@ forest_apply_common_settings(ForestRuntimeCore)
 forest_apply_source_groups(ForestRuntimeCore)
 target_link_libraries(ForestRuntimeCore PUBLIC ForestRuntimeCommon ForestStreamline avformat avcodec swscale)
 
+add_library(ForestUIAuthoring STATIC ${FOREST_UI_AUTHORING_SOURCES})
+forest_apply_common_settings(ForestUIAuthoring)
+target_link_libraries(ForestUIAuthoring PUBLIC ForestUICompiler ForestRuntimeCore)
+
 add_library(ForestPackagingCore STATIC
     ${FOREST_PACKAGING_CORE_SOURCES}
 )
@@ -59,8 +68,9 @@ forest_apply_source_groups(ForestPackagingCore)
 target_include_directories(ForestPackagingCore PRIVATE "${FOREST_ENGINE_ASSET_GENERATED_DIR}")
 
 target_link_libraries(ForestPackagingCore
-    PRIVATE ForestZstd
+    PRIVATE ForestZstd Version Dbghelp Ole32
     PUBLIC
+        ForestUIAuthoring
         ForestRuntimeCore
 )
 
@@ -71,6 +81,7 @@ forest_apply_common_settings(ForestAssetAuthoring)
 forest_apply_source_groups(ForestAssetAuthoring)
 target_link_libraries(ForestAssetAuthoring
     PUBLIC
+        ForestUIAuthoring
         ForestRuntimeCore
     PRIVATE
         meshoptimizer
@@ -111,7 +122,6 @@ add_executable(ForestEditor
 )
 
 forest_apply_common_settings(ForestEditor)
-set_target_properties(ForestEditor PROPERTIES OUTPUT_NAME "ForestEditor")
 
 target_link_libraries(ForestEditor
     PRIVATE
@@ -125,7 +135,6 @@ add_executable(ForestPackageTool
 )
 
 forest_apply_common_settings(ForestPackageTool)
-set_target_properties(ForestPackageTool PROPERTIES OUTPUT_NAME "ForestPackageTool")
 
 target_compile_definitions(ForestPackageTool
     PRIVATE
@@ -142,7 +151,6 @@ add_executable(ForestAssetTool
 )
 
 forest_apply_common_settings(ForestAssetTool)
-set_target_properties(ForestAssetTool PROPERTIES OUTPUT_NAME "ForestAssetTool")
 
 target_link_libraries(ForestAssetTool
     PRIVATE
@@ -153,10 +161,10 @@ add_dependencies(ForestAssetTool ForestRuntimeFiles)
 
 add_executable(ForestGameLauncher
     Source/Application/ForestGameLauncherEntry.cpp
+    Source/Application/ForestGameLauncher.manifest
 )
 
 forest_apply_common_settings(ForestGameLauncher)
-set_target_properties(ForestGameLauncher PROPERTIES OUTPUT_NAME "ForestGameLauncher")
 
 add_dependencies(ForestGameLauncher ForestRuntimeFiles)
 
@@ -215,7 +223,7 @@ add_dependencies(ForestContractTests ForestPluginContractTests ForestCookedAudio
 add_test(NAME ForestPluginContractTests COMMAND python
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/Tests/Fixtures/Plugins/loopback.py"
     "$<TARGET_FILE:ForestPluginContractTests>")
-set_tests_properties(ForestPluginContractTests PROPERTIES LABELS "contract;cpu;plugins" TIMEOUT 60)
+set_tests_properties(ForestPluginContractTests PROPERTIES LABELS "contract;cpu;plugins;acceptance" TIMEOUT 60)
 
 # 同一生产实现按关闭宏独立编译、链接；不以 enabled RuntimeCore 冒充关闭路径。
 add_executable(ForestProfilerDisabledContract
@@ -230,6 +238,38 @@ target_compile_definitions(ForestProfilerDisabledContract PRIVATE VANS_PROFILER_
 target_include_directories(ForestProfilerDisabledContract PRIVATE "$<TARGET_PROPERTY:ForestExternalImGui,INTERFACE_INCLUDE_DIRECTORIES>")
 add_test(NAME ForestProfilerDisabledContract COMMAND ForestProfilerDisabledContract)
 set_tests_properties(ForestProfilerDisabledContract PROPERTIES LABELS "contract;cpu;profiler" TIMEOUT 30)
+
+if(FOREST_SHIPPING)
+    target_link_options(ForestGameLauncher PRIVATE "$<$<CONFIG:Release>:/SUBSYSTEM:WINDOWS;/ENTRY:mainCRTStartup>")
+    if(FOREST_PRODUCT_PROJECT)
+        set(config "${FOREST_PRODUCT_PROJECT}/ForestProject.json")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${config}")
+        file(READ "${config}" json)
+        string(JSON product GET "${json}" projectName)
+        if(product STREQUAL "" OR product MATCHES "[\"\\\\\r\n]")
+            message(FATAL_ERROR "Invalid projectName for Windows resources")
+        endif()
+        string(JSON engine ERROR_VARIABLE missing GET "${json}" engineVersion)
+        if(missing OR engine MATCHES "[\"\\\\\r\n]")
+            set(engine "")
+        endif()
+        set(icon "")
+        if(FOREST_PRODUCT_ICON)
+            file(REAL_PATH "${FOREST_PRODUCT_ICON}" path BASE_DIRECTORY "${FOREST_PRODUCT_PROJECT}")
+            cmake_path(IS_PREFIX FOREST_PRODUCT_PROJECT "${path}" NORMALIZE inside)
+            if(NOT inside OR NOT EXISTS "${path}" OR NOT path MATCHES "\\.[iI][cC][oO]$")
+                message(FATAL_ERROR "Product icon must be an existing project .ico")
+            endif()
+            set(icon "GLFW_ICON ICON \"${path}\"")
+            set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${path}")
+        endif()
+        configure_file(Source/Application/ForestGameLauncher.rc.in ForestGameLauncher.rc @ONLY)
+        target_sources(ForestGameLauncher PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/ForestGameLauncher.rc")
+    endif()
+    foreach(player ForestGameLauncher ForestRuntime ForestRuntimeCompact ForestRuntimeCommon)
+        target_compile_definitions(${player} PRIVATE "$<$<CONFIG:Release>:FOREST_SHIPPING>")
+    endforeach()
+endif()
 
 add_custom_target(ForestGamePackageBinaries
     DEPENDS
@@ -248,5 +288,6 @@ add_custom_target(ForestEngineComplete ALL
         ForestPackageTool
         ForestAssetTool
         ForestContractTests
+        ForestUIContractTests
         ForestProfilerDisabledContract
 )

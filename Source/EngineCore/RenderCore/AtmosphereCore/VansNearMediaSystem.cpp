@@ -695,18 +695,6 @@ bool VansNearMediaSystem::ValidateLocalFogFieldDescriptorSupport() const
 {
 	if (!m_Device)
 		return false;
-	VkPhysicalDeviceVulkan12Features features12{};
-	features12.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES;
-	VkPhysicalDeviceFeatures2 features{};
-	features.sType = VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2;
-	features.pNext = &features12;
-	VansGraphics::vkGetPhysicalDeviceFeatures2(m_Device->GetPhysicalDevice(), &features);
-	if (!features12.shaderSampledImageArrayNonUniformIndexing ||
-		!features12.descriptorBindingSampledImageUpdateAfterBind)
-	{
-		VANS_LOG_ERROR("[NearMedia] Local Fog fields require non-uniform sampled-image indexing and update-after-bind descriptors");
-		return false;
-	}
 	const VkPhysicalDeviceLimits& limits = m_Device->GetDeviceProperties().limits;
 	const std::uint32_t sampledImages =
 		MaxLocalFogFieldTextureDescriptors +

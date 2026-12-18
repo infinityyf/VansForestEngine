@@ -6,6 +6,7 @@
 #include <array>
 #include <filesystem>
 #include <fstream>
+#include <future>
 #include <iostream>
 #include <stdexcept>
 #include <cmath>
@@ -239,11 +240,38 @@ bool TestDecalGpuContract()
         {
             VansPipelineCacheService cache;
             if (!cache.Initialize(physical, gpu.device)) throw std::runtime_error("cache initialize");
+            // A second creator must finish with the same handle while the first lease is live.
+            auto create = [&](VkPipelineCache expected) {
+                auto access = VansPipelineCacheService::AcquireForDevice(gpu.device);
+                if (!expected || access.GetHandle() != expected) throw std::runtime_error("shared cache handle");
+                VkPipeline pipeline{};
+                Require(vkCreateComputePipelines(gpu.device, expected, 1, &pipelineInfo, nullptr, &pipeline),
+                    "create with shared cache");
+                access.NotifyPipelineCreated(VansPipelineCachePipelineKind::Compute);
+                vkDestroyPipeline(gpu.device, pipeline, nullptr);
+            };
+            auto lease = cache.Acquire();
+            auto worker = std::async(std::launch::async, create, lease.GetHandle());
+            const bool concurrent = worker.wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+            lease = {};
+            worker.get();
+            if (!concurrent) throw std::runtime_error("pipeline cache serialized creators");
+
+            std::promise<void> started;
+            lease = cache.Acquire();
+            auto writer = std::async(std::launch::async, [&]() {
+                started.set_value();
+                return cache.Flush(VansPipelineCacheFlushReason::Manual);
+            });
+            started.get_future().wait();
+            const bool blocked = writer.wait_for(std::chrono::milliseconds(50)) == std::future_status::timeout;
+            lease = {};
+            if (!writer.get() || !blocked) throw std::runtime_error("cache flush must wait for creators");
+
             const auto flush = [&]() {
                 { auto access = cache.Acquire(); access.NotifyPipelineCreated(VansPipelineCachePipelineKind::Graphics); }
                 if (!cache.Flush(VansPipelineCacheFlushReason::Manual)) throw std::runtime_error("cache flush");
             };
-            flush();
             const auto path = cache.GetCacheFilePath();
             const auto savedTime = std::filesystem::last_write_time(path) - std::chrono::hours(1);
             std::filesystem::last_write_time(path, savedTime);
@@ -259,7 +287,7 @@ bool TestDecalGpuContract()
             if (std::filesystem::file_size(path) <= 7) throw std::runtime_error("Invalid cache not repaired");
         }
         success &= validationErrors == 0;
-        if (success) std::cout << "[DecalGPU] PASS 12 material IDs, independent coverage, zero/cancelled/NaN/Inf normals; 256 shared layouts and released aliases; unchanged/missing/invalid cache; validation errors=0\n";
+        if (success) std::cout << "[DecalGPU] PASS 12 material IDs, independent coverage, zero/cancelled/NaN/Inf normals; 256 shared layouts and released aliases; shared/unchanged/missing/invalid cache; validation errors=0\n";
         return success;
     }
     catch (const std::exception& error) { std::cerr << "[DecalGPU] " << error.what() << '\n'; return false; }

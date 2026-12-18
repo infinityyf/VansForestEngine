@@ -6,7 +6,7 @@ namespace VansGraphics
     class VansTimer
     {
     public:
-        static void Update();
+        static void Update(double gapLimit = 0.0);
         static void Reset();
 
         // Returns the cached per-frame delta. This value is stable for the whole frame.

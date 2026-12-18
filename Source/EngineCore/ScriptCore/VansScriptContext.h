@@ -68,15 +68,6 @@ enum class VansScriptLightIndexKind : std::uint8_t
 	Rect
 };
 
-struct VansScriptPhysicsEventInfo
-{
-	std::string otherName;
-	std::uint32_t otherTransformID = 0;
-	float contactPoint[3] = { 0.0f, 0.0f, 0.0f };
-	float contactNormal[3] = { 0.0f, 0.0f, 0.0f };
-	float impulse = 0.0f;
-};
-
 enum class VansLuaScriptState : std::uint8_t
 {
 	Unloaded,
@@ -456,10 +447,7 @@ public:
 	void CallOnLanded(const VansEngine::VansCharacterLandedEvent& event);
 	void CallOnMovementUpdated(const VansEngine::VansCharacterMovementUpdatedEvent& event);
 	void CallOnAnimationEvent(const VansGraphics::VansAnimationEventSample& event);
-	void CallOnCollisionEnter(const VansScriptPhysicsEventInfo& info);
-	void CallOnCollisionExit(const VansScriptPhysicsEventInfo& info);
-	void CallOnTriggerEnter(const VansScriptPhysicsEventInfo& info);
-	void CallOnTriggerExit(const VansScriptPhysicsEventInfo& info);
+	void CallOnContact(const VansEngine::VansPhysicsContactEvent& event, bool reverse);
 
 protected:
 	void OnEnable() override;
@@ -468,6 +456,8 @@ protected:
 
 private:
 	friend class VansScriptContext;
+	template<class... Push>
+	bool InvokeCallback(int ref, const char* name, Push... push);
 	void CacheCallback(lua_State* luaState, const char* name, int& ref);
 	void ReleaseLuaRefs(lua_State* luaState);
 	void EnterFaultedState(const char* phase, const std::string& error);
@@ -497,7 +487,7 @@ protected:
 class VansScriptContext
 {
 public:
-	VansScriptContext() = default;
+	explicit VansScriptContext(std::function<void()> requestExit = {}) : m_RequestExit(std::move(requestExit)) {}
 	~VansScriptContext();
 	VansScriptContext(const VansScriptContext&) = delete;
 	VansScriptContext& operator=(const VansScriptContext&) = delete;
@@ -526,24 +516,19 @@ public:
 	static VansScriptContext* GetInstance() { return s_Instance; }
 
 private:
-	struct ScheduledScript
+	struct ScriptBinding
 	{
-		VansScriptObject* owner = nullptr;
 		VansLuaScriptComponent* component = nullptr;
 		std::string entityGuid;
 		std::string componentGuid;
 		Vans::VansEntityHandle runtimeEntity;
 		Vans::VansComponentHandle runtimeComponent;
-		bool cameraScript = false;
 	};
 
-	struct ScriptEventSubscriber
+	struct ScheduledScript : ScriptBinding
 	{
-		VansLuaScriptComponent* component = nullptr;
-		std::string entityGuid;
-		std::string componentGuid;
-		Vans::VansEntityHandle runtimeEntity;
-		Vans::VansComponentHandle runtimeComponent;
+		VansScriptObject* owner = nullptr;
+		bool cameraScript = false;
 	};
 
 	Vans::VansPluginHost m_Plugins;
@@ -552,26 +537,17 @@ private:
 	VansGraphics::VansScene* m_Scene = nullptr;
 	std::string m_ActiveProjectRoot;
 	std::vector<ScheduledScript> m_ScheduledScripts;
-	std::unordered_map<std::uint32_t, std::vector<ScriptEventSubscriber>> m_EventSubscribers;
+	std::unordered_map<std::uint32_t, std::vector<ScriptBinding>> m_EventSubscribers;
 	Vans::VansScopedEventConnections m_EventConnections;
 
 	void VansScriptPreUpdate();
 	void UpdateScriptComponents(bool cameraScriptsOnly, bool skipCameraScripts);
 	void RebuildScriptSchedule();
-	bool ResolveRuntimeHandles(ScheduledScript& scheduled) const;
-	bool ResolveRuntimeHandles(ScriptEventSubscriber& subscriber) const;
+	bool ResolveRuntimeHandles(ScriptBinding& subscriber) const;
 	void HandlePhysicsContactEvent(const VansEngine::VansPhysicsContactEvent& event);
 	void HandleCharacterJumpEvent(const VansEngine::VansCharacterJumpEvent& event);
 	void DispatchToEntityScripts(std::uint32_t transformID,
 		const std::function<void(VansLuaScriptComponent&)>& callback);
-	void DispatchEventToObject(
-		const VansEngine::VansPhysicsContactEvent& event,
-		std::uint32_t selfTransformID,
-		std::uint32_t otherTransformID,
-		const std::string& otherName,
-		const glm::vec3& contactPoint,
-		const glm::vec3& contactNormal,
-		float impulse);
 	void AssertLuaThread() const;
 	void RegisterLuaBindings();
 	void RegisterLuaAudioBindings();
@@ -579,4 +555,5 @@ private:
 	void RefreshActiveProjectRoot();
 
 	static VansScriptContext* s_Instance;
+	std::function<void()> m_RequestExit;
 };

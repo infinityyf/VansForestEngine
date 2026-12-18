@@ -60,85 +60,53 @@ VansProjectDocumentLoadResult VansProjectDocumentLoader::Load(const std::string&
 		record(path, VansProjectDocumentDomain::RenderSettings, snapshot, result.m_RenderSettingsLoaded);
 	}
 
-	if (!config.physicsSettings.empty())
-	{
-		const std::string path = projectRoot + config.physicsSettings;
+	// 每个设置域记录同一份读取快照，解码或应用失败都禁止后续覆盖。
+	auto& documents = result.m_Documents;
+	using Domain = VansProjectDocumentDomain;
+	const auto load = [&](const std::string& relative, Domain domain, const char* label, auto read) {
+		if (relative.empty()) return false;
+		const auto path = projectRoot + relative;
+		VansFileReadSnapshot snapshot;
+		std::string error;
+		const bool applied = read(path, error, snapshot);
+		if (applied)
+			VANS_LOG("[ProjectSettings] Loaded " << label << ": " << path);
+		else
+			VANS_LOG_WARN("[ProjectSettings] Cannot read " << label << ": " << path << " (" << error << ")");
+		record(path, domain, snapshot, applied);
+		return applied;
+	};
+	load(config.physicsSettings, Domain::PhysicsSettings, "physics settings", [&](const auto& path, auto& error, auto& snapshot) {
 		VansProjectPhysicsSettingsData settings;
-		std::string error;
-		VansFileReadSnapshot snapshot;
-		bool applied = false;
-		if (VansProjectSettingsStorage::LoadPhysicsSettings(path, settings, error, &snapshot))
-		{
-			applied = result.m_Documents.m_Settings.ApplyPhysicsSettingsData(settings, error);
-			if (applied)
-				VANS_LOG("[ProjectSettings] Loaded physics settings: " << path);
-			else
-				VANS_LOG_ERROR("[ProjectSettings] Invalid physics settings: " << error);
-		}
-		else
-			VANS_LOG_WARN("[ProjectSettings] Cannot read physics settings: " << path << " (" << error << ")");
-		record(path, VansProjectDocumentDomain::PhysicsSettings, snapshot, applied);
-	}
-
-	if (!config.navigationSettings.empty())
-	{
-		const std::string path = projectRoot + config.navigationSettings;
-		VansNavigationSettings settings;
-		std::string error;
-		VansFileReadSnapshot snapshot;
-		if (VansNavigationSettingsStorage::Load(path, settings, error, &snapshot) &&
-			result.m_Documents.m_Settings.SetNavigationSettings(settings, &error))
-		{
-			result.m_NavigationSettingsLoaded = true;
-			VANS_LOG("[ProjectSettings] Loaded navigation settings: " << path);
-		}
-		else
-		{
+		if (!VansProjectSettingsStorage::LoadPhysicsSettings(path, settings, error, &snapshot)) return false;
+		if (documents.m_Settings.ApplyPhysicsSettingsData(settings, error)) return true;
+		VANS_LOG_ERROR("[ProjectSettings] Invalid physics settings: " << error);
+		return false;
+	});
+	result.m_NavigationSettingsLoaded = load(config.navigationSettings, Domain::NavigationSettings, "navigation settings",
+		[&](const auto& path, auto& error, auto& snapshot) {
+			VansNavigationSettings settings;
+			if (VansNavigationSettingsStorage::Load(path, settings, error, &snapshot) &&
+				documents.m_Settings.SetNavigationSettings(settings, &error)) return true;
 			result.m_NavigationSettingsError = error;
-			VANS_LOG_WARN("[ProjectSettings] Cannot read navigation settings: "
-				<< path << " (" << error << ")");
-		}
-		record(path, VansProjectDocumentDomain::NavigationSettings, snapshot, result.m_NavigationSettingsLoaded);
-	}
-
-	if (!config.collisionLayerSettings.empty())
-	{
-		const std::string path = projectRoot + config.collisionLayerSettings;
-		VansEngine::VansCollisionLayerConfig collisionLayers;
-		std::string error;
-		VansFileReadSnapshot snapshot;
-		const VansEngine::VansCollisionLayerLoadStatus status =
-			VansEngine::VansCollisionLayerStorage::Load(path, collisionLayers, error, &snapshot);
-		if (status == VansEngine::VansCollisionLayerLoadStatus::Loaded)
-		{
-			result.m_Documents.m_CollisionLayerDocument =
-				DecodeSerializedValueJson(VansEngine::VansCollisionLayerJsonCodec::Encode(collisionLayers));
-			result.m_Documents.m_CollisionLayers = std::move(collisionLayers);
-			result.m_Documents.m_HasCollisionLayerDocument = true;
-			VANS_LOG("[ProjectSettings] Loaded collision layers: " << path);
-		}
-		else
-			VANS_LOG_WARN("[ProjectSettings] Cannot read collision layers: " << path << " (" << error << ")");
-		record(path, VansProjectDocumentDomain::CollisionLayers, snapshot, result.m_Documents.m_HasCollisionLayerDocument);
-	}
-
-	if (!config.audioSettings.empty())
-	{
-		const std::string path = projectRoot + config.audioSettings;
-		VansEngine::VansAudioMixConfig audioMix;
-		std::string error;
-		VansFileReadSnapshot snapshot;
-		if (VansEngine::VansAudioMixConfigStorage::Load(path, audioMix, error, &snapshot))
-		{
-			result.m_Documents.m_AudioMixDocument =
-				DecodeSerializedValueJson(VansEngine::VansAudioMixConfigJsonCodec::Encode(audioMix));
-			result.m_Documents.m_HasAudioMixDocument = true;
-			VANS_LOG("[ProjectSettings] Loaded audio mix: " << path);
-		}
-		else
-			VANS_LOG_WARN("[ProjectSettings] Cannot read audio mix: " << path << " (" << error << ")");
-		record(path, VansProjectDocumentDomain::AudioMix, snapshot, result.m_Documents.m_HasAudioMixDocument);
-	}
+			return false;
+		});
+	documents.m_HasCollisionLayerDocument = load(config.collisionLayerSettings, Domain::CollisionLayers, "collision layers",
+		[&](const auto& path, auto& error, auto& snapshot) {
+			VansEngine::VansCollisionLayerConfig layers;
+			if (VansEngine::VansCollisionLayerStorage::Load(path, layers, error, &snapshot) !=
+				VansEngine::VansCollisionLayerLoadStatus::Loaded) return false;
+			documents.m_CollisionLayerDocument = DecodeSerializedValueJson(VansEngine::VansCollisionLayerJsonCodec::Encode(layers));
+			documents.m_CollisionLayers = std::move(layers);
+			return true;
+		});
+	documents.m_HasAudioMixDocument = load(config.audioSettings, Domain::AudioMix, "audio mix",
+		[&](const auto& path, auto& error, auto& snapshot) {
+			VansEngine::VansAudioMixConfig mix;
+			if (!VansEngine::VansAudioMixConfigStorage::Load(path, mix, error, &snapshot)) return false;
+			documents.m_AudioMixDocument = DecodeSerializedValueJson(VansEngine::VansAudioMixConfigJsonCodec::Encode(mix));
+			return true;
+		});
 
 	std::string gafError;
 	std::array<VansFileReadSnapshot, 4> gafSnapshots;

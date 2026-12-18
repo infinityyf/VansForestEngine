@@ -380,12 +380,17 @@ void VisitBuiltInShaderPrograms(VansShaderTargetCapabilities target, VansBuiltIn
     };
     RegisterGraphicsShader("TransmissionGlassCapture", std::move(glassCapture), VansPass::TRANSPARENCY_CAPTURE);
 
-    RegisterGraphicsShader("Deferred", {
-        "Deferred",
-        "EngineAssets/Shaders/Deferred",
-        VK_FALSE, VK_FALSE, VK_COMPARE_OP_NEVER, VK_CULL_MODE_NONE,
-        0, false, false, 2
-    }, VansPass::DEFERRED);
+    VansShaderEntry lighting{"Deferred", "EngineAssets/Shaders/Deferred",
+        VK_FALSE, VK_FALSE, VK_COMPARE_OP_NEVER, VK_CULL_MODE_NONE, 0, false, false, 2};
+    const auto surface = [&](const char* name, const char* pass, const char* vertex, const char* fragment) {
+        lighting.explicitStageFiles = {{VK_SHADER_STAGE_VERTEX_BIT, vertex}, {VK_SHADER_STAGE_FRAGMENT_BIT, fragment}};
+        RegisterGraphicsShader(name, lighting, pass);
+    };
+    surface("Deferred", VansPass::DEFERRED, "Standard.vert", "Deferred.frag");
+    surface("DeferredThin", VansPass::THIN, "Thin.vert", "Thin.frag");
+    // 调试只替换显示颜色。第二个附件输出透明黑，保留主光照的漫反射历史。
+    lighting.colorAttachmentBlends = {"alpha", "alpha"};
+    surface("DeferredProbe", VansPass::PROBE_VIEW, "Deferred.vert", "ProbeView.frag");
 
     RegisterGraphicsShader("Postprocess", {
         "Postprocess",
@@ -393,6 +398,12 @@ void VisitBuiltInShaderPrograms(VansShaderTargetCapabilities target, VansBuiltIn
         VK_TRUE, VK_FALSE, VK_COMPARE_OP_ALWAYS, VK_CULL_MODE_NONE,
         0, false
     }, VansPass::POST_PROCESS);
+
+    RegisterGraphicsShader("ForestUI", {
+        "ForestUI", "EngineAssets/Shaders/ForestUI",
+        VK_FALSE, VK_FALSE, VK_COMPARE_OP_ALWAYS, VK_CULL_MODE_NONE,
+        8, false, false, 1
+    });
 
     RegisterGraphicsShader("SkyMotionVector", {
         "SkyMotionVector",

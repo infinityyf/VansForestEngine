@@ -307,6 +307,7 @@ namespace VansGraphics
 		DEFERRED_BINDING_AMBIENT_SKY_CACHE_Z = 37,
 		DEFERRED_BINDING_AMBIENT_SKY_CACHE_PARAMS = 38,
         DEFERRED_BINDING_TREE_LOCAL_VISIBILITY = 39,
+        DEFERRED_BINDING_MATERIAL_TILES = 40,
 	};
 
 	// --- Atmosphere Compute Pass ---
@@ -500,6 +501,7 @@ namespace VansGraphics
         SSS_BINDING_WORLD_SHADOW_PARAMS = 9,
         SSS_BINDING_RECEIVER_MATERIAL = 10,
         SSS_BINDING_TERRAIN_HEIGHT_OFFSET = 11,
+        SSS_BINDING_MATERIAL_TILES = 12,
 	};
 
 	enum CascadeShadowMinMaxPassBinding : uint32_t

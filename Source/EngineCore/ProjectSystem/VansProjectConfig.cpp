@@ -3,8 +3,8 @@
 #include "Storage/VansProjectConfigStorage.h"
 #include "../AssetCore/Storage/VansFileStorage.h"
 #include "../Util/VansLog.h"
+#include "../Util/VansFileFingerprint.h"
 
-#include <algorithm>
 #include <chrono>
 #include <ctime>
 #include <filesystem>
@@ -91,73 +91,42 @@ bool VansProjectConfig::SaveToFile(const std::string& filePath) const
 	return true;
 }
 
+std::string VansProjectConfig::UserKey() const
+{
+	const auto identity = projectName + '\0' + createdAt;
+	return "Products/" + std::to_string(ComputeMemoryFnv1a64(identity.data(), identity.size()));
+}
+
 namespace RecentProjects
 {
-static constexpr int kMaxRecent = 20;
-
-std::string GetRecentProjectsFilePath()
+static std::vector<RecentProjectEntry> Refresh(const RecentProjectEntry* opened)
 {
+	VansScopedIOContext io(VansIODomain::UserPreference, "RecentProjects.Refresh");
+	std::vector<RecentProjectEntry> entries;
 #ifdef _WIN32
-	char appData[MAX_PATH]{};
-	if (SUCCEEDED(SHGetFolderPathA(NULL, CSIDL_APPDATA, NULL, 0, appData)))
+	wchar_t appData[MAX_PATH]{};
+	if (SUCCEEDED(SHGetFolderPathW(nullptr, CSIDL_APPDATA, nullptr, 0, appData)) && *appData)
 	{
-		fs::path directory = fs::path(appData) / "ForestEngine";
-		fs::create_directories(directory);
-		return (directory / "RecentProjects.json").string();
+		const auto file = fs::path(appData) / "ForestEngine" / "RecentProjects.json";
+		std::string error;
+		if (!VansProjectConfigStorage::RefreshRecentProjects(file, entries, error, opened))
+			VANS_LOG_WARN("[ProjectConfig] Cannot refresh recent projects: " << error);
+		return entries;
 	}
 #endif
-	return "RecentProjects.json";
+	VANS_LOG_WARN("[ProjectConfig] Roaming profile unavailable");
+	return entries;
 }
 
 std::vector<RecentProjectEntry> Load()
 {
-	VansScopedIOContext ioContext(
-		VansIODomain::UserPreference, "RecentProjects.Load", true);
-	std::vector<RecentProjectEntry> entries;
-	std::string error;
-	const auto path = GetRecentProjectsFilePath();
-	if (!VansProjectConfigStorage::LoadRecentProjects(path, entries, error))
-	{
-		std::error_code statusError;
-		if (fs::exists(path, statusError))
-			VANS_LOG_WARN("[ProjectConfig] Cannot refresh recent projects: " << error);
-	}
-	return entries;
+	return Refresh(nullptr);
 }
 
-void Save(const std::vector<RecentProjectEntry>& entries)
+void AddOrUpdate(const std::string& name, const std::string& projectPath, const std::string& engineVersion)
 {
-	VansScopedIOContext ioContext(
-		VansIODomain::UserPreference, "RecentProjects.Save", true);
-	const std::string path = GetRecentProjectsFilePath();
-	std::string error;
-	if (!VansProjectConfigStorage::SaveRecentProjects(path, entries, kMaxRecent, error))
-		VANS_LOG_ERROR("[ProjectConfig] " << error);
-}
-
-void AddOrUpdate(
-	const std::string& name,
-	const std::string& projectPath,
-	const std::string& engineVersion)
-{
-	auto entries = Load();
-
-	entries.erase(
-		std::remove_if(entries.begin(), entries.end(),
-			[&](const RecentProjectEntry& entry) { return entry.path == projectPath; }),
-		entries.end());
-
-	RecentProjectEntry newEntry;
-	newEntry.name = name;
-	newEntry.path = projectPath;
-	newEntry.lastOpened = NowISO8601();
-	newEntry.engineVersion = engineVersion;
-	entries.insert(entries.begin(), std::move(newEntry));
-
-	if (static_cast<int>(entries.size()) > kMaxRecent)
-		entries.resize(kMaxRecent);
-
-	Save(entries);
+	const RecentProjectEntry opened{name, projectPath, NowISO8601(), engineVersion};
+	Refresh(&opened);
 }
 }
 } // namespace Vans

@@ -1,10 +1,9 @@
 #include "VansPackageManifest.h"
 
-#include "../AssetCore/Storage/VansStagedFileTransaction.h"
+#include "../AssetCore/Storage/VansFileStorage.h"
 #include "../IOCore/VansReadFile.h"
 
-#include <chrono>
-#include <fstream>
+#include <algorithm>
 #include <nlohmann/json.hpp>
 #include <system_error>
 
@@ -15,26 +14,12 @@ namespace
 constexpr const char* PackageFormat = "ForestGamePackage";
 constexpr std::uint64_t MaxPackageManifestBytes = 1024 * 1024;
 
-bool IsPortableRelativePath(const std::string& value, bool allowEmpty)
+bool IsPortableRelativePath(const std::string& value)
 {
-    if (value.empty())
-        return allowEmpty;
-
-    const std::filesystem::path path(value);
-    if (path.is_absolute() || path.has_root_name() || path.has_root_directory())
+    if (value.empty() || value.find('\0') != std::string::npos)
         return false;
-    for (const std::filesystem::path& part : path)
-    {
-        if (part == "..")
-            return false;
-    }
-    return true;
-}
-
-std::filesystem::path MakeTemporaryPath(const std::filesystem::path& target)
-{
-    const auto nonce = std::chrono::steady_clock::now().time_since_epoch().count();
-    return target.parent_path() / (target.filename().string() + ".tmp." + std::to_string(nonce));
+    const auto path = std::filesystem::u8path(value);
+    return !path.has_root_path() && std::find(path.begin(), path.end(), "..") == path.end();
 }
 }
 
@@ -50,36 +35,21 @@ bool VansPackageManifestIO::Validate(const VansPackageManifest& manifest, std::s
         error = "Unsupported package startup mode: " + manifest.startupMode;
         return false;
     }
-    if (!IsPortableRelativePath(manifest.binaryRoot, false))
+    const std::pair<const char*, const std::string*> entries[] = {
+        {"binaryRoot", &manifest.binaryRoot}, {"scene", &manifest.scene},
+        {"contentArchive", &manifest.contentArchive}, {"resourcePlan", &manifest.resourcePlan},
+        {"resourcePlanReport", &manifest.resourcePlanReport}, {"shaderArtifacts", &manifest.shaderArtifacts}
+    };
+    for (const auto& [key, value] : entries)
     {
-        error = "Package binaryRoot must be a portable relative path";
-        return false;
+        if (value == &manifest.resourcePlanReport && value->empty())
+            continue;
+        if (!IsPortableRelativePath(*value))
+        {
+            error = std::string("Package ") + key + " must be a portable relative path";
+            return false;
+        }
     }
-    if (!IsPortableRelativePath(manifest.scene, false))
-    {
-        error = "Package scene must be a portable relative path";
-        return false;
-    }
-    if (!IsPortableRelativePath(manifest.contentArchive, false))
-    {
-        error = "Package contentArchive must be a portable relative path";
-        return false;
-    }
-    if (!IsPortableRelativePath(manifest.resourcePlan, false))
-    {
-        error = "Package resourcePlan must be a portable relative path";
-        return false;
-    }
-    if (!IsPortableRelativePath(manifest.resourcePlanReport, true))
-    {
-        error = "Package resourcePlanReport must be a portable relative path";
-        return false;
-    }
-	if (!IsPortableRelativePath(manifest.shaderArtifacts, false))
-	{
-		error = "Package shaderArtifacts must be a portable relative path";
-		return false;
-	}
     error.clear();
     return true;
 }
@@ -119,12 +89,13 @@ VansPackageManifestLoadResult VansPackageManifestIO::Load(const std::filesystem:
         result.manifest.resourcePlanReport = root.value("resourcePlanReport", std::string{});
 		result.manifest.shaderArtifacts = root.value("shaderArtifacts", std::string{});
         result.manifest.copiedFileCount = root.value("copiedFileCount", std::uint64_t{ 0 });
+        result.manifest.archiveIndexHash = root.value("archiveIndexHash", std::uint64_t{0});
         Validate(result.manifest, result.error);
         return result;
     }
     catch (const std::exception& exception)
     {
-        result.error = "Cannot parse package manifest '" + path.string() + "': " + exception.what();
+        result.error = "Cannot parse package manifest '" + path.u8string() + "': " + exception.what();
         return result;
     }
 }
@@ -136,14 +107,6 @@ bool VansPackageManifestIO::Save(
 {
     if (!Validate(manifest, error))
         return false;
-
-    std::error_code ec;
-    std::filesystem::create_directories(path.parent_path(), ec);
-    if (ec)
-    {
-        error = "Cannot create package manifest directory: " + ec.message();
-        return false;
-    }
 
     nlohmann::ordered_json root;
     root["format"] = PackageFormat;
@@ -158,25 +121,8 @@ bool VansPackageManifestIO::Save(
         root["resourcePlanReport"] = manifest.resourcePlanReport;
 	root["shaderArtifacts"] = manifest.shaderArtifacts;
     root["copiedFileCount"] = manifest.copiedFileCount;
+    root["archiveIndexHash"] = manifest.archiveIndexHash;
 
-    const std::filesystem::path temporaryPath = MakeTemporaryPath(path);
-    {
-        std::ofstream file(temporaryPath, std::ios::binary | std::ios::trunc);
-        if (!file)
-        {
-            error = "Cannot write temporary package manifest: " + temporaryPath.string();
-            return false;
-        }
-        file << root.dump(2) << '\n';
-        if (!file)
-        {
-            error = "Cannot flush temporary package manifest: " + temporaryPath.string();
-            return false;
-        }
-    }
-
-    VansStagedFileTransaction transaction;
-    transaction.Add({ path, temporaryPath });
-    return transaction.Publish(error);
+    return VansFileStorage::WriteAtomicBytes(path, root.dump(2) + '\n', error);
 }
 }

@@ -36,7 +36,8 @@ if(NOT zstd_hash STREQUAL "eb33e51f49a15e023950cd7825ca74a4a2b43db8354825ac24fc1
 endif()
 file(LOCK "${CMAKE_CURRENT_BINARY_DIR}/zstd.lock" GUARD FILE TIMEOUT 120)
 if(NOT EXISTS "${zstd_source}/.forest-extracted")
-    file(ARCHIVE_EXTRACT INPUT "${zstd_archive}" DESTINATION "${CMAKE_CURRENT_BINARY_DIR}")
+    file(ARCHIVE_EXTRACT INPUT "${zstd_archive}" DESTINATION "${CMAKE_CURRENT_BINARY_DIR}"
+        PATTERNS "zstd-1.5.7/lib/*" "zstd-1.5.7/COPYING" "zstd-1.5.7/LICENSE")
     file(TOUCH "${zstd_source}/.forest-extracted")
 endif()
 file(GLOB zstd_units "${zstd_source}/lib/common/*.c" "${zstd_source}/lib/decompress/*.c" "${zstd_source}/lib/compress/*.c")

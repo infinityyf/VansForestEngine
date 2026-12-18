@@ -881,19 +881,26 @@ void CalculateDirectLight(BRDFData brdfData, float directionalShadow,
     for (TileLightIterator _ptk = GetTilePointLights(_tileLightHdr); AdvanceTileLight(_ptk);)
     {
         uint i = _ptk.lightIndex;
+#else
+    for (uint i = 0u; i < uPointLightCount; ++i)
+    {
+#endif
         PointLightData pointLight = GetPointLight(int(i));
         vec3 lightDirection = pointLight.position.xyz - brdfData.positionWS;
         float distance = length(lightDirection);
         if (distance > pointLight.radius) continue;
 
         lightDirection /= distance;
+#ifdef TILE_LIGHT
         // 普通 DirectBRDF 对背面光源严格返回零，先排除后再执行只读采样。
         if (dot(brdfData.normal, lightDirection) <= 0.0) continue;
+#endif
         pointLight.color.rgb *= SampleSurfaceLightCookie(1 + int(i), brdfData.positionWS);
         float attenuation = 1.0 - (distance / pointLight.radius);
         attenuation *= attenuation;
 
         float shadowValue = SamplePointShadowMapBRDF(brdfData.positionWS, brdfData.normal, lightDirection, punctualShadowMap, int(i));
+#ifdef TILE_LIGHT
         if (IsPointShadowFallbackSelected(_tileLightHdr, i))
         {
             shadowValue = BlendPunctualShadowFallback(
@@ -901,6 +908,7 @@ void CalculateDirectLight(BRDFData brdfData, float directionalShadow,
                 SamplePunctualScreenSpaceShadow(brdfData.positionWS, brdfData.normal, lightDirection, distance),
                 0u, int(i));
         }
+#endif
         attenuation *= shadowValue;
 
 #ifdef IES_PROFILE_ENABLED
@@ -923,9 +931,14 @@ void CalculateDirectLight(BRDFData brdfData, float directionalShadow,
     }
 
     // 聚光灯
+#ifdef TILE_LIGHT
     for (TileLightIterator _spk = GetTileSpotLights(_tileLightHdr); AdvanceTileLight(_spk);)
     {
         uint i = _spk.lightIndex;
+#else
+    for (uint i = 0u; i < uSpotLightCount; ++i)
+    {
+#endif
         SpotLightData spotLight = GetSpotLight(int(i));
         vec3 lightDirection = spotLight.position.xyz - brdfData.positionWS;
         float distance = length(lightDirection);
@@ -933,7 +946,9 @@ void CalculateDirectLight(BRDFData brdfData, float directionalShadow,
 
         lightDirection /= distance;
         // 保留皮肤、植被等专用背面散射；此处仅是普通 PBR 的既有零贡献条件。
+#ifdef TILE_LIGHT
         if (dot(brdfData.normal, lightDirection) <= 0.0) continue;
+#endif
         float attenuation = 1.0 - (distance / spotLight.radius);
         attenuation *= attenuation;
 
@@ -946,6 +961,7 @@ void CalculateDirectLight(BRDFData brdfData, float directionalShadow,
         float coneAttenuation = clamp((coneAngle - outerConeAngle) / (innerConeAngle - outerConeAngle), 0.0, 1.0);
 
         float shadowValue = SampleSpotShadowMapBRDF(brdfData.positionWS, brdfData.normal, lightDirection, punctualShadowMap, int(i));
+#ifdef TILE_LIGHT
         if (IsSpotShadowFallbackSelected(_tileLightHdr, i))
         {
             shadowValue = BlendPunctualShadowFallback(
@@ -953,6 +969,7 @@ void CalculateDirectLight(BRDFData brdfData, float directionalShadow,
                 SamplePunctualScreenSpaceShadow(brdfData.positionWS, brdfData.normal, lightDirection, distance),
                 1u, int(i));
         }
+#endif
         attenuation *= shadowValue;
 
 #ifdef IES_PROFILE_ENABLED
@@ -975,18 +992,28 @@ void CalculateDirectLight(BRDFData brdfData, float directionalShadow,
         lightResult.directSpecular += specularResult;
     }
 
-    // RectLight (LTC) — TileLight 路径：仅遍历当前 tile 内的面光源
+#ifdef TILE_LIGHT
     if (_tileLightHdr.rectCount > 0u)
+#else
+    if (GetRectLightCount() > 0u)
+#endif
     {
         vec3 ltcF0_t = mix(brdfData.fresnel0, brdfData.albedo, brdfData.metallic);
         vec3 ltcDiffColor_t = brdfData.albedo * (1.0 - brdfData.metallic);
+#ifdef TILE_LIGHT
         for (TileLightIterator _rck = GetTileRectLights(_tileLightHdr); AdvanceTileLight(_rck);)
-    {
-        uint i = _rck.lightIndex;
+        {
+            uint i = _rck.lightIndex;
+#else
+        for (uint i = 0u; i < min(GetRectLightCount(), uint(MAX_RECT_LIGHTS)); ++i)
+        {
+#endif
             RectLightData rl = GetRectLight(int(i));
+#ifdef TILE_LIGHT
             if (!RectLightAffectsPosition(rl, brdfData.positionWS) ||
                 !RectLightMayReachReceiverSide(rl, brdfData.positionWS, brdfData.normal)) continue;
-        rl.color_twoSided.rgb *= SampleSurfaceLightCookie(LIGHT_COOKIE_RECT_OFFSET + int(i), brdfData.positionWS);
+#endif
+            rl.color_twoSided.rgb *= SampleSurfaceLightCookie(LIGHT_COOKIE_RECT_OFFSET + int(i), brdfData.positionWS);
             vec3 rectD = vec3(0.0);
             vec3 rectS = vec3(0.0);
             EvaluateRectLightLTC(
@@ -999,6 +1026,7 @@ void CalculateDirectLight(BRDFData brdfData, float directionalShadow,
             {
                 vec3 lightDirRect = normalize(rl.position_halfW.xyz - brdfData.positionWS);
                 float shadowVal = SampleRectShadowMapBRDF(brdfData.positionWS, brdfData.geometricNormal, lightDirRect, punctualShadowMap, int(i));
+#ifdef TILE_LIGHT
                 if (IsRectShadowFallbackSelected(_tileLightHdr, i))
                 {
                     float rectDistance = length(rl.position_halfW.xyz - brdfData.positionWS);
@@ -1007,6 +1035,7 @@ void CalculateDirectLight(BRDFData brdfData, float directionalShadow,
                         SampleRectScreenSpaceContactShadow(brdfData.positionWS, brdfData.normal, lightDirRect, rectDistance),
                         2u, int(i));
                 }
+#endif
                 rectD *= shadowVal;
                 rectS *= shadowVal;
             }
@@ -1014,117 +1043,4 @@ void CalculateDirectLight(BRDFData brdfData, float directionalShadow,
             lightResult.directSpecular += rectS;
         }
     }
-#else
-    // --- 原始 O(N) 全局循环路径（非 TILE_LIGHT 路径）---
-    // Point lights
-    for (uint i = 0; i < uPointLightCount; ++i)
-    {
-        PointLightData pointLight = GetPointLight(int(i));
-        pointLight.color.rgb *= SampleSurfaceLightCookie(1 + int(i), brdfData.positionWS);
-        vec3 lightDirection = pointLight.position.xyz - brdfData.positionWS;
-        float distance = length(lightDirection);
-        if (distance > pointLight.radius) continue;
-
-        lightDirection /= distance;
-        float attenuation = 1.0 - (distance / pointLight.radius);
-        attenuation *= attenuation;
-
-        float shadowValue = SamplePointShadowMapBRDF(brdfData.positionWS, brdfData.normal, lightDirection, punctualShadowMap, int(i));
-        attenuation *= shadowValue;
-
-#ifdef IES_PROFILE_ENABLED
-        int ptIESIdx = int(pointLight.iesProfileIndex);
-        if (ptIESIdx >= 0)
-        {
-            attenuation *= SampleIESProfile(ptIESIdx, lightDirection, vec3(0.0, -1.0, 0.0));
-        }
-#endif
-
-        vec3 diffuseResult = vec3(0);
-        vec3 specularResult = vec3(0);
-        DirectBRDF(brdfData, lightDirection, diffuseResult, specularResult);
-        diffuseResult *= pointLight.color.rgb * pointLight.intensity * attenuation;
-        specularResult *= pointLight.color.rgb * pointLight.intensity * attenuation;
-
-        lightResult.directDiffuse += diffuseResult;
-        lightResult.directSpecular += specularResult;
-    }
-
-    // Spot lights
-    for (uint i = 0; i < uSpotLightCount; ++i)
-    {
-        SpotLightData spotLight = GetSpotLight(int(i));
-        spotLight.color.rgb *= SampleSurfaceLightCookie(LIGHT_COOKIE_SPOT_OFFSET + int(i), brdfData.positionWS);
-        vec3 lightDirection = spotLight.position.xyz - brdfData.positionWS;
-        float distance = length(lightDirection);
-        if (distance > spotLight.radius) continue;
-
-        lightDirection /= distance;
-        float attenuation = 1.0 - (distance / spotLight.radius);
-        attenuation *= attenuation;
-
-        float coneAngle = dot(normalize(spotLight.direction.xyz), normalize(lightDirection));
-        if (coneAngle < cos(spotLight.outerConeAngle)) continue;
-
-        float innerConeAngle = cos(spotLight.innerConeAngle);
-        float outerConeAngle = cos(spotLight.outerConeAngle);
-        float coneAttenuation = clamp((coneAngle - outerConeAngle) / (innerConeAngle - outerConeAngle), 0.0, 1.0);
-
-        float shadowValue = SampleSpotShadowMapBRDF(brdfData.positionWS, brdfData.normal, lightDirection, punctualShadowMap, int(i));
-        attenuation *= shadowValue;
-
-#ifdef IES_PROFILE_ENABLED
-        int spIESIdx = int(spotLight.iesProfileIndex);
-        if (spIESIdx >= 0)
-        {
-            attenuation *= SampleIESProfile(spIESIdx, lightDirection, spotLight.direction.xyz)
-                         * spotLight.iesIntensityScale;
-        }
-#endif
-
-        vec3 diffuseResult = vec3(0);
-        vec3 specularResult = vec3(0);
-        DirectBRDF(brdfData, lightDirection, diffuseResult, specularResult);
-        diffuseResult *= spotLight.color.rgb * spotLight.intensity * attenuation * coneAttenuation;
-        specularResult *= spotLight.color.rgb * spotLight.intensity * attenuation * coneAttenuation;
-
-        lightResult.directDiffuse += diffuseResult;
-        lightResult.directSpecular += specularResult;
-    }
-#endif // TILE_LIGHT
-
-    // ── RectLight (LTC) ──────────────────────────────────────────────────
-    // 非 TILE_LIGHT 路径：全量遍历。TILE_LIGHT 路径已在上面分格内联处理。
-#ifndef TILE_LIGHT
-    {
-        uint rectCount = GetRectLightCount();
-        if (rectCount > 0u)
-        {
-            vec3 ltcF0 = mix(brdfData.fresnel0, brdfData.albedo, brdfData.metallic);
-            vec3 ltcDiffColor = brdfData.albedo * (1.0 - brdfData.metallic);
-            for (uint i = 0u; i < rectCount && i < uint(MAX_RECT_LIGHTS); ++i)
-            {
-                RectLightData rl = GetRectLight(int(i));
-        rl.color_twoSided.rgb *= SampleSurfaceLightCookie(LIGHT_COOKIE_RECT_OFFSET + int(i), brdfData.positionWS);
-                vec3 rectD = vec3(0.0);
-                vec3 rectS = vec3(0.0);
-                EvaluateRectLightLTC(
-                    rl,
-                    brdfData.normal, brdfData.viewDirection, brdfData.positionWS,
-                    brdfData.roughness, ltcDiffColor, ltcF0,
-                    rectD, rectS);
-                uint shadowMetaIndex = rl.shadowMetaIndex;
-                if (shadowMetaIndex != INVALID_SHADOW_INDEX)
-                {
-                    vec3 lightDirRect = normalize(rl.position_halfW.xyz - brdfData.positionWS);
-                    float shadowVal = SampleRectShadowMapBRDF(brdfData.positionWS, brdfData.geometricNormal, lightDirRect, punctualShadowMap, int(i));
-                    rectD *= shadowVal;
-                    rectS *= shadowVal;
-                }
-                lightResult.directDiffuse  += rectD;
-                lightResult.directSpecular += rectS;
-            }
-        }
-    }
-#endif // !TILE_LIGHT
 }

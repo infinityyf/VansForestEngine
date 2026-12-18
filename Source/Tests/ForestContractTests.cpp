@@ -38,6 +38,8 @@ bool RunOfficeMaleLocalAnimatorProjectContract(const std::string&, const std::st
 #include "RenderTexturePreviewGpuContractTests.h"
 #include "EditorPresentationGpuContractTests.h"
 #include "../Graphics/Vulkan/VansVKFunctions.h"
+#include "../EngineCore/RenderCore/VulkanCore/VansVKDevice.h"
+#include "../EngineCore/RuntimeCore/VansRuntimePhaseGuard.h"
 #if defined(VANS_HAS_STREAMLINE)
 #include "../Graphics/Vulkan/VansStreamlineMatrix.h"
 #include <sl_matrix_helpers.h>
@@ -221,6 +223,7 @@ bool RunOfficeMaleLocalAnimatorProjectContract(const std::string&, const std::st
 #include "../EngineCore/AnimationCore/VansPoseMath.h"
 #include "../EngineCore/AnimationCore/VansAnimationLayer.h"
 #include "../EngineCore/AnimationCore/VansSkinnedMeshLoader.h"
+#include "../EngineCore/AssetCore/Importers/VansAssimpMeshTransform.h"
 #include "../EngineCore/AnimationCore/Retargeting/VansRetargetProcessor.h"
 #include "../EngineCore/AnimationCore/Storage/VansAnimationRigStorage.h"
 #include "../EngineCore/AnimationCore/Storage/VansBoneMaskStorage.h"
@@ -255,15 +258,15 @@ bool RunOfficeMaleLocalAnimatorProjectContract(const std::string&, const std::st
 #include "../EngineCore/ProjectSystem/Storage/VansProjectConfigStorage.h"
 #include "../EngineCore/RuntimeUI/VansUIAssetResolver.h"
 #include "../EngineCore/RuntimeUI/Public/VansUIEvents.h"
+#include "../EngineCore/RuntimeUI/Public/VansUISystem.h"
+#include "../EngineCore/RuntimeUI/Public/VansUIScreenManager.h"
 #include "../EngineCore/RuntimeUI/Public/VansUIScreen.h"
 #include "../EngineCore/RuntimeUI/Public/VansUIViewModel.h"
 #include "../EngineCore/RuntimeUI/Public/VansUIElementHandle.h"
 #include "../EngineCore/RuntimeUI/Public/VansUIRuntimeHandles.h"
-#include "../EngineCore/RuntimeUI/Private/Noesis/VansNoesisDocument.h"
-#include <NsGui/IntegrationAPI.h>
-#include <NsGui/Button.h>
-#include <NsGui/Grid.h>
-#include <NsGui/TextBlock.h>
+#include "../EngineCore/RuntimeUI/Core/VansUIRetainedDocument.h"
+#include "../EngineCore/UICompiler/VansUICompiler.h"
+#include "../EngineCore/UICompiler/VansUIAuthoring.h"
 #include "../EngineCore/ScriptCore/VansLuaUIBridge.h"
 #include "../EngineCore/ScriptCore/VansLuaValueConverter.h"
 #include "../EngineCore/ScriptCore/VansScriptComponentReader.h"
@@ -662,6 +665,70 @@ bool TestEditorFrameConsumerContract()
     }
     std::cout << "EDITOR_FRAME_CONSUMER_PASS ordered=1 thread=render success_failure_exception=5\n";
     return true;
+}
+
+// This device-only fixture has a real window and no frame in flight or renderer thread.
+void TestRuntimeSwapchainRecovery(VansGraphics::VansVKDevice& device)
+{
+	auto& surface = device.GetSurface();
+	const auto extent = surface.m_VansVKSwapChainImageExtent;
+	const auto rebuild = [&] {
+		return surface.CreateVulkanSwapChain(device.GetPhysicalDevice(), device.GetLogicDevice(), extent);
+	};
+	const auto caps = VansGraphics::vkGetPhysicalDeviceSurfaceCapabilitiesKHR;
+	const auto create = VansGraphics::vkCreateSwapchainKHR;
+	const auto images = VansGraphics::vkGetSwapchainImagesKHR;
+	const auto view = VansGraphics::vkCreateImageView;
+	Vans::VansRuntimePhaseGuard restore([&] {
+		VansGraphics::vkGetPhysicalDeviceSurfaceCapabilitiesKHR = caps;
+		VansGraphics::vkCreateSwapchainKHR = create;
+		VansGraphics::vkGetSwapchainImagesKHR = images;
+		VansGraphics::vkCreateImageView = view;
+	});
+	const auto original = surface.GetSwapChainImageView(0);
+	VansGraphics::vkGetPhysicalDeviceSurfaceCapabilitiesKHR = [](VkPhysicalDevice, VkSurfaceKHR, VkSurfaceCapabilitiesKHR*) {
+		return VK_ERROR_SURFACE_LOST_KHR;
+	};
+	if (rebuild() || !surface.m_VansVKImageCount || surface.GetSwapChainImageView(0) != original)
+		throw std::runtime_error("Preflight failure retired the active swapchain");
+	VansGraphics::vkGetPhysicalDeviceSurfaceCapabilitiesKHR = caps;
+
+	static bool suppliedOld;
+	suppliedOld = false;
+	VansGraphics::vkCreateSwapchainKHR = [](VkDevice, const VkSwapchainCreateInfoKHR* info,
+		const VkAllocationCallbacks*, VkSwapchainKHR*) {
+		suppliedOld = info->oldSwapchain != VK_NULL_HANDLE;
+		return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+	};
+	if (rebuild() || !suppliedOld || surface.m_VansVKImageCount)
+		throw std::runtime_error("Create failure did not retire the old swapchain");
+	if (rebuild() || suppliedOld)
+		throw std::runtime_error("Retry reused a retired swapchain");
+	VansGraphics::vkCreateSwapchainKHR = create;
+	VansGraphics::vkGetSwapchainImagesKHR = [](VkDevice, VkSwapchainKHR, uint32_t*, VkImage*) {
+		return VK_ERROR_OUT_OF_HOST_MEMORY;
+	};
+	if (rebuild() || surface.m_VansVKImageCount)
+		throw std::runtime_error("Image enumeration failure published a swapchain");
+	VansGraphics::vkGetSwapchainImagesKHR = images;
+	if (!rebuild()) throw std::runtime_error("Swapchain retry failed");
+
+	static PFN_vkCreateImageView realView;
+	static uint32_t remaining;
+	realView = view;
+	remaining = surface.m_VansVKImageCount > 1 ? 1u : 0u;
+	VansGraphics::vkCreateImageView = [](VkDevice d, const VkImageViewCreateInfo* info,
+		const VkAllocationCallbacks* allocator, VkImageView* out) {
+		if (!remaining) return VK_ERROR_OUT_OF_HOST_MEMORY;
+		--remaining;
+		return realView(d, info, allocator, out);
+	};
+	if (rebuild() || surface.m_VansVKImageCount)
+		throw std::runtime_error("Failed image view leaked a partial swapchain");
+	VansGraphics::vkCreateImageView = view;
+	if (!rebuild() || !surface.m_VansVKImageCount || !surface.GetSwapChainImageView(0))
+		throw std::runtime_error("Cannot rebuild after image view failure");
+	std::cout << "RUNTIME_SWAPCHAIN_RECOVERY_PASS preflight create retry images view" << std::endl;
 }
 
 bool TestRenderSystemLifecycleContract()
@@ -2896,6 +2963,17 @@ bool TestRenderProfileCaptureContract()
 			"Incomplete report was accepted or performed a GPU memory read")) return false;
 	}
 	if (!Expect(!profiler.GetStableCapture().IsActive(), "Automation teardown retained capture state")) return false;
+    const auto verifyArtifact = [&](const char* name, const std::string& bytes, bool newline) {
+        const auto path = temporary.path / name;
+        std::string saved, error;
+        return Vans::VansProfileCapture::WriteArtifact(path, bytes, newline) &&
+            Vans::VansFileStorage::ReadAllBytes(path, saved, error) && saved == (newline ? bytes + '\n' : bytes);
+    };
+    if (!Expect(verifyArtifact("gpu_memory_snapshot.json", R"({"source":"VMA"})", true) &&
+        verifyArtifact("gpu_allocation_map.json", "{\n}\n", true) &&
+        verifyArtifact("final_display.png", std::string("\x89PNG\r\n\x1a\n\0", 9), false) &&
+        !Vans::VansProfileCapture::WriteArtifact(temporary.path, "{}"),
+        "Diagnostic output changed bytes or ignored a failed write")) return false;
 	profiler.SetPaused(false);
 	profiler.SetCaptureEnabled(false);
 #endif
@@ -3619,6 +3697,23 @@ bool TestSkinDefaultTextureContract()
 
 bool TestAssetPolicies()
 {
+    using namespace Vans::AssimpMesh;
+    aiMatrix4x4 root;
+    root.a4 = 1.0e-4f;
+    root.d2 = -1.0e-4f;
+    if (!Expect(IsNearlyIdentity(root), "Assimp identity tolerance must include both endpoints"))
+        return false;
+    root.b2 = 1.0002f;
+    if (!Expect(!IsNearlyIdentity(root), "Scaled mesh node cannot be an identity transform"))
+        return false;
+    for (const auto* forced : { "BakeSkinned", "bakeSkinnedMeshes", "BAKEALL", "bakeNodeTransform" })
+        if (!Expect(ParseNodePolicy(forced) == NodePolicy::Bake, "Explicit mesh bake policy was lost"))
+            return false;
+    if (!Expect(ParseNodePolicy("") == NodePolicy::Automatic && ParseNodePolicy("AuTo") == NodePolicy::Automatic &&
+        ParseNodePolicy("Automatic") == NodePolicy::Automatic && ParseNodePolicy("other") == NodePolicy::Preserve,
+        "Mesh auto policy and unknown policy must stay distinct"))
+        return false;
+
     TemporaryDirectory temporary;
     const fs::path assetsRoot = temporary.path / "Assets";
     const fs::path artifactRoot = temporary.path / "Library" / "Artifacts";
@@ -8549,17 +8644,20 @@ bool TestAnimationSocketAttachmentAuthoringContract()
 bool TestUIElementPropertyContract()
 {
 	VANS_INIT_MAIN_THREAD();
-	Noesis::GUI::Init();
-	struct NoesisLifetime { ~NoesisLifetime() { Noesis::GUI::Shutdown(); } } lifetime;
-	Noesis::Ptr<Noesis::Button> button = *new Noesis::Button();
-	button->SetName("ActionButton");
-	button->SetContent(u8"开始游戏");
-	VansRuntime::VansNoesisDocument document({}, button, "UIElementPropertyContract", nullptr);
-	auto element = document.FindElement("ActionButton");
+	VansRuntime::VansUIBlueprint blueprint;
+	std::string error;
+	if (!VansRuntime::VansUICompiler::Compile(R"(<Grid xmlns="urn:forest:ui:2" Name="Panel">
+		<Button Name="ActionButton" Content="开始游戏"/>
+		<TextBlock Name="Label" Text="Label before"/>
+		<Button Name="Visual"><Grid/></Button>
+	</Grid>)", blueprint, error)) return Expect(false,error.c_str());
+	auto document = VansRuntime::VansUIRetainedDocument::Create(blueprint,"UIElementPropertyContract",{},error);
+	if (!document) return Expect(false,error.c_str());
+	auto element = document->FindElement("ActionButton");
 	std::string original;
 	if (!Expect(element.IsValid() && element.GetText() == u8"开始游戏" &&
 		element.TryGetProperty("Content", original) && original == u8"开始游戏",
-		"Noesis Button content was not readable as the original UTF-8 text")) return false;
+		"Button content was not readable as the original UTF-8 text")) return false;
 	if (!Expect(element.SetProperty("Text", "Timeline Override") && element.GetText() == "Timeline Override" &&
 		element.SetProperty("Text", original) && element.GetText() == u8"开始游戏",
 		"UI element text override did not restore the original Button content")) return false;
@@ -8596,18 +8694,14 @@ bool TestUIElementPropertyContract()
 			!element.SetProperty(property, "nan") && !element.SetProperty(property, "inf"),
 			"Automatic layout property did not survive override/restore or rejected non-finite input")) return false;
 	}
-	Noesis::Ptr<Noesis::TextBlock> text = *new Noesis::TextBlock();
-	text->SetName("Label");text->SetText("Label before");
-	VansRuntime::VansNoesisDocument textDocument({}, text, "UIElementTextContract", nullptr);
-	auto textElement = textDocument.FindElement("Label");
+	auto textElement = document->FindElement("Label");
 	if (!Expect(textElement.SetProperty("Text", "Label after") && textElement.GetText() == "Label after",
 		"TextBlock property operation changed")) return false;
-	Noesis::Ptr<Noesis::Grid> panel = *new Noesis::Grid();panel->SetName("Panel");
-	VansRuntime::VansNoesisDocument panelDocument({}, panel, "UIElementPanelContract", nullptr);
-	auto panelElement = panelDocument.FindElement("Panel");
+	auto panelElement = document->FindElement("Panel");
 	if (!Expect(!panelElement.SetProperty("Text", "not a text target") &&
 		!panelElement.TryGetProperty("Text", original), "Non-text UI target was accepted as readable text")) return false;
-	button->SetContent(panel.GetPtr());
+	element = document->FindElement("Visual");
+	if (!Expect(element.IsValid(),"Visual content button missing")) return false;
 	if (!Expect(!element.TryGetProperty("Content", original), "Visual Button content was flattened into an empty text restore value")) return false;
 	std::cout << "UI_ELEMENT_PROPERTIES_PASS button_text_utf8=1 restore=1 textblock=1 opaque_text_rejected=1 invalid_numeric=5 visibility=1 visibility_restore_states=3 auto_layout_restore=4 unsupported=1\n";
 	return true;
@@ -8681,8 +8775,6 @@ bool TestUIScreenViewModelLifetimeContract()
 		VansRuntime::VansUIElementHandle FindElement(const std::string&) override { return {}; }
 		const std::string& GetSourcePath() const override { return path; }
 		void Update(double) override {}
-		void RenderOffscreen() override {}
-		void Render() override {}
 	};
 	auto document = std::make_shared<VansUIScreenLifetimeDocument>();
 	auto first = std::make_shared<VansRuntime::VansUIViewModel>();
@@ -10188,15 +10280,17 @@ bool TestAnimationGraphSharedSubgraphCacheContract()
         "Animation graph evaluation cache was not reset for the next frame");
 }
 
+fs::path FixtureWorkspace(const char* project = "AnimationV2Project")
+{
+    auto path = fs::current_path();
+    while (!fs::is_directory(path / project) && path != path.root_path())
+        path = path.parent_path();
+    return path;
+}
+
 bool TestCurrentProjectTimelineAssetsContract()
 {
-	fs::path workspace = fs::current_path();
-	for (int depth = 0; depth < 5 && !fs::exists(workspace / "AnimationV2Project"); ++depth)
-	{
-		if (!workspace.has_parent_path() || workspace.parent_path() == workspace)
-			break;
-		workspace = workspace.parent_path();
-	}
+	const auto workspace = FixtureWorkspace();
 	if (!fs::exists(workspace / "AnimationV2Project"))
 		return true;
 
@@ -10255,13 +10349,7 @@ bool TestAnimationProjectAnimatorAssetsCanonicalContract()
 {
     using namespace VansGraphics;
 
-    fs::path workspace = fs::current_path();
-    for (int depth = 0; depth < 5 && !fs::exists(workspace / "AnimationV2Project"); ++depth)
-    {
-        if (!workspace.has_parent_path() || workspace.parent_path() == workspace)
-            break;
-        workspace = workspace.parent_path();
-    }
+    const auto workspace = FixtureWorkspace();
     if (!fs::exists(workspace / "AnimationV2Project"))
         return true;
 
@@ -10525,79 +10613,84 @@ bool TestAnimationProjectAnimatorAssetsCanonicalContract()
     return true;
 }
 
+
+bool LoadRetargetSkeleton(const fs::path& modelPath, VansGraphics::Skeleton& skeleton, std::string& error)
+{
+    using namespace VansGraphics;
+	Vans::VansAssetMeta meta;
+	if (!Vans::VansAssetMetaStorage::Load(
+		Vans::VansAssetMeta::MetaPathFor(modelPath), meta, error))
+		return false;
+	Assimp::Importer importer;
+	const aiScene* scene = importer.ReadFile(
+		modelPath.string(), aiProcess_Triangulate | aiProcess_FlipUVs | aiProcess_GenNormals);
+	if (!scene)
+	{
+		error = importer.GetErrorString();
+		return false;
+	}
+	VansSkinnedMeshLoader::ExtractSkeleton(
+		scene, skeleton, 1.0f, Vans::ReadSkeletalMeshImportSettings(meta));
+	if (skeleton.bones.empty())
+	{
+		error = "model has no Skeleton";
+		return false;
+	}
+	return true;
+}
+
+std::vector<glm::mat4> RetargetModelTransforms(const VansGraphics::Skeleton& skeleton,
+    std::vector<glm::mat4> locals)
+{
+    for (const int index : skeleton.topologicalOrder)
+    {
+        const int parent = skeleton.bones[index].parentIndex;
+        if (parent >= 0) locals[index] = locals[parent] * locals[index];
+    }
+    return locals;
+}
+
 bool TestAnimationV2RetargetSceneContract()
 {
 	using namespace VansGraphics;
-
-	fs::path workspace = fs::current_path();
-	for (int depth = 0; depth < 5 && !fs::exists(workspace / "AnimationV2Project"); ++depth)
-	{
-		if (!workspace.has_parent_path() || workspace.parent_path() == workspace)
-			break;
-		workspace = workspace.parent_path();
-	}
-	const fs::path scenePath =
-		workspace / "AnimationV2Project" / "Scenes" / "MainScene.json";
-	if (!fs::exists(scenePath))
-		return true;
-
+	const auto workspace = FixtureWorkspace();
+	const auto demo = workspace / "DemoHallProject";
+	const auto als = workspace / "AnimationV2Project";
 	nlohmann::json scene;
-	std::ifstream input(scenePath);
-	if (!Expect(input.good(), "AnimationV2 MainScene could not be opened"))
-		return false;
-	try
+	for (const auto& path : {als / "Scenes/MainScene.json", demo / "Scenes/DemoHall.json"})
 	{
-		input >> scene;
-	}
-	catch (...)
-	{
-		return Expect(false, "AnimationV2 MainScene is not valid JSON");
-	}
-
-	std::unordered_set<std::string> validatedCharacters;
-	if (!Expect(scene.contains("entities") && scene.at("entities").is_array(),
-		"AnimationV2 MainScene has no entities array"))
-	{
-		return false;
-	}
-	for (const nlohmann::json& entity : scene.at("entities"))
-	{
-		for (const nlohmann::json& component :
-			 entity.value("components", nlohmann::json::array()))
+		std::ifstream input(path);
+		scene = nlohmann::json::parse(input, nullptr, false);
+		if (!Expect(scene.contains("entities") && scene.at("entities").is_array(),
+			("Missing retarget scene entities: " + path.string()).c_str())) return false;
+		const bool swat = path.parent_path().parent_path() == als;
+		std::unordered_set<std::string> validated;
+		for (const auto& entity : scene.at("entities"))
 		{
-			if (component.value("type", "") != "Animation" ||
-				!component.contains("data") || !component["data"].is_object())
+			for (const auto& component : entity.at("components"))
 			{
-				continue;
+				if (component.value("type", "") != "Animation") continue;
+				const auto& animation = component.at("data");
+				const auto name = animation.value("name", "");
+				if (swat ? name != "SWAT_ALS" : name != "Survival" && name != "SurvivalAnimationPreview")
+					continue;
+				const auto& retarget = animation.at("retarget");
+				if (!Expect(animation.contains("rig") && animation.value("root_motion", false)
+					&& retarget.value("enabled", false) && retarget.contains("source_model")
+					&& retarget.contains("source_animator") && retarget.contains("profile")
+					&& (swat ? retarget.value("runtime_mode", "") == "source_proxy" : !retarget.contains("runtime_mode"))
+					&& !retarget.contains("cache_policy") && !animation.contains("foot_placement"),
+					"Retargeted character configuration is incomplete")) return false;
+				validated.insert(name);
 			}
-			const nlohmann::json& animation = component["data"];
-			const std::string name = animation.value("name", "");
-			if (name != "TwinBlast" && name != "SWAT" && name != "Survival")
-				continue;
-			if (!Expect(animation.contains("retarget")
-				&& animation.contains("rig")
-				&& animation.value("root_motion", false)
-				&& animation.at("retarget").value("enabled", false)
-				&& !animation.at("retarget").contains("runtime_mode")
-				&& !animation.at("retarget").contains("cache_policy")
-				&& !animation.contains("foot_placement"),
-				"AnimationV2 retargeted character configuration is incomplete"))
-			{
-				return false;
-			}
-			validatedCharacters.insert(name);
 		}
-	}
-	if (!Expect(validatedCharacters.size() == 3,
-		"AnimationV2 must configure TwinBlast, SWAT, and Survival for retargeted root motion"))
-	{
-		return false;
+		if (!Expect(validated.size() == (swat ? 1 : 2), "Expected active SWAT and Survival retarget fixtures")) return false;
 	}
 
-	constexpr const char* kSurvivalEntityGuid = "0c3a065a-e695-4f25-b8d5-6d83bcce00af";
-	constexpr const char* kSurvivalAnimationGuid = "b838475c-7e7f-479a-b677-e5dea83c2fff";
-	constexpr const char* kBackAxeSocketGuid = "5e6b4b56-6b5a-464e-9257-29129b7581cf";
-	constexpr const char* kBackAxeEntityGuid = "24b30a8b-ad95-423f-9125-61fd1fda15e7";
+	constexpr const char* kSurvivalEntityGuid = "38dbe7af-653a-4aeb-bfa7-1ca72e2b972c";
+	constexpr const char* kSurvivalAnimationGuid = "87f6e3d4-c8fe-458d-82f2-3e56f20b93e5";
+	constexpr const char* kBackAxeSocketGuid = "0cf5406a-6809-4b8a-9d82-062643893f56";
+	constexpr const char* kBackAxeEntityGuid = "d12e84ac-99d2-4a35-8e13-33a6c9032f27";
 	const nlohmann::json* backAxeEntity = nullptr;
 	const nlohmann::json* backAxeMeshEntity = nullptr;
 	for (const nlohmann::json& entity : scene.at("entities"))
@@ -10609,7 +10702,7 @@ bool TestAnimationV2RetargetSceneContract()
 			backAxeMeshEntity = &entity;
 	}
 	if (!Expect(backAxeEntity && backAxeMeshEntity,
-		"AnimationV2 Survival back axe Object hierarchy is missing"))
+		"DemoHall Survival back axe Object hierarchy is missing"))
 	{
 		return false;
 	}
@@ -10640,7 +10733,7 @@ bool TestAnimationV2RetargetSceneContract()
 		&& axeMeshParent.value("kind", "") == "entity"
 		&& axeMeshParent.value("entityGuid", "") == kBackAxeEntityGuid
 		&& hasIdentityTransform && hasAxeModel,
-		"AnimationV2 axe must be attached to the Survival Back_Axe Socket with identity local Transform"))
+		"DemoHall axe must be attached to the Survival Back_Axe Socket with identity local Transform"))
 	{
 		return false;
 	}
@@ -10648,7 +10741,7 @@ bool TestAnimationV2RetargetSceneContract()
 	VansAnimationRigAsset survivalRig;
 	std::string survivalRigError;
 	if (!Expect(VansAnimationRigStorage::Load(
-		workspace / "AnimationV2Project" / "Assets" / "AnimationRigs" / "Survival.vanimrig",
+		demo / "Assets" / "AnimationRigs" / "Survival.vanimrig",
 		survivalRig, survivalRigError), survivalRigError.c_str()))
 	{
 		return false;
@@ -10660,29 +10753,17 @@ bool TestAnimationV2RetargetSceneContract()
 		&& backAxeSocket->guid == kBackAxeSocketGuid
 		&& backAxeSocket->boneGuid == "0aab6b03-caaa-5326-8521-c0f4f380e3bd"
 		&& glm::length(backAxeSocket->scaleLocal - glm::vec3(1.0f)) <= 1.0e-5f,
-		"AnimationV2 Survival Back_Axe Socket must resolve to Survival spine_04"))
+		"DemoHall Survival Back_Axe Socket must resolve to Survival spine_04"))
 	{
 		return false;
 	}
 
-	const fs::path survivalModelPath = workspace / "AnimationV2Project" / "Assets"
+	const fs::path survivalModelPath = demo / "Assets"
 		/ "Characters" / "Survival" / "Models" / "survival_character.fbx";
-	Vans::VansAssetMeta survivalModelMeta;
-	std::string survivalModelError;
-	if (!Expect(Vans::VansAssetMetaStorage::Load(
-		Vans::VansAssetMeta::MetaPathFor(survivalModelPath),
-		survivalModelMeta, survivalModelError), survivalModelError.c_str()))
-	{
-		return false;
-	}
-	Assimp::Importer survivalImporter;
-	const aiScene* survivalScene = survivalImporter.ReadFile(
-		survivalModelPath.string(), aiProcess_Triangulate | aiProcess_FlipUVs | aiProcess_GenNormals);
-	if (!Expect(survivalScene != nullptr, survivalImporter.GetErrorString()))
-		return false;
 	Skeleton survivalSkeleton;
-	VansSkinnedMeshLoader::ExtractSkeleton(survivalScene, survivalSkeleton, 1.0f,
-		Vans::ReadSkeletalMeshImportSettings(survivalModelMeta));
+	std::string survivalModelError;
+	if (!LoadRetargetSkeleton(survivalModelPath, survivalSkeleton, survivalModelError))
+		return Expect(false, survivalModelError.c_str());
 	VansCompiledAnimationRig compiledSurvivalRig;
 	std::string compileSurvivalRigError;
 	if (!Expect(VansAnimationRigCompiler::Compile(
@@ -10693,23 +10774,13 @@ bool TestAnimationV2RetargetSceneContract()
 	}
 	const int compiledSocketIndex = compiledSurvivalRig.FindSocketByGuid(kBackAxeSocketGuid);
 	if (!Expect(compiledSocketIndex >= 0,
-		"AnimationV2 Survival Back_Axe Socket did not compile against the Survival Skeleton"))
+		"DemoHall Survival Back_Axe Socket did not compile against the Survival Skeleton"))
 	{
 		return false;
 	}
-	std::vector<glm::mat4> survivalBindModelTransforms(
-		survivalSkeleton.bones.size(), glm::mat4(1.0f));
-	for (const int boneIndex : survivalSkeleton.topologicalOrder)
-	{
-		const BoneInfo& bone = survivalSkeleton.bones[static_cast<std::size_t>(boneIndex)];
-		survivalBindModelTransforms[static_cast<std::size_t>(boneIndex)] = bone.localTransform;
-		if (bone.parentIndex >= 0)
-		{
-			survivalBindModelTransforms[static_cast<std::size_t>(boneIndex)] =
-				survivalBindModelTransforms[static_cast<std::size_t>(bone.parentIndex)]
-				* bone.localTransform;
-		}
-	}
+	std::vector<glm::mat4> locals;
+	for (const auto& bone : survivalSkeleton.bones) locals.push_back(bone.localTransform);
+	const auto survivalBindModelTransforms = RetargetModelTransforms(survivalSkeleton, std::move(locals));
 	const VansCompiledRigSocket& compiledSocket =
 		compiledSurvivalRig.sockets[static_cast<std::size_t>(compiledSocketIndex)];
 	const glm::mat4 socketBindModelTransform =
@@ -10726,30 +10797,21 @@ bool TestAnimationV2RetargetSceneContract()
 			<< ") error=" << axePlacementError << std::endl;
 	}
 	if (!Expect(axePlacementError <= 0.01f,
-		"AnimationV2 Survival Back_Axe Socket no longer places the axe diagonally on the upper back"))
+		"DemoHall Survival Back_Axe Socket no longer places the axe diagonally on the upper back"))
 	{
 		return false;
 	}
 
-	struct RetargetProfileExpectation
+	for (const bool swat : {false, true})
 	{
-		const char* fileName;
-		const char* profileName;
-	};
-	const RetargetProfileExpectation profileExpectations[] = {
-		{"RTG_UEFN_To_Survival.vretarget", "RTG_UEFN_To_Survival"},
-		{"RTG_UEFN_To_SWAT.vretarget", "RTG_UEFN_To_SWAT"}
-	};
-	for (const RetargetProfileExpectation& expectation : profileExpectations)
-	{
-		const fs::path profilePath = workspace / "AnimationV2Project" / "Assets"
-			/ "Retarget" / expectation.fileName;
+		const auto profilePath = (swat ? als : demo) / "Assets/Retarget" /
+			(swat ? "RTG_ALS_Mannequin_To_SWAT.vretarget" : "RTG_UEFN_To_Survival.vretarget");
 		VansRetargetProfileAsset profile;
 		std::string profileError;
 		if (!Expect(VansRetargetProfileStorage::Load(profilePath, profile, profileError),
 			profileError.c_str()))
 			return false;
-		auto validArmChain = [&profile](std::size_t index, const char* name,
+		auto validChain = [&profile](std::size_t index, const char* name,
 			const char* upper, const char* lower, const char* hand)
 		{
 			if (index >= profile.limbChains.size())
@@ -10757,27 +10819,29 @@ bool TestAnimationV2RetargetSceneContract()
 			const VansRetargetLimbChainDesc& chain = profile.limbChains[index];
 			return chain.name == name
 				&& chain.sourceRoot == upper && chain.sourceMid == lower && chain.sourceTip == hand
-				&& chain.targetChainId == (index == 0 ? "leftArm" : "rightArm")
+				&& chain.targetChainId == std::array<const char*, 4>{"leftArm", "rightArm", "leftLeg", "rightLeg"}[index]
 				&& chain.positionWeight == 1.0f;
 		};
-		if (!Expect(profile.name == expectation.profileName
+		if (!Expect(profile.name == profilePath.stem().string()
 			&& profile.translationScaleMode == VansRetargetTranslationScaleMode::CompatibleSkeleton
 			&& profile.targetModelSpaceAlignment == VansRetargetModelSpaceAlignment::SourceBindPose
-			&& profile.rootAlignment == VansRetargetRootAlignment::FeetToOwner
-			&& profile.limbChains.size() == 2
-			&& validArmChain(0, "LeftArm", "upperarm_l", "lowerarm_l", "hand_l")
-			&& validArmChain(1, "RightArm", "upperarm_r", "lowerarm_r", "hand_r"),
-			"AnimationV2 Survival/SWAT retarget profile is incomplete or inconsistent"))
+			&& profile.rootAlignment == (swat ? VansRetargetRootAlignment::None : VansRetargetRootAlignment::FeetToOwner)
+			&& profile.limbChains.size() == (swat ? 4 : 2)
+			&& validChain(0, "LeftArm", "upperarm_l", "lowerarm_l", "hand_l")
+			&& validChain(1, "RightArm", "upperarm_r", "lowerarm_r", "hand_r")
+			&& (!swat || (validChain(2, "LeftLeg", "thigh_l", "calf_l", "foot_l")
+				&& validChain(3, "RightLeg", "thigh_r", "calf_r", "foot_r"))),
+			"DemoHall Survival/SWAT retarget profile is incomplete or inconsistent"))
 		{
 			return false;
 		}
 	}
 
 	AnimatorAssetData sourceAnimator;
-	const fs::path sourceAnimatorPath = workspace / "AnimationV2Project" / "Assets"
+	const fs::path sourceAnimatorPath = demo / "Assets"
 		/ "MotionMatchDataBase" / "UEFN_Mannequin.vanimator";
 	if (!Expect(VansAnimatorIO::Load(sourceAnimatorPath.string(), sourceAnimator),
-		"AnimationV2 UEFN Motion Matching source Animator could not be loaded"))
+		"DemoHall UEFN Motion Matching source Animator could not be loaded"))
 	{
 		return false;
 	}
@@ -10788,7 +10852,7 @@ bool TestAnimationV2RetargetSceneContract()
 			return clip.name.find("Pivot") != std::string::npos;
 		}));
 	return Expect(sourceAnimator.clipRefs.size() >= 195 && pivotClipCount == 60,
-		"AnimationV2 UEFN source Animator is missing the canonical Pivot clip set");
+		"DemoHall UEFN source Animator is missing the canonical Pivot clip set");
 }
 
 bool TestSurvivalPistolPoseContract(const char* projectName, const fs::path& assetDirectory)
@@ -11966,45 +12030,6 @@ bool TestProjectRetargetOwnedSkeletonAndSkinningContract()
 		&& !fs::exists(workspace / "DemoHallProject"))
 		return true;
 
-	auto loadSkeleton = [](const fs::path& modelPath, Skeleton& skeleton, std::string& error)
-	{
-		Vans::VansAssetMeta meta;
-		if (!Vans::VansAssetMetaStorage::Load(
-			Vans::VansAssetMeta::MetaPathFor(modelPath), meta, error))
-			return false;
-		Assimp::Importer importer;
-		const aiScene* scene = importer.ReadFile(
-			modelPath.string(), aiProcess_Triangulate | aiProcess_FlipUVs | aiProcess_GenNormals);
-		if (!scene)
-		{
-			error = importer.GetErrorString();
-			return false;
-		}
-		VansSkinnedMeshLoader::ExtractSkeleton(
-			scene, skeleton, 1.0f, Vans::ReadSkeletalMeshImportSettings(meta));
-		if (skeleton.bones.empty())
-		{
-			error = "model has no Skeleton";
-			return false;
-		}
-		return true;
-	};
-	auto buildModelTransforms = [](const Skeleton& skeleton,
-		const std::vector<glm::mat4>& localTransforms)
-	{
-		std::vector<glm::mat4> modelTransforms(localTransforms.size(), glm::mat4(1.0f));
-		for (int boneIndex : skeleton.topologicalOrder)
-		{
-			modelTransforms[static_cast<std::size_t>(boneIndex)] =
-				localTransforms[static_cast<std::size_t>(boneIndex)];
-			const int parentIndex = skeleton.bones[static_cast<std::size_t>(boneIndex)].parentIndex;
-			if (parentIndex >= 0)
-				modelTransforms[static_cast<std::size_t>(boneIndex)] =
-					modelTransforms[static_cast<std::size_t>(parentIndex)]
-					* modelTransforms[static_cast<std::size_t>(boneIndex)];
-		}
-		return modelTransforms;
-	};
 	auto matrixDifference = [](const glm::mat4& lhs, const glm::mat4& rhs)
 	{
 		float difference = 0.0f;
@@ -12026,21 +12051,11 @@ bool TestProjectRetargetOwnedSkeletonAndSkinningContract()
 		const char* profile;
 	};
 	const Fixture fixtures[] = {
-		{"AnimationV2/TwinBlast", "AnimationV2Project",
-			"Assets/Models/SKM_UEFN_Mannequin.fbx",
-			"Assets/Characters/TwinBlast/Models/SKM_TwinBlast_ActionHero.fbx",
-			"Assets/AnimationRigs/UEFN.vanimrig", "Assets/AnimationRigs/TwinBlast.vanimrig",
-			"Assets/Retarget/RTG_UEFN_To_TwinBlast.vretarget"},
 		{"AnimationV2/SWAT", "AnimationV2Project",
-			"Assets/Models/SKM_UEFN_Mannequin.fbx",
+			"Assets/Characters/ALS/Animations/CharacterAssets/MannequinSkeleton/ALS_Mannequin_T_Pose.fbx",
 			"Assets/Characters/SWAT/Models/swat.fbx",
-			"Assets/AnimationRigs/UEFN.vanimrig", "Assets/AnimationRigs/SWAT.vanimrig",
-			"Assets/Retarget/RTG_UEFN_To_SWAT.vretarget"},
-		{"AnimationV2/Survival", "AnimationV2Project",
-			"Assets/Models/SKM_UEFN_Mannequin.fbx",
-			"Assets/Characters/Survival/Models/survival_character.fbx",
-			"Assets/AnimationRigs/UEFN.vanimrig", "Assets/AnimationRigs/Survival.vanimrig",
-			"Assets/Retarget/RTG_UEFN_To_Survival.vretarget"},
+			"Assets/AnimationRigs/ALS_Mannequin.vanimrig", "Assets/AnimationRigs/SWAT.vanimrig",
+			"Assets/Retarget/RTG_ALS_Mannequin_To_SWAT.vretarget"},
 		{"DemoHall/Survival", "DemoHallProject",
 			"Assets/Models/SKM_UEFN_Mannequin.fbx",
 			"Assets/Characters/Survival/Models/survival_character.fbx",
@@ -12056,8 +12071,8 @@ bool TestProjectRetargetOwnedSkeletonAndSkinningContract()
 		std::string error;
 		Skeleton importedSourceSkeleton;
 		Skeleton importedTargetSkeleton;
-		if (!loadSkeleton(projectRoot / fixture.sourceModel, importedSourceSkeleton, error)
-			|| !loadSkeleton(projectRoot / fixture.targetModel, importedTargetSkeleton, error))
+		if (!LoadRetargetSkeleton(projectRoot / fixture.sourceModel, importedSourceSkeleton, error)
+			|| !LoadRetargetSkeleton(projectRoot / fixture.targetModel, importedTargetSkeleton, error))
 		{
 			return Expect(false, (std::string(fixture.label)
 				+ " failed to import its Retarget Skeletons: " + error).c_str());
@@ -12164,7 +12179,7 @@ bool TestProjectRetargetOwnedSkeletonAndSkinningContract()
 			for (const BoneInfo& bone : sourceNodeSkeleton.bones)
 				sourceBindLocals.push_back(bone.localTransform);
 			const std::vector<glm::mat4> sourceBindModels =
-				buildModelTransforms(sourceNodeSkeleton, sourceBindLocals);
+				RetargetModelTransforms(sourceNodeSkeleton, sourceBindLocals);
 			std::vector<glm::mat4> alignedTargetBind;
 			if (!Expect(processor.Process(sourceBindModels, sourceNodeSkeleton,
 				targetNodeSkeleton, alignedTargetBind),
@@ -12226,7 +12241,7 @@ bool TestProjectRetargetOwnedSkeletonAndSkinningContract()
 		sourceLocalTransforms[static_cast<std::size_t>(drivenSourceBone)] *=
 			glm::rotate(glm::mat4(1.0f), glm::radians(35.0f), glm::vec3(0.0f, 1.0f, 0.0f));
 		const std::vector<glm::mat4> sourceModelTransforms =
-			buildModelTransforms(sourceNodeSkeleton, sourceLocalTransforms);
+			RetargetModelTransforms(sourceNodeSkeleton, sourceLocalTransforms);
 		std::vector<glm::mat4> targetModelTransforms;
 		if (!Expect(processor.Process(sourceModelTransforms, sourceNodeSkeleton,
 			targetNodeSkeleton, targetModelTransforms),
@@ -12238,7 +12253,7 @@ bool TestProjectRetargetOwnedSkeletonAndSkinningContract()
 		for (const BoneInfo& bone : targetNodeSkeleton.bones)
 			targetBindLocals.push_back(bone.localTransform);
 		const std::vector<glm::mat4> targetBindModels =
-			buildModelTransforms(targetNodeSkeleton, targetBindLocals);
+			RetargetModelTransforms(targetNodeSkeleton, targetBindLocals);
 		float poseDifference = 0.0f;
 		for (std::size_t boneIndex = 0; boneIndex < targetModelTransforms.size(); ++boneIndex)
 			poseDifference = std::max(poseDifference,
@@ -12326,18 +12341,6 @@ bool TestRetargetUnmappedTargetBoneInheritanceContract()
 		return skeleton;
 	};
 
-	auto buildModelTransforms = [](const Skeleton& skeleton,
-		const std::vector<glm::mat4>& localTransforms)
-	{
-		std::vector<glm::mat4> modelTransforms = localTransforms;
-		for (int boneIndex : skeleton.topologicalOrder)
-		{
-			const int parentIndex = skeleton.bones[boneIndex].parentIndex;
-			if (parentIndex >= 0)
-				modelTransforms[boneIndex] = modelTransforms[parentIndex] * modelTransforms[boneIndex];
-		}
-		return modelTransforms;
-	};
 
 	auto maxMatrixDifference = [](const glm::mat4& lhs, const glm::mat4& rhs)
 	{
@@ -12361,7 +12364,7 @@ bool TestRetargetUnmappedTargetBoneInheritanceContract()
 		glm::translate(glm::mat4(1.0f), handBindTranslation) *
 		glm::rotate(glm::mat4(1.0f), glm::radians(65.0f), glm::vec3(0.0f, 0.0f, 1.0f));
 	const std::vector<glm::mat4> sourceModelTransforms =
-		buildModelTransforms(sourceSkeleton, sourceLocalTransforms);
+		RetargetModelTransforms(sourceSkeleton, sourceLocalTransforms);
 
 	VansRetargetRuntimeDesc desc;
 	desc.translationScaleMode = VansRetargetTranslationScaleMode::CompatibleSkeleton;
@@ -12477,18 +12480,6 @@ bool TestRetargetConfiguredLimbChainContract()
 		}
 		return transforms;
 	};
-	auto buildModelTransforms = [](const Skeleton& skeleton,
-		const std::vector<glm::mat4>& localTransforms)
-	{
-		std::vector<glm::mat4> transforms = localTransforms;
-		for (int boneIndex : skeleton.topologicalOrder)
-		{
-			const int parentIndex = skeleton.bones[boneIndex].parentIndex;
-			if (parentIndex >= 0)
-				transforms[boneIndex] = transforms[parentIndex] * transforms[boneIndex];
-		}
-		return transforms;
-	};
 
 	const Skeleton sourceSkeleton = buildSkeleton(true);
 	const Skeleton targetSkeleton = buildSkeleton(false);
@@ -12573,7 +12564,7 @@ bool TestRetargetConfiguredLimbChainContract()
 		glm::translate(glm::mat4(1.0f), sourceLowerTranslation) *
 		glm::rotate(glm::mat4(1.0f), glm::radians(45.0f), glm::vec3(0.0f, 1.0f, 0.0f));
 	const std::vector<glm::mat4> bentSourcePose =
-		buildModelTransforms(sourceSkeleton, bentSourceLocals);
+		RetargetModelTransforms(sourceSkeleton, bentSourceLocals);
 	std::vector<glm::mat4> bentTargetPose;
 	if (!Expect(chainProcessor.Process(bentSourcePose, sourceSkeleton,
 		targetSkeleton, bentTargetPose),
@@ -24601,21 +24592,21 @@ bool TestAudioSourcePoolContract()
     VansAudioDeviceConfig testConfig = originalConfig;
     testConfig.m_MasterGain = 0.75f;
     testConfig.m_SourceLimit = 2;
-    if (!Expect(system.Initialize(testConfig), "Audio source pool could not initialize OpenAL"))
+    struct RestoreAudio
     {
-        system.SetSourceLimit(originalConfig.m_SourceLimit);
-        system.SetMasterVolume(originalConfig.m_MasterGain);
-        return false;
-    }
-    if (!Expect(system.GetDeviceConfig().m_SourceLimit == 2 &&
-        std::abs(system.GetDeviceConfig().m_MasterGain - 0.75f) < 0.0001f,
-        "Audio system did not apply device configuration"))
-    {
-        system.Shutdown();
-        system.SetSourceLimit(originalConfig.m_SourceLimit);
-        system.SetMasterVolume(originalConfig.m_MasterGain);
-        return false;
-    }
+        VansAudioSystem& audio;
+        VansAudioDeviceConfig config;
+        ~RestoreAudio()
+        {
+            audio.Shutdown();
+            audio.SetSourceLimit(config.m_SourceLimit);
+            audio.SetMasterVolume(config.m_MasterGain);
+        }
+    } restore{system, originalConfig};
+    if (!Expect(system.Initialize(testConfig), "Audio source pool could not initialize OpenAL") ||
+        !Expect(system.GetDeviceConfig().m_SourceLimit == 2 &&
+            std::abs(system.GetDeviceConfig().m_MasterGain - 0.75f) < 0.0001f,
+            "Audio system did not apply device configuration")) return false;
 
     std::uint32_t first = 0;
     std::uint32_t second = 0;
@@ -24634,6 +24625,15 @@ bool TestAudioSourcePoolContract()
         system.GetSourceLimitRejectionCount() == 1,
         "Audio source pool diagnostics did not track active and rejected leases") && passed;
 
+    const auto current = system.GetActiveDeviceName();
+    const auto outputs = system.ListOutputs();
+    passed = Expect(!system.SelectOutput("__Forest_Unavailable_Audio_Device__") &&
+        system.GetActiveDeviceName() == current && system.GetDeviceConfig().m_OutputDevice == testConfig.m_OutputDevice,
+        "Rejected audio output changed the active route") && passed;
+    passed = Expect(std::find(outputs.begin(), outputs.end(), current) != outputs.end() &&
+        system.SelectOutput(current) && system.SelectOutput(testConfig.m_OutputDevice) &&
+        system.GetActiveSourceLeaseCount() == 2 && system.GetDeviceConfig().m_MasterGain == 0.75f,
+        "Output switch did not retain both leases and listener gain") && passed;
     const std::uint32_t pooledSource = first;
     system.ReleaseSource(first);
     passed = Expect(first == 0 && system.GetActiveSourceLeaseCount() == 1 &&
@@ -24667,7 +24667,25 @@ bool TestAudioSourcePoolContract()
         request.loop = true;
         request.autoPlay = true;
         request.spatial = true;
-        manager.Load({ request });
+        auto another = request;
+        another.assetGuid = "audio-buffer-only";
+        another.autoPlay = false;
+        auto third = another;
+        third.assetGuid = "audio-library-over-voice-limit";
+        passed = Expect(manager.Load({ request, another, third }) &&
+            system.GetActiveSourceLeaseCount() == 0,
+            "Idle static assets must not consume playback sources") && passed;
+        if (auto* direct = manager.Get(another.assetGuid))
+        {
+            direct->SetVolume(0);
+            direct->Play();
+            passed = Expect(direct->IsPlaying() && system.GetActiveSourceLeaseCount() == 1 &&
+                system.SelectOutput(current) && direct->IsPlaying() && direct->Seek(0) &&
+                system.SelectOutput(testConfig.m_OutputDevice) && direct->IsPlaying(), "Direct static asset playback must acquire its source") && passed;
+            direct->Stop();
+            passed = Expect(!direct->IsPlaying() && system.GetActiveSourceLeaseCount() == 0,
+                "Stopped static asset retained a source") && passed;
+        }
         VansAudioNode* resource = manager.Get(request.assetGuid);
         passed = Expect(resource != nullptr, "TV glitch resource did not load") && passed;
         if (resource)
@@ -24724,8 +24742,6 @@ bool TestAudioSourcePoolContract()
     passed = Expect(!system.IsInitialized() &&
         system.GetActiveSourceLeaseCount() == 0 && system.GetPooledSourceCount() == 0,
         "Audio source pool did not reclaim active and pooled sources during shutdown") && passed;
-    system.SetSourceLimit(originalConfig.m_SourceLimit);
-    system.SetMasterVolume(originalConfig.m_MasterGain);
     return passed;
 }
 
@@ -26841,6 +26857,25 @@ bool TestUnifiedUpscalerResolutionContract()
 {
 	using namespace VansGraphics;
 	std::string validationError;
+	using Policy = VansUpscaleResolutionPolicy;
+	const VansExtent2D hd{1280, 720}, uhd{3840, 2160};
+	constexpr uint64_t freeForHD = 1280ull * 720 * 512;
+	if (!Expect(Policy::FitRuntimeOutput(uhd, 8192, freeForHD * 10, 0, 0) == uhd &&
+		Policy::FitRuntimeOutput(uhd, 1280, freeForHD * 10, 0, 0) == hd &&
+		Policy::FitRuntimeOutput(uhd, 8192, freeForHD + 30, 10, 20) == hd &&
+		Policy::FitRuntimeOutput(uhd, 8192, 0, 0, 0) == hd &&
+		Policy::FitRuntimeOutput(uhd, 8192, 0, 0, 0, hd) == hd &&
+		Policy::FitRuntimeOutput({963, 543}, 8192, freeForHD, 0, 0) == VansExtent2D{963, 543} &&
+		!Policy::FitRuntimeOutput(uhd, 8192, freeForHD, 0, freeForHD + 1).IsValid() &&
+		Policy::FitRuntimeOutput(hd, 8192, 1, 2, 3, hd) == hd &&
+		!Policy::FitRuntimeOutput(uhd, 8192, 1, 2, 3).IsValid() &&
+		!Policy::FitRuntimeOutput(uhd, 319, freeForHD, 0, 0).IsValid(),
+		"Output must respect device, budget, reserved bytes and resident targets")) return false;
+	VansVKSurface surface;
+	surface.requestedPresentMode = VK_PRESENT_MODE_IMMEDIATE_KHR;
+	if (!Expect(surface.SelectPresentMode({VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_MAILBOX_KHR}) == VK_PRESENT_MODE_FIFO_KHR &&
+		surface.SelectPresentMode({VK_PRESENT_MODE_FIFO_KHR, VK_PRESENT_MODE_IMMEDIATE_KHR}) == VK_PRESENT_MODE_IMMEDIATE_KHR,
+		"Presentation must use the requested mode or fall back to FIFO")) return false;
 	if (!Expect(
 		VansUpscaleResolutionPolicy::ValidateOutputExtent(
 			{ 0u, 0u }, true, 0u, validationError) &&
@@ -26945,6 +26980,24 @@ bool TestUnifiedUpscalerManagerContract()
 	VansUpscalerConfig requested;
 	requested.backend = VansUpscalerBackend::DLSS;
 	requested.quality = VansUpscaleQualityMode::Balanced;
+	{
+		auto limited = capabilities;
+		VansUpscalerManager probe;
+		auto fsr = requested;
+		fsr.backend = VansUpscalerBackend::FSR;
+		limited.fsr.supportedQualityMask = qualityBit(VansUpscaleQualityMode::Quality);
+		if (!Expect(probe.RequestConfig(fsr, limited).accepted && probe.GetDesiredConfig() == fsr &&
+			probe.GetEffectiveConfig().backend == VansUpscalerBackend::FSR &&
+			probe.GetEffectiveConfig().quality == VansUpscaleQualityMode::Quality &&
+			probe.GetFallbackReason() == VansUpscalerFallbackReason::UnsupportedQuality,
+			"FSR quality fallback must preserve the requested mode")) return false;
+		limited.fsr.runtimeAvailable = false;
+		if (!Expect(probe.RequestConfig(requested, limited).accepted && probe.GetDesiredConfig() == requested &&
+			probe.GetEffectiveConfig().backend == VansUpscalerBackend::Off &&
+			probe.GetEffectiveConfig().quality == VansUpscaleQualityMode::NativeAA &&
+			probe.GetFallbackReason() == VansUpscalerFallbackReason::NotCompiled,
+			"Unavailable temporal backends must retain the DLSS failure and use native output")) return false;
+	}
 	const VansUpscalerSelectionChange fallback =
 		manager.RequestConfig(requested, capabilities);
 	if (!Expect(
@@ -29294,7 +29347,7 @@ bool TestAtmosphereMathAndDataContract()
 bool TestRecentProjectsPruningContract()
 {
 	TemporaryDirectory temporary;
-	Vans::VansScopedIOContext io(Vans::VansIODomain::UserPreference, "RecentProjects.Contract", true);
+	Vans::VansScopedIOContext io(Vans::VansIODomain::UserPreference, "RecentProjects.Contract");
 	const auto file = temporary.path / "RecentProjects.json";
 	const auto first = temporary.path / "First";
 	const auto second = temporary.path / "Second";
@@ -29309,39 +29362,65 @@ bool TestRecentProjectsPruningContract()
 	std::vector<Vans::RecentProjectEntry> entries;
 	for (const auto& path : {first, temporary.path / "Deleted", missingConfig, directoryConfig, second})
 	{
-		Vans::RecentProjectEntry entry;
-		entry.name = path.filename().string();
-		entry.path = path.generic_string() + "/";
-		entry.lastOpened = "2026-09-18T12:00:00";
-		entry.engineVersion = "0.1.0";
-		entries.push_back(entry);
+		entries.push_back({path.filename().string(), path.generic_string() + "/",
+			"2026-09-18T12:00:00", "0.1.0"});
 	}
+	const auto opened = entries.back();
 	entries.emplace_back(); // 空路径不能误指向当前工作目录。
 	std::string error;
-	if (!Expect(Vans::VansProjectConfigStorage::SaveRecentProjects(file.string(), entries, 20, error),
+	auto refresh = [&](const Vans::RecentProjectEntry* opened = nullptr)
+	{
+		return Vans::VansProjectConfigStorage::RefreshRecentProjects(file, entries, error, opened);
+	};
+	const auto rows = Vans::VansProjectConfigJsonCodec::EncodeRecentProjects(entries);
+	const nlohmann::json initial = {{"recentProjects", rows}, {"maxRecentCount", 20}, {"extra", true}};
+	if (!Expect(refresh() && !fs::exists(file) && refresh(&opened) && fs::exists(file),
+		"Missing recent projects should be created only on open")) return false;
+	if (!Expect(Vans::VansJsonFileStorage::WriteAtomic(file, initial, error),
 		"Could not prepare recent-projects fixture")) return false;
-	if (!Expect(Vans::VansProjectConfigStorage::LoadRecentProjects(file.string(), entries, error) &&
+	if (!Expect(refresh() &&
 		entries.size() == 2 && entries[0].name == "First" && entries[1].name == "Second" &&
 		entries[0].lastOpened == "2026-09-18T12:00:00",
 		"Recent projects did not prune missing/non-file/empty paths while retaining order and metadata")) return false;
 	nlohmann::json saved;
 	std::ifstream(file) >> saved;
-	if (!Expect(saved["recentProjects"].size() == 2 && saved["maxRecentCount"] == 20,
+	if (!Expect(saved["recentProjects"].size() == 2 && saved["maxRecentCount"] == 20 && saved["extra"] == true,
 		"Pruned recent projects were not persisted")) return false;
 	const auto writeTime = fs::last_write_time(file);
-	if (!Expect(Vans::VansProjectConfigStorage::LoadRecentProjects(file.string(), entries, error) &&
+	fs::permissions(file, fs::perms::owner_read);
+	const bool replaced = refresh(&opened);
+	fs::permissions(file, fs::perms::owner_all);
+	if (!Expect(!replaced && fs::last_write_time(file) == writeTime,
+		"Read-only recent projects must survive explicit updates")) return false;
+	if (!Expect(refresh() &&
 		fs::last_write_time(file) == writeTime, "Unchanged refresh rewrote recent projects")) return false;
+	if (!Expect(refresh(&opened) && refresh() && entries.size() == 2 && entries.front().name == "Second",
+		"Opening an existing project should move it to the front once")) return false;
+	saved["recentProjects"][0]["extension"] = true;
+	if (!Expect(Vans::VansJsonFileStorage::WriteAtomic(file, saved, error) && !refresh(&opened) &&
+		entries.size() == 2 && entries.front().name == "First" && !refresh(),
+		"Extended records should stay readable and unmodified")) return false;
+	saved["recentProjects"] = nlohmann::json::array_t(20, rows.front());
+	if (!Expect(Vans::VansJsonFileStorage::WriteAtomic(file, saved, error) &&
+		refresh(&opened) && entries.size() == 20 && entries.front().name == "Second",
+		"Recent project limit lost")) return false;
 	fs::remove(first / "ForestProject.json");
-	if (!Expect(Vans::VansProjectConfigStorage::LoadRecentProjects(file.string(), entries, error) &&
+	if (!Expect(refresh() &&
 		entries.size() == 1 && entries[0].name == "Second", "Deletion after first load was not pruned")) return false;
 	// 解析失败时不持久化部分结果，用户文件保持原样。
-	const std::string invalid = R"({"recentProjects":[{"name":"valid","path":"missing"},{"path":42}]})";
-	std::ofstream(file, std::ios::trunc) << invalid;
-	if (!Expect(!Vans::VansProjectConfigStorage::LoadRecentProjects(file.string(), entries, error) && entries.empty(),
-		"Malformed recent projects exposed partial records")) return false;
-	std::ifstream input(file);
-	const std::string actual((std::istreambuf_iterator<char>(input)), std::istreambuf_iterator<char>());
-	if (!Expect(actual == invalid, "Malformed preference file was overwritten")) return false;
+	for (const auto* invalid : {R"({"recentProjects":[{"name":"valid","path":"missing"},{"path":42}]})",
+		R"({"recentProjects":[{}]})", R"({"recentProjects":[],"maxRecentCount":"bad"})",
+		"{", "{}", R"({"recentProjects":{}})", R"({"recentProjects":[],"version":2})"})
+	{
+		std::ofstream(file, std::ios::trunc) << invalid;
+		if (!Expect(!refresh() && entries.empty() && !refresh(&opened) && entries.empty(),
+			"Malformed recent projects exposed partial records or allowed updates")) return false;
+		std::string actual;
+		if (!Expect(Vans::VansFileStorage::ReadAllBytes(file, actual, error) && actual == invalid,
+			"Malformed preference file was overwritten")) return false;
+	}
+	fs::rename(file, temporary.path / "RecentProjects.json.bak.1");
+	if (!Expect(!refresh(&opened) && !fs::exists(file), "Overwrote pending recovery")) return false;
 	std::cout << "[RecentProjects] PASS: missing paths, missing/non-file configs, persistent pruning, stable refresh, deletion after load, malformed input preservation\n";
 	return true;
 }
@@ -29352,6 +29431,37 @@ bool TestProjectSettingsExplicitSaveContract()
 	const fs::path projectRoot = temporary.path / "Project";
 	fs::create_directories(projectRoot / "ProjectSettings");
 
+	Vans::VansUserSettings requests;
+	std::string preferenceError;
+	const auto decode = [&](const std::string& bytes) {
+		return Vans::VansProjectSettingsJsonCodec::DecodeUserSettings(bytes, requests, preferenceError);
+	};
+	if (!Expect(decode(R"({"fps":45,"quality":"Balanced"})") && requests.fps == 45 &&
+		Vans::VansProjectSettingsJsonCodec::EncodeUserSettings(requests).size() == 2 &&
+		decode("{}") && requests.fps == 0 && requests.backgroundFps == 30 && requests.quality.empty() &&
+		!decode(std::string("{}\0x", 4)) && !decode(R"({"fps":1,"fps":2})") && !decode(R"({"fps":3.5})") &&
+		!decode(R"({"fps":4294967296})") && !decode(R"({"monitor":1})") &&
+		!decode(R"({"quality":"Balanced\u0000suffix"})"),
+		"User settings must be sparse, typed and independent of transient monitor indices"))
+		return false;
+
+	const auto prefs = temporary.path / "Settings.json";
+	Vans::VansFileReadSnapshot stamp;
+	auto loadPrefs = [&] { return Vans::VansProjectSettingsStorage::LoadUserSettings(prefs, requests, stamp, preferenceError); };
+	auto savePrefs = [&] { return Vans::VansProjectSettingsStorage::SaveUserSettings(prefs, requests, stamp, preferenceError); };
+	if (!Expect(loadPrefs() && decode(R"({"fps":45})") && savePrefs() && decode(R"({"fps":60})") && savePrefs(),
+		"Preferences could not rotate")) return false;
+	const auto pending = temporary.path / "Settings.json.bak.1";
+	fs::rename(prefs, pending);
+	if (!Expect(loadPrefs() && requests.fps == 60 && !savePrefs(), "Interrupted publication lost its original")) return false;
+	fs::copy_file(pending, temporary.path / "Settings.json.bak.2");
+	if (!Expect(!loadPrefs() && !fs::exists(prefs), "Ambiguous recovery must fail closed")) return false;
+	fs::remove(pending);
+	fs::remove(temporary.path / "Settings.json.bak.2");
+	if (!Expect(loadPrefs() && requests.fps == 45 && savePrefs(), "Previous preferences were not recoverable")) return false;
+	std::ofstream(prefs) << R"({"future":1})";
+	if (!Expect(!savePrefs() && !loadPrefs(), "A conflicting or future file was overwritten")) return false;
+
 	Vans::VansProjectConfig config;
 	config.SetDefaults("ProjectDocumentContract");
 	if (!Expect(config.SaveToFile((projectRoot / "ForestProject.json").string()),
@@ -29359,8 +29469,14 @@ bool TestProjectSettingsExplicitSaveContract()
 		return false;
 
 	Vans::VansProjectSettings settings;
-	settings.SetDefaults();
 	std::string error;
+	Vans::VansProjectPhysicsSettingsData physics;
+	physics.queryProfiles["Temporary"] = {"Default"};
+	if (!settings.ApplyPhysicsSettingsData(physics, error)) return Expect(false, error.c_str());
+	settings.SetDefaults();
+	if (!Expect(settings.BuildPhysicsSettingsData().queryProfiles.empty() &&
+		SameNavigationSettings(settings.GetNavigationSettings(), {}),
+		"Reset did not restore fresh project defaults")) return false;
 	if (!Expect(
 		Vans::VansProjectSettingsStorage::SaveRenderSettings(
 			(projectRoot / config.renderSettings).string(),
@@ -29419,6 +29535,10 @@ bool TestProjectSettingsExplicitSaveContract()
 			"Freshly loaded project documents are dirty"))
 		return false;
 
+	if (!Expect(manager.GetConfig().assetDirectories == config.assetDirectories &&
+		Vans::VansProjectConfigJsonCodec::EncodeProjectConfig({}).at("assetDirectories") == nlohmann::json::object(),
+		"Project directory map round trip failed")) return false;
+
     const auto currentProjectRoot=manager.GetProjectRootPath();
     const auto currentProjectName=manager.GetConfig().projectName;
     const auto currentRender=Vans::VansProjectSettingsJsonCodec::EncodeRenderSettings(
@@ -29466,19 +29586,21 @@ bool TestProjectSettingsExplicitSaveContract()
 		!Expect(manager.HasDirtyProjectDocuments(),
 			"In-memory project settings edit did not become dirty"))
 		return false;
-	const auto applyIOEvents = Vans::VansIOAudit::Snapshot();
-	if (!Expect(std::none_of(
-		applyIOEvents.begin(), applyIOEvents.end(),
-		[](const Vans::VansIOEvent& event)
-		{
-			return event.domain == Vans::VansIODomain::Authoring &&
-				event.operation == Vans::VansIOOperation::StageWrite;
-		}), "Applying project settings produced an Authoring write event"))
+	const auto authoringWrites = [](bool successfulOnly) {
+		const auto events = Vans::VansIOAudit::Snapshot();
+		return std::count_if(events.begin(), events.end(), [=](const auto& event) {
+			return event.domain == Vans::VansIODomain::Authoring && event.operation == Vans::VansIOOperation::StageWrite &&
+				(!successfulOnly || event.success);
+		});
+	};
+	if (!Expect(!authoringWrites(false), "Applying project settings produced an Authoring write event"))
 		return false;
 
-	std::string physicsAfterApply;
-	if (!Expect(Vans::VansFileStorage::ReadAllBytes(physicsPath, physicsAfterApply, error) &&
-		physicsAfterApply == physicsBefore,
+	const auto unchanged = [&](const fs::path& path, const std::string& expected) {
+		std::string bytes;
+		return Vans::VansFileStorage::ReadAllBytes(path, bytes, error) && bytes == expected;
+	};
+	if (!Expect(unchanged(physicsPath, physicsBefore),
 		"Applying project settings wrote the authoring file before explicit save"))
 		return false;
 
@@ -29489,26 +29611,13 @@ bool TestProjectSettingsExplicitSaveContract()
 			manager.GetProjectDocumentStateId() == manager.GetProjectDocumentSavedStateId(),
 			"Explicit save did not advance the saved project document state"))
 		return false;
-	const auto saveIOEvents = Vans::VansIOAudit::Snapshot();
-	const std::size_t authoringWrites = static_cast<std::size_t>(std::count_if(
-		saveIOEvents.begin(), saveIOEvents.end(),
-		[](const Vans::VansIOEvent& event)
-		{
-			return event.domain == Vans::VansIODomain::Authoring &&
-				event.operation == Vans::VansIOOperation::StageWrite && event.success;
-		}));
-	if (!Expect(authoringWrites == 1,
+	if (!Expect(authoringWrites(true) == 1,
 		"Explicit physics save did not write exactly one dirty project document"))
 		return false;
 
-	std::string configAfterSave;
-	std::string renderAfterSave;
 	std::string physicsAfterSave;
-	if (!Expect(
-		Vans::VansFileStorage::ReadAllBytes(configPath, configAfterSave, error) &&
-		Vans::VansFileStorage::ReadAllBytes(renderPath, renderAfterSave, error) &&
+	if (!Expect(unchanged(configPath, configBefore) && unchanged(renderPath, renderBefore) &&
 		Vans::VansFileStorage::ReadAllBytes(physicsPath, physicsAfterSave, error) &&
-		configAfterSave == configBefore && renderAfterSave == renderBefore &&
 		physicsAfterSave != physicsBefore,
 		"Explicit physics save touched unrelated project documents or skipped its dirty file"))
 		return false;
@@ -29527,11 +29636,7 @@ bool TestProjectSettingsExplicitSaveContract()
 	Vans::VansIOAudit::Reset();
 	if (!Expect(transparencyEditor.ApplyTransparencySettings(transparencyDraft).accepted && manager.HasDirtyProjectDocuments(),
 		"Transparency Apply did not publish its in-memory settings")) return false;
-	const auto transparencyIO = Vans::VansIOAudit::Snapshot();
-	std::string renderAfterTransparencyApply;
-	if (!Expect(std::none_of(transparencyIO.begin(), transparencyIO.end(), [](const auto& event)
-		{ return event.domain == Vans::VansIODomain::Authoring && event.operation == Vans::VansIOOperation::StageWrite; }) &&
-		Vans::VansFileStorage::ReadAllBytes(renderPath, renderAfterTransparencyApply, error) && renderAfterTransparencyApply == renderBefore,
+	if (!Expect(!authoringWrites(false) && unchanged(renderPath, renderBefore),
 		"Transparency Apply wrote its authoring file before explicit save")) return false;
 	const auto appliedTransparencyState = manager.GetProjectDocumentStateId();
 	if (!Expect(transparencyEditor.ApplyTransparencySettings(transparencyDraft).accepted &&
@@ -29540,14 +29645,10 @@ bool TestProjectSettingsExplicitSaveContract()
 	Vans::VansIOAudit::Reset();
 	if (!Expect(manager.SaveProjectDocuments(error) && !manager.HasDirtyProjectDocuments(),
 		"Explicit transparency project save failed")) return false;
-	const auto transparencySaveIO = Vans::VansIOAudit::Snapshot();
-	const auto transparencyWrites = std::count_if(transparencySaveIO.begin(), transparencySaveIO.end(), [](const auto& event)
-		{ return event.domain == Vans::VansIODomain::Authoring && event.operation == Vans::VansIOOperation::StageWrite && event.success; });
-	std::string savedTransparency, unchangedPhysics, unchangedProject;
-	if (!Expect(transparencyWrites == 1 &&
+	std::string savedTransparency;
+	if (!Expect(authoringWrites(true) == 1 &&
 		Vans::VansFileStorage::ReadAllBytes(renderPath, savedTransparency, error) &&
-		Vans::VansFileStorage::ReadAllBytes(physicsPath, unchangedPhysics, error) && unchangedPhysics == physicsAfterSave &&
-		Vans::VansFileStorage::ReadAllBytes(configPath, unchangedProject, error) && unchangedProject == configBefore,
+		unchanged(physicsPath, physicsAfterSave) && unchanged(configPath, configBefore),
 		"Transparency save changed unrelated project documents")) return false;
 	const auto savedTransparencyJson = nlohmann::json::parse(savedTransparency);
 	if (!Expect(savedTransparencyJson.at("schemaVersion") == 2 && savedTransparencyJson.at("transparency").at("enabled") == true &&
@@ -29618,10 +29719,8 @@ bool TestProjectSettingsExplicitSaveContract()
 	navigationEditor.SetPlayState(Vans::EditorAPI::EnginePlayState::Edit);
 	Vans::VansIOAudit::Reset();
 	if(!Expect(manager.SaveProjectDocuments(error) && !manager.HasDirtyProjectDocuments(),error.c_str())) return false;
-	const auto navigationSaveIO=Vans::VansIOAudit::Snapshot();
 	Vans::VansNavigationSettings navigationReloaded;
-	if(!Expect(std::count_if(navigationSaveIO.begin(),navigationSaveIO.end(),[](const auto& event)
-		{ return event.domain==Vans::VansIODomain::Authoring && event.operation==Vans::VansIOOperation::StageWrite && event.success; })==1 &&
+	if(!Expect(authoringWrites(true) == 1 &&
 		Vans::VansNavigationSettingsStorage::Load(navigationPath.string(),navigationReloaded,error) &&
 		navigationReloaded.query.maximumSearchNodes==4096,
 		"Explicit navigation Save did not persist exactly its own current document")) return false;
@@ -29639,14 +29738,7 @@ bool TestProjectSettingsExplicitSaveContract()
 		!Expect(manager.HasDirtyProjectDocuments(),
 			"In-memory GAF project configuration did not become dirty"))
 		return false;
-	const auto gafApplyIOEvents = Vans::VansIOAudit::Snapshot();
-	if (!Expect(std::none_of(
-		gafApplyIOEvents.begin(), gafApplyIOEvents.end(),
-		[](const Vans::VansIOEvent& event)
-		{
-			return event.domain == Vans::VansIODomain::Authoring &&
-				event.operation == Vans::VansIOOperation::StageWrite;
-		}), "Applying the GAF project configuration produced an Authoring write event"))
+	if (!Expect(!authoringWrites(false), "Applying the GAF project configuration produced an Authoring write event"))
 		return false;
 	for (const std::string_view fileName :
 		Vans::VansGAFProjectConfiguration::DocumentFileNames())
@@ -29662,16 +29754,7 @@ bool TestProjectSettingsExplicitSaveContract()
 		!Expect(!manager.HasDirtyProjectDocuments(),
 			"Explicit GAF save did not clear the project document dirty state"))
 		return false;
-	const auto gafSaveIOEvents = Vans::VansIOAudit::Snapshot();
-	const std::size_t gafAuthoringWrites = static_cast<std::size_t>(std::count_if(
-		gafSaveIOEvents.begin(), gafSaveIOEvents.end(),
-		[](const Vans::VansIOEvent& event)
-		{
-			return event.domain == Vans::VansIODomain::Authoring &&
-				event.operation == Vans::VansIOOperation::StageWrite && event.success;
-		}));
-	if (!Expect(gafAuthoringWrites ==
-		Vans::VansGAFProjectConfiguration::DocumentFileNames().size(),
+	if (!Expect(static_cast<std::size_t>(authoringWrites(true)) == Vans::VansGAFProjectConfiguration::DocumentFileNames().size(),
 		"Explicit GAF save did not publish exactly its four project documents"))
 		return false;
 	Vans::VansGAFProjectConfiguration persistedGAF;
@@ -29702,10 +29785,7 @@ bool TestProjectSettingsExplicitSaveContract()
 		manager.HasDirtyProjectDocuments(),
 		"Project document save did not reject an external file conflict"))
 		return false;
-	std::string physicsAfterConflict;
-	return Expect(
-		Vans::VansFileStorage::ReadAllBytes(physicsPath, physicsAfterConflict, error) &&
-		physicsAfterConflict == externalPhysicsBytes,
+	return Expect(unchanged(physicsPath, externalPhysicsBytes),
 		"Conflict rejection overwrote the externally modified project document");
 }
 
@@ -30118,10 +30198,12 @@ bool TestHairMaterialContract()
     // break later glass/particles and cannot be hidden by material validation.
     for (bool async : {false, true})
     for (bool hasHair : {false, true})
+    for (bool worldGI : {false, true})
     {
         using namespace VansGraphics;
         VansRenderFeatureFrameFlags features{};
         features.hasHair = hasHair;
+        features.usesRayTracingGI = worldGI;
         VansRenderFramePlan plan;
         VansRenderPassCatalog::BuildCompatibilityFramePlan(plan, features, 1u, async);
         const auto* resolve = plan.FindPass(VansRenderPassNames::HairDepthResolve);
@@ -30147,8 +30229,8 @@ bool TestHairMaterialContract()
             accesses(resolve->writes, "HairLayerDepth", VansRenderResourceUsage::DepthStencilAttachmentWrite) &&
             !accesses(resolve->writes, "Depth", VansRenderResourceUsage::DepthStencilAttachmentWrite) &&
             accesses(lighting->reads, "HairLayerDepth", VansRenderResourceUsage::DepthStencilAttachmentRead) &&
-            accesses(lighting->reads, "RayTracingGI", VansRenderResourceUsage::SampledRead),
-            "Hair early depth must preserve opaque depth and consume current world GI")) return false;
+            accesses(lighting->reads, "RayTracingGI", VansRenderResourceUsage::SampledRead) == worldGI,
+            "Hair must preserve opaque depth and read current world GI exactly when enabled")) return false;
     }
     using namespace Vans;
     VansHairMaterialParameters original;
@@ -31550,6 +31632,9 @@ bool TestAssetMetadataReadSnapshotContract()
 	if (!Expect(!Vans::VansAssetObjectBootstrapper::Publish({fileRecord}, invalidFileRepository),
 		"Invalid metadata settings bypassed file bootstrap validation")) return false;
 	fs::remove(metaPath);
+	if (!Expect(!Vans::VansAssetObjectBootstrapper::Publish({fileRecord}, invalidFileRepository)
+		&& invalidFileRepository.Size() == 0, "An indexed metadata path disappeared without rejection")) return false;
+	fileRecord.metaPath.clear();
 	Vans::VansAssetObjectRepository optionalRepository;
 	return Expect(static_cast<bool>(Vans::VansAssetObjectBootstrapper::Publish({fileRecord}, optionalRepository)) &&
 		optionalRepository.Size() == 0, "Optional absent metadata changed bootstrap behavior");
@@ -31865,25 +31950,7 @@ bool TestProjectAssetMemoryBootstrapContract(
 	bool requireFreshDerivedResources = true,
 	const char* projectFilter = nullptr)
 {
-	fs::path workspaceRoot;
-	for (fs::path cursor = fs::current_path(); !cursor.empty(); cursor = cursor.parent_path())
-	{
-		if (fs::is_regular_file(cursor / "AnimationV2Project/ForestProject.json") &&
-			fs::is_regular_file(cursor / "DemoHallProject/ForestProject.json") &&
-			fs::is_regular_file(cursor / "DustV3Project/ForestProject.json") &&
-			fs::is_regular_file(cursor / "SponzaProject/ForestProject.json") &&
-			fs::is_regular_file(cursor / "TestV2Project/ForestProject.json"))
-		{
-			workspaceRoot = cursor;
-			break;
-		}
-		if (cursor == cursor.root_path())
-			break;
-	}
-	if (!Expect(!workspaceRoot.empty(),
-		"Project memory-bootstrap workspace is unavailable"))
-		return false;
-
+	const auto workspaceRoot = FixtureWorkspace(projectFilter ? projectFilter : "AnimationV2Project");
 	const char* projectNames[] = {
 		"AnimationV2Project",
 		"DemoHallProject",
@@ -31891,6 +31958,11 @@ bool TestProjectAssetMemoryBootstrapContract(
 		"SponzaProject",
 		"TestV2Project"
 	};
+	for (const char* name : projectNames)
+		if ((!projectFilter || std::string_view(name) == projectFilter) &&
+			!Expect(fs::is_regular_file(workspaceRoot / name / "ForestProject.json"),
+				(std::string("Missing memory-bootstrap project: ") + name).c_str()))
+			return false;
 	const fs::path engineSourceRoot =
 		workspaceRoot / "ForestEngine" / "ForestEngine";
 	std::size_t validatedSceneCount = 0;
@@ -32202,7 +32274,8 @@ bool TestUIAssetMemoryBootstrapContract()
 		"  \"themes\": [], \"tokens\": [], \"localization\": []\n"
 		"}\n";
 	const std::string xamlBytes =
-		"<Grid xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\"/>";
+		"<Grid xmlns=\"http://schemas.microsoft.com/winfx/2006/xaml/presentation\" Background=\"#112233\">"
+		"<TextBlock Name=\"Label\" Text=\"{fe:Bind Title}\"/></Grid>";
 	std::string error;
 	if (!Expect(
 		Vans::VansFileStorage::WriteAtomicBytes(screenPath, screenBytes, error) &&
@@ -32277,6 +32350,87 @@ bool TestUIAssetMemoryBootstrapContract()
 		projectManager.GetAssetObjectRepository().ResolveLatest<VansRuntime::VansUIXamlAsset>(xamlGuid),
 		error.c_str()))
 		return false;
+	auto& ui = VansRuntime::VansUISystem::Get();
+	if (!Expect(!ui.IsInitialized() && ui.Initialize({ 640, 360 }), "UI test needs an isolated host"))
+		return false;
+	struct ScopedUIHost
+	{
+		~ScopedUIHost() { VansRuntime::VansUISystem::Get().Shutdown(); }
+	} scopedHost;
+	auto model = std::make_shared<VansRuntime::VansUIViewModel>();
+	model->SetString("Title", "Start");
+	const auto id = screenGuid.ToString();
+	auto screen = ui.LoadScreen(id, model);
+	auto preview = ui.LoadScreenPreview(id);
+	if (!Expect(screen && screen->GetViewModel() == model && preview &&
+		preview->GetHandleId() == VansRuntime::kInvalidUIHandle, "Scene or isolated preview failed to load"))
+		return false;
+	auto label = screen->FindElement("Label");
+	auto offscreen = ui.PreparePreview(preview->GetDocument(), 480, 270, 0);
+	ui.Update(0.016f);
+	VansRuntime::VansUIFrameList frames;
+	ui.CollectFrames(frames);
+	if (!Expect(label.GetText() == "Start" && offscreen && offscreen->width == 480 &&
+		frames.size() == 1 && frames[0]->width == 640 && frames[0] != offscreen,
+		"Preview leaked into scene or model was lost on cache miss"))
+		return false;
+	const auto snapshot = frames.front();
+	auto& repository = projectManager.GetAssetObjectRepository();
+	auto asset = repository.ResolveLatest<VansRuntime::VansUIXamlAsset>(xamlGuid);
+	if (!Expect(repository.Remove(xamlGuid) && !ui.ReloadScreen(id) && screen->IsOpen() &&
+		ui.LastDocumentError().find(xamlGuid.ToString()) != std::string::npos &&
+		label.IsValid() && label.GetText() == "Start", "Failed reload destroyed live screen"))
+		return false;
+	repository.Publish(xamlGuid, xamlRecord.type, xamlRecord.sourceHash, asset, {}, error);
+	auto next = ui.ReloadScreen(id);
+	model->SetString("Title", "Restart");
+	ui.SetScreenSize(1280, 720);
+	ui.Update(0.016f);
+	ui.CollectFrames(frames);
+	if (!Expect(next && next->GetViewModel() == model && next->FindElement("Label").GetText() == "Restart" &&
+		!screen->IsOpen() && !label.IsValid() && frames.size() == 1 && frames[0]->width == 1280 &&
+		snapshot->width == 640 && !snapshot->vertices.empty() && offscreen->width == 480,
+		"Reload or resize broke handles, bindings or in-flight frames"))
+		return false;
+	ui.CloseScreen(next->GetHandleId());
+	ui.CollectFrames(frames);
+	if (!Expect(frames.empty() && !next->IsOpen(), "Closed screen is still submitted"))
+		return false;
+	for (int i = 0; i < 1000; ++i)
+	{
+		if (!Expect(ui.PreloadScreen(id), "Preload failed")) return false;
+		ui.CollectFrames(frames);
+		if (!Expect(frames.empty(), "Preloaded document submitted before show")) return false;
+		auto live = ui.LoadScreen(id, model);
+		if (!Expect(live && live->GetViewModel() == model, "Preload lost model")) return false;
+		if (i % 10 == 0)
+		{
+			auto old = live;
+			live = ui.ReloadScreen(id);
+			if (!Expect(live && !old->IsOpen() && live->GetViewModel() == model, "Reload leaked state"))
+				return false;
+		}
+		std::weak_ptr<VansRuntime::VansUIDocument> weak = live->GetDocument();
+		ui.Update(0.016f);
+		ui.CollectFrames(frames);
+		if (!Expect(frames.size() == 1 && !frames.front()->vertices.empty(), "Missing frame")) return false;
+		ui.CloseScreen(live->GetHandleId());
+		live.reset();
+		if (!Expect(weak.expired(), "Closed document retained by runtime")) return false;
+	}
+	ui.CollectFrames(frames);
+	if (!Expect(frames.empty() && ui.LastDocumentError().empty(), "UI host did not return to idle"))
+		return false;
+	auto& manager = ui.GetScreenManager();
+	auto owned = std::make_shared<VansRuntime::VansUIViewModel>();
+	std::weak_ptr<VansRuntime::VansUIViewModel> modelLife = owned;
+	manager.PushScreen(xamlGuid.ToString(), std::move(owned));
+	ui.Update(0.016f);
+	ui.CollectFrames(frames);
+	if (!Expect(!modelLife.expired() && frames.size() == 1, "Direct document lost its data context")) return false;
+	manager.PopScreen();
+	if (!Expect(modelLife.expired(), "Popped screen leaked its model")) return false;
+	std::cout << "UI_MEMORY_PASS preview=1 rollback=1 open_close=1000 reload=100 direct_vm=1" << std::endl;
 	const auto events = Vans::VansIOAudit::Snapshot();
 	return Expect(
 		std::none_of(events.begin(), events.end(), [](const Vans::VansIOEvent& event)
@@ -32738,7 +32892,6 @@ bool TestRuntimeConfigurationMemoryBoundaryContract()
         "VansNavigationMeshCodec.cpp", "VansNavigationMeshCodec.h",
         "VansNavigationMeshStorage.cpp", "VansNavigationMeshStorage.h",
         "VansNavigationTileData.cpp", "VansNavigationTileData.h",
-		"VansNoesisProviders.cpp",
 		"VansPackagedResourcePlan.cpp", "VansPackagedResourcePlan.h",
 		"VansSceneDocumentLoader.cpp", "VansSceneDocumentLoader.h",
 		"VansTimelineSerialization.cpp", "VansTimelineSerialization.h"
@@ -32771,18 +32924,6 @@ bool TestRuntimeConfigurationMemoryBoundaryContract()
 			for (const std::string& forbidden : forbiddenCalls)
 			{
 				if (source.find(forbidden) == std::string::npos) continue;
-				// GPU memory diagnostics and explicit display PNG export are capture outputs.
-				if (relative == "RenderCore/VansRenderProfileCapture.cpp" && forbidden == "std::ofstream")
-				{
-					const std::string memoryWriter = "std::ofstream memoryFile(std::filesystem::path(m_Options.outputDirectory) / \"gpu_memory_snapshot.json\", std::ios::binary)";
-					const std::string pngWriter = "std::ofstream file(target,std::ios::binary);";
-					const auto first = source.find(forbidden);
-					const auto second = source.find(forbidden, first + forbidden.size());
-					if (source.find(memoryWriter) == first &&
-						second != std::string::npos && source.find(pngWriter) == second &&
-						source.find(forbidden, second + forbidden.size()) == std::string::npos)
-						continue;
-				}
 				std::cerr << "[RuntimeConfigBoundary] " << relative
 					<< " contains forbidden authoring I/O token '" << forbidden << "'\n";
 				return Expect(false,
@@ -32794,20 +32935,14 @@ bool TestRuntimeConfigurationMemoryBoundaryContract()
 			return false;
 	}
 
-	const fs::path noesisProvider = coreRoot / "RuntimeUI" / "Private" /
-		"Noesis" / "VansNoesisProviders.cpp";
-	const std::string noesisSource = readText(noesisProvider);
-	const std::size_t xamlBegin = noesisSource.find("VansNoesisXamlProvider::LoadXaml");
-	const std::size_t xamlEnd = noesisSource.find("VansNoesisTextureProvider::", xamlBegin);
-	if (!Expect(xamlBegin != std::string::npos && xamlEnd != std::string::npos,
-		"Noesis XAML provider boundary could not be located"))
-		return false;
-	const std::string xamlSection = noesisSource.substr(xamlBegin, xamlEnd - xamlBegin);
+	const std::string xamlSection = readText(coreRoot / "RuntimeUI" / "VansUISystem.cpp");
 	if (!Expect(
 		xamlSection.find("ResolveLatest<VansUIXamlAsset>") != std::string::npos &&
+		xamlSection.find("VansUIRetainedDocument::Create") != std::string::npos &&
+		xamlSection.find("VansUICompiler") == std::string::npos &&
 		xamlSection.find("ReadFileToBuffer") == std::string::npos &&
 		xamlSection.find("ReadAllBytes") == std::string::npos,
-		"Noesis XAML loading is not exclusively backed by the UI memory repository"))
+		"UI loading is not exclusively backed by the memory repository"))
 		return false;
 
 	const std::string dependencyHeader = readText(
@@ -34857,8 +34992,16 @@ bool RunTreeWindNeighborhoodContractTests()
     catch(const std::exception& exception){std::cerr<<"[TreeWindNeighborhood] "<<exception.what()<<'\n';return false;}
 }
 
+#include "Fixtures/LightGoesOnStreetOpening/button_probe.inl"
+bool RunForestUIGpuContract(const char* source,const char* output);
+
 int main(int argc, char** argv)
 {
+    VansRuntime::InstallVansUIAuthoring();
+    if (argc == 4 && std::string(argv[1]) == "--ui-gpu")
+        return RunForestUIGpuContract(argv[2],argv[3]) ? 0 : 211;
+    if (argc == 3 && std::string(argv[1]) == "--ui-start-button")
+        return RunStartButtonProbe(argv[2]);
     if(argc==2 && std::string(argv[1])=="--tree-wind-neighborhood")return RunTreeWindNeighborhoodContractTests()?0:1;
     if (argc == 5 && std::string(argv[1]) == "--io-package")
         return RunPackedReadContract(argv[2], argv[3], argv[4]) ? 0 : 1;
@@ -35034,7 +35177,7 @@ int main(int argc, char** argv)
 	if (argc == 2 && std::string(argv[1]) == "--mesh-geometry-gpu")
 		return TestMeshGeometryGpuContract(false, {}) ? 0 : 185;
 	if (argc == 2 && std::string(argv[1]) == "--mesh-geometry-gpu-device")
-		return TestMeshGeometryGpuContract(true, {}) ? 0 : 185;
+		return TestMeshGeometryGpuContract(true, TestRuntimeSwapchainRecovery) ? 0 : 185;
 	if (argc == 2 && std::string(argv[1]) == "--texture-reader-retirement-gpu")
 		return TestMeshGeometryGpuContract(true, TestTextureReaderRetirementGpu, 64, VansGraphics::VansPresentationMode::Offscreen) ? 0 : 185;
 	if (argc == 3 && std::string(argv[1]) == "--water-mesh-residency-gpu")

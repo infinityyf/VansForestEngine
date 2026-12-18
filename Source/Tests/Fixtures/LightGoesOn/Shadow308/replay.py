@@ -1,4 +1,4 @@
-"""qrenderdoc-only readback. Invoked by run.py replay, never opens a project."""
+"""qrenderdoc-only readback. Reads archived capture data, never opens a project."""
 import os,sys,traceback,json,struct,hashlib,re
 from pathlib import Path
 sys.dont_write_bytecode=True

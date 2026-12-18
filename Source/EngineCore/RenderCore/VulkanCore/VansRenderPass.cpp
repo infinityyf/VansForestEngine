@@ -1,5 +1,6 @@
 #include "../../../Graphics/Vulkan/VansVKFunctions.h"
 #include "VansRenderPass.h"
+#include "../../../../EngineAssets/Shaders/Deferred/SurfaceTiles.h"
 #include "../VansGBufferLayout.h"
 #include "VansVKImage.h"
 #include "VansVKCommandBuffer.h"
@@ -11,6 +12,7 @@
 #include <algorithm>
 #include <vector>
 #include <stdexcept>
+#include <utility>
 
 VansGraphics::VansRenderPassManager* VansGraphics::VansRenderPassManager::instance = nullptr;
 
@@ -27,6 +29,48 @@ VkImageUsageFlags VansGraphics::VansRenderPassManager::GetSceneColorImageUsageFl
 
 namespace
 {
+	VkAttachmentDescription ClearedColor(VkFormat format,
+		VkImageLayout finalLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+	{
+		return {0, format, VK_SAMPLE_COUNT_1_BIT, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE,
+			VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_IMAGE_LAYOUT_UNDEFINED, finalLayout};
+	}
+
+	void CreateDisplayPass(VansGraphics::VansVKRenderPass& pass, VkDevice& device, VkExtent2D extent,
+		VkAttachmentDescription color, std::vector<VkSubpassDependency> dependencies)
+	{
+		std::vector<VkAttachmentDescription> attachments{color};
+		// Subpass 0 writes attachment 0. The caller owns load/store layout and external dependencies.
+		std::vector<VansGraphics::SubpassParameters> subpasses = {
+			{VK_PIPELINE_BIND_POINT_GRAPHICS, {}, {{0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL}}, {}, nullptr, {}}
+		};
+		pass.CreateRenderPass(device, attachments, subpasses, dependencies, extent);
+	}
+
+	void InitializeRawOpaqueLayout(VansGraphics::VansVKCommandBuffer& commandBuffer, VansGraphics::VansVKImage& image)
+	{
+		VansGraphics::VansRenderGraphVulkanSyncRecorder::RecordImageTransition(commandBuffer, image,
+			VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
+			VK_ACCESS_NONE, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+			image.GetImageLayout(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+	}
+
+	bool CreateSceneTarget(VkDevice& device, VansGraphics::VansVKImage& image, VkExtent2D extent,
+		VkImageUsageFlags usage, VkSamplerAddressMode address = VK_SAMPLER_ADDRESS_MODE_REPEAT, uint32_t mips = 1)
+	{
+		return image.CreateVulkanImage(device, {extent.width, extent.height, 1},
+			VK_FORMAT_R16G16B16A16_SFLOAT, mips, 1, VK_IMAGE_TYPE_2D, usage,
+			VK_SAMPLE_COUNT_1_BIT, false, false, true, address);
+	}
+
+	bool CreateRawOpaqueTarget(VkDevice& device, VansGraphics::VansVKImage& image, VkExtent2D extent)
+	{
+		return CreateSceneTarget(device, image, extent,
+			VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
+			VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+			VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
+	}
+
 	bool EndSubmitAndResetOneTimeCommand(
 		VansGraphics::VansVKCommandBuffer& commandBuffer,
 		VkQueue& queue,
@@ -224,7 +268,9 @@ bool VansGraphics::VansRenderPassManager::CreateGBufferFrameTarget(std::uint32_t
 		VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT |
 		VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 	const bool created =
-		targets.depth.CreateVulkanImage(m_LogicDevice, extent, VK_FORMAT_D32_SFLOAT_S8_UINT,
+		targets.materialTiles.CreatVulkanBuffer(m_LogicDevice, sizeof(uint32_t) * SurfaceTileCount(extent.width, extent.height, SURFACE_MASK_SIZE),
+            VK_FORMAT_R32_UINT, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT) &&
+        targets.depth.CreateVulkanImage(m_LogicDevice, extent, VK_FORMAT_D32_SFLOAT_S8_UINT,
 			1, 1, VK_IMAGE_TYPE_2D, depthUsage, VK_SAMPLE_COUNT_1_BIT, false, false, true) &&
 		targets.normal.CreateVulkanImage(m_LogicDevice, extent, VK_FORMAT_R16G16B16A16_SFLOAT,
 			1, 1, VK_IMAGE_TYPE_2D, colorUsage, VK_SAMPLE_COUNT_1_BIT, false, false, true) &&
@@ -265,6 +311,7 @@ bool VansGraphics::VansRenderPassManager::CreateGBufferFrameTarget(std::uint32_t
 void VansGraphics::VansRenderPassManager::DestroyGBufferFrameTarget(std::uint32_t slot)
 {
 	GBufferFrameTargets& targets = m_GBufferFrameTargets.at(slot);
+	targets.materialTiles.DestroyVulkanBuffer(m_LogicDevice);
 	targets.depth.DestroyVulkanImage(m_LogicDevice);
 	targets.normal.DestroyVulkanImage(m_LogicDevice);
 	targets.motionVector.DestroyVulkanImage(m_LogicDevice);
@@ -288,11 +335,9 @@ void VansGraphics::VansRenderPassManager::RecordGBufferFrameTargetInitialLayouts
         &targets.opaqueTemporalHints,&targets.opaqueTemporalReactive
 	};
 	for (VansVKImage* image : images)
-		image->SetImageMemoryBarrier(commandBuffer,
+		VansRenderGraphVulkanSyncRecorder::RecordImageTransition(commandBuffer, *image,
 			VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-			{ image->m_VansVKImage, VK_ACCESS_NONE, VK_ACCESS_NONE,
-				image->m_ImageLayout, VK_IMAGE_LAYOUT_GENERAL,
-				VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, image->m_ImageAspect });
+			VK_ACCESS_NONE, VK_ACCESS_NONE, image->GetImageLayout(), VK_IMAGE_LAYOUT_GENERAL);
 }
 
 bool VansGraphics::VansRenderPassManager::SetGBufferFrameTargetCount(
@@ -474,46 +519,11 @@ void VansGraphics::VansRenderPassManager::SetupVansDeferredRenderPass(VkDevice& 
 	m_GBufferExtent = resolution;
 
 	// 创建主渲染目标。RenderPass 已拆分，但 RT 仍集中在这里创建，避免其它 pass 依赖顺序变化。
-	m_ColorImage.CreateVulkanImage(
-		logic_device,
-		{ resolution.width,resolution.height,1 },
-		VK_FORMAT_R16G16B16A16_SFLOAT,
-		1,
-		1,
-		VK_IMAGE_TYPE_2D,
-		GetSceneColorImageUsageFlags(),
-		VK_SAMPLE_COUNT_1_BIT,
-		false,
-		false,
-		true
-	);
-	m_DiffuseExitantRadianceHistoryImage.CreateVulkanImage(
-		logic_device,
-		{ resolution.width,resolution.height,1 },
-		VK_FORMAT_R16G16B16A16_SFLOAT,
-		1,
-		1,
-		VK_IMAGE_TYPE_2D,
-		VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-		VK_SAMPLE_COUNT_1_BIT,
-		false,
-		false,
-		true
-	);
-	if (!m_RawOpaqueSceneColorImages[0].CreateVulkanImage(
-		logic_device,
-		{ resolution.width,resolution.height,1 },
-		VK_FORMAT_R16G16B16A16_SFLOAT,
-		1,
-		1,
-		VK_IMAGE_TYPE_2D,
-		VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-		VK_SAMPLE_COUNT_1_BIT,
-		false,
-		false,
-		true,
-		VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
-	))
+	if (!CreateSceneTarget(logic_device, m_ColorImage, resolution, GetSceneColorImageUsageFlags()) ||
+		!CreateSceneTarget(logic_device, m_DiffuseExitantRadianceHistoryImage, resolution,
+			GetSceneColorImageUsageFlags() | VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT))
+		throw std::runtime_error("Cannot allocate scene color or diffuse history target");
+	if (!CreateRawOpaqueTarget(logic_device, m_RawOpaqueSceneColorImages[0], resolution))
 		throw std::runtime_error("Cannot allocate RawOpaqueSceneColor frame target");
     m_ColorImage.SetAllocationDiagnosticName("RenderTarget/RenderPass/SceneColor");
     m_DiffuseExitantRadianceHistoryImage.SetAllocationDiagnosticName("RenderTarget/RenderPass/DiffuseExitantHistory");
@@ -528,20 +538,10 @@ void VansGraphics::VansRenderPassManager::SetupVansDeferredRenderPass(VkDevice& 
 	}
 	m_SceneColorSnapshotExtent = resolution;
 	m_SceneColorSnapshotMipCount = opaqueSceneMipCount;
-	m_WaterBackgroundPyramidImage.CreateVulkanImage(
-		logic_device,
-		{ resolution.width,resolution.height,1 },
-		VK_FORMAT_R16G16B16A16_SFLOAT,
-		opaqueSceneMipCount,
-		1,
-		VK_IMAGE_TYPE_2D,
+	if (!CreateSceneTarget(logic_device, m_WaterBackgroundPyramidImage, resolution,
 		VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-		VK_SAMPLE_COUNT_1_BIT,
-		false,
-		false,
-		true,
-		VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE
-	);
+		VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE, opaqueSceneMipCount))
+		throw std::runtime_error("Cannot allocate water background pyramid");
 	if (!CreateGBufferFrameTarget(0))
 		throw std::runtime_error("Cannot allocate GBuffer frame target");
 	m_GBufferFrameTargetCount = 1;
@@ -549,58 +549,36 @@ void VansGraphics::VansRenderPassManager::SetupVansDeferredRenderPass(VkDevice& 
 	VkDebugUtilsObjectNameInfoEXT nameInfo = {};
 	nameInfo.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT;
 	nameInfo.objectType = VK_OBJECT_TYPE_IMAGE;
-	nameInfo.objectHandle = reinterpret_cast<uint64_t>(m_ColorImage.GetImage());
-	nameInfo.pObjectName = "ColorImage";
-	VansGraphics::vkSetDebugUtilsObjectNameEXT(logic_device, &nameInfo);
-
-	nameInfo.objectHandle = reinterpret_cast<uint64_t>(m_RawOpaqueSceneColorImages[0].GetImage());
-	nameInfo.pObjectName = "RawOpaqueSceneColorImage";
-	VansGraphics::vkSetDebugUtilsObjectNameEXT(logic_device, &nameInfo);
-
-	nameInfo.objectHandle = reinterpret_cast<uint64_t>(m_DiffuseExitantRadianceHistoryImage.GetImage());
-	nameInfo.pObjectName = "DiffuseExitantRadianceHistory";
-	VansGraphics::vkSetDebugUtilsObjectNameEXT(logic_device, &nameInfo);
-
-	nameInfo.objectHandle = reinterpret_cast<uint64_t>(m_WaterBackgroundPyramidImage.GetImage());
-	nameInfo.pObjectName = "WaterBackgroundPyramidImage";
-	VansGraphics::vkSetDebugUtilsObjectNameEXT(logic_device, &nameInfo);
-
-	nameInfo.objectHandle = reinterpret_cast<uint64_t>(GetDepth(0).GetImage());
-	nameInfo.pObjectName = "DepthImage";
-	VansGraphics::vkSetDebugUtilsObjectNameEXT(logic_device, &nameInfo);
-
-	nameInfo.objectHandle = reinterpret_cast<uint64_t>(GetNormal(0).GetImage());
-	nameInfo.pObjectName = "NormalImage";
-	VansGraphics::vkSetDebugUtilsObjectNameEXT(logic_device, &nameInfo);
-
-	nameInfo.objectHandle = reinterpret_cast<uint64_t>(GetMotionVector(0).GetImage());
-	nameInfo.pObjectName = "MotionVectorImage";
-	VansGraphics::vkSetDebugUtilsObjectNameEXT(logic_device, &nameInfo);
-
-	nameInfo.objectHandle = reinterpret_cast<uint64_t>(GetGbuffer0(0).GetImage());
-	nameInfo.pObjectName = "GBuffer0Image";
-	VansGraphics::vkSetDebugUtilsObjectNameEXT(logic_device, &nameInfo);
-
-	nameInfo.objectHandle = reinterpret_cast<uint64_t>(GetGbuffer1(0).GetImage());
-	nameInfo.pObjectName = "GBuffer1Image";
-	VansGraphics::vkSetDebugUtilsObjectNameEXT(logic_device, &nameInfo);
-
-	nameInfo.objectHandle = reinterpret_cast<uint64_t>(GetGbuffer2(0).GetImage());
-	nameInfo.pObjectName = "GBuffer2Image";
-	VansGraphics::vkSetDebugUtilsObjectNameEXT(logic_device, &nameInfo);
+	auto nameTarget = [&](VansVKImage& target, const char* name)
+	{
+		if (!VansGraphics::vkSetDebugUtilsObjectNameEXT) return;
+		nameInfo.objectHandle = reinterpret_cast<uint64_t>(target.GetImage());
+		nameInfo.pObjectName = name;
+		VansGraphics::vkSetDebugUtilsObjectNameEXT(logic_device, &nameInfo);
+	};
+	nameTarget(m_ColorImage, "ColorImage");
+	nameTarget(m_RawOpaqueSceneColorImages[0], "RawOpaqueSceneColorImage");
+	nameTarget(m_DiffuseExitantRadianceHistoryImage, "DiffuseExitantRadianceHistory");
+	nameTarget(m_WaterBackgroundPyramidImage, "WaterBackgroundPyramidImage");
+	nameTarget(GetDepth(0), "DepthImage");
+	nameTarget(GetNormal(0), "NormalImage");
+	nameTarget(GetMotionVector(0), "MotionVectorImage");
+	nameTarget(GetGbuffer0(0), "GBuffer0Image");
+	nameTarget(GetGbuffer1(0), "GBuffer1Image");
+	nameTarget(GetGbuffer2(0), "GBuffer2Image");
 #endif
 
 	// GBuffer pass：只写本帧 GBuffer / Depth，结束后立刻允许 compute 读取。
 	std::vector<VkAttachmentDescription> gbufferAttachmentDescs =
 	{
 		// loadOp=CLEAR 时使用 UNDEFINED 作为 initialLayout：不关心旧内容，避免第 2+ 帧 layout 不匹配绘定义行为
-		{ 0, VK_FORMAT_R16G16B16A16_SFLOAT, VK_SAMPLE_COUNT_1_BIT, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE, VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
-		{ 0, VK_FORMAT_R16G16B16A16_SFLOAT, VK_SAMPLE_COUNT_1_BIT, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE, VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
-		{ 0, VK_FORMAT_R16G16B16A16_SFLOAT, VK_SAMPLE_COUNT_1_BIT, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE, VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
-		{ 0, VK_FORMAT_R32G32B32A32_SFLOAT, VK_SAMPLE_COUNT_1_BIT, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE, VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
-		{ 0, VK_FORMAT_R16G16_SFLOAT, VK_SAMPLE_COUNT_1_BIT, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE, VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
-        { 0,VK_FORMAT_R8_UNORM,VK_SAMPLE_COUNT_1_BIT,VK_ATTACHMENT_LOAD_OP_CLEAR,VK_ATTACHMENT_STORE_OP_STORE,VK_ATTACHMENT_LOAD_OP_DONT_CARE,VK_ATTACHMENT_STORE_OP_DONT_CARE,VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
-        { 0,VK_FORMAT_R16_SFLOAT,VK_SAMPLE_COUNT_1_BIT,VK_ATTACHMENT_LOAD_OP_CLEAR,VK_ATTACHMENT_STORE_OP_STORE,VK_ATTACHMENT_LOAD_OP_DONT_CARE,VK_ATTACHMENT_STORE_OP_DONT_CARE,VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+		ClearedColor(VK_FORMAT_R16G16B16A16_SFLOAT),
+		ClearedColor(VK_FORMAT_R16G16B16A16_SFLOAT),
+		ClearedColor(VK_FORMAT_R16G16B16A16_SFLOAT),
+		ClearedColor(VK_FORMAT_R32G32B32A32_SFLOAT),
+		ClearedColor(VK_FORMAT_R16G16_SFLOAT),
+		ClearedColor(VK_FORMAT_R8_UNORM),
+		ClearedColor(VK_FORMAT_R16_SFLOAT),
 		// D32_SFLOAT_S8_UINT: 32位浮点深度+8位 stencil；同样用 UNDEFINED 作为 initialLayout
 		{ 0, VK_FORMAT_D32_SFLOAT_S8_UINT, VK_SAMPLE_COUNT_1_BIT, VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE, VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL },
 	};
@@ -675,6 +653,10 @@ void VansGraphics::VansRenderPassManager::SetupVansDeferredRenderPass(VkDevice& 
 		!SetGBufferFrameTargetCount(frameTargetCount, command_buffer, queue))
 		throw std::runtime_error("Cannot allocate GBuffer frame targets and framebuffers");
 
+	const VkAttachmentDescription loadedDepth = {0, VK_FORMAT_D32_SFLOAT_S8_UINT, VK_SAMPLE_COUNT_1_BIT,
+		VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE,
+		VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE,
+		VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL};
 	// 延迟光照只写 RawOpaqueSceneColor 与 diffuse-exitant history。
 	std::vector<VkAttachmentDescription> rawOpaqueLightingAttachmentDescs =
 	{
@@ -686,15 +668,9 @@ void VansGraphics::VansRenderPassManager::SetupVansDeferredRenderPass(VkDevice& 
 		// 附件 1：clean diffuse exitant radiance.  SSGI samples this next frame;
 		// it is separate from SceneColor to avoid temporal GI feedback from fog,
 		// specular or post processing.
-		{ 0, VK_FORMAT_R16G16B16A16_SFLOAT, VK_SAMPLE_COUNT_1_BIT,
-		  VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE,
-		  VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE,
-		  VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
+		ClearedColor(VK_FORMAT_R16G16B16A16_SFLOAT),
 		// 附件 2：Depth（LOAD，场景深度由 GBuffer pass 写入，供深度测试读取）
-		{ 0, VK_FORMAT_D32_SFLOAT_S8_UINT, VK_SAMPLE_COUNT_1_BIT,
-		  VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE,
-		  VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE,
-		  VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL },
+		loadedDepth,
 	};
 	VkAttachmentReference rawOpaqueLightingDepthRef = { 2, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL };
 	std::vector<SubpassParameters> rawOpaqueLightingSubpassParams =
@@ -753,16 +729,13 @@ void VansGraphics::VansRenderPassManager::SetupVansDeferredRenderPass(VkDevice& 
 	// Display conversion is a dedicated display-resolution pass after FSR.
 	// 大气合成前的表面阶段共享同一附件契约：Forward Opaque 与 Water Composite
 	// 分别打开独立渲染阶段，并在 RawOpaqueSceneColor 与深度附件上保留已有内容。
-	std::vector<VkAttachmentDescription> forwardOpaqueAttachmentDescs =
+	std::vector<VkAttachmentDescription> loadedColorAndDepth =
 	{
 		{ 0, VK_FORMAT_R16G16B16A16_SFLOAT, VK_SAMPLE_COUNT_1_BIT,
 		  VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE,
 		  VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE,
 		  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
-		{ 0, VK_FORMAT_D32_SFLOAT_S8_UINT, VK_SAMPLE_COUNT_1_BIT,
-		  VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE,
-		  VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE,
-		  VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL },
+		loadedDepth,
 	};
 	VkAttachmentReference forwardOpaqueDepthRef = { 1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
 	std::vector<SubpassParameters> forwardOpaqueSubpassParams =
@@ -814,7 +787,7 @@ void VansGraphics::VansRenderPassManager::SetupVansDeferredRenderPass(VkDevice& 
 		{ 0.0f, 0.0f, 0.0f, 1.0f },
 		{ 1.0f, 0 },
 	};
-	m_VansPreAtmosphereSurfacePass.CreateRenderPass(logic_device, forwardOpaqueAttachmentDescs, forwardOpaqueSubpassParams, forwardOpaqueDependencies, resolution);
+	m_VansPreAtmosphereSurfacePass.CreateRenderPass(logic_device, loadedColorAndDepth, forwardOpaqueSubpassParams, forwardOpaqueDependencies, resolution);
 	m_VansPreAtmosphereSurfacePass.m_FrameBuffers.resize(1);
 	{
 		std::vector<VkImageView> forwardOpaqueViews =
@@ -825,14 +798,6 @@ void VansGraphics::VansRenderPassManager::SetupVansDeferredRenderPass(VkDevice& 
 		m_VansPreAtmosphereSurfacePass.m_FrameBuffers[0].CreateFrameBuffer(logic_device, m_VansPreAtmosphereSurfacePass.m_RenderPass, forwardOpaqueViews, { resolution.width, resolution.height, 1 });
 	}
 
-	std::vector<VkAttachmentDescription> transparentAttachmentDescs =
-	{
-		{ 0, VK_FORMAT_R16G16B16A16_SFLOAT, VK_SAMPLE_COUNT_1_BIT,
-		  VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE,
-		  VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE,
-		  VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL },
-		{ 0, VK_FORMAT_D32_SFLOAT_S8_UINT, VK_SAMPLE_COUNT_1_BIT, VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE, VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL },
-	};
 	VkAttachmentReference transparentDepthAttachment = { 1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL };
 	std::vector<SubpassParameters> transparentSubpassParams =
 	{
@@ -870,7 +835,7 @@ void VansGraphics::VansRenderPassManager::SetupVansDeferredRenderPass(VkDevice& 
 		}
 	};
 	m_VansTransparentPass.m_ClearValues = {};
-	m_VansTransparentPass.CreateRenderPass(logic_device, transparentAttachmentDescs, transparentSubpassParams, transparentDependencies, resolution);
+	m_VansTransparentPass.CreateRenderPass(logic_device, loadedColorAndDepth, transparentSubpassParams, transparentDependencies, resolution);
 	m_VansTransparentPass.m_FrameBuffers.resize(m_GBufferFrameTargetCount);
 	for (std::uint32_t slot = 0; slot < m_GBufferFrameTargetCount; ++slot)
 		m_VansTransparentPass.m_FrameBuffers[slot].CreateFrameBuffer(logic_device,
@@ -912,64 +877,28 @@ void VansGraphics::VansRenderPassManager::SetupVansDeferredRenderPass(VkDevice& 
 	//record command buffer
 	command_buffer.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT);
 	//设置colordepoth的layout
-	m_ColorImage.SetImageMemoryBarrier(command_buffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-		{
-			m_ColorImage.m_VansVKImage,
-			VK_ACCESS_NONE,
-			VK_ACCESS_NONE,
-			m_ColorImage.m_ImageLayout,
-			VK_IMAGE_LAYOUT_GENERAL,
-			VK_QUEUE_FAMILY_IGNORED,
-			VK_QUEUE_FAMILY_IGNORED,
-			m_ColorImage.m_ImageAspect
-		});
+	VansRenderGraphVulkanSyncRecorder::RecordImageTransition(command_buffer, m_ColorImage,
+		VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+		VK_ACCESS_NONE, VK_ACCESS_NONE, m_ColorImage.GetImageLayout(), VK_IMAGE_LAYOUT_GENERAL);
 	// RawOpaqueSceneColor is consumed by the following forward/atmosphere passes.
 	// Keep its tracked layout concrete before the first render pass instead of
 	// relying on an implicit UNDEFINED transition, which leaves validation and
 	// the VansVKImage tracker disagreeing after recreation.
-	m_RawOpaqueSceneColorImages[0].SetImageMemoryBarrier(command_buffer,
-		VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-		{
-			m_RawOpaqueSceneColorImages[0].m_VansVKImage,
-			VK_ACCESS_NONE,
-			VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-			m_RawOpaqueSceneColorImages[0].m_ImageLayout,
-			VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-			VK_QUEUE_FAMILY_IGNORED,
-			VK_QUEUE_FAMILY_IGNORED,
-			m_RawOpaqueSceneColorImages[0].m_ImageAspect
-		});
+	InitializeRawOpaqueLayout(command_buffer, m_RawOpaqueSceneColorImages[0]);
 
 	// The first SSGI dispatch happens before the first Deferred pass writes this
 	// attachment. Initialise the clean history explicitly so frame zero cannot
 	// sample undefined radiance.
-	m_DiffuseExitantRadianceHistoryImage.SetImageMemoryBarrier(command_buffer,
+	auto& history = m_DiffuseExitantRadianceHistoryImage;
+	VansRenderGraphVulkanSyncRecorder::RecordImageTransition(command_buffer, history,
 		VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT,
-		{
-			m_DiffuseExitantRadianceHistoryImage.m_VansVKImage,
-			VK_ACCESS_NONE,
-			VK_ACCESS_TRANSFER_WRITE_BIT,
-			m_DiffuseExitantRadianceHistoryImage.m_ImageLayout,
-			VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-			VK_QUEUE_FAMILY_IGNORED,
-			VK_QUEUE_FAMILY_IGNORED,
-			m_DiffuseExitantRadianceHistoryImage.m_ImageAspect
-		});
+		VK_ACCESS_NONE, VK_ACCESS_TRANSFER_WRITE_BIT, history.GetImageLayout(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
 	VkClearColorValue clearDiffuseExitant{};
-	command_buffer.ClearColorImage(m_DiffuseExitantRadianceHistoryImage,
-		VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, clearDiffuseExitant);
-	m_DiffuseExitantRadianceHistoryImage.SetImageMemoryBarrier(command_buffer,
+	command_buffer.ClearColorImage(history, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, clearDiffuseExitant);
+	VansRenderGraphVulkanSyncRecorder::RecordImageTransition(command_buffer, history,
 		VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-		{
-			m_DiffuseExitantRadianceHistoryImage.m_VansVKImage,
-			VK_ACCESS_TRANSFER_WRITE_BIT,
-			VK_ACCESS_SHADER_READ_BIT,
-			VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-			VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-			VK_QUEUE_FAMILY_IGNORED,
-			VK_QUEUE_FAMILY_IGNORED,
-			m_DiffuseExitantRadianceHistoryImage.m_ImageAspect
-		});
+		VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+		VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 
 	RecordGBufferFrameTargetInitialLayouts(command_buffer, 0);
 	EndSubmitAndResetOneTimeCommand(command_buffer, queue, logic_device, "SetupVansGBufferRenderPass");
@@ -1052,13 +981,7 @@ bool VansGraphics::VansRenderPassManager::SetRawOpaqueSceneColorTargetCount(
 	{
 		const std::uint32_t slot = m_RawOpaqueSceneColorTargetCount;
 		VansVKImage& image = m_RawOpaqueSceneColorImages[slot];
-		if (!image.CreateVulkanImage(m_LogicDevice,
-			{ m_RawOpaqueSceneColorExtent.width, m_RawOpaqueSceneColorExtent.height, 1 },
-			VK_FORMAT_R16G16B16A16_SFLOAT, 1, 1, VK_IMAGE_TYPE_2D,
-			VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-			VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-			VK_SAMPLE_COUNT_1_BIT, false, false, true,
-			VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE))
+		if (!CreateRawOpaqueTarget(m_LogicDevice, image, m_RawOpaqueSceneColorExtent))
 		{
 			image.DestroyVulkanImage(m_LogicDevice);
 			return false;
@@ -1087,11 +1010,7 @@ bool VansGraphics::VansRenderPassManager::SetRawOpaqueSceneColorTargetCount(
 			destroyLastSlot();
 			return false;
 		}
-		image.SetImageMemoryBarrier(commandBuffer,
-			VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
-			{ image.m_VansVKImage, VK_ACCESS_NONE, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
-			  image.m_ImageLayout, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-			  VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED, image.m_ImageAspect });
+		InitializeRawOpaqueLayout(commandBuffer, image);
 		if (!EndSubmitAndResetOneTimeCommand(commandBuffer, queue, m_LogicDevice,
 			"SetRawOpaqueSceneColorTargetCount"))
 		{
@@ -1655,40 +1574,8 @@ std::vector<VkDescriptorImageInfo> VansGraphics::VansRenderPassManager::GetPunct
 
 void VansGraphics::VansRenderPassManager::SetupVansUIRenderPass(VkDevice& logic_device, VansVKCommandBuffer& command_buffer, VkQueue& queue, VansVKSurface& surface, const VkExtent2D& renderResolution)
 {
-	std::vector<VkAttachmentDescription> attachments_descriptions =
-	{
-		//swapchain image
-		{
-			0,
-			surface.m_VansVKSwapChainImageFormat,
-			VK_SAMPLE_COUNT_1_BIT,
-			VK_ATTACHMENT_LOAD_OP_CLEAR,
-			VK_ATTACHMENT_STORE_OP_STORE,
-			VK_ATTACHMENT_LOAD_OP_DONT_CARE,
-			VK_ATTACHMENT_STORE_OP_DONT_CARE,
-			// 每帧 CLEAR 覆盖整张呈现图像，不依赖首次 UNDEFINED 或后续 PRESENT 的内容。
-			VK_IMAGE_LAYOUT_UNDEFINED,
-			VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
-		},
-	};
-	std::vector<SubpassParameters> subpass_parameters =
-	{
-		// #0 subpass
-		//记录在attachemts中的索引，以及对应需要的layout
-		{
-			VK_PIPELINE_BIND_POINT_GRAPHICS,
-			{},
-			{
-				{
-					0,
-					VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL
-				}
-			},
-			{},
-			nullptr,
-			{}
-		},
-	};
+	// 每帧 CLEAR 覆盖整张呈现图像，不依赖首次 UNDEFINED 或后续 PRESENT 的内容。
+	const auto swapchainColor = ClearedColor(surface.m_VansVKSwapChainImageFormat, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR);
 	m_VansUIPass.m_ClearValues =
 	{
 		{ 0.0f, 0.0f, 0.0f, 1.0f },
@@ -1702,94 +1589,31 @@ void VansGraphics::VansRenderPassManager::SetupVansUIRenderPass(VkDevice& logic_
 			VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT,
 			0, VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, 0 }
 	};
-	m_VansUIPass.CreateRenderPass(logic_device, attachments_descriptions, subpass_parameters, subpass_dependencies, renderResolution);
-	
-	VkExtent2D resolution = renderResolution;
+	CreateDisplayPass(m_VansUIPass, logic_device, renderResolution, swapchainColor, std::move(subpass_dependencies));
 	m_VansUIPass.m_FrameBuffers.resize(surface.m_VansVKImageCount);
 	for (int swapChainIndex = 0; swapChainIndex < surface.m_VansVKImageCount; swapChainIndex++)
 	{
-		std::vector<VkImageView> image_views =
-		{
-			surface.GetSwapChainImageView(swapChainIndex)
-		};
-		m_VansUIPass.m_FrameBuffers[swapChainIndex].CreateFrameBuffer(logic_device, m_VansUIPass.m_RenderPass, image_views, { resolution.width, resolution.height, 1 });
+		m_VansUIPass.m_FrameBuffers[swapChainIndex].CreateFrameBuffer(logic_device, m_VansUIPass.m_RenderPass,
+			{surface.GetSwapChainImageView(swapChainIndex)}, {renderResolution.width, renderResolution.height, 1});
 	}
 
 	m_LogicDevice = logic_device;
 }
 
-VkFormat VansGraphics::VansRenderPassManager::ChooseUIStencilFormat(VkPhysicalDevice physicalDevice)
-{
-	for (VkFormat candidate : { VK_FORMAT_S8_UINT, VK_FORMAT_D32_SFLOAT_S8_UINT,
-		VK_FORMAT_D24_UNORM_S8_UINT, VK_FORMAT_D16_UNORM_S8_UINT })
-	{
-		VkFormatProperties properties{};
-		vkGetPhysicalDeviceFormatProperties(physicalDevice, candidate, &properties);
-		if (properties.optimalTilingFeatures & VK_FORMAT_FEATURE_DEPTH_STENCIL_ATTACHMENT_BIT)
-			return candidate;
-	}
-	return VK_FORMAT_UNDEFINED;
-}
-
 void VansGraphics::VansRenderPassManager::SetupVansSceneUIRenderPass(
-	VkDevice& logicDevice, VkPhysicalDevice physicalDevice,
-	VkImageView finalDisplayImageView, const VkExtent2D& displayExtent)
+	VkDevice& logicDevice, VkImageView finalDisplayImageView, const VkExtent2D& displayExtent)
 {
-	// Noesis geometry clips use stencil. Keep this attachment independent of
-	// scene depth/stencil so UI cannot modify scene effects or depth contents.
-	const VkFormat stencilFormat = ChooseUIStencilFormat(physicalDevice);
-	if (stencilFormat == VK_FORMAT_UNDEFINED || !m_SceneUIStencilImage.CreateVulkanImage(logicDevice,
-		{ displayExtent.width, displayExtent.height, 1 }, stencilFormat, 1, 1,
-		VK_IMAGE_TYPE_2D, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT,
-		VK_SAMPLE_COUNT_1_BIT))
-		throw std::runtime_error("Could not create the runtime UI stencil attachment");
-	// FinalDisplayColor is loaded so Noesis can composite over the scene.
-	// - LOAD_OP_LOAD：保留场景内容，Noesis 叠加渲染
+	// UI 在主线程裁剪几何。这里只加载最终显示颜色，无需分配深度模板附件。
 	// - initialLayout = COLOR_ATTACHMENT_OPTIMAL（调用前已由 barrier 转换）
 	// - finalLayout   = SHADER_READ_ONLY_OPTIMAL（供 ImGui 场景窗口采样）
-	std::vector<VkAttachmentDescription> attachments_descriptions =
-	{
-		{
-			0,
-			VK_FORMAT_R16G16B16A16_SFLOAT,
-			VK_SAMPLE_COUNT_1_BIT,
-			VK_ATTACHMENT_LOAD_OP_LOAD,
-			VK_ATTACHMENT_STORE_OP_STORE,
-			VK_ATTACHMENT_LOAD_OP_DONT_CARE,
-			VK_ATTACHMENT_STORE_OP_DONT_CARE,
-			VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
-			VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-		},
-		{ 0, stencilFormat, VK_SAMPLE_COUNT_1_BIT,
-		  VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE,
-		  VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_DONT_CARE,
-		  VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL },
-	};
-	VkAttachmentReference stencilRef = { 1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL };
-	std::vector<SubpassParameters> subpass_parameters =
-	{
-		{
-			VK_PIPELINE_BIND_POINT_GRAPHICS,
-			{},
-			{
-				{ 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL }
-			},
-			{},
-			&stencilRef,
-			{}
-		},
-	};
-	// Color is loaded; only the independent UI stencil attachment is cleared.
-	m_VansSceneUIPass.m_ClearValues = { VkClearValue{}, VkClearValue{} };
+	m_VansSceneUIPass.m_ClearValues.clear();
+	CreateDisplayPass(m_VansSceneUIPass, logicDevice, displayExtent,
+		{0, VK_FORMAT_R16G16B16A16_SFLOAT, VK_SAMPLE_COUNT_1_BIT,
+			VK_ATTACHMENT_LOAD_OP_LOAD, VK_ATTACHMENT_STORE_OP_STORE,
+			VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE,
+			VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}, {});
 
-	std::vector<VkSubpassDependency> subpass_dependencies;
-	m_VansSceneUIPass.CreateRenderPass(
-		logicDevice, attachments_descriptions, subpass_parameters, subpass_dependencies, displayExtent);
-
-	// Noesis VK render device 使用 clipSpaceYInverted=true（Vulkan 原生 Y-down NDC），
-	// 不需要负高度 viewport 翻转，覆盖 CreateRenderPass 写入的负高度 viewport，
-	// 改为标准正向 viewport，确保 Noesis 上屏渲染方向正确。
-	// 注意：只影响 SceneUI pass，不影响其他使用负高度 viewport 的场景渲染通道。
+	// UI 的 Y 轴向下，使用正高度视口。
 	m_VansSceneUIPass.m_RenderPassViewport = {
 		0.0f,
 		0.0f,
@@ -1801,7 +1625,7 @@ void VansGraphics::VansRenderPassManager::SetupVansSceneUIRenderPass(
 
 	// FinalDisplayColor is one offscreen image, not a swapchain image array.
 	m_VansSceneUIPass.m_FrameBuffers.resize(1);
-	std::vector<VkImageView> image_views = { finalDisplayImageView, m_SceneUIStencilImage.GetDepthStencilView() };
+	std::vector<VkImageView> image_views = { finalDisplayImageView };
 	m_VansSceneUIPass.m_FrameBuffers[0].CreateFrameBuffer(
 		logicDevice, m_VansSceneUIPass.m_RenderPass, image_views,
 		{ displayExtent.width, displayExtent.height, 1 });
@@ -1815,34 +1639,12 @@ void VansGraphics::VansRenderPassManager::SetupVansDisplayPostProcessPass(
 	const VkExtent2D& displayExtent)
 {
 	m_DisplayPostProcessInput = &hdrInput;
-	if (!m_FinalDisplayColorImage.CreateVulkanImage(
-		logic_device,
-		{ displayExtent.width, displayExtent.height, 1 },
-		VK_FORMAT_R16G16B16A16_SFLOAT,
-		1,
-		1,
-		VK_IMAGE_TYPE_2D,
+	if (!CreateSceneTarget(logic_device, m_FinalDisplayColorImage, displayExtent,
 		VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
-			VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-		VK_SAMPLE_COUNT_1_BIT,
-		false,
-		false,
-		true))
+		VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT))
 		throw std::runtime_error("Could not allocate the final display image");
     m_FinalDisplayColorImage.SetAllocationDiagnosticName("RenderTarget/Presentation/FinalDisplay");
 
-	std::vector<VkAttachmentDescription> attachments =
-	{
-		{ 0, VK_FORMAT_R16G16B16A16_SFLOAT, VK_SAMPLE_COUNT_1_BIT,
-		  VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_STORE,
-		  VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE,
-		  VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL }
-	};
-	std::vector<SubpassParameters> subpasses =
-	{
-		{ VK_PIPELINE_BIND_POINT_GRAPHICS, {},
-		  { { 0, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL } }, {}, nullptr, {} }
-	};
 	std::vector<VkSubpassDependency> dependencies =
 	{
 		{ VK_SUBPASS_EXTERNAL, 0,
@@ -1859,8 +1661,8 @@ void VansGraphics::VansRenderPassManager::SetupVansDisplayPostProcessPass(
 		  VK_DEPENDENCY_BY_REGION_BIT }
 	};
 	m_VansDisplayPostProcessPass.m_ClearValues = { { 0.0f, 0.0f, 0.0f, 1.0f } };
-	m_VansDisplayPostProcessPass.CreateRenderPass(
-		logic_device, attachments, subpasses, dependencies, displayExtent);
+	CreateDisplayPass(m_VansDisplayPostProcessPass, logic_device, displayExtent,
+		ClearedColor(VK_FORMAT_R16G16B16A16_SFLOAT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL), std::move(dependencies));
 	m_VansDisplayPostProcessPass.m_FrameBuffers.resize(1);
 	m_VansDisplayPostProcessPass.m_FrameBuffers[0].CreateFrameBuffer(
 		logic_device,
@@ -2546,7 +2348,6 @@ void VansGraphics::VansRenderPassManager::DestroyUIRenderPass()
 void VansGraphics::VansRenderPassManager::DestroySceneUIRenderPass()
 {
 	m_VansSceneUIPass.DestroyRenderPass(m_LogicDevice);
-	m_SceneUIStencilImage.DestroyVulkanImage(m_LogicDevice);
 }
 
 void VansGraphics::VansRenderPassManager::DestroyDisplayPostProcessPass()
@@ -2582,112 +2383,35 @@ bool VansGraphics::VansRenderPassManager::RecreateUIRenderPass(VansVKCommandBuff
 void VansGraphics::VansRenderPassManager::RecordFrameBufferImageLayoutReset(
 	VansVKCommandBuffer& command_buffer, std::uint32_t gbufferTargetSlot)
 {
-	VansVKImage& normal = GetNormal(gbufferTargetSlot);
-	VansVKImage& gbuffer0 = GetGbuffer0(gbufferTargetSlot);
-	VansVKImage& gbuffer1 = GetGbuffer1(gbufferTargetSlot);
-	VansVKImage& gbuffer2 = GetGbuffer2(gbufferTargetSlot);
-	VansVKImage& depth = GetDepth(gbufferTargetSlot);
-	VansVKImage& motionVector = GetMotionVector(gbufferTargetSlot);
-    auto& terrainShadowHeightOffset=GetTerrainShadowHeightOffset(gbufferTargetSlot);
-    terrainShadowHeightOffset.SetImageMemoryBarrier(command_buffer,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-        {terrainShadowHeightOffset.m_VansVKImage,VK_ACCESS_SHADER_READ_BIT,VK_ACCESS_NONE,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            VK_IMAGE_LAYOUT_GENERAL,VK_QUEUE_FAMILY_IGNORED,VK_QUEUE_FAMILY_IGNORED,terrainShadowHeightOffset.m_ImageAspect});
-    auto& treeVisibility=GetTreeLocalVisibility(gbufferTargetSlot);
-    treeVisibility.SetImageMemoryBarrier(command_buffer,VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-        {treeVisibility.m_VansVKImage,VK_ACCESS_SHADER_READ_BIT,VK_ACCESS_NONE,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-            VK_IMAGE_LAYOUT_GENERAL,VK_QUEUE_FAMILY_IGNORED,VK_QUEUE_FAMILY_IGNORED,treeVisibility.m_ImageAspect});
+	auto reset = [&](VansVKImage& image, VkPipelineStageFlags source = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+		VkAccessFlags access = VK_ACCESS_NONE)
+	{
+		VansRenderGraphVulkanSyncRecorder::RecordImageTransition(command_buffer, image, source,
+			VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, access, VK_ACCESS_NONE,
+			VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
+	};
+	reset(GetTerrainShadowHeightOffset(gbufferTargetSlot), VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+	reset(GetTreeLocalVisibility(gbufferTargetSlot), VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
 	// These transitions belong to the frame that consumed the attachments.
 	// Recording them before that frame is submitted preserves ordering without
 	// a second queue submission. The swapchain image is intentionally excluded:
 	// ownership ends when it reaches PRESENT_SRC_KHR.
-	m_ColorImage.SetImageMemoryBarrier(command_buffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-		{
-			m_ColorImage.m_VansVKImage,
-			VK_ACCESS_NONE,
-			VK_ACCESS_NONE,
-			VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-			VK_IMAGE_LAYOUT_GENERAL,
-			VK_QUEUE_FAMILY_IGNORED,
-			VK_QUEUE_FAMILY_IGNORED,
-			m_ColorImage.m_ImageAspect
-		});
-
-	normal.SetImageMemoryBarrier(command_buffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-		{
-			normal.m_VansVKImage,
-			VK_ACCESS_NONE,
-			VK_ACCESS_NONE,
-			VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-			VK_IMAGE_LAYOUT_GENERAL,
-			VK_QUEUE_FAMILY_IGNORED,
-			VK_QUEUE_FAMILY_IGNORED,
-			normal.m_ImageAspect
-		});
-
-	gbuffer0.SetImageMemoryBarrier(command_buffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-		{
-			gbuffer0.m_VansVKImage,
-			VK_ACCESS_NONE,
-			VK_ACCESS_NONE,
-			VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-			VK_IMAGE_LAYOUT_GENERAL,
-			VK_QUEUE_FAMILY_IGNORED,
-			VK_QUEUE_FAMILY_IGNORED,
-			gbuffer0.m_ImageAspect
-		});
-
-	gbuffer1.SetImageMemoryBarrier(command_buffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-		{
-			gbuffer1.m_VansVKImage,
-			VK_ACCESS_NONE,
-			VK_ACCESS_NONE,
-			VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-			VK_IMAGE_LAYOUT_GENERAL,
-			VK_QUEUE_FAMILY_IGNORED,
-			VK_QUEUE_FAMILY_IGNORED,
-			gbuffer1.m_ImageAspect
-		});
-
-	gbuffer2.SetImageMemoryBarrier(command_buffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-		{
-			gbuffer2.m_VansVKImage,
-			VK_ACCESS_NONE,
-			VK_ACCESS_NONE,
-			VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-			VK_IMAGE_LAYOUT_GENERAL,
-			VK_QUEUE_FAMILY_IGNORED,
-			VK_QUEUE_FAMILY_IGNORED,
-			gbuffer2.m_ImageAspect
-		});
+	reset(m_ColorImage);
+	reset(GetNormal(gbufferTargetSlot));
+	reset(GetGbuffer0(gbufferTargetSlot));
+	reset(GetGbuffer1(gbufferTargetSlot));
+	reset(GetGbuffer2(gbufferTargetSlot));
+	auto& depth = GetDepth(gbufferTargetSlot);
 	// Hair starts from UNDEFINED when its pass runs; an inactive target has no sampled layout to reset.
-	depth.SetImageMemoryBarrier(command_buffer,
-        VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-        VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
-            VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
-		{
-			depth.m_VansVKImage,
-            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
-            VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT | VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
-			VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL,
-			VK_IMAGE_LAYOUT_GENERAL,
-			VK_QUEUE_FAMILY_IGNORED,
-			VK_QUEUE_FAMILY_IGNORED,
-			depth.m_ImageAspect
-		});
+	constexpr auto depthStages = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |
+		VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+	constexpr auto depthAccess = VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_READ_BIT |
+		VK_ACCESS_DEPTH_STENCIL_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
+	VansRenderGraphVulkanSyncRecorder::RecordImageTransition(command_buffer, depth, depthStages, depthStages,
+		depthAccess, depthAccess, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
 
 	// GBuffer starts from UNDEFINED next frame, so restore the tracked image state
 	// to the engine's idle GENERAL layout after all temporal consumers finish.
-	motionVector.SetImageMemoryBarrier(command_buffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
-		{
-			motionVector.m_VansVKImage,
-			VK_ACCESS_NONE,
-			VK_ACCESS_NONE,
-			VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-			VK_IMAGE_LAYOUT_GENERAL,
-			VK_QUEUE_FAMILY_IGNORED,
-			VK_QUEUE_FAMILY_IGNORED,
-			motionVector.m_ImageAspect
-		});
+	reset(GetMotionVector(gbufferTargetSlot));
 
 }

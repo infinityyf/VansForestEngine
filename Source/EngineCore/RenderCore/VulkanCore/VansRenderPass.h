@@ -127,6 +127,7 @@ namespace VansGraphics
 			VansVKImage depth;
 			VansVKImage normal;
 			VansVKImage gbuffer0; // albedo + roughness
+			VansVKBuffer materialTiles;
 			VansVKImage gbuffer1; // metallic + AO + material ID
 			VansVKImage gbuffer2; // world position + linear depth
             VansVKImage opaqueTemporalHints,opaqueTemporalReactive;
@@ -144,7 +145,6 @@ namespace VansGraphics
 
 		// Display-resolution result after post-processing the unified HDR upscaler output.
 		VansVKImage m_FinalDisplayColorImage;
-		VansVKImage m_SceneUIStencilImage;
 		VansVKImage* m_DisplayPostProcessInput = nullptr;
 
 		VansVKImage m_ShadowMapImage;
@@ -218,7 +218,7 @@ namespace VansGraphics
 
 		VansVKRenderPass m_VansUIPass;
 
-		// Scene UI pass composites Noesis onto FinalDisplayColor.
+		// 将界面合成至最终输出。
 		// 最终布局为 SHADER_READ_ONLY_OPTIMAL，供 ImGui 场景窗口采样
 		VansVKRenderPass m_VansSceneUIPass;
 
@@ -298,10 +298,8 @@ namespace VansGraphics
 		//uipass（ImGui 编辑器面板 → swapchain）
 		void SetupVansUIRenderPass(VkDevice& logic_device, VansVKCommandBuffer& command_buffer, VkQueue& queue, VansVKSurface& surface, const VkExtent2D& renderResolution);
 
-		static VkFormat ChooseUIStencilFormat(VkPhysicalDevice physicalDevice);
 		void SetupVansSceneUIRenderPass(
 			VkDevice& logicDevice,
-			VkPhysicalDevice physicalDevice,
 			VkImageView finalDisplayImageView,
 			const VkExtent2D& displayExtent);
 		void DestroySceneUIRenderPass();
@@ -440,6 +438,7 @@ namespace VansGraphics
 
 		VansVKImage& GetGbuffer0(std::uint32_t slot) { return m_GBufferFrameTargets.at(slot).gbuffer0; }
 
+		VansVKBuffer& MaterialTiles(uint32_t slot) { return m_GBufferFrameTargets.at(slot).materialTiles; }
 		VansVKImage& GetGbuffer1(std::uint32_t slot) { return m_GBufferFrameTargets.at(slot).gbuffer1; }
 
 		VansVKImage& GetGbuffer2(std::uint32_t slot) { return m_GBufferFrameTargets.at(slot).gbuffer2; }

@@ -8,7 +8,7 @@ struct ImDrawData;
 // Editor-only presentation boundary; never included by ForestRuntimeCore.
 namespace VansGraphics
 {
-	enum class VansGUIViewportInputMode { None, SceneCommands, Gameplay };
+	enum class VansGUIViewportInputMode { None, SceneCommands, Gameplay, GameplayText };
 	// Editor 呈现输入的不可变快照。nativeLifetime 保活的是原生分配，
 	// 不持有可变的 Scene/纹理对象；消费者仍须覆盖 GPU 最后一次读取。
 	struct VansGUITextureInput

@@ -1,0 +1,52 @@
+# Win64 正式构建后检查。负面规则只属于测试，产品无需 SDK 探测或旧库开关。
+function(check_ui_inputs label content)
+    string(TOLOWER "${content}" normalized)
+    if(normalized MATCHES "noesis")
+        message(FATAL_ERROR "Retired UI dependency in ${label}")
+    endif()
+endfunction()
+
+foreach(mode ForestRuntime ForestRuntimeCompact)
+    set(manifest "${buildRoot}/${mode}Dependencies-${configuration}.txt")
+    file(READ "${manifest}" entries)
+    check_ui_inputs("${manifest}" "${entries}")
+    file(READ "${output}/${mode}Dependencies.txt" stagedEntries)
+    file(READ "${targetRoot}/${mode}Dependencies-${configuration}.rc" resource)
+    string(FIND "${resource}" "FOREST_DEPENDENCIES RCDATA \"${manifest}\"" position)
+    if(position EQUAL -1 OR NOT entries STREQUAL stagedEntries)
+        message(FATAL_ERROR "Stale dependency resource for ${mode}")
+    endif()
+endforeach()
+
+# 官方 VS 生成器额外检查编译、静态链接、延迟加载和部署命令。
+if(EXISTS "${targetRoot}/ForestRuntime.vcxproj")
+    foreach(target ForestUIFormat ForestUICore ForestUICompiler ForestUIAuthoring ForestRuntimeCommon
+                   ForestRuntimeCore ForestRuntime ForestRuntimeCompact ForestGameLauncher ForestEditor
+                   ForestAssetTool ForestPackageTool ForestContractTests)
+        file(READ "${targetRoot}/${target}.vcxproj" project)
+        check_ui_inputs("${target}" "${project}")
+        if(target MATCHES "^Forest(Runtime.*|GameLauncher|UICore|UIFormat)$")
+            string(TOLOWER "${project}" inputs)
+            if(inputs MATCHES "forestuicompiler|forestuiauthoring|xmllite[.]lib")
+                message(FATAL_ERROR "Authoring UI linked into ${target}")
+            endif()
+        endif()
+    endforeach()
+endif()
+
+file(GLOB staged LIST_DIRECTORIES false "${output}/*.dll" "${output}/*.exe")
+check_ui_inputs("staging" "${staged}")
+foreach(target ForestRuntime.dll ForestRuntimeCompact.dll ForestGameLauncher.exe ForestEditor.exe
+               ForestAssetTool.exe ForestPackageTool.exe ForestContractTests.exe ForestUIContractTests.exe)
+    execute_process(COMMAND "${linker}" /dump /nologo /dependents "${output}/${target}"
+                    RESULT_VARIABLE result OUTPUT_VARIABLE imports ERROR_VARIABLE errors)
+    if(NOT result EQUAL 0 OR NOT imports MATCHES "[.][dD][lL][lL]")
+        message(FATAL_ERROR "Cannot inspect ${target} imports: ${errors} ${imports}")
+    endif()
+    check_ui_inputs("${target}" "${imports}")
+    string(TOLOWER "${imports}" imports)
+    if(target MATCHES "^Forest(Runtime.*|GameLauncher)[.]" AND imports MATCHES "xmllite[.]dll")
+        message(FATAL_ERROR "UI XML dependency in ${target}")
+    endif()
+endforeach()
+message(STATUS "ForestUI build boundary passed for ${configuration}")

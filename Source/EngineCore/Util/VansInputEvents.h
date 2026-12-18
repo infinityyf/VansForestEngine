@@ -4,6 +4,9 @@
 
 namespace Vans
 {
+	struct VansTextInputEvent { unsigned int codepoint = 0; };
+	struct VansInputFocusEvent { bool focused = false; };
+
 	struct VansKeyEvent
 	{
 		int key = 0;

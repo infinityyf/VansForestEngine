@@ -10,6 +10,7 @@
 #include "../Util/VansFileFingerprint.h"
 #include <nlohmann/json.hpp>
 #include <stdexcept>
+#include <algorithm>
 #include <Windows.h>
 
 namespace Vans
@@ -20,18 +21,6 @@ namespace fs = std::filesystem;
 using Json = nlohmann::json;
 constexpr auto Inventory = "Frozen.json";
 constexpr auto Bootstrap = "Content/ForestPackage.json";
-
-bool Within(const fs::path& parent, const fs::path& child)
-{
-    auto it = child.begin();
-    for (const auto& part : parent)
-    {
-        if (it == child.end() || _wcsicmp(part.c_str(), it->c_str()))
-            return false;
-        ++it;
-    }
-    return true;
-}
 
 // Never follow a junction out of a snapshot. Inventory keys are derived only from
 // the tree itself, so no JSON value can become an arbitrary source or destination.
@@ -67,14 +56,8 @@ VansFileFingerprint Fingerprint(const fs::path& input)
     return value;
 }
 
-bool CheckPackage(const fs::path& content, const VansPackageManifest& info, std::string& error)
+bool CheckPackage(const VansDirectoryMount& mount, const VansPackageManifest& info, std::string& error)
 {
-    VansDirectoryMount mount;
-    if (auto issue = VansMountPackage(content, fs::u8path(info.contentArchive), mount))
-    {
-        error = issue.Message();
-        return false;
-    }
     for (const auto& entry : {fs::path("ForestProject.json"), fs::u8path(info.scene),
         fs::u8path(info.shaderArtifacts) / "cooked-shader-manifest.json"})
     {
@@ -89,6 +72,13 @@ bool CheckPackage(const fs::path& content, const VansPackageManifest& info, std:
     return VansPackagedResourcePlanIO::Load(fs::u8path(info.resourcePlan), mount, plan, error) &&
            VansPackagedResourcePlanIO::PrepareRuntime(plan, records, error);
 }
+}
+
+bool VansPackagePathWithin(const fs::path& child, const fs::path& parent)
+{
+    const auto root = parent.lexically_normal(), path = child.lexically_normal();
+    return std::mismatch(root.begin(), root.end(), path.begin(), path.end(),
+        [](const auto& a, const auto& b) { return !_wcsicmp(a.c_str(), b.c_str()); }).first == root.end();
 }
 
 bool VansSealFrozenPackage(const fs::path& root, int zstdLevel, std::string& error)
@@ -120,8 +110,8 @@ VansGamePackageResult VansGamePackageBuilder::PackFrozen(const std::string& froz
         if (output.empty() || frozenRoot.empty())
             throw std::runtime_error("Frozen input and destination are required");
         const auto root = fs::canonical(fs::u8path(frozenRoot));
-        const auto dest = fs::weakly_canonical(fs::absolute(fs::u8path(output)));
-        if (Within(root, dest) || Within(dest, root) || fs::exists(dest / Inventory))
+        const auto dest = fs::absolute(fs::u8path(output)).lexically_normal();
+        if (VansPackagePathWithin(root, dest) || VansPackagePathWithin(dest, root) || fs::exists(dest / Inventory))
             throw std::runtime_error("Package and frozen directories must be independent");
         const auto index = root / Inventory;
         if (GetFileAttributesW(index.c_str()) & FILE_ATTRIBUTE_REPARSE_POINT)
@@ -140,7 +130,7 @@ VansGamePackageResult VansGamePackageBuilder::PackFrozen(const std::string& froz
             throw std::runtime_error("Invalid package compression level");
         const int level = levelOverride.value_or(static_cast<int>(configured));
         auto publication = VansPackagePublication::Begin(dest, overwrite, result.message);
-        if (!publication || !publication->CreateStage(result.message))
+        if (!publication)
             return result;
         const auto& stage = publication->StagePath();
         VansPakInputs payload;
@@ -174,20 +164,29 @@ VansGamePackageResult VansGamePackageBuilder::PackFrozen(const std::string& froz
         });
         if (!files.empty())
             throw std::runtime_error("Missing frozen input: " + files.begin().key());
-        const auto loaded = VansPackageManifestIO::Load(stage / Bootstrap);
+        auto loaded = VansPackageManifestIO::Load(stage / Bootstrap);
         if (!loaded)
             throw std::runtime_error(loaded.error);
-        const auto& info = loaded.manifest;
+        auto& info = loaded.manifest;
         const auto content = stage / "Content";
         if (info.contentArchive != VansPackageManifest{}.contentArchive || payload.count(info.contentArchive))
             throw std::runtime_error("Invalid archive destination");
-        if (!VansWritePak(content / fs::u8path(info.contentArchive), payload, level, result.message) ||
-            !CheckPackage(content, info, result.message) || !publication->Publish(result.message))
+        {
+            VansDirectoryMount verified;
+            if (!VansWritePak(content / fs::u8path(info.contentArchive), payload, level, verified, result.message) ||
+                !CheckPackage(verified, info, result.message))
+                return result;
+            info.archiveIndexHash = verified.PackageIndexHash();
+        }
+        if (!VansPackageManifestIO::Save(stage / Bootstrap, info, result.message) || !publication->Publish(result.message))
             return result;
         ++result.copiedFileCount;
         result.success = true;
         result.outputPath = dest.generic_u8string();
+        const auto warning = std::move(result.message);
         result.message = "Package built successfully (" + (level ? "Zstd " + std::to_string(level) : "Store") + ")";
+        result.message += " index=" + std::to_string(info.archiveIndexHash);
+        if (!warning.empty()) result.message += "; " + warning;
     }
     catch (const std::exception& ex)
     {

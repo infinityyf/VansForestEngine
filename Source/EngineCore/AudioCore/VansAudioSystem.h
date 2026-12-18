@@ -2,6 +2,7 @@
 #include "VansAudioDeviceConfig.h"
 #include "VansAudioReverbPreset.h"
 
+#include <chrono>
 #include <cstdint>
 #include <string>
 #include <unordered_set>
@@ -47,6 +48,8 @@ namespace VansEngine
 
         // ── 设备 / 上下文 ────────────────────────────────────────────────────
         bool Initialize(const VansAudioDeviceConfig& config);
+        static std::vector<std::string> ListOutputs();
+        bool SelectOutput(const std::string& name);
         bool ApplyDeviceConfig(const VansAudioDeviceConfig& config, std::string& error);
         void Shutdown();
 
@@ -85,7 +88,7 @@ namespace VansEngine
         void UpdateListener(float px, float py, float pz,
                             float fx, float fy, float fz,
                             float ux, float uy, float uz,
-                            float vx = 0.0f, float vy = 0.0f, float vz = 0.0f) const;
+                            float vx = 0.0f, float vy = 0.0f, float vz = 0.0f);
 
         // ── 主音量 ─────────────────────────────────────────────────────────
         // gain ∈ [0, 1]；0 = 静音，1 = 原始音量
@@ -102,6 +105,8 @@ namespace VansEngine
         void*  m_Device      = nullptr;   // ALCdevice*
         void*  m_Context     = nullptr;   // ALCcontext*
         bool   m_Initialized = false;
+        bool m_PollDisconnect = false;
+        std::chrono::steady_clock::time_point m_NextProbe{};
         bool   m_EfxSupported = false;
         std::uint32_t m_DefaultReverbEffect = 0;
         std::uint32_t m_DefaultReverbSlot = 0;

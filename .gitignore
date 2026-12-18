@@ -8,3 +8,12 @@ x64
 /.github
 # EngineAssets 中的内建资产源文件与元数据必须一起纳入版本管理。
 /openspec
+
+# Test interpreter output and workstation-only rehearsal data.
+/Source/Tests/**/__pycache__/
+/Source/Tests/**/*.py[co]
+/Source/Tests/Fixtures/LightGoesOn/Shadow321/frozen.json
+/Source/Tests/Fixtures/LightGoesOn/StreetContinuity344/finalize.py
+/Source/Tests/Fixtures/LightGoesOn/StreetContinuity344/publish_paint.py
+/Source/Tests/Fixtures/LightGoesOnWarehouse/Cinematics/publish_stage4.py
+/Source/Tests/Fixtures/saved_rename.vtimeline.txt

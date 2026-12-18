@@ -10,7 +10,6 @@
 #include <cctype>
 #include <cstdlib>
 #include <filesystem>
-#include <fstream>
 #include <memory>
 #include <limits>
 #include <utility>
@@ -20,49 +19,18 @@ namespace VansGraphics
 {
 namespace
 {
-class VansGpuMemoryReadTransaction final : public IVansRenderThreadTransaction
+// The executor completes or rejects the read before the caller's output references expire.
+template<class Read>
+bool ReadDiagnostic(IVansRenderThreadTransactionExecutor& executor, Read read)
 {
-public:
-    VansGpuMemoryReadTransaction(VansGpuMemorySnapshot& output,std::string& allocationMap,std::string& mapError)
-        :m_Output(output),m_AllocationMap(allocationMap),m_MapError(mapError){}
-	bool Execute(VansGraphicsDevice& device) override
-	{
-		m_Output = device.QueryGpuMemorySnapshot();
-        if(m_Output.available && !device.CaptureGpuMemoryAllocationMap(m_AllocationMap,m_MapError))m_AllocationMap.clear();
-		return true;
-	}
-private:
-	VansGpuMemorySnapshot& m_Output;
-    std::string& m_AllocationMap;
-    std::string& m_MapError;
-};
-class VansDisplayReadTransaction final : public IVansRenderThreadTransaction
-{
-public:
-    VansDisplayReadTransaction(VansDisplayCapture& output,std::string& error):m_Output(output),m_Error(error){}
-    bool Execute(VansGraphicsDevice& device) override{return device.CaptureFinalDisplay(m_Output,m_Error);}
-private:
-    VansDisplayCapture& m_Output;
-    std::string& m_Error;
-};
-class VansGIViewsReadTransaction final : public IVansRenderThreadTransaction
-{
-public:
-    VansGIViewsReadTransaction(std::string directory,std::string& error):m_Directory(std::move(directory)),m_Error(error){}
-    bool Execute(VansGraphicsDevice& device) override{return device.CaptureGIViews(m_Directory,m_Error);}
-private:
-    std::string m_Directory;std::string& m_Error;
-};
-class VansSkyLightingReadTransaction final : public IVansRenderThreadTransaction
-{
-public:
-    VansSkyLightingReadTransaction(std::string directory, std::string& error)
-        : m_Directory(std::move(directory)), m_Error(error) {}
-    bool Execute(VansGraphicsDevice& device) override { return device.CaptureSkyLighting(m_Directory, m_Error); }
-private:
-    std::string m_Directory;
-    std::string& m_Error;
-};
+    struct Transaction final : IVansRenderThreadTransaction
+    {
+        explicit Transaction(Read operation) : capture(std::move(operation)) {}
+        bool Execute(VansGraphicsDevice& device) override { return capture(device); }
+        Read capture;
+    };
+    return executor.ExecuteRenderThreadTransaction(std::make_unique<Transaction>(std::move(read)));
+}
 }
 
 VansRenderProfileCaptureOptions VansRenderProfileCaptureOptions::FromEnvironment()
@@ -135,8 +103,10 @@ bool VansRenderProfileCapture::PrepareFrame(bool sceneReady, std::chrono::steady
         {
             m_SkyLightingCaptureAttempted = true;
             std::string error;
-            const auto directory = std::filesystem::path(m_Options.outputDirectory) / "sky_lighting";
-            if (transactions->ExecuteRenderThreadTransaction(std::make_unique<VansSkyLightingReadTransaction>(directory.u8string(), error)))
+            const auto directory = (std::filesystem::path(m_Options.outputDirectory) / "sky_lighting").u8string();
+            if (ReadDiagnostic(*transactions, [&](VansGraphicsDevice& device) {
+                return device.CaptureSkyLighting(directory, error);
+            }))
                 VANS_LOG("[Profiler] Shared sky lighting diagnostic resources captured before warmup");
             else
                 VANS_LOG_ERROR("[Profiler] Sky lighting capture failed: " << (error.empty() ? "readback transaction was rejected" : error));
@@ -191,8 +161,12 @@ bool VansRenderProfileCapture::FinishFrame(bool capturedThisFrame, IVansRenderTh
 		profiler.DumpTraceJson(m_Options.outputDirectory.c_str());
 		VansGpuMemorySnapshot memorySnapshot{};
         std::string allocationMap,allocationMapError;
-		if (transactions.ExecuteRenderThreadTransaction(std::make_unique<VansGpuMemoryReadTransaction>(memorySnapshot,allocationMap,allocationMapError))
-			&& memorySnapshot.available)
+		if (ReadDiagnostic(transactions, [&](VansGraphicsDevice& device) {
+			memorySnapshot = device.QueryGpuMemorySnapshot();
+			if (memorySnapshot.available && !device.CaptureGpuMemoryAllocationMap(allocationMap, allocationMapError))
+				allocationMap.clear();
+			return true;
+		}) && memorySnapshot.available)
 		{
 			const nlohmann::ordered_json memoryReport = {
 				{"source", "VMA"}, {"samplePoint", "afterStableCapture"},
@@ -201,14 +175,13 @@ bool VansRenderProfileCapture::FinishFrame(bool capturedThisFrame, IVansRenderTh
 				{"deviceLocalAllocationBytes", memorySnapshot.deviceLocalAllocationBytes},
 				{"deviceLocalBlockBytes", memorySnapshot.deviceLocalBlockBytes}
 			};
-			std::ofstream memoryFile(std::filesystem::path(m_Options.outputDirectory) / "gpu_memory_snapshot.json", std::ios::binary);
-			if (memoryFile) { memoryFile << memoryReport.dump(2) << '\n'; memoryFile.flush(); }
-			if (!memoryFile) VANS_LOG_ERROR("[Profiler] VMA memory snapshot could not be saved");
+			const std::filesystem::path directory(m_Options.outputDirectory);
+			if (!Vans::VansProfileCapture::WriteArtifact(directory / "gpu_memory_snapshot.json", memoryReport.dump(2)))
+				VANS_LOG_ERROR("[Profiler] VMA memory snapshot could not be saved");
             if(!allocationMap.empty())
             {
-                std::ofstream mapFile(std::filesystem::path(m_Options.outputDirectory)/"gpu_allocation_map.json",std::ios::binary);
-                if(mapFile){mapFile<<allocationMap<<'\n';mapFile.flush();}
-                if(!mapFile)VANS_LOG_ERROR("[Profiler] VMA allocation map could not be saved");
+				if (!Vans::VansProfileCapture::WriteArtifact(directory / "gpu_allocation_map.json", allocationMap))
+					VANS_LOG_ERROR("[Profiler] VMA allocation map could not be saved");
             }
             else if(!allocationMapError.empty())VANS_LOG_WARN("[Profiler] "<<allocationMapError);
 		}
@@ -271,8 +244,10 @@ void VansRenderProfileCapture::DumpDiagnosticViews(IVansRenderThreadTransactionE
     if(m_Options.captureGIViews)
     {
         std::string error;
-        if(!transactions.ExecuteRenderThreadTransaction(std::make_unique<VansGIViewsReadTransaction>(
-            (std::filesystem::path(m_Options.outputDirectory)/"gi_views").u8string(),error)))
+        const auto directory = (std::filesystem::path(m_Options.outputDirectory) / "gi_views").u8string();
+        if (!ReadDiagnostic(transactions, [&](VansGraphicsDevice& device) {
+            return device.CaptureGIViews(directory, error);
+        }))
             VANS_LOG_ERROR("[Profiler] GI view capture failed: "<<error);
         else VANS_LOG("[Profiler] GI diagnostic views captured after measurement");
     }
@@ -295,7 +270,9 @@ bool VansRenderProfileCapture::SaveDisplay(IVansRenderThreadTransactionExecutor&
     try
     {
         VansDisplayCapture display;
-        if(!transactions.ExecuteRenderThreadTransaction(std::make_unique<VansDisplayReadTransaction>(display,error)))
+        if (!ReadDiagnostic(transactions, [&](VansGraphicsDevice& device) {
+            return device.CaptureFinalDisplay(display, error);
+        }))
         {if(error.empty())error="Display readback transaction failed";return false;}
         if(!display.width || !display.height || display.rgb.size()!=size_t(display.width)*display.height*3)
         {error="Display readback has invalid dimensions";return false;}
@@ -306,9 +283,8 @@ bool VansRenderProfileCapture::SaveDisplay(IVansRenderThreadTransactionExecutor&
         if(!Vans::VansDataPngEncoder::EncodeRGBA8(display.width,display.height,rgba,png,error))return false;
         const auto target=std::filesystem::u8path(path);
         std::filesystem::create_directories(target.parent_path());
-        std::ofstream file(target,std::ios::binary);
-        file.write(png.data(),std::streamsize(png.size()));file.flush();
-        if(!file){error="Display PNG could not be saved";return false;}
+		if (!Vans::VansProfileCapture::WriteArtifact(target, png, false))
+		{error="Display PNG could not be saved";return false;}
         return true;
     }
     catch(const std::exception& exception){error=exception.what();return false;}

@@ -4,6 +4,11 @@ include("${CMAKE_CURRENT_LIST_DIR}/ForestSourceManifest.cmake")
 
 function(forest_collect_engine_sources)
     set(manifest_sources
+        ${FOREST_UI_FORMAT_SOURCES}
+        ${FOREST_UI_COMPILER_SOURCES}
+        ${FOREST_UI_AUTHORING_SOURCES}
+        ${FOREST_UI_TEST_SOURCES}
+        ${FOREST_UI_CORE_SOURCES}
         ${FOREST_IO_CORE_SOURCES}
         ${FOREST_RUNTIME_CORE_SOURCES}
         ${FOREST_UPSCALER_BACKEND_SOURCES}

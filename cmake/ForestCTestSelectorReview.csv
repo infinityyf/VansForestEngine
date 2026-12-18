@@ -1,4 +1,6 @@
 selector,classification,reason
+--ui-gpu,interactive-render,Requires a Vulkan device plus explicit UI source path and output directory
+--ui-start-button,workspace-assets,Requires the unmodified LightGoesOn StartGame asset and a hidden GLFW window
 --local-animator-project,workspace-assets,Requires the actual OfficeMale body and face assets plus an explicit report path; compares 780 frames of original idle and walk against the masked facial clip without editing assets
 --local-animator-scene-gpu,gpu-required,Requires the original configured project Vulkan validation and an explicit output directory; verifies actual face and body skinning with AudioClip transport and captures the native display
 --animation-dependency-plan-gpu,gpu-required,Requires Debug Vulkan validation and an explicit project with two independent skeletons; checks live same-frame target poses and execution-plan invalidation on binding and hierarchy changes without editing assets
@@ -10,7 +12,6 @@ selector,classification,reason
 --hair-physics-editor,gpu-required,Requires Debug Vulkan validation and explicit project path; exercises Hair authoring preview save reopen and runtime component lifecycle
 --animation-scene-preview-gpu,gpu-required,Requires Debug Vulkan validation and explicit read-only project; loads actual scene and tests EngineAPI preview creation definition replacement rejection and restoration
 --animation-cloth-gpu,gpu-required,Requires Debug Vulkan validation and an explicit read-only project path for Scene GAF configuration; checks real NvCloth assembly simulation controller rollback GPU upload readback and unload
---shader-stage-sharing,gpu-required,Requires Vulkan validation and glslang for registered stages hot reload and source-free cooked loading
 --leon-survival,workspace-assets,Requires verified DemoHall Leon clips and independent Survival Animator
 --leon-controller,workspace-assets,Executes production DemoHall Leon Lua with deterministic service ports
 --navigation-dustv3,workspace-assets,Requires the configured DustV3 ground asset and exports bounded native navigation coverage for project acceptance
@@ -23,13 +24,11 @@ selector,classification,reason
 --animation-clip-memory-asset,focused-manual,Focused animation memory probe retained outside the stable default suite
 --animation-editor-preview,interactive-render,Requires editor preview and render lifecycle setup
 --animation-graph-sets,focused-manual,Focused animation graph probe retained outside the stable default suite
---animation-graph-sets-integration,workspace-assets,Requires animation integration assets
 --animation-layer-root-frame,focused-manual,Focused animation layer probe retained outside the stable default suite
 --animation-preview-rig-identity,interactive-render,Requires animation preview session setup
 --animation-project-assets,workspace-assets,Requires AnimationV2 project assets
 --animation-slots,focused-manual,Generic Slot playback replacement and hot reload tests without workspace scene dependencies
 --animation-socket-attachment-authoring,focused-manual,Focused socket authoring probe retained outside the stable default suite
---animation-v2-scene,workspace-assets,Requires AnimationV2 project scene assets
 --asset-policies,focused-manual,Focused asset policy probe retained outside the stable default suite
 --asset-working-copy-memory,focused-manual,Focused working copy probe retained outside the stable default suite
 --atmosphere,gpu-required,Requires a Vulkan rendering device
@@ -37,9 +36,6 @@ selector,classification,reason
 --character-acceleration,workspace-assets,Requires native UE velocity oracle in AnimationV2Project
 --character-motion-binding,workspace-assets,Requires AnimationV2Project configuration and native UE sweep oracle for real SceneAssembly animation phase and Lua CCT landing lifecycle
 --current-project-timelines,workspace-assets,Requires a selected current project and timeline assets
---cursor,interactive-render,Requires window input cursor setup
---cursor-projects,workspace-assets,Requires cursor fixture projects
---cursor-window,interactive-window,Requires a native visible window
 --decal-gpu,gpu-required,Requires a Vulkan rendering device
 --decal-rendering,gpu-required,Requires a Vulkan rendering device
 --demohall-crouch-locomotion,workspace-assets,Requires DemoHall character and animation assets
@@ -63,7 +59,6 @@ selector,classification,reason
 --gi-probe-layout,focused-manual,Focused GI layout probe retained outside the stable default suite
 --gi-probe-layout-gpu,gpu-required,Requires a Vulkan rendering device
 --gi-probe-publication-gpu,gpu-required,Requires a Vulkan rendering device
---gi-probe-resources-gpu,gpu-required,Requires a Vulkan rendering device
 --video-upload-gpu,gpu-required,Requires Vulkan graphics and compute queues; Debug requires explicit validation layer
 --gi-probe-sampling-gpu,gpu-required,Requires a Vulkan ray tracing device
 --gi-probe-work,focused-manual,Focused GI work scheduling probe retained outside the stable default suite
@@ -80,14 +75,11 @@ selector,classification,reason
 --mesh-geometry-gpu-device,gpu-required,Requires an explicit Vulkan device fixture
 --model-lod,workspace-assets,Requires model LOD fixture assets
 --motion-matching-turn-warping,workspace-assets,Requires motion matching database assets
---packaged-resource-plan,workspace-assets,Requires package fixture assets and a package staging root
 --pcg-assets,workspace-assets,Requires PCG fixture assets
 --pcg-project,workspace-assets,Requires the PCG project workspace
 --point-shadow-atlas-policy,focused-manual,Focused shadow policy probe retained outside the stable default suite
 --probe-scene-defaults,workspace-assets,Requires reflection probe scene assets
 --procedural-animation,workspace-assets,Requires procedural animation assets
---procedural-animation-integration,workspace-assets,Requires procedural animation integration assets
---project-asset-memory-bootstrap,workspace-assets,Requires workspace project asset bootstrap
 --projectile-smoke,workspace-assets,Requires projectile and particle assets
 --recent-projects,focused-manual,Mutates the per-user recent project store
 --reflection-probe-cache,workspace-assets,Requires reflection probe cache fixtures
@@ -108,10 +100,8 @@ selector,classification,reason
 --target-post-process,gpu-required,Requires a Vulkan rendering device
 --terrain-authoring,workspace-assets,Requires terrain authoring assets
 --timeline-registry,focused-manual,Focused timeline registry probe retained outside the stable default suite
---timeline-runtime,workspace-assets,Requires timeline runtime fixture assets
 --transform-graph,focused-manual,Focused transform graph probe retained outside the stable default suite
 --tree-lod-gpu,gpu-long-running,Requires a Vulkan device and a long running tree LOD workload
---ui-memory-assets,workspace-assets,Requires UI asset fixtures and Noesis runtime data
 --vegetation-memory-asset,workspace-assets,Requires vegetation asset fixtures
 --volumetric-particles,gpu-required,Requires a Vulkan rendering device
 --water-rendering,workspace-assets,CPU river simulation and water schema validation; reads built-in water detail texture and metadata
@@ -147,3 +137,48 @@ selector,classification,reason
 --hair-physics-aerodynamics,gpu-required,Actual Survival static-head GPU pose and image readback with calm laminar turbulent and strong wind; requires explicit project scene and fresh artifact paths
 --spline-ik-scene-gpu,gpu-required,Requires Vulkan validation an explicit Blender-generated SplineIKTestProject and an output directory; renders actual preview skinning growth sway and twist frames
 --game-fiber-scene-gpu,gpu-required,Requires explicit Blender-generated U01 fiber effect scene and Vulkan validation; executes project Lua phases and captures actual skinning cut parts wrap and collapse
+--cloth-editor,gpu-required,Uses a Vulkan cloth scene and explicit playback inputs
+--cloth-mesh-import,gpu-required,Imports explicit cloth geometry using the geometry device fixture
+--cloth-play,gpu-required,Uses a Vulkan cloth scene and explicit playback inputs
+--cloth-source-bake,workspace-assets,Bakes a specified cloth source with supplied dimensions and output paths
+--crowd-contact,focused-manual,Focused scene source and contact coverage outside the player smoke suite
+--directional-scene-lighting-visual,gpu-required,Needs explicit scene inputs and device-backed visual evaluation
+--draw-packet-storage,focused-manual,Focused renderer data contract run separately from packaged presentation
+--editor-animation-scene-preview-gpu,gpu-required,Dedicated editor device and frame lifecycle suite
+--editor-browser-scale,focused-manual,Scale probe requires an explicit argument for the editor workload
+--editor-frame-failure-gpu,gpu-required,Dedicated editor device and frame lifecycle suite
+--editor-graph-scale,focused-manual,Scale probe requires an explicit argument for the editor workload
+--editor-hierarchy-scale,focused-manual,Scale measurement run independently of functional acceptance
+--editor-inspector-scale,focused-manual,Scale probe requires an explicit argument for the editor workload
+--editor-timeline-assets-gpu,gpu-required,Dedicated editor device and frame lifecycle suite
+--editor-timeline-control-gpu,gpu-required,Dedicated editor device and frame lifecycle suite
+--editor-timeline-domains-gpu,gpu-required,Dedicated editor device and frame lifecycle suite
+--editor-timeline-scale,focused-manual,Scale measurement run independently of functional acceptance
+--gi-directional-resources-gpu,gpu-required,Specialized Vulkan resource lifetime and upload coverage
+--gi-source-overlay-gpu,gpu-required,Specialized Vulkan resource lifetime and upload coverage
+--glass-exposure-consumers-gpu,gpu-required,Needs explicit scene inputs and device-backed visual evaluation
+--hair-physics-replay,workspace-assets,Replays the specified hair physics inputs
+--hair-render-owner-gpu,gpu-required,Needs owner scene inputs and output path
+--hanging-cloth-editor,gpu-required,Uses a Vulkan cloth scene and explicit playback inputs
+--hanging-cloth-play,gpu-required,Uses a Vulkan cloth scene and explicit playback inputs
+--io-package,workspace-assets,Needs an archive plus an entry and the matching loose file; driven by the packaged runtime fixture
+--light-goes-on-lighting-gpu,gpu-required,Needs explicit scene inputs and device-backed visual evaluation
+--light-goes-on-slice-gpu,gpu-required,Needs explicit scene inputs and device-backed visual evaluation
+--main-camera-culling-gpu,gpu-required,Dedicated device test with additional required command line inputs
+--main-camera-visibility,focused-manual,Focused renderer data contract run separately from packaged presentation
+--navigation-scene-audit,workspace-assets,Requires explicit project and scene probe arguments
+--navigation-source-capture,focused-manual,Focused scene source and contact coverage outside the player smoke suite
+--office-physics-probe,workspace-assets,Requires explicit project and scene probe arguments
+--owner-driven-render-prep-gpu,gpu-required,Dedicated device test with additional required command line inputs
+--pcg-road-junctions,workspace-assets,Checks a caller-specified PCG road asset
+--punctual-shadow-backend,focused-manual,Focused renderer data contract run separately from packaged presentation
+--render-node-bounds,focused-manual,Focused renderer data contract run separately from packaged presentation
+--render-node-transform,focused-manual,Focused renderer data contract run separately from packaged presentation
+--render-proxy-lifecycle-gpu,gpu-required,Dedicated device test with additional required command line inputs
+--shadow-sort-benchmark,focused-manual,Scale measurement run independently of functional acceptance
+--surface-ripple-gpu,gpu-required,Dedicated device test with additional required command line inputs
+--terrain-rvt-editor,workspace-assets,Requires explicit terrain editor project inputs
+--texture-reader-retirement-gpu,gpu-required,Specialized Vulkan resource lifetime and upload coverage
+--texture-upload-gpu,gpu-required,Specialized Vulkan resource lifetime and upload coverage
+--water-mesh-residency-gpu,gpu-required,Dedicated device test with additional required command line inputs
+--water-simulation-gpu,gpu-required,Dedicated device test with additional required command line inputs

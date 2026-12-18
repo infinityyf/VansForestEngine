@@ -79,8 +79,7 @@ std::shared_ptr<const VkSampler> VansVKTextureStreaming::GetSampler(VkSamplerAdd
     if (const auto existing = m_Samplers.find(addressMode); existing != m_Samplers.end())
         return existing->second;
 
-    VkPhysicalDeviceProperties properties{};
-    vkGetPhysicalDeviceProperties(m_Device.GetPhysicalDevice(), &properties);
+    const auto& properties = m_Device.GetDeviceProperties();
     std::uint32_t mipLevels = 1;
     for (auto extent = properties.limits.maxImageDimension2D; extent > 1; extent >>= 1)
         ++mipLevels;

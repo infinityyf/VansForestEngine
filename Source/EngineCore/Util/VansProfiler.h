@@ -7,6 +7,7 @@
 #include <array>
 #include <atomic>
 #include <cstdint>
+#include <filesystem>
 #include <limits>
 #include <mutex>
 #include <map>
@@ -298,6 +299,7 @@ namespace Vans
         uint64_t GetNextFrameIndex() const { return m_HasLastFrame ? m_LastFrameIndex + 1 : m_FirstFrameIndex; }
         uint64_t GetDiscardedMeasurementSamples() const { return m_DiscardedMeasurementSamples; }
         const std::vector<Sample>& GetSamples() const { return m_Samples; }
+        static bool WriteArtifact(const std::filesystem::path& path, std::string_view bytes, bool newline = true);
         bool DumpJson(const char* outputDir, const nlohmann::json* metadata = nullptr) const;
         static Statistics Summarize(std::vector<double> values);
 
@@ -665,9 +667,9 @@ namespace Vans
         const VansProfileTrace& GetTrace() const { return m_Trace; }
         void BuildFrameSnapshot(uint64_t frameIndex, ProfileFrame& output) const;
         void BuildWindowSnapshot(double beginUs, double endUs, ProfileFrame& output) const;
-        void DumpTraceJson(const char* outputDir = "LOG") const;
+        void DumpTraceJson(const char* outputDir = nullptr) const;
         void PrintTimeline() const;
-        void DumpFrameJson(const char* outputDir = "LOG", uint64_t frameIndex = INVALID_FRAME_INDEX) const;
+        void DumpFrameJson(const char* outputDir = nullptr, uint64_t frameIndex = INVALID_FRAME_INDEX) const;
         void StartStableCapture(const VansProfileCapture::Settings& settings);
         void CancelStableCapture();
         const VansProfileCapture& GetStableCapture() const { return m_StableCapture; }

@@ -78,9 +78,6 @@ target_include_directories(ForestThirdParty
         "${FOREST_EXTERNAL_DIR}/NvCloth/extensions/include"
         "${FOREST_EXTERNAL_DIR}/NvCloth/PxShared/include"
         "${FOREST_EXTERNAL_DIR}"
-        "${FOREST_EXTERNAL_DIR}/NoesisGUI/Include"
-        "${FOREST_EXTERNAL_DIR}/NoesisGUI/Src/Packages/Render/VKRenderDevice/Include"
-        "${FOREST_EXTERNAL_DIR}/NoesisGUI/Src/Packages/App/Providers/Include"
         "${FOREST_EXTERNAL_DIR}/VMA"
         "${FOREST_EXTERNAL_DIR}/ffmpeg/include"
         "${FOREST_EXTERNAL_DIR}/openal/include"
@@ -114,7 +111,6 @@ target_link_directories(ForestThirdParty
         "${FOREST_EXTERNAL_DIR}/FidelityFX/PrebuiltSignedDLL"
         "${FOREST_EXTERNAL_DIR}/assimp/build/lib/Release"
         "${FOREST_EXTERNAL_DIR}/GUI/glfw-3.3.9/build/src/$<CONFIG>"
-        "${FOREST_EXTERNAL_DIR}/NoesisGUI/Lib/windows_x86_64"
         "${FOREST_EXTERNAL_DIR}/ffmpeg/lib"
         "${FOREST_EXTERNAL_DIR}/openal/lib"
 )
@@ -137,7 +133,6 @@ target_link_libraries(ForestThirdParty
         assimp-vc143-mt
         "$<$<CONFIG:Debug>:amd_fidelityfx_vkd>"
         "$<$<NOT:$<CONFIG:Debug>>:amd_fidelityfx_vk>"
-        Noesis
         OpenAL32
 )
 
@@ -153,18 +148,6 @@ target_link_libraries(ForestThirdParty
 # 区域 allow 表由独占查询 filter 实现；库及其全部消费者必须采用同一虚接口 ABI。
 target_compile_definitions(Detour PUBLIC DT_VIRTUAL_QUERYFILTER=1)
 
-add_library(ForestExternalNoesisVk STATIC
-    "${FOREST_EXTERNAL_DIR}/NoesisGUI/Src/Packages/Render/VKRenderDevice/Src/Render.VKRenderDevice.cpp"
-    "${FOREST_EXTERNAL_DIR}/NoesisGUI/Src/Packages/Render/VKRenderDevice/Src/VKRenderDevice.cpp"
-    "${FOREST_EXTERNAL_DIR}/NoesisGUI/Src/Packages/App/Providers/Src/FastLZ.cpp"
-)
-forest_apply_common_settings(ForestExternalNoesisVk)
-target_compile_definitions(ForestExternalNoesisVk
-    PUBLIC
-        NS_RENDER_VKRENDERDEVICE_API=
-        NS_APP_PROVIDERS_API=
-)
-target_link_libraries(ForestExternalNoesisVk PUBLIC ForestThirdParty)
 
 add_library(ForestExternalImGui STATIC
     "${FOREST_EXTERNAL_DIR}/GUI/imgui-1.90.2/backends/imgui_impl_glfw.cpp"

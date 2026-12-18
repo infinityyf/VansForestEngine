@@ -1,4 +1,5 @@
 #include "VansRenderFrame.h"
+#include "../RuntimeUI/Public/VansUISystem.h"
 #include "VansMaterial.h"
 #include "VulkanCore/VansShader.h"
 #include "../Util/VansProfiler.h"
@@ -345,11 +346,13 @@ VansGraphics::VansRenderFrameBuilder::Finalize() &&
 		return std::nullopt;
 
 	m_Finalized = true;
-	return VansRenderFramePacket(
+	VansRenderFramePacket packet(
 		m_FrameId,
 		m_SourceLogicFrameId,
 		m_SurfaceEpoch,
 		std::move(*m_View),
 		*m_Timing,
 		std::move(*m_Scene));
+	VansRuntime::VansUISystem::Get().CollectFrames(packet.m_UI);
+	return packet;
 }

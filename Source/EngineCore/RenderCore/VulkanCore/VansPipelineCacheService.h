@@ -9,9 +9,11 @@
 #include <cstdint>
 #include <filesystem>
 #include <mutex>
+#include <shared_mutex>
 #include <string>
-#include <unordered_map>
-#include <vector>
+#include <memory>
+#include <string_view>
+#include <utility>
 
 namespace VansGraphics
 {
@@ -52,7 +54,7 @@ namespace VansGraphics
 			explicit ScopedAccess(VansPipelineCacheService* owner);
 
 			VansPipelineCacheService* m_Owner = nullptr;
-			std::unique_lock<std::mutex> m_Lock;
+			std::shared_lock<std::shared_mutex> m_Lock;
 		};
 
 		VansPipelineCacheService() = default;
@@ -61,14 +63,10 @@ namespace VansGraphics
 		VansPipelineCacheService& operator=(const VansPipelineCacheService&) = delete;
 
 		bool Initialize(VkPhysicalDevice physicalDevice, VkDevice device);
-		void Shutdown();
+		void Shutdown(bool deviceLost = false);
 
 		ScopedAccess Acquire();
 		static ScopedAccess AcquireForDevice(VkDevice device);
-
-		// External renderers that create pipelines internally must use an isolated
-		// child cache. Child caches are merged into the main cache at shutdown.
-		VkPipelineCache GetOrCreateChildCache(const std::string& name);
 
 		void TickPersistence();
 		bool Flush(VansPipelineCacheFlushReason reason);
@@ -76,40 +74,44 @@ namespace VansGraphics
 
 		bool IsInitialized() const { return m_Initialized; }
 		const std::filesystem::path& GetCacheFilePath() const { return m_CacheFilePath; }
-		uint64_t GetPipelineCreateCount() const { return m_TotalPipelineCreates; }
 
 	private:
 		struct CacheIdentity
 		{
+			char magic[8] = {};
+			uint64_t payloadSize = 0;
+			uint64_t payloadHash = 0;
 			uint32_t vendorId = 0;
 			uint32_t deviceId = 0;
 			uint32_t driverVersion = 0;
+			uint32_t buildConfiguration = 0;
 			uint8_t pipelineCacheUUID[VK_UUID_SIZE] = {};
+			std::filesystem::path RelativePath() const;
+			bool ReadOwned(void* file, const std::filesystem::path& path);
 		};
+		static_assert(sizeof(CacheIdentity) == 56, "Pipeline cache file header layout changed");
 
-		bool CreateCacheLocked(const std::vector<uint8_t>& initialData, VkPipelineCache& outCache);
+		bool CreateCacheLocked(std::string_view initialData, VkPipelineCache& outCache);
 		bool QueryCacheDataSizeLocked(VkPipelineCache cache, size_t& outSize, std::string* failure) const;
-		bool ReadCacheDataLocked(VkPipelineCache cache, std::vector<uint8_t>& outData,
-			std::string* failure = nullptr) const;
-		bool ReadCacheFile(std::vector<uint8_t>& outPayload, uint64_t& outPayloadHash, bool logFailures) const;
-		bool ValidateVulkanPayload(const std::vector<uint8_t>& payload) const;
+		bool ReadCacheDataLocked(std::string& bytes, std::string& failure) const;
+		std::string_view ReadCacheFile(std::string& bytes, uint64_t& hash);
+		bool ValidateVulkanPayload(std::string_view payload) const;
 		bool MergeDiskCacheLocked();
-		bool MergeChildCachesIntoMainLocked(bool destroyChildren);
-		void MergeAndDestroyChildCachesLocked();
+		void SelectPathLocked();
+		bool ReserveUserSpaceLocked(uint64_t bytes) const;
 		bool FlushLocked(VansPipelineCacheFlushReason reason);
 		void MarkPipelineCreatedLocked(VansPipelineCachePipelineKind kind);
 
-		static std::filesystem::path ResolveCacheFilePath(const CacheIdentity& identity);
-		static uint64_t HashBytes(const uint8_t* data, size_t size);
 		static const char* FlushReasonName(VansPipelineCacheFlushReason reason);
 		static void RegisterDevice(VkDevice device, VansPipelineCacheService* service);
 		static void UnregisterDevice(VkDevice device, VansPipelineCacheService* service);
 
-		mutable std::mutex m_Mutex;
-		VkPhysicalDevice m_PhysicalDevice = VK_NULL_HANDLE;
+		// VkPipelineCache uses Vulkan's internal synchronization. Serialize snapshots and destruction.
+		std::shared_mutex m_Mutex;
+		std::mutex m_StatsMutex;
 		VkDevice m_Device = VK_NULL_HANDLE;
 		VkPipelineCache m_Cache = VK_NULL_HANDLE;
-		std::unordered_map<std::string, VkPipelineCache> m_ChildCaches;
+		std::shared_ptr<void> m_UserLease;
 		CacheIdentity m_Identity{};
 		std::filesystem::path m_CacheFilePath;
 		std::chrono::steady_clock::time_point m_LastMutation{};
@@ -120,6 +122,7 @@ namespace VansGraphics
 		uint64_t m_RayTracingPipelineCreates = 0;
 		uint64_t m_CreatesSinceFlush = 0;
 		uint64_t m_LastDiskPayloadHash = 0;
+		std::pair<uint32_t, uint64_t> m_DiskFileId{};
 		bool m_Dirty = false;
 		bool m_WriteEnabled = true;
 		bool m_Initialized = false;

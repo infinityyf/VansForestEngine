@@ -221,8 +221,7 @@ namespace VansGraphics
         vkGetPhysicalDeviceFormatProperties(m_Device.GetPhysicalDevice(),AtlasFormat,&format);
         constexpr auto required = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
             VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
-        VkPhysicalDeviceProperties properties{};
-        vkGetPhysicalDeviceProperties(m_Device.GetPhysicalDevice(),&properties);
+        const auto& properties = m_Device.GetDeviceProperties();
         if ((format.optimalTilingFeatures&required) != required ||
             std::max(AtlasExtent.width,AtlasExtent.height) > properties.limits.maxImageDimension2D)
             return false;

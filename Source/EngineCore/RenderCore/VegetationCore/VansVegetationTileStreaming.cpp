@@ -9,7 +9,6 @@
 #include <atomic>
 #include <deque>
 #include <cstring>
-#include <fstream>
 #include <map>
 #include <set>
 #include <stdexcept>
@@ -77,7 +76,7 @@ struct Write
             VANS_PROFILE_SCOPE("Vegetation::TileBackingWrite",Vans::ProfileCategory::RenderPrepare);
             Vans::VansScopedIOContext io(Vans::VansIODomain::Derived,"Vegetation.TileBacking");
             auto file=std::make_shared<File>();file->directory=directory;
-            file->path=directory->path/(Vans::VansAssetGuid::New().ToString()+".grasspoints");
+            auto path=directory->path/(Vans::VansAssetGuid::New().ToString()+".grasspoints");
             std::string packed;packed.reserve(bytes);
             for(auto& piece:pieces)
             {
@@ -87,8 +86,15 @@ struct Write
                 if(packed.size()-stored->offset!=stored->Bytes())throw std::runtime_error("Vegetation tile packed extent changed");
                 stored->hash=piece.snapshot.hash;piece.stored=std::move(stored);
             }
-            if(!Vans::VansFileStorage::WriteAtomicBytes(file->path,packed,error))throw std::runtime_error(error);
-            if(const auto opened=Vans::VansOpenRead(file->path,file->lease))throw std::runtime_error(opened.Message());
+            Vans::VansStagedFile stage;
+            if(!Vans::VansFileStorage::StageWriteBytes(path,packed,stage,error))throw std::runtime_error(error);
+            stage.requireAbsent=true;
+            Vans::VansStagedFileTransaction transaction;
+            transaction.Add(std::move(stage));
+            if(!transaction.PreparePublish(error))throw std::runtime_error(error);
+            if(const auto opened=Vans::VansOpenRead(path,file->lease))throw std::runtime_error(opened.Message());
+            transaction.Commit();
+            file->path=std::move(path);
         }
         catch(const std::exception& failure){error=failure.what();}
         catch(...){error="Unknown vegetation tile backing failure";}

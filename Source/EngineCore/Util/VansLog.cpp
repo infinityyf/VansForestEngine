@@ -3,9 +3,9 @@
 #include "../EventCore/VansEventBus.h"
 
 #include <ctime>
-#include <iomanip>
+#include <algorithm>
 #include <iostream>
-#include <filesystem>
+#include "VansUserPaths.h"
 
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
@@ -15,37 +15,19 @@
 // -----------------------------------------------------------------------
 // Helpers
 // -----------------------------------------------------------------------
-static std::string GetTimestamp()
+static std::string GetTimestamp(bool includeDate = false)
 {
-    std::time_t now = std::time(nullptr);
+    const std::time_t now = std::time(nullptr);
     std::tm local{};
 #ifdef _WIN32
-    localtime_s(&local, &now);
+    if (localtime_s(&local, &now) != 0)
 #else
-    localtime_r(&now, &local);
+    if (!localtime_r(&now, &local))
 #endif
-    std::ostringstream oss;
-    oss << std::setfill('0')
-        << std::setw(2) << local.tm_hour << ":"
-        << std::setw(2) << local.tm_min  << ":"
-        << std::setw(2) << local.tm_sec;
-    return oss.str();
-}
-
-static std::string GetDateStamp()
-{
-    std::time_t now = std::time(nullptr);
-    std::tm local{};
-#ifdef _WIN32
-    localtime_s(&local, &now);
-#else
-    localtime_r(&now, &local);
-#endif
-    std::ostringstream oss;
-    oss << (1900 + local.tm_year) << "-"
-        << std::setfill('0') << std::setw(2) << (local.tm_mon + 1) << "-"
-        << std::setfill('0') << std::setw(2) << local.tm_mday;
-    return oss.str();
+        return {};
+    char stamp[20];
+    const char* format = includeDate ? "%Y-%m-%d %H:%M:%S" : "%H:%M:%S";
+    return std::string(stamp, std::strftime(stamp, sizeof(stamp), format, &local));
 }
 
 static const char* LevelTag(VansLogLevel level)
@@ -63,49 +45,54 @@ static const char* LevelTag(VansLogLevel level)
 // VansLog implementation
 // -----------------------------------------------------------------------
 
-VansLog::~VansLog()
+void VansLog::SetUserKey(std::string key)
 {
     std::lock_guard<std::mutex> lock(m_Mutex);
-    if (m_File.is_open())
-        m_File.close();
+    if (m_UserKey == key) return;
+    m_UserKey = std::move(key);
+    m_File = {};
+    m_Initialized = false;
 }
 
-void VansLog::Init()
+std::filesystem::path VansLog::DiagnosticsDirectory()
 {
     std::lock_guard<std::mutex> lock(m_Mutex);
-    EnsureInitialized();
+    return m_UserKey.empty() ? std::filesystem::path{} : Vans::LocalUserPath(m_UserKey + "/Diagnostics");
 }
 
-void VansLog::EnsureInitialized()
+void VansLog::OpenLog()
 {
-    if (m_Initialized)
-        return;
-
-#ifdef _WIN32
-    SetConsoleCP(CP_UTF8);
-    SetConsoleOutputCP(CP_UTF8);
-#endif
-
-    // 在当前工作目录下创建 LOG/ 文件夹。
-    std::filesystem::path logDir = std::filesystem::current_path() / "LOG";
-    if (!std::filesystem::exists(logDir))
-        std::filesystem::create_directories(logDir);
-
-    // 首次初始化时覆盖 LOG/ForestEngine.log；日期只写入日志头。
-    std::string filename = "ForestEngine.log";
-    std::filesystem::path logPath = logDir / filename;
-
-    m_File.open(logPath, std::ios::out | std::ios::binary | std::ios::trunc);
-    if (m_File.is_open())
+    m_Initialized = true;
+    m_File = {};
+    if (m_UserKey.empty()) return;
+    const auto file = Vans::LocalUserPath(m_UserKey + "/Logs/ForestEngine.log");
+    if (file.empty()) return;
+    std::error_code error;
+    std::filesystem::create_directories(file.parent_path(), error);
+    if (error) return;
+    if (std::filesystem::exists(file, error))
     {
-        m_File << "\xEF\xBB\xBF";
-        m_File << "\n========================================\n";
-        m_File << "  ForestEngine Log  " << GetDateStamp() << " " << GetTimestamp() << "\n";
-        m_File << "========================================\n\n";
-        m_File.flush();
+        const auto old = Vans::LocalUserPath(m_UserKey + "/Logs/ForestEngine.previous.log");
+        if (old.empty() || !std::filesystem::is_regular_file(file, error)) return;
+        std::filesystem::rename(file, old, error);
+        if (error) return;
     }
 
-    m_Initialized = true;
+    m_File.open(file, std::ios::out | std::ios::binary | std::ios::trunc);
+    const std::string header = "\xEF\xBB\xBF\nForestEngine Log  " + GetTimestamp(true) + "\n\n";
+    m_File << header;
+    m_Bytes = header.size();
+}
+
+static bool Sensitive(std::string text)
+{
+    std::transform(text.begin(), text.end(), text.begin(), [](unsigned char c) {
+        return c >= 'A' && c <= 'Z' ? char(c + 'a' - 'A') : char(c);
+    });
+    for (const char* marker : {"authorization", "bearer ", "password", "token=", "token:", "\"token\"",
+         "secret", "cookie:", "api_key", "api-key", "http://", "https://", "ws://", "wss://", "\\users\\", "/users/"})
+        if (text.find(marker) != std::string::npos) return true;
+    return false;
 }
 
 void VansLog::Log(VansLogLevel level, const std::string& msg)
@@ -116,27 +103,35 @@ void VansLog::Log(VansLogLevel level, const std::string& msg)
 void VansLog::Log(VansLogChannel channel, VansLogLevel level, const std::string& msg)
 {
     std::lock_guard<std::mutex> lock(m_Mutex);
-    EnsureInitialized();
-
-    std::string timestamp = GetTimestamp();
-    const char* tag = LevelTag(level);
-
-    // Format: [HH:MM:SS] [LEVEL] message
-    std::ostringstream formatted;
-    formatted << "[" << timestamp << "] " << tag << " " << msg;
-    std::string line = formatted.str();
-
-    // Write to file
-    if (m_File.is_open())
+    if (!m_Initialized)
     {
-        m_File << line << "\n";
-        m_File.flush();
+#ifdef _WIN32
+        SetConsoleCP(CP_UTF8);
+        SetConsoleOutputCP(CP_UTF8);
+#endif
+        OpenLog();
+    }
+
+    const auto timestamp = GetTimestamp();
+    static const std::string hidden = "[private data omitted]";
+    const auto& message = m_UserKey != "Tools" && Sensitive(msg) ? hidden : msg;
+    const auto line = "[" + timestamp + "] " + LevelTag(level) + " " + message;
+    // Two bounded files. A failed rotation disables file I/O for this session only.
+    constexpr size_t limit = 4 * 1024 * 1024;
+    if (m_File && m_File.is_open() && line.size() < limit - 128)
+    {
+        if (m_Bytes + line.size() + 1 > limit) OpenLog();
+        if (m_File.is_open())
+        {
+            m_File << line << std::endl;
+            m_Bytes += line.size() + 1;
+        }
     }
 
     // Also print to stdout for debug
     std::cout << line << std::endl;
 
     Vans::VansEventBus::Get().Enqueue(
-        Vans::VansLogEvent{ channel, level, msg, timestamp },
+        Vans::VansLogEvent{ channel, level, message, timestamp },
         Vans::VansEventLane::Diagnostics);
 }

@@ -21,7 +21,8 @@ struct VansRuntimePackagePlan
     bool Resolve(VansRuntimeProfile selection, VansGraphics::VansUpscalerBackend backend,
         const VansPackagedResourcePlan& content, const std::filesystem::path& binarySource,
         std::string& error);
-    bool ValidateImports(const std::filesystem::path& root, std::string& error) const;
+    bool ValidateImports(const std::filesystem::path& root, const std::filesystem::path& source,
+        const std::string& project, std::string& error) const;
 
 private:
     std::string manifest;

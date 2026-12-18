@@ -1,0 +1,24 @@
+#pragma code_page(65001)
+@icon@
+STRINGTABLE
+BEGIN
+    1 "@product@"
+END
+1 VERSIONINFO
+FILETYPE 1
+BEGIN
+    BLOCK "StringFileInfo"
+    BEGIN
+        BLOCK "040904B0"
+        BEGIN
+            VALUE "ProductName", "@product@\0"
+            VALUE "FileDescription", "@product@\0"
+            VALUE "FileVersion", "@engine@\0"
+            VALUE "OriginalFilename", "ForestGameLauncher.exe\0"
+        END
+    END
+    BLOCK "VarFileInfo"
+    BEGIN
+        VALUE "Translation", 0x0409, 1200
+    END
+END

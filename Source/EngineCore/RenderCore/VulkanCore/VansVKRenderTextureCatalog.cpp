@@ -148,8 +148,8 @@ void VansVKDevice::RefreshRuntimeRenderTextureCatalog(bool publishBrowserMetadat
         if (requested(Group::RenderDebug))
         {
             gbuffer(Group::RenderDebug, "render_debug", "render.motion", "Motion Vector", &VansRenderPassManager::GetMotionVector);
-            const auto upscaler = GetUpscalerDiagnostics();
-            if (upscaler.contextReady && upscaler.effective.backend == VansUpscalerBackend::FSR)
+            if (m_UpscalerManager.GetEffectiveConfig().backend == VansUpscalerBackend::FSR &&
+                m_FSRController.GetDiagnostics().contextReady)
             {
                 add(Group::RenderDebug, "render_debug", "FSR", "render.fsrReactive", "FSR Reactive Mask",
                     {&GetFSRReactiveMaskImage()}, Slots::Single);

@@ -6,10 +6,8 @@
 
 namespace Vans
 {
-namespace
-{
 template<typename JsonT>
-bool EmitJson(const JsonT& root, std::string& bytes, std::string& error)
+bool VansJsonDocumentCodec::Emit(const JsonT& root, std::string& bytes, std::string& error)
 {
     bytes.clear();
     error.clear();
@@ -27,7 +25,7 @@ bool EmitJson(const JsonT& root, std::string& bytes, std::string& error)
 }
 
 template<typename JsonT>
-bool ParseJson(const std::string& bytes, JsonT& root, std::string& error)
+bool VansJsonDocumentCodec::Parse(const std::string& bytes, JsonT& root, std::string& error)
 {
     root = JsonT();
     error.clear();
@@ -42,25 +40,9 @@ bool ParseJson(const std::string& bytes, JsonT& root, std::string& error)
         return false;
     }
 }
-}
 
-bool VansJsonDocumentCodec::Emit(const OrderedJson& root, std::string& bytes, std::string& error)
-{
-    return EmitJson(root, bytes, error);
-}
-
-bool VansJsonDocumentCodec::Emit(const BasicJson& root, std::string& bytes, std::string& error)
-{
-    return EmitJson(root, bytes, error);
-}
-
-bool VansJsonDocumentCodec::Parse(const std::string& bytes, OrderedJson& root, std::string& error)
-{
-    return ParseJson(bytes, root, error);
-}
-
-bool VansJsonDocumentCodec::Parse(const std::string& bytes, BasicJson& root, std::string& error)
-{
-    return ParseJson(bytes, root, error);
-}
+template bool VansJsonDocumentCodec::Emit(const nlohmann::json&, std::string&, std::string&);
+template bool VansJsonDocumentCodec::Emit(const nlohmann::ordered_json&, std::string&, std::string&);
+template bool VansJsonDocumentCodec::Parse(const std::string&, nlohmann::json&, std::string&);
+template bool VansJsonDocumentCodec::Parse(const std::string&, nlohmann::ordered_json&, std::string&);
 }

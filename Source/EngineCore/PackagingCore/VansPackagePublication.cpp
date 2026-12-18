@@ -97,7 +97,15 @@ bool RemoveDirectoryIfOwned(const fs::path& path, const DirectoryIdentity& expec
         return false;
     }
     std::error_code ec;
-    fs::remove_all(path, ec);
+    for (fs::recursive_directory_iterator it(path, ec), end; !ec && it != end; it.increment(ec))
+    {
+        if (GetFileAttributesW(it->path().c_str()) & FILE_ATTRIBUTE_REPARSE_POINT)
+        {
+            error = "Linked or inaccessible entry retained: " + it->path().u8string();
+            return false;
+        }
+    }
+    if (!ec) fs::remove_all(path, ec);
     if (!ec) return true;
     error = "Cannot clean up package directory '" + path.u8string() + "': " + ec.message();
     return false;
@@ -130,6 +138,7 @@ VansPackageDirectoryIdentity DecodeIdentity(const nlohmann::json& json)
 struct VansPackagePublication::Lock
 {
     HANDLE handle = INVALID_HANDLE_VALUE;
+    DirectoryIdentity stage;
     ~Lock() { if (handle != INVALID_HANDLE_VALUE) CloseHandle(handle); }
 
     bool Acquire(const fs::path& workspace, const std::string& key, std::string& error)
@@ -193,13 +202,29 @@ VansPackagePublication::VansPackagePublication(fs::path output, fs::path workspa
 {
 }
 
-VansPackagePublication::~VansPackagePublication() = default;
+VansPackagePublication::~VansPackagePublication()
+{
+    // Roll back only this call's stage. A pending swap owns its candidate until recovery.
+    std::error_code ec;
+    std::string error;
+    if (m_Lock->stage && !fs::exists(m_Journal, ec) && !ec)
+        RemoveDirectoryIfOwned(m_Stage, m_Lock->stage, error);
+}
 
 std::unique_ptr<VansPackagePublication> VansPackagePublication::Begin(
     const fs::path& output, bool overwrite, std::string& error)
 {
     error.clear();
     std::error_code ec;
+    for (auto dir = output; dir.has_relative_path(); dir = dir.parent_path())
+    {
+        const auto attributes = GetFileAttributesW(dir.c_str());
+        if (attributes != INVALID_FILE_ATTRIBUTES && (attributes & FILE_ATTRIBUTE_REPARSE_POINT))
+        {
+            error = "Linked package destination refused: " + dir.u8string();
+            return {};
+        }
+    }
     fs::create_directories(output.parent_path(), ec);
     const auto parent = ec ? fs::path{} : fs::canonical(output.parent_path(), ec);
     if (ec)
@@ -241,29 +266,19 @@ std::unique_ptr<VansPackagePublication> VansPackagePublication::Begin(
         error = "Package output already exists: " + publication->m_Output.u8string();
         return {};
     }
-    return publication;
-}
-
-bool VansPackagePublication::CreateStage(std::string& error)
-{
-    if (m_StageCreated)
-    {
-        error = "Package stage was already allocated";
-        return false;
-    }
-
+    const auto& stage = publication->m_Stage;
     DirectoryIdentity previousStage;
-    if (!InspectDirectory(m_Stage, previousStage, error)) return false;
-    if (previousStage && !RemoveDirectoryIfOwned(m_Stage, previousStage, error)) return false;
-    std::error_code ec;
-    if (!fs::create_directory(m_Stage, ec))
+    if (!InspectDirectory(stage, previousStage, error) ||
+        (previousStage && !RemoveDirectoryIfOwned(stage, previousStage, error)))
+        return {};
+    if (!fs::create_directory(stage, ec))
     {
-        error = "Cannot create exclusive package stage '" + m_Stage.u8string() + "': " +
+        error = "Cannot create exclusive package stage '" + stage.u8string() + "': " +
             (ec ? ec.message() : "path is occupied");
-        return false;
+        return {};
     }
-    m_StageCreated = true;
-    return true;
+    if (!InspectDirectory(stage, publication->m_Lock->stage, error)) return {};
+    return publication;
 }
 
 bool VansPackagePublication::Recover(std::string& error)
@@ -330,16 +345,11 @@ bool VansPackagePublication::Recover(std::string& error)
 bool VansPackagePublication::Publish(std::string& error)
 {
     error.clear();
-    if (!m_StageCreated)
-    {
-        error = "Package stage has not been allocated";
-        return false;
-    }
     DirectoryIdentity candidate, previous;
     if (!InspectDirectory(m_Stage, candidate, error) || !InspectDirectory(m_Output, previous, error)) return false;
-    if (!candidate)
+    if (!candidate || !(candidate == m_Lock->stage))
     {
-        error = "Staged package is missing: " + m_Stage.u8string();
+        error = "Staged package is missing or replaced: " + m_Stage.u8string();
         return false;
     }
 

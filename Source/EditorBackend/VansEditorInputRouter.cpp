@@ -21,6 +21,7 @@ namespace VansGraphics
         m_Window = window;
         s_Installed = this;
         m_Key = glfwSetKeyCallback(window, Key);
+        m_Character = glfwSetCharCallback(window, Character);
         m_Position = glfwSetCursorPosCallback(window, Position);
         m_Button = glfwSetMouseButtonCallback(window, Button);
         m_Scroll = glfwSetScrollCallback(window, Scroll);
@@ -34,6 +35,7 @@ namespace VansGraphics
         // ImGui GLFW backend 先恢复本路由，再由本路由恢复引擎原回调。
         Vans::VansInputManager::Get().SetInputWindow(nullptr);
         glfwSetKeyCallback(m_Window, m_Key);
+        glfwSetCharCallback(m_Window, m_Character);
         glfwSetCursorPosCallback(m_Window, m_Position);
         glfwSetMouseButtonCallback(m_Window, m_Button);
         glfwSetScrollCallback(m_Window, m_Scroll);
@@ -68,6 +70,12 @@ namespace VansGraphics
     void VansEditorInputRouter::Key(GLFWwindow* window, int key, int scancode, int action, int mods)
     {
         s_Installed->Enqueue({Kind::Key, window, key, scancode, action, mods});
+    }
+
+    void VansEditorInputRouter::Character(GLFWwindow* window, unsigned int codepoint)
+    {
+        if (codepoint <= 0x10ffff)
+            s_Installed->Enqueue({Kind::Character, window, static_cast<int>(codepoint)});
     }
 
     void VansEditorInputRouter::Position(GLFWwindow* window, double x, double y)
@@ -116,8 +124,11 @@ namespace VansGraphics
             switch (event.kind)
             {
             case Kind::Key:
-                if (m_Key && (event.action != GLFW_REPEAT || input.IsKeyDown(event.code)))
+                if (m_Key && (event.action != GLFW_REPEAT || input.Key(event.code).Down()))
                     m_Key(event.window, event.code, event.scancode, event.action, event.mods);
+                break;
+            case Kind::Character:
+                if (m_Character) m_Character(event.window, static_cast<unsigned int>(event.code));
                 break;
             case Kind::Position:
                 if (m_Position) m_Position(event.window, event.x, event.y);

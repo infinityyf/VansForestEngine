@@ -71,6 +71,30 @@ bool VansAudioNode::Open(const VansAudioProperties& props, Vans::VansReadFileLea
 // ---------------------------------------------------------------------------
 // Decode the full file once and upload it into a single OpenAL buffer.
 // ---------------------------------------------------------------------------
+bool VansAudioNode::LoadStaticAsset(const VansAudioProperties& props, Vans::VansReadFileLease input)
+{
+    if (props.m_PlayMode != VansAudioPlayMode::Static || m_StaticBufferId || m_SourceId)
+        return false;
+    InitializeVoice(props);
+    m_Input = std::move(input);
+    m_StaticAsset = OpenStatic();
+    m_Input = {};
+    return m_StaticAsset;
+}
+
+// Bindings lease their own source. Only direct playback of the library node
+// (e.g. unbound auto-play) needs a source on the node itself.
+bool VansAudioNode::EnsureStaticSource()
+{
+    if (m_SourceId) return true;
+    if (!m_StaticBufferId || AcquireSource() != VansAudioSourceAcquireStatus::Acquired)
+        return false;
+    alSourcei(m_SourceId, AL_BUFFER, static_cast<ALint>(m_StaticBufferId));
+    if (alGetError() == AL_NO_ERROR) return true;
+    ReleaseSource();
+    return false;
+}
+
 bool VansAudioNode::OpenStatic()
 {
     VansMediaDecodeSession decoder;
@@ -124,7 +148,7 @@ bool VansAudioNode::OpenStatic()
         return false;
     }
 
-    alSourcei(m_SourceId, AL_BUFFER, static_cast<ALint>(m_StaticBufferId));
+    if (m_SourceId) alSourcei(m_SourceId, AL_BUFFER, static_cast<ALint>(m_StaticBufferId));
     VANS_LOG("[VansAudioNode] Static load complete: " << m_Properties.m_Name
              << "  samples=" << samples.size() / channels);
     return true;
@@ -301,6 +325,7 @@ void VansAudioNode::Close()
     }
     m_HardwareVoiceSuspended = false;
 
+    m_StaticAsset = false;
     if (m_StaticBufferId != 0)
     {
         alDeleteBuffers(1, &m_StaticBufferId);
@@ -338,6 +363,7 @@ void VansAudioNode::Close()
 // ===========================================================================
 void VansAudioNode::Play()
 {
+    if (m_StaticAsset && !EnsureStaticSource()) return;
     if (!EnsureStreamingReady())
         return;
 
@@ -358,6 +384,7 @@ void VansAudioNode::Play()
 
 void VansAudioNode::Pause()
 {
+    if (m_StaticAsset && !m_SourceId) return;
     m_LogicalPaused = true;
     std::lock_guard<std::mutex> lk(m_SourceMutex);
     if (m_SourceId == 0) return;
@@ -389,6 +416,7 @@ void VansAudioNode::Stop()
             }
         }
     }
+    if (m_StaticAsset) ReleaseSource();
     if (!streaming) return;
     {
         std::lock_guard<std::mutex> queueLock(m_PCMQueueMtx);
@@ -417,6 +445,7 @@ void VansAudioNode::Stop()
 
 bool VansAudioNode::Seek(double seconds)
 {
+    if (m_StaticAsset && !EnsureStaticSource()) return false;
 	if (m_Properties.m_PlayMode != VansAudioPlayMode::Static || m_SourceId == 0)
 		return false;
 	alSourcef(m_SourceId, AL_SEC_OFFSET, static_cast<float>(std::max(0.0, seconds)));
@@ -490,6 +519,15 @@ bool VansAudioNode::CanCreateStaticVoice() const
 
 void VansAudioNode::Tick()
 {
+    if (m_StaticAsset)
+    {
+        if (m_SourceId && m_LogicalPlaying && !m_LogicalPaused && !IsPlaying())
+        {
+            m_LogicalPlaying = false;
+            ReleaseSource();
+        }
+        return;
+    }
     if (!m_SourceId || m_Properties.m_PlayMode != VansAudioPlayMode::Streaming ||
         !m_StreamingReady || !m_LogicalPlaying || m_LogicalPaused) return;
 

@@ -21,7 +21,7 @@ namespace VansGraphics
         void BeforeWindowDestroyed(GLFWwindow* window);
 
     private:
-        enum class Kind { Key, Position, Button, Scroll };
+        enum class Kind { Key, Character, Position, Button, Scroll };
         struct Event
         {
             Kind kind;
@@ -34,6 +34,7 @@ namespace VansGraphics
         void FinalizeLastEvent();
         void Enqueue(Event event);
         static void Key(GLFWwindow*, int, int, int, int);
+        static void Character(GLFWwindow*, unsigned int);
         static void Position(GLFWwindow*, double, double);
         static void Button(GLFWwindow*, int, int, int);
         static void Scroll(GLFWwindow*, double, double);
@@ -41,6 +42,7 @@ namespace VansGraphics
         static VansEditorInputRouter* s_Installed;
         GLFWwindow* m_Window = nullptr;
         GLFWkeyfun m_Key = nullptr;
+        GLFWcharfun m_Character = nullptr;
         GLFWcursorposfun m_Position = nullptr;
         GLFWmousebuttonfun m_Button = nullptr;
         GLFWscrollfun m_Scroll = nullptr;

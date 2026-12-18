@@ -66,6 +66,7 @@ namespace VansRuntime
                                                       std::shared_ptr<VansUIViewModel> vm = nullptr);
         void HideModal();
         bool IsModalVisible() const;
+        std::shared_ptr<VansUIDocument> ModalDocument() const { return m_ModalDocument; }
 
         // ── 叠加层（通知、Tooltip 等） ────────────────────────────
 
@@ -104,7 +105,7 @@ namespace VansRuntime
             std::shared_ptr<VansUIViewModel> vm);
         void RegisterScreen(const std::shared_ptr<VansUIScreen>& screen);
         void BindConfiguredEvents(const std::shared_ptr<VansUIScreen>& screen);
-        void UnloadScreen(const std::shared_ptr<VansUIScreen>& screen);
+        void UnloadScreen(std::shared_ptr<VansUIScreen> screen);
 
         VansUISystem& m_UISystem;
         std::vector<std::shared_ptr<VansUIScreen>> m_Screens;

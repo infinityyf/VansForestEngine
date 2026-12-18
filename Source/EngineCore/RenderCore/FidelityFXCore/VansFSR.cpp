@@ -1,3 +1,4 @@
+#include "../../../Graphics/Vulkan/VansVKFunctions.h"
 #include "VansFSR.h"
 
 #include "../VulkanCore/VansVKDevice.h"
@@ -115,6 +116,20 @@ namespace VansGraphics
 		Cleanup();
 	}
 
+	bool VansFSR::SupportsMasks(VkPhysicalDevice device)
+	{
+		// SDK storage output is R32f. Both composition paths read normalized R8 masks.
+		const auto supports = [device](VkFormat format, VkFormatFeatureFlags required) {
+			VkFormatProperties props{};
+			vkGetPhysicalDeviceFormatProperties(device, format, &props);
+			return (props.optimalTilingFeatures & required) == required;
+		};
+		constexpr auto common = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT |
+			VK_FORMAT_FEATURE_TRANSFER_SRC_BIT | VK_FORMAT_FEATURE_TRANSFER_DST_BIT;
+		return device && supports(VK_FORMAT_R32_SFLOAT, common | VK_FORMAT_FEATURE_BLIT_SRC_BIT) &&
+			supports(VK_FORMAT_R8_UNORM, common | VK_FORMAT_FEATURE_BLIT_DST_BIT);
+	}
+
 	bool VansFSR::QueryRuntimeCapability(
 		std::string& featureVersion,
 		std::string& unavailableReason)
@@ -186,7 +201,7 @@ namespace VansGraphics
         const bool reusePublicImages=m_Device==device && m_PhysicalDevice==physicalDevice &&
             m_RenderWidth==renderWidth && m_RenderHeight==renderHeight &&
             m_DisplayWidth==displayWidth && m_DisplayHeight==displayHeight &&
-            m_OutputImage==&outputImage && m_ReactiveMaskImage && m_TransparencyAndCompositionImage;
+            m_OutputImage==&outputImage && m_AutoReactiveImage && m_ReactiveMaskImage && m_TransparencyAndCompositionImage;
         const auto releaseContextsForInitialization=[&]()
         {
             if(reusePublicImages)
@@ -207,11 +222,11 @@ namespace VansGraphics
 		m_Diagnostics = {};
 		m_Diagnostics.debugCheckerEnabled = true;
 
-		if (device == VK_NULL_HANDLE || physicalDevice == VK_NULL_HANDLE ||
+		if (device == VK_NULL_HANDLE || !SupportsMasks(physicalDevice) ||
 			renderWidth == 0 || renderHeight == 0 ||
 			displayWidth < renderWidth || displayHeight < renderHeight)
 		{
-			m_Diagnostics.lastError = "invalid device or render/display extent";
+			m_Diagnostics.lastError = "invalid device, reactive mask formats or render/display extent";
 			VANS_LOG_ERROR("[FSR] Context creation rejected: " << m_Diagnostics.lastError);
 			return false;
 		}
@@ -260,13 +275,13 @@ namespace VansGraphics
 			return false;
 		}
 
-		auto createMask = [&](std::unique_ptr<VansVKImage>& image, const char* label)
+		auto createMask = [&](std::unique_ptr<VansVKImage>& image, VkFormat format, const char* label)
 		{
 			image = std::make_unique<VansVKImage>();
 			if (!image->CreateVulkanImage(
 				device,
 				{ renderWidth, renderHeight, 1 },
-				VK_FORMAT_R8_UNORM,
+				format,
 				1,
 				1,
 				VK_IMAGE_TYPE_2D,
@@ -283,8 +298,9 @@ namespace VansGraphics
 			}
 			return true;
 		};
-		if (!reusePublicImages && (!createMask(m_ReactiveMaskImage, "reactive") ||
-			!createMask(m_TransparencyAndCompositionImage, "transparency/composition")))
+		if (!reusePublicImages && (!createMask(m_AutoReactiveImage, VK_FORMAT_R32_SFLOAT, "auto-reactive") ||
+			!createMask(m_ReactiveMaskImage, VK_FORMAT_R8_UNORM, "reactive") ||
+			!createMask(m_TransparencyAndCompositionImage, VK_FORMAT_R8_UNORM, "transparency/composition")))
 		{
 			VANS_LOG_ERROR("[FSR] " << m_Diagnostics.lastError);
             releaseContextsForInitialization();
@@ -524,7 +540,7 @@ namespace VansGraphics
 		const VkImageCreateInfo& colorPreUpscaleCreateInfo)
 	{
 		if (!m_Diagnostics.contextReady || m_UpscalingContext == nullptr ||
-			m_ReactiveMaskImage == nullptr || commandBuffer == VK_NULL_HANDLE ||
+			m_AutoReactiveImage == nullptr || commandBuffer == VK_NULL_HANDLE ||
 			!IsValidImageInput(opaqueOnly, opaqueOnlyCreateInfo, m_RenderWidth, m_RenderHeight) ||
 			!IsValidImageInput(colorPreUpscale, colorPreUpscaleCreateInfo, m_RenderWidth, m_RenderHeight))
 		{
@@ -543,9 +559,9 @@ namespace VansGraphics
 			ffxApiGetImageResourceDescriptionVK(colorPreUpscale, colorPreUpscaleCreateInfo, 0),
 			FFX_API_RESOURCE_STATE_COMPUTE_READ);
 		reactive.outReactive = ffxApiGetResourceVK(
-			reinterpret_cast<void*>(m_ReactiveMaskImage->GetImage()),
+			reinterpret_cast<void*>(m_AutoReactiveImage->GetImage()),
 			ffxApiGetImageResourceDescriptionVK(
-				m_ReactiveMaskImage->GetImage(), m_ReactiveMaskImage->GetImageCreateInfo(), 0),
+				m_AutoReactiveImage->GetImage(), m_AutoReactiveImage->GetImageCreateInfo(), 0),
 			FFX_API_RESOURCE_STATE_UNORDERED_ACCESS);
 		reactive.renderSize = { m_RenderWidth, m_RenderHeight };
 		reactive.scale = 1.0f;
@@ -562,7 +578,7 @@ namespace VansGraphics
 			m_Diagnostics.lastError = "FSR auto-reactive dispatch failed";
 			return false;
 		}
-		m_ReactiveMaskImage->SetTrackedImageLayout(VK_IMAGE_LAYOUT_GENERAL);
+		m_AutoReactiveImage->SetTrackedImageLayout(VK_IMAGE_LAYOUT_GENERAL);
 		++m_Diagnostics.generatedReactiveMaskCount;
 		return true;
 	}
@@ -583,17 +599,11 @@ namespace VansGraphics
 		}
 		m_Diagnostics.contextReady = false;
 		m_OutputImage = nullptr;
-		if (m_ReactiveMaskImage)
+		for (auto* image : {&m_AutoReactiveImage, &m_ReactiveMaskImage, &m_TransparencyAndCompositionImage})
 		{
-			if (m_Device != VK_NULL_HANDLE)
-				m_ReactiveMaskImage->DestroyVulkanImage(m_Device);
-			m_ReactiveMaskImage.reset();
-		}
-		if (m_TransparencyAndCompositionImage)
-		{
-			if (m_Device != VK_NULL_HANDLE)
-				m_TransparencyAndCompositionImage->DestroyVulkanImage(m_Device);
-			m_TransparencyAndCompositionImage.reset();
+			if (*image && m_Device != VK_NULL_HANDLE)
+				(*image)->DestroyVulkanImage(m_Device);
+			image->reset();
 		}
 		DestroyFSRContexts(m_UpscalingContext,m_ReactiveMaskContext,m_ContextDestructionFailed);
 

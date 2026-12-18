@@ -7,6 +7,7 @@
 #include "../../Serialization/VansJsonDocumentCodec.h"
 #include "../../../IOCore/VansReadFile.h"
 #include "../../../Util/VansLog.h"
+#include "../../../Util/VansFileFingerprint.h"
 
 #include <nlohmann/json.hpp>
 
@@ -71,15 +72,9 @@ namespace Vans
 			return value.empty() ? "Shader" : value;
 		}
 
-		std::uint64_t HashBytes(const void* data, std::size_t size, std::uint64_t seed = 14695981039346656037ull)
+		std::uint64_t HashBytes(const void* data, std::size_t size, std::uint64_t seed = VANS_FNV1A64_OFFSET_BASIS)
 		{
-			const auto* bytes = static_cast<const std::uint8_t*>(data);
-			std::uint64_t hash = seed;
-			for (std::size_t i = 0; i < size; ++i)
-			{
-				hash ^= bytes[i];
-				hash *= 1099511628211ull;
-			}
+			const auto hash = ContinueMemoryFnv1a64(seed, data, size);
 			return hash == 0 ? 1 : hash;
 		}
 
@@ -388,7 +383,6 @@ namespace Vans
 			if (TryLoadActive(request, prepared.artifactRoot, artifactMount, fallback))
 			{
 				fallback.fallbackActive = true;
-				fallback.success = true;
 				fallback.compileResult.diagnostics.insert(
 					fallback.compileResult.diagnostics.end(), failureDiagnostics.begin(), failureDiagnostics.end());
 				m_Hits.fetch_add(1, std::memory_order_relaxed);
@@ -530,7 +524,7 @@ namespace Vans
 
 	bool VansShaderArtifactCache::CommitActive(const VansShaderArtifactSelection& selection)
 	{
-		if (selection.artifactKey.empty() || selection.programId.empty())
+		if (selection.programId.empty() || !IsArtifactPathComponent(selection.artifactKey) || !selection.binaryHash)
 			return false;
 		std::lock_guard<std::mutex> processLock(g_ArtifactWriteMutex);
 		const std::filesystem::path programRoot = ProgramRoot(selection.artifactRoot, selection.programId);
@@ -543,6 +537,13 @@ namespace Vans
 		if (!fileLock.IsLocked())
 			return false;
 #endif
+		VansDirectoryMount mount;
+		std::string key;
+		uint64_t hash = 0;
+		if (!VansMountDirectory(selection.artifactRoot, mount) &&
+			ReadActivePointer(mount, selection.programId, key, hash) &&
+			key == selection.artifactKey && hash == selection.binaryHash)
+			return true;
 		json active = {
 			{ "programId", selection.programId },
 			{ "artifactKey", selection.artifactKey },

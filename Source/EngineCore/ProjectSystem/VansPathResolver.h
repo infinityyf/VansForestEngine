@@ -42,12 +42,12 @@ public:
 	const std::string& GetProjectRoot() const { return m_ProjectRoot; }
 	const std::string& GetEngineRoot()  const { return m_EngineRoot; }
 
+	/// Normalise separators to '/' and ensure trailing '/'.
+	static std::string NormaliseDirPath(const std::string& raw);
+
 private:
 	std::string m_ProjectRoot;   // e.g. "D:/Projects/MyProject/"
 	std::string m_EngineRoot;    // e.g. "D:/ForestEngine/ForestEngine/"
-
-	/// Normalise separators to '/' and ensure trailing '/'.
-	static std::string NormaliseDirPath(const std::string& raw);
 };
 
 } // namespace Vans

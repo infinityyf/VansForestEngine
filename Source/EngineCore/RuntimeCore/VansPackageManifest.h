@@ -18,6 +18,7 @@ struct VansPackageManifest
     std::string resourcePlanReport;
 	std::string shaderArtifacts;
     std::uint64_t copiedFileCount = 0;
+    std::uint64_t archiveIndexHash = 0;
 };
 
 struct VansPackageManifestLoadResult

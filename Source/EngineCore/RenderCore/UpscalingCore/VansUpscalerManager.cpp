@@ -62,53 +62,30 @@ namespace VansGraphics
 			capabilities.For(requested.backend);
 		if (!IsCapabilityUsable(requestedCapabilities, requested.quality))
 		{
-			if (requested.backend == VansUpscalerBackend::DLSS)
+			if (requested.backend == VansUpscalerBackend::Off)
 			{
-				if (IsCapabilityUsable(capabilities.fsr, requested.quality))
-				effective.backend = VansUpscalerBackend::FSR;
-				else if (IsCapabilityUsable(
-					capabilities.fsr,
-					VansUpscaleQualityMode::Quality))
-				{
-					effective.backend = VansUpscalerBackend::FSR;
-					effective.quality = VansUpscaleQualityMode::Quality;
-				}
-				else
-				{
-					effective.backend = VansUpscalerBackend::Off;
-					effective.quality = VansUpscaleQualityMode::NativeAA;
-				}
-				fallbackReason = ClassifyCapabilityFailure(
-					requestedCapabilities, requested.quality);
-				fallbackMessage = requestedCapabilities.unavailableReason.empty()
-					? "DLSS is unavailable; using a supported fallback"
-					: requestedCapabilities.unavailableReason;
+				change.error = requestedCapabilities.unavailableReason.empty()
+					? "Off backend is unavailable" : requestedCapabilities.unavailableReason;
+				return change;
 			}
-			else if (requested.backend == VansUpscalerBackend::FSR)
+			const bool sameQuality = requested.backend == VansUpscalerBackend::DLSS &&
+				IsCapabilityUsable(capabilities.fsr, requested.quality);
+			if (sameQuality || IsCapabilityUsable(capabilities.fsr, VansUpscaleQualityMode::Quality))
 			{
-				if (IsCapabilityUsable(
-					capabilities.fsr,
-					VansUpscaleQualityMode::Quality))
-				{
-					effective.quality = VansUpscaleQualityMode::Quality;
-				}
-				else
-				{
-					effective.backend = VansUpscalerBackend::Off;
-					effective.quality = VansUpscaleQualityMode::NativeAA;
-				}
-				fallbackReason = ClassifyCapabilityFailure(
-					requestedCapabilities, requested.quality);
-				fallbackMessage = requestedCapabilities.unavailableReason.empty()
-					? "FSR is unavailable; using native output"
-					: requestedCapabilities.unavailableReason;
+				effective.backend = VansUpscalerBackend::FSR;
+				if (!sameQuality) effective.quality = VansUpscaleQualityMode::Quality;
 			}
 			else
 			{
-				change.error = requestedCapabilities.unavailableReason.empty()
-					? "Off backend is unavailable"
-					: requestedCapabilities.unavailableReason;
-				return change;
+				effective.backend = VansUpscalerBackend::Off;
+				effective.quality = VansUpscaleQualityMode::NativeAA;
+			}
+			fallbackReason = ClassifyCapabilityFailure(requestedCapabilities, requested.quality);
+			fallbackMessage = requestedCapabilities.unavailableReason;
+			if (fallbackMessage.empty())
+			{
+				fallbackMessage = std::string(ToString(requested.backend)) + " is unavailable; using " +
+					ToString(effective.backend) + " " + ToString(effective.quality);
 			}
 		}
 

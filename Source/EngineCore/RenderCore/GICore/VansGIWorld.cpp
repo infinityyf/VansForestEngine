@@ -744,6 +744,7 @@ namespace VansGraphics
             auto request=std::make_shared<InstanceSource>();request->definition=std::move(definition);request->transforms=std::move(source.instances);
             prepared.emplace(std::move(source.key),std::move(request));
         }
+        if (keys.empty()) return true;
         if(!capturedTemplates.empty())
         {
             try
@@ -812,7 +813,6 @@ namespace VansGraphics
         m_SourceUpdateStats.updatedChunks=updatedChunks;m_SourceUpdateStats.removedChunks=changes.removed.size();
         m_SourceUpdateStats.submittedInstances=submittedInstances;
         m_MaterialRefreshPending|=refreshMaterials;
-        if(updatedChunks==0 && changes.removed.empty())return true;
         m_SourceGeometryChanged|=!changes.residencyOnly || m_MaterialRefreshPending;
         ++m_InstanceGeneration;return true;
     }

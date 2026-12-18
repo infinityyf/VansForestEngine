@@ -2,7 +2,6 @@
 set(FOREST_ENGINE_COMMON_ASSET_DIRECTORIES
     EngineAssets/GAF
     EngineAssets/Textures/VolumeCloud
-    EngineAssets/UI
 )
 set(FOREST_ENGINE_COMMON_ASSET_FILES
     EngineAssets/Textures/BRDFIntegralLUT.png
@@ -12,6 +11,7 @@ set(FOREST_ENGINE_COMMON_ASSET_FILES
 
 # The Editor also needs shader sources, its UI, and built-in scene asset inputs.
 set(FOREST_EDITOR_ASSETS
+    EngineAssets/UI
     ${FOREST_ENGINE_COMMON_ASSET_DIRECTORIES}
     ${FOREST_ENGINE_COMMON_ASSET_FILES}
     EngineAssets/Editor

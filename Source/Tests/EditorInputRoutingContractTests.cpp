@@ -10,6 +10,7 @@
 #include <iostream>
 #include <stdexcept>
 #include <string>
+#include <vector>
 
 namespace
 {
@@ -119,6 +120,10 @@ bool RunEditorInputRoutingContractTests()
         Fixture f;
         auto& input = Vans::VansInputManager::Get();
         unsigned mousePressEvents = 0, keyPressEvents = 0;
+        std::vector<unsigned int> characters;
+        auto textEvents = Vans::VansEventBus::Get().Subscribe<Vans::VansTextInputEvent>(
+            [&](const Vans::VansTextInputEvent& event) { characters.push_back(event.codepoint); },
+            Vans::VansEventLane::Input, 0);
         auto mouseEvents = Vans::VansEventBus::Get().Subscribe<Vans::VansMouseButtonEvent>(
             [&](const Vans::VansMouseButtonEvent& event) { if (event.action == GLFW_PRESS) ++mousePressEvents; },
             Vans::VansEventLane::Input, 0);
@@ -129,46 +134,51 @@ bool RunEditorInputRoutingContractTests()
         f.Click(40, 80);
         Require(f.accepted, "Scene click did not acquire gameplay input");
         f.Key(GLFW_KEY_W, GLFW_PRESS);
-        Require(!input.IsKeyDown(GLFW_KEY_W), "Raw native key escaped before UI ownership resolution");
+        Require(!input.Key(GLFW_KEY_W).Down(), "Raw native key escaped before UI ownership resolution");
         f.Frame();
-        Require(input.IsKeyPressed(GLFW_KEY_W), "Accepted Scene key was not published in the current frame");
-        f.Frame(); Require(input.IsKeyDown(GLFW_KEY_W) && !input.IsKeyPressed(GLFW_KEY_W), "Held key lost its frame semantics");
+        Require(input.Key(GLFW_KEY_W).Pressed(), "Accepted Scene key was not published in the current frame");
+        f.Frame(); Require(input.Key(GLFW_KEY_W).Down() && !input.Key(GLFW_KEY_W).Pressed(), "Held key lost its frame semantics");
         f.Key(GLFW_KEY_W, GLFW_RELEASE); f.Frame();
-        Require(input.IsKeyReleased(GLFW_KEY_W), "Scene key release was lost");
+        Require(input.Key(GLFW_KEY_W).Released(), "Scene key release was lost");
+        ImGui_ImplGlfw_CharCallback(f.window, 0x706f);
+        Require(characters.empty(), "Unicode input escaped before editor routing");
+        f.Frame();
+        Require(characters == std::vector<unsigned int>{0x706f}, "Scene Unicode input lost or duplicated");
 
         const auto pressesBeforeText = mousePressEvents;
         f.Move(270, 15); f.Button(GLFW_PRESS); f.Frame();
-        Require(f.textActive && !f.accepted && !input.IsMouseButtonDown(Vans::MouseButton::Left),
+        Require(f.textActive && !f.accepted && !input.Mouse(Vans::MouseButton::Left).Down(),
             "First text-field click leaked to gameplay");
         Require(mousePressEvents == pressesBeforeText, "Text-field click reached runtime event listeners");
         f.Button(GLFW_RELEASE); f.Frame();
         const auto keysBeforeText = keyPressEvents;
         f.Key(GLFW_KEY_W, GLFW_PRESS); ImGui_ImplGlfw_CharCallback(f.window, 'w'); f.Frame();
-        Require(std::string(f.text) == "w" && !input.IsKeyDown(GLFW_KEY_W), "Text typing reached gameplay or failed to edit text");
+        Require(std::string(f.text) == "w" && !input.Key(GLFW_KEY_W).Down(), "Text typing reached gameplay or failed to edit text");
+        Require(characters.size() == 1, "Inspector text reached gameplay");
         Require(keyPressEvents == keysBeforeText, "Text typing reached runtime event listeners");
         f.Key(GLFW_KEY_W, GLFW_RELEASE); f.Frame();
 
         f.Move(40, 80); f.Button(GLFW_PRESS); f.Frame();
-        Require(f.accepted && input.IsMouseButtonPressed(Vans::MouseButton::Left),
+        Require(f.accepted && input.Mouse(Vans::MouseButton::Left).Pressed(),
             "First Scene activation click after text edit was lost");
         f.Frame();
-        Require(input.IsMouseButtonDown(Vans::MouseButton::Left), "Held Scene click was captured by window background interaction");
+        Require(input.Mouse(Vans::MouseButton::Left).Down(), "Held Scene click was captured by window background interaction");
         f.Button(GLFW_RELEASE); f.Frame();
         f.Key(GLFW_KEY_W, GLFW_PRESS); f.Frame();
-        Require(input.IsKeyDown(GLFW_KEY_W), "Scene did not regain input after text edit");
+        Require(input.Key(GLFW_KEY_W).Down(), "Scene did not regain input after text edit");
         f.openPopup = true; f.Frame();
-        Require(!f.accepted && input.IsKeyReleased(GLFW_KEY_W), "Popup did not release gameplay-held state");
+        Require(!f.accepted && input.Key(GLFW_KEY_W).Released(), "Popup did not release gameplay-held state");
         f.Key(GLFW_KEY_W, GLFW_RELEASE); f.closePopup = true; f.Frame(); f.Frame();
         f.Click(40, 80);
 
         f.Move(40, 80); f.Button(GLFW_PRESS); f.Button(GLFW_RELEASE); f.Frame();
-        Require(input.IsMouseButtonPressed(Vans::MouseButton::Left), "Trickled click press was lost or prematurely released");
-        f.Frame(); Require(input.IsMouseButtonReleased(Vans::MouseButton::Left), "Trickled click release was not delayed with ImGui");
+        Require(input.Mouse(Vans::MouseButton::Left).Pressed(), "Trickled click press was lost or prematurely released");
+        f.Frame(); Require(input.Mouse(Vans::MouseButton::Left).Released(), "Trickled click release was not delayed with ImGui");
         f.Key(GLFW_KEY_W, GLFW_PRESS, f.other); f.Frame();
-        Require(!input.IsKeyDown(GLFW_KEY_W), "Other native window key reached Scene");
+        Require(!input.Key(GLFW_KEY_W).Down(), "Other native window key reached Scene");
         f.Key(GLFW_KEY_W, GLFW_RELEASE, f.other); f.Frame();
         f.Key(GLFW_KEY_E, GLFW_PRESS, f.other); f.router.BeforeWindowDestroyed(f.other); f.Frame();
-        Require(!input.IsKeyDown(GLFW_KEY_E), "Retired window retained queued input");
+        Require(!input.Key(GLFW_KEY_E).Down(), "Retired window retained queued input");
         f.Key(GLFW_KEY_E, GLFW_RELEASE, f.other); f.Frame();
 
         f.play = false; f.Key(GLFW_KEY_R, GLFW_PRESS); f.Frame();

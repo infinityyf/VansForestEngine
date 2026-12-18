@@ -6,37 +6,77 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <climits>
 #include <string>
 #include <unordered_set>
 
+namespace VansGraphics
+{
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(VansRenderOutputConfig, width, height)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(VansCommandRecordingConfig,
+	parallelEnabled, framesInFlight, asyncComputeEnabled)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(VansAtmosphereQualityConfig,
+	transmittanceWidth, transmittanceHeight, multiScatteringWidth,
+	multiScatteringHeight, skyViewWidth, skyViewHeight,
+	farAerialTileSize, farAerialSlices, farAerialMaxDistanceMeters,
+	transmittanceSamples, multiScatteringSamples, skyViewSamples,
+	farAerialSamplesPerSlice)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(VansNearMediaQualityConfig,
+	tileSize, slices, nearDistanceMeters,
+	farDistanceMeters, sliceDistributionPower, temporalReprojection,
+	historyWeight, lightTransmittanceSamples, lightTransmittanceMaxDistanceMeters)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(VansCloudShadowQualityConfig,
+	clipmapCount, resolution, nearCoverageMeters,
+	farCoverageMeters, rayMarchSamples, clipmapCrossFadeFraction)
+}
+
 namespace Vans
 {
-namespace
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(VansProjectMainCameraHiZCullSettings,
+	enabled, enableOpaque, enableHair, enableTransparent, enableDecal, enableForwardOpaquePreAtmosphere,
+	depthBiasMeters, cameraMotionDisableDistance, cameraMotionDisableAngleRadians,
+	forceVisibleFramesAfterChange, refreshCulledEveryNFrames, maxScreenCoverageForCull)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(VansCameraLensLimits,
+	minimumFieldOfView, maximumFieldOfView, minimumNearClip, minimumClipSeparation)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(VansUserSettings,
+	mode, width, height, refresh, upscaler, quality, outputWidth, outputHeight, present, fps, backgroundFps)
+
+bool VansProjectSettingsJsonCodec::DecodeUserSettings(const std::string& bytes, VansUserSettings& requests, std::string& error)
 {
-bool ParseUpscalerBackend(
-	const std::string& value,
-	VansGraphics::VansUpscalerBackend& backend)
-{
-	if (value == "Off") backend = VansGraphics::VansUpscalerBackend::Off;
-	else if (value == "FSR") backend = VansGraphics::VansUpscalerBackend::FSR;
-	else if (value == "DLSS") backend = VansGraphics::VansUpscalerBackend::DLSS;
-	else return false;
+	using Json = nlohmann::json;
+	static const Json fields = VansUserSettings{};
+	std::size_t keys = 0;
+	const auto root = Json::parse(bytes, [&](int, Json::parse_event_t event, Json&) {
+		if (event == Json::parse_event_t::key) ++keys;
+		return true;
+	}, false);
+	if (!root.is_object() || keys != root.size() || bytes.find('\0') != std::string::npos)
+	{
+		error = "Malformed or duplicate settings";
+		return false;
+	}
+	for (const auto& [key, value] : root.items())
+	{
+		const auto field = fields.find(key);
+		if (field != fields.end() && (field->is_string()
+			? value.is_string() && !value.get_ref<const std::string&>().empty() &&
+				value.get_ref<const std::string&>().find('\0') == std::string::npos
+			: value.is_number_unsigned() && value <= INT_MAX))
+			continue;
+		error = "Invalid preference: " + key;
+		return false;
+	}
+	root.get_to(requests);
 	return true;
 }
 
-bool ParseUpscaleQuality(
-	const std::string& value,
-	VansGraphics::VansUpscaleQualityMode& quality)
+nlohmann::json VansProjectSettingsJsonCodec::EncodeUserSettings(const VansUserSettings& requests)
 {
-	if (value == "NativeAA") quality = VansGraphics::VansUpscaleQualityMode::NativeAA;
-	else if (value == "Quality") quality = VansGraphics::VansUpscaleQualityMode::Quality;
-	else if (value == "Balanced") quality = VansGraphics::VansUpscaleQualityMode::Balanced;
-	else if (value == "Performance") quality = VansGraphics::VansUpscaleQualityMode::Performance;
-	else if (value == "UltraPerformance")
-		quality = VansGraphics::VansUpscaleQualityMode::UltraPerformance;
-	else return false;
-	return true;
-}
+	static const nlohmann::json defaults = VansUserSettings{};
+	nlohmann::json root = requests;
+	for (const auto& [key, value] : defaults.items())
+		if (root.at(key) == value) root.erase(key);
+	return root;
 }
 
 bool VansProjectSettingsJsonCodec::DecodeRenderSettings(
@@ -153,11 +193,7 @@ bool VansProjectSettingsJsonCodec::DecodeRenderSettings(
 				error = "outputResolution must be an object";
 				return false;
 			}
-			const nlohmann::json& outputResolution = root["outputResolution"];
-			settings.renderOutputSettings.width =
-				outputResolution.value("width", 0u);
-			settings.renderOutputSettings.height =
-				outputResolution.value("height", 0u);
+			root.at("outputResolution").get_to(settings.renderOutputSettings);
 			if (!VansGraphics::VansUpscaleResolutionPolicy::ValidateOutputExtent(
 				{ settings.renderOutputSettings.width, settings.renderOutputSettings.height },
 				true, 0u, error))
@@ -172,18 +208,13 @@ bool VansProjectSettingsJsonCodec::DecodeRenderSettings(
 				error = "commandRecording.frameContextRingEnabled is obsolete; use framesInFlight";
 				return false;
 			}
-			settings.commandRecordingSettings.parallelEnabled =
-				commandRecording.value("parallelEnabled", true);
-			settings.commandRecordingSettings.framesInFlight =
-				commandRecording.value("framesInFlight", 1u);
+			commandRecording.get_to(settings.commandRecordingSettings);
 			if (!VansGraphics::VansCommandRecordingConfig::ValidFramesInFlight(
 				settings.commandRecordingSettings.framesInFlight))
 			{
 				error = "commandRecording.framesInFlight must be 1 or 2";
 				return false;
 			}
-			settings.commandRecordingSettings.asyncComputeEnabled =
-				commandRecording.value("asyncComputeEnabled", false);
 		}
 
 		if (!root.contains("atmosphereQuality") || !root["atmosphereQuality"].is_object() ||
@@ -193,21 +224,8 @@ bool VansProjectSettingsJsonCodec::DecodeRenderSettings(
 			error = "Render settings require atmosphereQuality, nearMediaQuality, and cloudShadowQuality objects";
 			return false;
 		}
-		const nlohmann::json& atmosphere = root.at("atmosphereQuality");
 		auto& atmosphereSettings = settings.atmosphereQualitySettings;
-		atmosphereSettings.transmittanceWidth = atmosphere.at("transmittanceWidth").get<std::uint32_t>();
-		atmosphereSettings.transmittanceHeight = atmosphere.at("transmittanceHeight").get<std::uint32_t>();
-		atmosphereSettings.multiScatteringWidth = atmosphere.at("multiScatteringWidth").get<std::uint32_t>();
-		atmosphereSettings.multiScatteringHeight = atmosphere.at("multiScatteringHeight").get<std::uint32_t>();
-		atmosphereSettings.skyViewWidth = atmosphere.at("skyViewWidth").get<std::uint32_t>();
-		atmosphereSettings.skyViewHeight = atmosphere.at("skyViewHeight").get<std::uint32_t>();
-		atmosphereSettings.farAerialTileSize = atmosphere.at("farAerialTileSize").get<std::uint32_t>();
-		atmosphereSettings.farAerialSlices = atmosphere.at("farAerialSlices").get<std::uint32_t>();
-		atmosphereSettings.farAerialMaxDistanceMeters = atmosphere.at("farAerialMaxDistanceMeters").get<float>();
-		atmosphereSettings.transmittanceSamples = atmosphere.at("transmittanceSamples").get<std::uint32_t>();
-		atmosphereSettings.multiScatteringSamples = atmosphere.at("multiScatteringSamples").get<std::uint32_t>();
-		atmosphereSettings.skyViewSamples = atmosphere.at("skyViewSamples").get<std::uint32_t>();
-		atmosphereSettings.farAerialSamplesPerSlice = atmosphere.at("farAerialSamplesPerSlice").get<std::uint32_t>();
+		root.at("atmosphereQuality").get_to(atmosphereSettings);
 		if (atmosphereSettings.transmittanceWidth == 0 || atmosphereSettings.transmittanceHeight == 0 ||
 			atmosphereSettings.multiScatteringWidth == 0 || atmosphereSettings.multiScatteringHeight == 0 ||
 			atmosphereSettings.skyViewWidth == 0 || atmosphereSettings.skyViewHeight == 0 ||
@@ -221,19 +239,8 @@ bool VansProjectSettingsJsonCodec::DecodeRenderSettings(
 			return false;
 		}
 
-		const nlohmann::json& nearMedia = root.at("nearMediaQuality");
 		auto& nearMediaSettings = settings.nearMediaQualitySettings;
-		nearMediaSettings.tileSize = nearMedia.at("tileSize").get<std::uint32_t>();
-		nearMediaSettings.slices = nearMedia.at("slices").get<std::uint32_t>();
-		nearMediaSettings.nearDistanceMeters = nearMedia.at("nearDistanceMeters").get<float>();
-		nearMediaSettings.farDistanceMeters = nearMedia.at("farDistanceMeters").get<float>();
-		nearMediaSettings.sliceDistributionPower = nearMedia.at("sliceDistributionPower").get<float>();
-		nearMediaSettings.temporalReprojection = nearMedia.at("temporalReprojection").get<bool>();
-		nearMediaSettings.historyWeight = nearMedia.at("historyWeight").get<float>();
-		nearMediaSettings.lightTransmittanceSamples =
-			nearMedia.at("lightTransmittanceSamples").get<std::uint32_t>();
-		nearMediaSettings.lightTransmittanceMaxDistanceMeters =
-			nearMedia.at("lightTransmittanceMaxDistanceMeters").get<float>();
+		root.at("nearMediaQuality").get_to(nearMediaSettings);
 		if (nearMediaSettings.tileSize == 0 || nearMediaSettings.slices == 0 ||
 			!std::isfinite(nearMediaSettings.nearDistanceMeters) || nearMediaSettings.nearDistanceMeters < 0.0f ||
 			!std::isfinite(nearMediaSettings.farDistanceMeters) ||
@@ -250,14 +257,8 @@ bool VansProjectSettingsJsonCodec::DecodeRenderSettings(
 			return false;
 		}
 
-		const nlohmann::json& cloudShadow = root.at("cloudShadowQuality");
 		auto& cloudShadowSettings = settings.cloudShadowQualitySettings;
-		cloudShadowSettings.clipmapCount = cloudShadow.at("clipmapCount").get<std::uint32_t>();
-		cloudShadowSettings.resolution = cloudShadow.at("resolution").get<std::uint32_t>();
-		cloudShadowSettings.nearCoverageMeters = cloudShadow.at("nearCoverageMeters").get<float>();
-		cloudShadowSettings.farCoverageMeters = cloudShadow.at("farCoverageMeters").get<float>();
-		cloudShadowSettings.rayMarchSamples = cloudShadow.at("rayMarchSamples").get<std::uint32_t>();
-		cloudShadowSettings.clipmapCrossFadeFraction = cloudShadow.at("clipmapCrossFadeFraction").get<float>();
+		root.at("cloudShadowQuality").get_to(cloudShadowSettings);
 		if (cloudShadowSettings.clipmapCount == 0 || cloudShadowSettings.resolution == 0 ||
 			!std::isfinite(cloudShadowSettings.nearCoverageMeters) || cloudShadowSettings.nearCoverageMeters <= 0.0f ||
 			!std::isfinite(cloudShadowSettings.farCoverageMeters) ||
@@ -273,26 +274,8 @@ bool VansProjectSettingsJsonCodec::DecodeRenderSettings(
 
 		if (root.contains("mainCameraHiZCulling") && root["mainCameraHiZCulling"].is_object())
 		{
-			const nlohmann::json& hiz = root["mainCameraHiZCulling"];
-			settings.mainCameraHiZCullSettings.enabled = hiz.value("enabled", true);
-			settings.mainCameraHiZCullSettings.enableOpaque = hiz.value("enableOpaque", true);
-			settings.mainCameraHiZCullSettings.enableHair = hiz.value("enableHair", true);
-			settings.mainCameraHiZCullSettings.enableTransparent = hiz.value("enableTransparent", false);
-			settings.mainCameraHiZCullSettings.enableDecal = hiz.value("enableDecal", true);
-			settings.mainCameraHiZCullSettings.enableForwardOpaquePreAtmosphere =
-				hiz.value("enableForwardOpaquePreAtmosphere", true);
-			settings.mainCameraHiZCullSettings.depthBiasMeters =
-				std::max(hiz.value("depthBiasMeters", 0.35f), 0.0f);
-			settings.mainCameraHiZCullSettings.cameraMotionDisableDistance =
-				std::max(hiz.value("cameraMotionDisableDistance", 1.0f), 0.0f);
-			settings.mainCameraHiZCullSettings.cameraMotionDisableAngleRadians =
-				std::max(hiz.value("cameraMotionDisableAngleRadians", 0.13962634f), 0.0f);
-			settings.mainCameraHiZCullSettings.forceVisibleFramesAfterChange =
-				std::max(hiz.value("forceVisibleFramesAfterChange", 1u), 1u);
-			settings.mainCameraHiZCullSettings.refreshCulledEveryNFrames =
-				std::max(hiz.value("refreshCulledEveryNFrames", 30u), 1u);
-			settings.mainCameraHiZCullSettings.maxScreenCoverageForCull =
-				std::clamp(hiz.value("maxScreenCoverageForCull", 0.65f), 0.05f, 1.0f);
+			root.at("mainCameraHiZCulling").get_to(settings.mainCameraHiZCullSettings);
+			settings.mainCameraHiZCullSettings.Normalize();
 		}
 
 		if (!root.contains("cameraLensLimits") || !root["cameraLensLimits"].is_object())
@@ -300,15 +283,7 @@ bool VansProjectSettingsJsonCodec::DecodeRenderSettings(
 			error = "Missing required object: cameraLensLimits";
 			return false;
 		}
-		const nlohmann::json& cameraLens = root.at("cameraLensLimits");
-		settings.cameraLensLimits.minimumFieldOfView =
-			cameraLens.at("minimumFieldOfView").get<float>();
-		settings.cameraLensLimits.maximumFieldOfView =
-			cameraLens.at("maximumFieldOfView").get<float>();
-		settings.cameraLensLimits.minimumNearClip =
-			cameraLens.at("minimumNearClip").get<float>();
-		settings.cameraLensLimits.minimumClipSeparation =
-			cameraLens.at("minimumClipSeparation").get<float>();
+		root.at("cameraLensLimits").get_to(settings.cameraLensLimits);
 		if (!VansValidateCameraLensLimits(settings.cameraLensLimits, error))
 		{
 			error = "cameraLensLimits: " + error;
@@ -340,70 +315,13 @@ nlohmann::json VansProjectSettingsJsonCodec::EncodeRenderSettings(
 		{ "fsrSharpness", settings.upscalerSettings.fsrSharpness },
 		{ "fsrDebugView", settings.upscalerSettings.fsrDebugView }
 	};
-	root["commandRecording"] = {
-		{ "parallelEnabled", settings.commandRecordingSettings.parallelEnabled },
-		{ "framesInFlight", settings.commandRecordingSettings.framesInFlight },
-		{ "asyncComputeEnabled", settings.commandRecordingSettings.asyncComputeEnabled }
-	};
-	root["outputResolution"] = {
-		{ "width", settings.renderOutputSettings.width },
-		{ "height", settings.renderOutputSettings.height }
-	};
-	root["atmosphereQuality"] = {
-		{ "transmittanceWidth", settings.atmosphereQualitySettings.transmittanceWidth },
-		{ "transmittanceHeight", settings.atmosphereQualitySettings.transmittanceHeight },
-		{ "multiScatteringWidth", settings.atmosphereQualitySettings.multiScatteringWidth },
-		{ "multiScatteringHeight", settings.atmosphereQualitySettings.multiScatteringHeight },
-		{ "skyViewWidth", settings.atmosphereQualitySettings.skyViewWidth },
-		{ "skyViewHeight", settings.atmosphereQualitySettings.skyViewHeight },
-		{ "farAerialTileSize", settings.atmosphereQualitySettings.farAerialTileSize },
-		{ "farAerialSlices", settings.atmosphereQualitySettings.farAerialSlices },
-		{ "farAerialMaxDistanceMeters", settings.atmosphereQualitySettings.farAerialMaxDistanceMeters },
-		{ "transmittanceSamples", settings.atmosphereQualitySettings.transmittanceSamples },
-		{ "multiScatteringSamples", settings.atmosphereQualitySettings.multiScatteringSamples },
-		{ "skyViewSamples", settings.atmosphereQualitySettings.skyViewSamples },
-		{ "farAerialSamplesPerSlice", settings.atmosphereQualitySettings.farAerialSamplesPerSlice }
-	};
-	root["nearMediaQuality"] = {
-		{ "tileSize", settings.nearMediaQualitySettings.tileSize },
-		{ "slices", settings.nearMediaQualitySettings.slices },
-		{ "nearDistanceMeters", settings.nearMediaQualitySettings.nearDistanceMeters },
-		{ "farDistanceMeters", settings.nearMediaQualitySettings.farDistanceMeters },
-		{ "sliceDistributionPower", settings.nearMediaQualitySettings.sliceDistributionPower },
-		{ "temporalReprojection", settings.nearMediaQualitySettings.temporalReprojection },
-		{ "historyWeight", settings.nearMediaQualitySettings.historyWeight },
-		{ "lightTransmittanceSamples", settings.nearMediaQualitySettings.lightTransmittanceSamples },
-		{ "lightTransmittanceMaxDistanceMeters",
-			settings.nearMediaQualitySettings.lightTransmittanceMaxDistanceMeters }
-	};
-	root["cloudShadowQuality"] = {
-		{ "clipmapCount", settings.cloudShadowQualitySettings.clipmapCount },
-		{ "resolution", settings.cloudShadowQualitySettings.resolution },
-		{ "nearCoverageMeters", settings.cloudShadowQualitySettings.nearCoverageMeters },
-		{ "farCoverageMeters", settings.cloudShadowQualitySettings.farCoverageMeters },
-		{ "rayMarchSamples", settings.cloudShadowQualitySettings.rayMarchSamples },
-		{ "clipmapCrossFadeFraction", settings.cloudShadowQualitySettings.clipmapCrossFadeFraction }
-	};
-	root["mainCameraHiZCulling"] = {
-		{ "enabled", settings.mainCameraHiZCullSettings.enabled },
-		{ "enableOpaque", settings.mainCameraHiZCullSettings.enableOpaque },
-		{ "enableHair", settings.mainCameraHiZCullSettings.enableHair },
-		{ "enableTransparent", settings.mainCameraHiZCullSettings.enableTransparent },
-		{ "enableDecal", settings.mainCameraHiZCullSettings.enableDecal },
-		{ "enableForwardOpaquePreAtmosphere", settings.mainCameraHiZCullSettings.enableForwardOpaquePreAtmosphere },
-		{ "depthBiasMeters", settings.mainCameraHiZCullSettings.depthBiasMeters },
-		{ "cameraMotionDisableDistance", settings.mainCameraHiZCullSettings.cameraMotionDisableDistance },
-		{ "cameraMotionDisableAngleRadians", settings.mainCameraHiZCullSettings.cameraMotionDisableAngleRadians },
-		{ "forceVisibleFramesAfterChange", settings.mainCameraHiZCullSettings.forceVisibleFramesAfterChange },
-		{ "refreshCulledEveryNFrames", settings.mainCameraHiZCullSettings.refreshCulledEveryNFrames },
-		{ "maxScreenCoverageForCull", settings.mainCameraHiZCullSettings.maxScreenCoverageForCull }
-	};
-	root["cameraLensLimits"] = {
-		{ "minimumFieldOfView", settings.cameraLensLimits.minimumFieldOfView },
-		{ "maximumFieldOfView", settings.cameraLensLimits.maximumFieldOfView },
-		{ "minimumNearClip", settings.cameraLensLimits.minimumNearClip },
-		{ "minimumClipSeparation", settings.cameraLensLimits.minimumClipSeparation }
-	};
+	root["commandRecording"] = settings.commandRecordingSettings;
+	root["outputResolution"] = settings.renderOutputSettings;
+	root["atmosphereQuality"] = settings.atmosphereQualitySettings;
+	root["nearMediaQuality"] = settings.nearMediaQualitySettings;
+	root["cloudShadowQuality"] = settings.cloudShadowQualitySettings;
+	root["mainCameraHiZCulling"] = settings.mainCameraHiZCullSettings;
+	root["cameraLensLimits"] = settings.cameraLensLimits;
 	return root;
 }
 

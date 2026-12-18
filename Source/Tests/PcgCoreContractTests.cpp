@@ -936,7 +936,19 @@ bool RunPcgCoreContractTests()
         if(!Check(overlapField && overlapField->SampleWaterBlend({0,0}).x==1,
             "Tributary endpoint erased the main river blend"))return false;
         VansGraphics::VansRiverWaveSimulation packets60,packets30;
-        for(int frame=0;frame<180;++frame)packets60.Update(1.f/60,field.get(),{0,0},1.8f,8);
+        packets60.Update(1.f/60,field.get(),{0,0},1.8f,8);
+        const auto& spawned=packets60.GpuData();
+        bool upstream=false,downstream=false;
+        for(std::size_t i=1027;i<spawned.size();i+=VansGraphics::VansRiverWaveSimulation::PacketVectorCount)
+        {
+            const float x=spawned[i].x;
+            if(!Check(x>=std::cos(.72f) || x<=-std::cos(.85f),
+                "River spawn heading exceeded its downstream or upstream cone"))return false;
+            upstream|=x<0;
+            downstream|=x>0;
+        }
+        if(!Check(upstream && downstream,"River spawn lost one propagation direction"))return false;
+        for(int frame=1;frame<180;++frame)packets60.Update(1.f/60,field.get(),{0,0},1.8f,8);
         for(int frame=0;frame<90;++frame)packets30.Update(1.f/30,field.get(),{0,0},1.8f,8);
         const auto before=packets60.GpuData();
         if(!Check(before==packets30.GpuData() && before.size()>1026 &&
@@ -950,8 +962,8 @@ bool RunPcgCoreContractTests()
             for(int i=0;i<int(range.y);++i)
             {
                 const auto p=before[int(range.x)+i*VansGraphics::VansRiverWaveSimulation::PacketVectorCount];const auto wave=before[int(range.x)+i*VansGraphics::VansRiverWaveSimulation::PacketVectorCount+1];
-                if(!Check(std::isfinite(p.x) && std::isfinite(wave.w) && wave.x>.945f && std::abs(wave.y)<.32f,
-                    "River packet direction spread exceeded its local flow cone"))return false;
+                if(!Check(std::isfinite(p.x) && std::isfinite(wave.w) && std::abs(glm::length(glm::vec2(wave))-1)<1e-5f,
+                    "Reflected river packet heading must remain normalized"))return false;
                 leftHeading|=wave.y<-.1f;rightHeading|=wave.y>.1f;
                 const float wavelength=6.28318530718f/wave.z;
                 shortWave|=wavelength<1.5f;longWave|=wavelength>2.1f;

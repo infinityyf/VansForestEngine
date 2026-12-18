@@ -57,7 +57,6 @@ void RecordPreviewImageBarrier(
 bool CreateUIPreviewRenderPass(
 	VkDevice device,
 	VkFormat format,
-	VkFormat stencilFormat,
 	VkRenderPass& renderPass,
 	std::string& error)
 {
@@ -75,20 +74,12 @@ bool CreateUIPreviewRenderPass(
 	colorReference.attachment = 0;
 	colorReference.layout = VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL;
 
-	const VkAttachmentDescription stencilAttachment{
-		0, stencilFormat, VK_SAMPLE_COUNT_1_BIT,
-		VK_ATTACHMENT_LOAD_OP_DONT_CARE, VK_ATTACHMENT_STORE_OP_DONT_CARE,
-		VK_ATTACHMENT_LOAD_OP_CLEAR, VK_ATTACHMENT_STORE_OP_DONT_CARE,
-		VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL
-	};
-	const VkAttachmentReference stencilReference{1, VK_IMAGE_LAYOUT_DEPTH_STENCIL_ATTACHMENT_OPTIMAL};
-	const std::array<VkAttachmentDescription, 2> attachments{colorAttachment, stencilAttachment};
+	const std::array<VkAttachmentDescription, 1> attachments{colorAttachment};
 
 	VkSubpassDescription subpass{};
 	subpass.pipelineBindPoint = VK_PIPELINE_BIND_POINT_GRAPHICS;
 	subpass.colorAttachmentCount = 1;
 	subpass.pColorAttachments = &colorReference;
-	subpass.pDepthStencilAttachment = &stencilReference;
 
 	VkSubpassDependency dependencies[2]{};
 	dependencies[0].srcSubpass = VK_SUBPASS_EXTERNAL;
@@ -134,10 +125,10 @@ class VansVKUIDocumentPreview::RenderTransaction final : public IVansRenderThrea
 {
 public:
     RenderTransaction(std::shared_ptr<IVansVKPreviewTextureSink> sink,
-        std::shared_ptr<VansRuntime::VansUIDocument> document, std::string owner,
+        VansRuntime::VansUIFramePtr frame, std::string owner,
         std::uint32_t width, std::uint32_t height,
         std::shared_ptr<VansVKUIDocumentPreview>& image, std::string& error)
-        : m_Sink(std::move(sink)), m_Document(std::move(document)), m_Owner(std::move(owner)),
+        : m_Sink(std::move(sink)), m_Frame(std::move(frame)), m_Owner(std::move(owner)),
           m_Width(width), m_Height(height), m_Image(image), m_Error(error) {}
 
     bool Execute(VansGraphicsDevice& backend) override;
@@ -156,7 +147,7 @@ private:
     }
 
     std::shared_ptr<IVansVKPreviewTextureSink> m_Sink;
-    std::shared_ptr<VansRuntime::VansUIDocument> m_Document;
+    VansRuntime::VansUIFramePtr m_Frame;
     std::string m_Owner;
     std::uint32_t m_Width, m_Height;
     std::shared_ptr<VansVKUIDocumentPreview>& m_Image;
@@ -176,7 +167,6 @@ struct VansVKUIDocumentPreview::Resource
             vkDestroyFramebuffer(device, framebuffer, nullptr);
         if (renderPass)
             vkDestroyRenderPass(device, renderPass, nullptr);
-        stencilImage.DestroyVulkanImage(device);
         colorImage.DestroyVulkanImage(device);
     }
 
@@ -184,7 +174,6 @@ struct VansVKUIDocumentPreview::Resource
     std::shared_ptr<IVansVKPreviewTextureSink> sink;
     std::uint32_t width, height;
     VansVKImage colorImage;
-    VansVKImage stencilImage;
     VkRenderPass renderPass = VK_NULL_HANDLE;
     VkFramebuffer framebuffer = VK_NULL_HANDLE;
     void* texture = nullptr;
@@ -195,7 +184,7 @@ bool VansVKUIDocumentPreview::RenderTransaction::Execute(VansGraphicsDevice& bac
 {
     VANS_ASSERT_RENDER_THREAD();
     auto* vulkan = dynamic_cast<VansVKDevice*>(&backend);
-    if (!vulkan || !m_Sink || !m_Document)
+    if (!vulkan || !m_Sink || !m_Frame)
         return Fail("UI preview requires a Vulkan backend, a texture sink and a valid document.");
 
     auto& device = *vulkan;
@@ -223,23 +212,13 @@ bool VansVKUIDocumentPreview::RenderTransaction::Execute(VansGraphicsDevice& bac
 		return Fail("Failed to create UI preview color target.");
 	}
 
-	const VkFormat stencilFormat = VansRenderPassManager::ChooseUIStencilFormat(device.GetPhysicalDevice());
-	if (stencilFormat == VK_FORMAT_UNDEFINED ||
-		!resource.stencilImage.CreateVulkanImage(logicalDevice, extent, stencilFormat, 1, 1,
-			VK_IMAGE_TYPE_2D, VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT, VK_SAMPLE_COUNT_1_BIT))
-	{
-		return Fail("Failed to create UI preview stencil target.");
-	}
-
 	if (!CreateUIPreviewRenderPass(
-		logicalDevice, previewFormat, stencilFormat, resource.renderPass, m_Error))
+		logicalDevice, previewFormat, resource.renderPass, m_Error))
 	{
 		return false;
 	}
 
-	const std::array<VkImageView, 2> attachments{
-		resource.colorImage.GetImageView(), resource.stencilImage.GetDepthStencilView()
-	};
+	const std::array<VkImageView, 1> attachments{resource.colorImage.GetImageView()};
 	VkFramebufferCreateInfo framebufferInfo{};
 	framebufferInfo.sType = VK_STRUCTURE_TYPE_FRAMEBUFFER_CREATE_INFO;
 	framebufferInfo.renderPass = resource.renderPass;
@@ -273,18 +252,15 @@ bool VansVKUIDocumentPreview::RenderTransaction::Execute(VansGraphicsDevice& bac
 		VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT);
 	resource.colorImage.SetTrackedImageLayout(VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
 
-	if (!VansRuntime::VansUISystem::Get().PrepareDocumentPreview(
-		m_Document,
-		static_cast<void*>(rawCmd),
-		0.0))
+	VansVKUIRenderer ui;
+	if (!ui.Prepare(logicalDevice,rawCmd,resource.renderPass,0,{m_Frame}))
 	{
 		commandBuffer.EndCommandBufferRecord();
 		return RejectRecording(commandBuffer, "Failed to prepare the UI document render tree for preview.");
 	}
 
-	std::array<VkClearValue, 2> clearValues{};
+	std::array<VkClearValue, 1> clearValues{};
 	clearValues[0].color = { { 0.02f, 0.02f, 0.035f, 1.0f } };
-	clearValues[1].depthStencil = {1.0f, 0};
 	VkRenderPassBeginInfo beginInfo{};
 	beginInfo.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
 	beginInfo.renderPass = resource.renderPass;
@@ -297,14 +273,10 @@ bool VansVKUIDocumentPreview::RenderTransaction::Execute(VansGraphicsDevice& bac
 	commandBuffer.SetViewport(0, {{0.0f, 0.0f, static_cast<float>(resource.width),
 		static_cast<float>(resource.height), 0.0f, 1.0f}});
 	commandBuffer.SetScissor(0, {beginInfo.renderArea});
-	const bool rendered =
-		VansRuntime::VansUISystem::Get().RenderDocumentPreviewPass(
-			m_Document,
-			static_cast<void*>(resource.renderPass),
-			1);
+	ui.Draw(rawCmd);
 	commandBuffer.EndRenderPass();
 	resource.colorImage.SetTrackedImageLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-	if (!rendered || !commandBuffer.EndCommandBufferRecord())
+	if (!commandBuffer.EndCommandBufferRecord())
 	{
 		return RejectRecording(commandBuffer, "Failed to record UI preview command buffer.");
 	}
@@ -353,8 +325,10 @@ std::shared_ptr<VansVKUIDocumentPreview> VansVKUIDocumentPreview::Render(VansRen
     std::uint32_t width, std::uint32_t height, std::string& error)
 {
     std::shared_ptr<VansVKUIDocumentPreview> result;
+    auto frame = VansRuntime::VansUISystem::PreparePreview(document,width,height,0.0);
+    if (!frame) { error = "UI preview requires a visible document."; return {}; }
     if (!renderer.ExecuteRenderThreadTransaction(std::make_unique<RenderTransaction>(
-        std::move(sink), std::move(document), std::move(owner), width, height, result, error)))
+        std::move(sink), std::move(frame), std::move(owner), width, height, result, error)))
     {
         if (error.empty())
             error = "Render-thread UI preview transaction failed.";
@@ -363,29 +337,6 @@ std::shared_ptr<VansVKUIDocumentPreview> VansVKUIDocumentPreview::Render(VansRen
     return result;
 }
 
-void VansVKUIDocumentPreview::ShutdownDocumentRenderer(VansRenderSystem& renderer,
-    const std::shared_ptr<VansRuntime::VansUIDocument>& document)
-{
-    // The preview submission has already completed. The texture has its own
-    // lifetime while the editor may still reference it in previous frames.
-    class ShutdownTransaction final : public IVansRenderThreadTransaction
-    {
-    public:
-        explicit ShutdownTransaction(const std::shared_ptr<VansRuntime::VansUIDocument>& document)
-            : m_Document(document) {}
-
-        bool Execute(VansGraphicsDevice&) override
-        {
-            VansRuntime::VansUISystem::Get().ShutdownDocumentPreviewRenderer(m_Document);
-            return true;
-        }
-
-    private:
-        std::shared_ptr<VansRuntime::VansUIDocument> m_Document;
-    };
-
-    renderer.ExecuteRenderThreadTransaction(std::make_unique<ShutdownTransaction>(document));
-}
 
 void VansVKUIDocumentPreview::Retire(VansRenderSystem& renderer,
     std::shared_ptr<VansVKUIDocumentPreview> preview)

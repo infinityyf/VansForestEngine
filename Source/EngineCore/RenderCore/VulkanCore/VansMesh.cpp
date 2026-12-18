@@ -942,7 +942,8 @@ void VansGraphics::VansMesh::BuildBLAS(VansVKDevice& device, VansVKCommandBuffer
 	// 瀹氫箟鍑犱綍鏁版嵁
 	VkAccelerationStructureGeometryTrianglesDataKHR triangles{};
 	triangles.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
-	triangles.vertexFormat = VK_FORMAT_R16G16B16_SFLOAT;
+	// Packed position starts at byte zero. The AS format with a fourth half is mandatory, RGB16 is optional.
+	triangles.vertexFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
 	triangles.vertexData.deviceAddress = vertexBufferAddress;
 	triangles.vertexStride = m_VertexDataSize;
 	triangles.maxVertex = GetMeshVertexCount() - 1;

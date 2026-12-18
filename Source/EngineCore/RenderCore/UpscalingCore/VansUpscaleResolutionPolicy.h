@@ -30,6 +30,8 @@ namespace VansGraphics
 			bool allowWindowExtent,
 			std::uint32_t deviceMaximumDimension,
 			std::string& error);
+		static VansExtent2D FitRuntimeOutput(VansExtent2D requested, std::uint32_t deviceLimit,
+			std::uint64_t budget, std::uint64_t usage, std::uint64_t reserved, VansExtent2D resident = {});
 		static VansUpscaleResolution Resolve(
 			const VansUpscalerConfig& config,
 			VansExtent2D outputExtent,

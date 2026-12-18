@@ -1,6 +1,7 @@
 #pragma once
 
 #include "Serialization/VansUIAssetDocument.h"
+#include "Format/VansUIAsset.h"
 #include "../AssetCore/VansAssetDatabase.h"
 
 #include <memory>
@@ -8,11 +9,6 @@
 
 namespace VansRuntime
 {
-	struct VansUIXamlAsset
-	{
-		std::string bytes;
-	};
-
 	class VansUIAssetResolver
 	{
 	public:

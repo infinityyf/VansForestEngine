@@ -1,4 +1,5 @@
 #include "VansVKScreenSpaceShadow.h"
+#include "../../../../EngineAssets/Shaders/Deferred/SurfaceTiles.h"
 
 #include "../VansRenderBootstrapSettings.h"
 #include "../VansRenderRuntimeConfig.h"
@@ -144,6 +145,8 @@ namespace VansGraphics
         for (std::uint32_t slot = 0; slot < passes.GetGBufferFrameTargetCount(); ++slot)
         {
             const auto set = m_Sets[slot];
+            descriptors->WriteBufferDescriptor(set, SSS_BINDING_MATERIAL_TILES, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                {{passes.MaterialTiles(slot).GetNativeBuffer(), 0, VK_WHOLE_SIZE}});
             sample(set, SSS_BINDING_TERRAIN_HEIGHT_OFFSET, passes.GetTerrainShadowHeightOffset(slot));
             sample(set, SSS_BINDING_RECEIVER_MATERIAL, passes.GetGbuffer1(slot));
             sample(set, SSS_BINDING_NORMAL, passes.GetNormal(slot));
@@ -191,7 +194,9 @@ namespace VansGraphics
         }
 
         commands.EnsureComputeShader(*m_Shader, { globalLayout, m_Layout });
-        commands.DispatchCompute(*m_Shader, (m_Extent.width + 7u) / 8u, (m_Extent.height + 7u) / 8u, 1,
+        commands.DispatchCompute(*m_Shader, SurfaceTileGroups(m_Extent.width), SurfaceTileGroups(m_Extent.height), 1,
             { globalSet, m_Sets[gbufferSlot] });
+        // The graphics queue reads this slot's classification in the tiled lighting vertex shader.
+        commands.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT, {minMaxBarrier});
     }
 }

@@ -89,27 +89,18 @@ bool VansEditorRuntimeHost::Start()
 	std::string engineRootError;
 	if (!Vans::VansEnginePaths::DiscoverEngineRoot(engineRoot, engineRootError) ||
 		!Vans::VansProjectManager::Get().ConfigureEngineRoot(engineRoot, engineRootError))
-	{
 		VANS_LOG_ERROR("[ForestEngine] " << engineRootError);
-		ReleaseAcquiredResources(Vans::VansRuntimeLifecycleState::Failed);
-		return false;
-	}
-	if (!StartCoreSystems())
-	{
+	else if (!StartCoreSystems())
 		VANS_LOG_ERROR("[ForestEngine] Failed to initialize core systems!");
-		ReleaseAcquiredResources(Vans::VansRuntimeLifecycleState::Failed);
-		return false;
-	}
-
-	if (!StartGraphicsSystem())
-	{
+	else if (!StartGraphicsSystem())
 		VANS_LOG_ERROR("[ForestEngine] Failed to initialize graphics systems!");
-		ReleaseAcquiredResources(Vans::VansRuntimeLifecycleState::Failed);
-		return false;
+	else
+	{
+		m_State = Vans::VansRuntimeLifecycleState::GraphicsReady;
+		return true;
 	}
-
-	m_State = Vans::VansRuntimeLifecycleState::GraphicsReady;
-	return true;
+	ReleaseAcquiredResources(Vans::VansRuntimeLifecycleState::Failed);
+	return false;
 }
 
 bool VansEditorRuntimeHost::StartCoreSystems()
@@ -197,15 +188,32 @@ void VansEditorRuntimeHost::Run()
 		return;
 	m_Camera = std::make_unique<VansCamera>(m_Device.get());
 	m_State = Vans::VansRuntimeLifecycleState::Running;
-	if (!RunEditorLoop())
+	if (!InitializeEditorLoop())
 	{
-		ReleaseAcquiredResources(Vans::VansRuntimeLifecycleState::Failed);
-		return;
+		if (m_RenderSystem)
+		{
+			m_Scene->BindRenderThreadTransactionExecutor(nullptr);
+			m_RenderSystem->ShutdownFrameExecution();
+			m_EditorAPI->BindRenderSystem(nullptr);
+			m_RenderSystem.reset();
+		}
 	}
-	m_State = Vans::VansRuntimeLifecycleState::Quiesced;
+	else
+	{
+		const bool succeeded = VansEditorWindow::StartEditorLoop(m_Window, *m_Camera, *m_RenderSystem);
+		if (m_RenderSystem->GetState() == VansRenderSystemState::Fatal)
+			VANS_LOG_ERROR("[ForestEngine] Render execution ended in a terminal state; continuing shutdown.");
+		else if (!m_RenderSystem->Quiesce())
+			VANS_LOG_ERROR("[ForestEngine] Failed to quiesce render thread after main loop.");
+		else if (succeeded)
+			m_State = Vans::VansRuntimeLifecycleState::Quiesced;
+		VANS_LOG("[ForestEngine] Main loop finished");
+	}
+	if (m_State != Vans::VansRuntimeLifecycleState::Quiesced)
+		ReleaseAcquiredResources(Vans::VansRuntimeLifecycleState::Failed);
 }
 
-bool VansEditorRuntimeHost::RunEditorLoop()
+bool VansEditorRuntimeHost::InitializeEditorLoop()
 {
 	VANS_LOG("[ForestEngine] Starting main engine loop...");
 	m_Scene->InjectCamera(m_Camera.get());
@@ -224,10 +232,9 @@ bool VansEditorRuntimeHost::RunEditorLoop()
 	uiDesc.m_Width = m_RenderSystem->GetRenderWidth();
 	uiDesc.m_Height = m_RenderSystem->GetRenderHeight();
 	m_UiInitializationAttempted = true;
-	if (!VansRuntime::VansUISystem::Get().InitializeWithDevice(uiDesc, m_Device.get()))
+	if (!VansRuntime::VansUISystem::Get().Initialize(uiDesc))
 	{
 		VANS_LOG_ERROR("[ForestEngine] Failed to initialize Runtime UI frontend");
-		ResetRenderExecutionAfterFailure();
 		return false;
 	}
 
@@ -237,19 +244,14 @@ bool VansEditorRuntimeHost::RunEditorLoop()
 		if (!VansRuntime::VansUISystem::Get().ApplyGlobalThemeFromMemory(themeError))
 		{
 			VANS_LOG_ERROR("[ForestEngine] Failed to apply Runtime UI global theme: " << themeError);
-			ResetRenderExecutionAfterFailure();
 			return false;
 		}
-	}
 
-	if (Vans::VansProjectManager::Get().IsProjectLoaded())
-	{
 		const VansEngine::VansPhysicsTiming& timing =
 			Vans::VansProjectManager::Get().GetProjectSettings().GetPhysicsTiming();
 		if (!VansEngine::VansPhysicsSystem::GetInstance().SetTiming(timing))
 		{
 			VANS_LOG_ERROR("[ForestEngine] Failed to apply project physics timing");
-			ResetRenderExecutionAfterFailure();
 			return false;
 		}
 		VansGraphics::VansTimer::SetPhysicsDeltaTime(
@@ -257,27 +259,7 @@ bool VansEditorRuntimeHost::RunEditorLoop()
 	}
 	m_Services.StartSimulation();
 	VANS_LOG("[ForestEngine] Physics simulation started");
-
-	VansEditorWindow::StartEditorLoop(m_Window, *m_Camera, *m_RenderSystem);
-	if (m_RenderSystem->GetState() == VansGraphics::VansRenderSystemState::Fatal)
-		VANS_LOG("[ForestEngine] Render execution ended in a terminal state; continuing shutdown.");
-	else if (!m_RenderSystem->Quiesce())
-		VANS_LOG_ERROR("[ForestEngine] Failed to quiesce render thread after main loop.");
-	VANS_LOG("[ForestEngine] Main loop finished");
 	return true;
-}
-
-void VansEditorRuntimeHost::ResetRenderExecutionAfterFailure()
-{
-	if (m_Scene)
-		m_Scene->BindRenderThreadTransactionExecutor(nullptr);
-	if (m_RenderSystem)
-	{
-		m_RenderSystem->ShutdownFrameExecution();
-		if (m_EditorAPI)
-			m_EditorAPI->BindRenderSystem(nullptr);
-		m_RenderSystem.reset();
-	}
 }
 
 bool VansEditorRuntimeHost::HasAcquiredResources() const
@@ -311,17 +293,17 @@ void VansEditorRuntimeHost::ReleaseAcquiredResources(Vans::VansRuntimeLifecycleS
 	}
 
 	auto* vkDevice = m_Device.get();
-	if (m_RenderSystem)
+	if (vkDevice)
 	{
-		if (!m_RenderSystem->WaitForIdle())
-			VANS_LOG_ERROR("[ForestEngine] Render thread failed to reach idle before scene teardown.");
+		const bool idle = m_RenderSystem ? m_RenderSystem->WaitForIdle() : vkDevice->WaitForDevice();
+		const char* source = m_RenderSystem ? "Render thread" : "Vulkan device";
+		if (idle)
+			VANS_LOG("[ForestEngine] " << source << " idle before scene teardown");
 		else
-			VANS_LOG("[ForestEngine] Render thread idle before scene teardown");
-	}
-	else if (vkDevice)
-	{
-		vkDevice->WaitForDevice();
-		VANS_LOG("[ForestEngine] Vulkan device idle before scene teardown");
+		{
+			VANS_LOG_ERROR("[ForestEngine] " << source << " failed to reach idle before scene teardown.");
+			finalState = Vans::VansRuntimeLifecycleState::Failed;
+		}
 	}
 
 	if (m_EditorAPI)
@@ -347,7 +329,10 @@ void VansEditorRuntimeHost::ReleaseAcquiredResources(Vans::VansRuntimeLifecycleS
 	if (vkDevice)
 	{
 		if (!vkDevice->DrainDeferredDeletesAfterDeviceIdle())
+		{
 			VANS_LOG_ERROR("[ForestEngine] Failed to drain deferred GPU deletes before GUI teardown");
+			finalState = Vans::VansRuntimeLifecycleState::Failed;
+		}
 		else
 			VANS_LOG("[ForestEngine] Deferred GPU deletes drained before GUI teardown");
 	}
@@ -360,6 +345,7 @@ void VansEditorRuntimeHost::ReleaseAcquiredResources(Vans::VansRuntimeLifecycleS
 			!m_RenderSystem->ExecuteRenderThreadTransaction(m_GuiBackend->CreateRenderThreadShutdown()))
 		{
 			VANS_LOG_ERROR("[ForestEngine] Render-thread GUI backend shutdown failed");
+			finalState = Vans::VansRuntimeLifecycleState::Failed;
 		}
 		m_RenderSystem->ShutdownFrameExecution();
 		m_RenderSystem.reset();

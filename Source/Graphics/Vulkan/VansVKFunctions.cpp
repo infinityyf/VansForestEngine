@@ -26,10 +26,10 @@ namespace VansGraphics
 	void* vulkan_library;
 #endif
 
-	bool LoadVulkanLibrary()
+	bool LoadVulkanLibrary(bool allowStreamline)
 	{
 #if defined _WIN32
-		vulkan_library = VansStreamlineRuntime::Get().TryInitializeVulkanLoader();
+		vulkan_library = allowStreamline ? VansStreamlineRuntime::Get().TryInitializeVulkanLoader() : nullptr;
 		if (vulkan_library == nullptr)
 			vulkan_library = LoadLibraryExW(
 				L"vulkan-1.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
@@ -127,6 +127,7 @@ namespace VansGraphics
 	bool LoadVulkanDeviceLevelFunctionFromExtension(VkDevice device, std::vector<char const*>& enabled_extensions)
 	{
 #define DEVICE_LEVEL_VULKAN_FUNCTION_FROM_EXTENSION( name, extension) \
+		name = nullptr; \
 		for (auto& enabled_extension : enabled_extensions) \
 		{\
 			if (std::string(enabled_extension) == std::string(extension)) \

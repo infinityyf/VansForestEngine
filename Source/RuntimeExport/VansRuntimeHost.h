@@ -3,6 +3,10 @@
 #include "../EngineCore/RuntimeCore/VansRuntimeLifecycle.h"
 #include "../EngineCore/RuntimeCore/VansRuntimeServices.h"
 #include "../EngineCore/IOCore/VansReadFile.h"
+#include "../EngineCore/RenderCore/VansRenderRuntimeConfig.h"
+#include <vulkan/vulkan_core.h>
+#include "../EngineCore/Util/VansFileFingerprint.h"
+#include "../EngineCore/ProjectSystem/VansProjectSettingsData.h"
 
 #include <filesystem>
 #include <memory>
@@ -36,6 +40,10 @@ class VansRuntimeHost final
 
 	bool LoadPackage(const char* manifestPath);
 	bool OpenWindow(int width, int height, const char* title);
+	bool SetDisplay(const char* mode, int monitor, int width, int height, int refresh);
+	bool SetGraphics(const char* backend, const char* quality,
+		int width, int height, const char* present, int fps, int backgroundFps);
+	bool SaveSettings(bool reset);
 	bool LoadCurrentScene();
 	bool Tick();
 	bool RenderFrame();
@@ -54,6 +62,7 @@ class VansRuntimeHost final
 	{
 		return m_ProjectRoot;
 	}
+	const wchar_t* DiagnosticsDirectory() const { return m_Diagnostics.c_str(); }
 	bool IsProjectLoaded() const
 	{
 		return IsProjectReady();
@@ -66,10 +75,12 @@ class VansRuntimeHost final
 	{
 		return m_State == VansRuntimeLifecycleState::SceneReady;
 	}
+	void ProjectDefaults();
+	bool RestoreSettings();
 	bool InitializeCore();
-	void RollbackSceneSession();
-	void ShutdownGraphics();
-	void SetError(std::string message);
+	void ReleaseGraphics(bool closeWindow);
+	bool Fail(std::string message);
+	void UpdateViewport();
 	void BeginProfileFrame();
 	void EndProfileFrame();
 
@@ -82,6 +93,14 @@ class VansRuntimeHost final
 	std::unique_ptr<VansPackagedResourcePlan> m_ResourcePlan;
 	std::string m_ProjectRoot;
 	std::string m_LastError;
+	VansGraphics::VansRenderRuntimeConfig m_RenderSettings;
+	std::filesystem::path m_Diagnostics;
+	std::filesystem::path m_SettingsFile;
+	VansFileReadSnapshot m_SettingsSnapshot;
+	VansUserSettings m_Requests;
+	bool m_Rendered = false;
+	VkPresentModeKHR m_PresentMode{};
+	bool m_RestoredGraphics = false;
 	std::unique_ptr<VansRuntimeWindow> m_Window;
 	std::unique_ptr<VansGraphics::VansVKDevice> m_Device;
 	std::unique_ptr<VansGraphics::VansRenderSystem> m_RenderSystem;
@@ -91,7 +110,6 @@ class VansRuntimeHost final
 	std::unique_ptr<VansGraphics::VansRenderProfileCapture> m_ProfileCapture;
 	bool m_ProfileFrameOpen = false;
 	bool m_ProfileCaptureFrame = false;
-	bool m_ProfileCloseRequested = false;
 	bool m_FrameExecutionStarted = false;
 };
 } // namespace Vans

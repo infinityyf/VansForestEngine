@@ -164,13 +164,9 @@ bool VansProjectDocumentStorage::Save(const VansProjectDocumentSaveRequest& requ
 	for (const auto& [key, document] : documents)
 	{
 		VansStagedFile stage;
-		if (!VansJsonFileStorage::StageWrite(document.path, document.root, stage, error))
-			return false;
 		const auto& snapshot = request.m_ExpectedFingerprints.at(key).file;
-		if (snapshot.state == VansFileReadSnapshot::State::Missing)
-			stage.requireAbsent = true;
-		else
-			stage.expectedTarget = snapshot.fingerprint;
+		if (!VansJsonFileStorage::StageWrite(document.path, document.root, stage, error, &snapshot))
+			return false;
 		transaction.Add(std::move(stage));
 	}
 	if (!transaction.PreparePublish(error))

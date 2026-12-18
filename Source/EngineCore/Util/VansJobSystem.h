@@ -41,7 +41,7 @@ namespace Vans
     public:
         using Job = std::function<void()>;
 
-        VansJobSystem();
+        VansJobSystem() = default;
         ~VansJobSystem();
 
         // Initialize the worker threads
@@ -63,7 +63,12 @@ namespace Vans
 
     private:
         void WorkerLoop();
-        struct PendingJob { Job job; VansProfileTaskContext trace; };
+        struct PendingJob
+        {
+            Job job;
+            VansProfileTaskContext trace;
+            void Run();
+        };
 
         std::vector<std::thread> m_Workers;
         
@@ -74,6 +79,6 @@ namespace Vans
         std::queue<PendingJob> m_MainThreadQueue;
         std::mutex m_MainThreadQueueMutex;
 
-        std::atomic<bool> m_Running;
+        std::atomic<bool> m_Running{false};
     };
 }

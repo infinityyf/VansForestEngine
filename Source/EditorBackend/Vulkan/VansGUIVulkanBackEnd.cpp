@@ -454,9 +454,10 @@ void VansGraphics::VansGraphicsGUIBackEnd::ApplyInputViewport()
         ? ImGui::FindViewportByID(m_InputViewportId) : nullptr;
     auto* window = viewport && m_InputMode != VansGUIViewportInputMode::None
         ? static_cast<GLFWwindow*>(viewport->PlatformHandle) : nullptr;
+    const bool editing = m_InputMode == VansGUIViewportInputMode::GameplayText;
     Vans::VansInputManager::Get().SetInputWindow(
-        m_InputMode == VansGUIViewportInputMode::Gameplay ? window : nullptr);
-    m_InputMethod.SetNonTextWindow(window);
+        (editing || m_InputMode == VansGUIViewportInputMode::Gameplay) ? window : nullptr);
+    m_InputMethod.SetNonTextWindow(editing ? nullptr : window);
 }
 
 void VansGraphics::VansGraphicsGUIBackEnd::BeginFrame()

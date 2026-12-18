@@ -161,6 +161,8 @@ void VansUIEditorWindow::LoadPreview(
     m_PreviewDocumentId = result.documentId;
     m_PreviewId = preview.previewId;
     api.SetUIDocumentVisible(m_PreviewDocumentId, visible);
+    VANS_LOG("[UIEditor] Preview ready: " << m_AssetPath << " document=" << m_PreviewDocumentId
+        << " preview=" << m_PreviewId << " size=" << request.width << "x" << request.height);
     m_LastStatus.clear();
 }
 

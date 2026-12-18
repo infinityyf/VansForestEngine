@@ -1,5 +1,6 @@
 #include "../../../Graphics/Vulkan/VansVKFunctions.h"
 #include "VansVKDevice.h"
+#include "VansVKMemoryAllocator.h"
 #include "VansRenderPass.h"
 #include "VansRenderGraphVulkanSync.h"
 #include "../VansScene.h"
@@ -218,7 +219,7 @@ namespace VansGraphics
 		output.jitterSamplePixelX = temporalJitter.samplePixels.x;
 		output.jitterSamplePixelY = temporalJitter.samplePixels.y;
 		output.frameTimeDeltaMs = static_cast<float>(
-			std::clamp(m_CurrentRenderTiming.renderDeltaSeconds * 1000.0, 0.01, 1000.0));
+			std::clamp(m_CurrentRenderTiming.renderDeltaSeconds * 1000.0, 1.0, 1000.0));
 		output.preExposure = 1.0f;
 		if (auto* image = m_Exposure.Images().multiplier)
 		{
@@ -391,19 +392,13 @@ namespace VansGraphics
 		VansVKImage& reactive = m_FSRController.GetReactiveMaskImage();
 		VansVKImage& transparency = m_FSRController.GetTransparencyAndCompositionImage();
 
-		const VkImageLayout reactiveLayout = reactive.GetImageLayout();
-		VansRenderGraphVulkanSyncRecorder::RecordImageTransition(
-			commandBuffer,
-			reactive,
-			reactiveLayout == VK_IMAGE_LAYOUT_UNDEFINED
-				? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
-				: VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-			reactiveLayout == VK_IMAGE_LAYOUT_UNDEFINED ? 0u : VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
-			VK_ACCESS_SHADER_WRITE_BIT,
-			reactiveLayout,
-			VK_IMAGE_LAYOUT_GENERAL);
-
+		auto& generated = m_FSRController.GetAutoReactiveImage();
+		constexpr auto compute = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+		constexpr auto transfer = VK_PIPELINE_STAGE_TRANSFER_BIT;
+		using Sync = VansRenderGraphVulkanSyncRecorder;
+		Sync::RecordImageTransition(commandBuffer, generated, transfer | compute, compute,
+			VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_WRITE_BIT,
+			VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_GENERAL);
 		const bool reactiveGenerated = m_FSRController.GenerateReactiveMask(
 			commandBuffer.GetVKCommandBuffer(),
 			opaqueOnly.GetImage(),
@@ -412,112 +407,60 @@ namespace VansGraphics
 			sceneColor.GetImageCreateInfo());
 		CurrentFrameContext().fsrReactiveMaskWritten = reactiveGenerated;
 
-		const VkImageLayout transparencyLayout = transparency.GetImageLayout();
-        if (reactiveGenerated && m_TemporalSurface.Published())
-        {
-            m_FSRCompositionMasks.RecordTransparent(commandBuffer, slot, {m_RenderWidth, m_RenderHeight},
-                {reactive, transparency, m_TemporalSurface.Images(slot).coverage, opaqueReactive});
-            CurrentFrameContext().fsrCompositionWrite = VansFSRCompositionWrite::Compute;
-            input.reactive=reactive.GetImage();input.reactiveCreateInfo=reactive.GetImageCreateInfo();
-            input.transparencyAndComposition=transparency.GetImage();
-            input.transparencyAndCompositionCreateInfo=transparency.GetImageCreateInfo();
-            return;
-        }
+		const VkExtent2D extent{m_RenderWidth, m_RenderHeight};
 		if (reactiveGenerated)
+		{
+			Sync::RecordImageTransition(commandBuffer, generated, compute, transfer,
+				VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
+				VK_IMAGE_LAYOUT_GENERAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+		}
+		// Convert to the existing R8 contract once per destination. The full extent is overwritten.
+		const auto writeMask = [&](VansVKImage& target)
+		{
+			Sync::RecordImageTransition(commandBuffer, target, compute | transfer, transfer,
+				VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
+				VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+			if (reactiveGenerated)
+			{
+				VkImageBlit region{};
+				region.srcSubresource = region.dstSubresource = {VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1};
+				region.srcOffsets[1] = region.dstOffsets[1] = {int32_t(extent.width), int32_t(extent.height), 1};
+				commandBuffer.BlitImageRegions(generated, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+					target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, {region}, VK_FILTER_NEAREST);
+			}
+			else
+			{
+				// Never expose a stale mask if auto-reactive generation fails.
+				VkClearColorValue zeroMask{};
+				commandBuffer.ClearColorImage(target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, zeroMask);
+			}
+			Sync::RecordImageTransition(commandBuffer, target, transfer, compute, VK_ACCESS_TRANSFER_WRITE_BIT,
+				VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
+		};
+
+		if (reactiveGenerated)
+			writeMask(reactive);
+		if (reactiveGenerated && m_TemporalSurface.Published())
+		{
+			m_FSRCompositionMasks.RecordTransparent(commandBuffer, slot, extent,
+				{reactive, transparency, m_TemporalSurface.Images(slot).coverage, opaqueReactive});
+			CurrentFrameContext().fsrCompositionWrite = VansFSRCompositionWrite::Compute;
+		}
+		else
 		{
 			// The opaque/full-color delta is also a conservative approximation for
 			// transparency-and-composition pixels until individual material passes
 			// write a more selective mask.
-			VansRenderGraphVulkanSyncRecorder::RecordImageTransition(
-				commandBuffer,
-				reactive,
-				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-				VK_PIPELINE_STAGE_TRANSFER_BIT,
-				VK_ACCESS_SHADER_WRITE_BIT,
-				VK_ACCESS_TRANSFER_READ_BIT,
-				VK_IMAGE_LAYOUT_GENERAL,
-				VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
-			VansRenderGraphVulkanSyncRecorder::RecordImageTransition(
-				commandBuffer,
-				transparency,
-				transparencyLayout == VK_IMAGE_LAYOUT_UNDEFINED
-					? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
-					: VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
-				VK_PIPELINE_STAGE_TRANSFER_BIT,
-				transparencyLayout == VK_IMAGE_LAYOUT_UNDEFINED
-					? 0u
-					: VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT,
-				VK_ACCESS_TRANSFER_WRITE_BIT,
-				transparencyLayout,
-				VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-
-			VkImageCopy maskCopy{};
-			maskCopy.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
-			maskCopy.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
-			maskCopy.extent = { m_RenderWidth, m_RenderHeight, 1 };
-			commandBuffer.CopyImageRegions(
-				reactive,
-				VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-				transparency,
-				VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-				{ maskCopy });
+			writeMask(transparency);
 			CurrentFrameContext().fsrCompositionWrite = VansFSRCompositionWrite::Transfer;
-
-			VansRenderGraphVulkanSyncRecorder::RecordImageTransition(
-				commandBuffer,
-				reactive,
-				VK_PIPELINE_STAGE_TRANSFER_BIT,
-				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-				VK_ACCESS_TRANSFER_READ_BIT,
-				VK_ACCESS_SHADER_READ_BIT,
-				VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-				VK_IMAGE_LAYOUT_GENERAL);
-			VansRenderGraphVulkanSyncRecorder::RecordImageTransition(
-				commandBuffer,
-				transparency,
-				VK_PIPELINE_STAGE_TRANSFER_BIT,
-				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-				VK_ACCESS_TRANSFER_WRITE_BIT,
-				VK_ACCESS_SHADER_READ_BIT,
-				VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-				VK_IMAGE_LAYOUT_GENERAL);
-
-            m_FSRCompositionMasks.RecordOpaqueReactive(commandBuffer, slot,
-                {m_RenderWidth, m_RenderHeight}, reactive, opaqueReactive);
-			input.reactive = reactive.GetImage();
-			input.reactiveCreateInfo = reactive.GetImageCreateInfo();
-			input.transparencyAndComposition = transparency.GetImage();
-			input.transparencyAndCompositionCreateInfo = transparency.GetImageCreateInfo();
-			return;
+			if (reactiveGenerated)
+				m_FSRCompositionMasks.RecordOpaqueReactive(commandBuffer, slot, extent, reactive, opaqueReactive);
 		}
-
-		// Never expose a stale mask if auto-reactive generation fails.
-		VansRenderGraphVulkanSyncRecorder::RecordImageTransition(
-			commandBuffer,
-			transparency,
-			transparencyLayout == VK_IMAGE_LAYOUT_UNDEFINED
-				? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT
-				: VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-			VK_PIPELINE_STAGE_TRANSFER_BIT,
-			transparencyLayout == VK_IMAGE_LAYOUT_UNDEFINED ? 0u : VK_ACCESS_SHADER_READ_BIT,
-			VK_ACCESS_TRANSFER_WRITE_BIT,
-			transparencyLayout,
-			VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
-		VkClearColorValue zeroMask{};
-		commandBuffer.ClearColorImage(transparency, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, zeroMask);
-		CurrentFrameContext().fsrCompositionWrite = VansFSRCompositionWrite::Transfer;
-		VansRenderGraphVulkanSyncRecorder::RecordImageTransition(
-			commandBuffer,
-			transparency,
-			VK_PIPELINE_STAGE_TRANSFER_BIT,
-			VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-			VK_ACCESS_TRANSFER_WRITE_BIT,
-			VK_ACCESS_SHADER_READ_BIT,
-			VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-			VK_IMAGE_LAYOUT_GENERAL);
+		auto& selected = reactiveGenerated ? reactive : opaqueReactive;
+		input.reactive = selected.GetImage();
+		input.reactiveCreateInfo = selected.GetImageCreateInfo();
 		input.transparencyAndComposition = transparency.GetImage();
 		input.transparencyAndCompositionCreateInfo = transparency.GetImageCreateInfo();
-        input.reactive=opaqueReactive.GetImage();input.reactiveCreateInfo=opaqueReactive.GetImageCreateInfo();
 	}
 
 	void VansVKDevice::RestoreFSRDepthLayout(VansVKCommandBuffer& commandBuffer)
@@ -954,23 +897,43 @@ namespace VansGraphics
 	}
 
 	VansUpscalerSelectionChange VansVKDevice::RequestUpscalerConfig(
-		const VansUpscalerConfig& requestedConfig, const VansRenderOutputConfig& output, bool allowFsrFallback)
+		const VansUpscalerConfig& requestedConfig, const VansRenderOutputConfig& output,
+		const VansRenderRuntimeConfig* project)
 	{
 		VansUpscalerSelectionChange rejected;
-		if (!VansUpscaleResolutionPolicy::ValidateOutputExtent(
-			{output.width, output.height}, true, m_DeviceProperties.limits.maxImageDimension2D, rejected.error))
+		const auto limit = m_DeviceProperties.limits.maxImageDimension2D;
+		if (!VansUpscaleResolutionPolicy::ValidateOutputExtent({output.width, output.height}, true, 0, rejected.error))
 			return rejected;
 
 		// A window-sized request must derive from the host, even when the previous
 		// project published an explicit extent.
-		const VkExtent2D requestedExtent{output.width, output.height};
-		const VkExtent2D surfaceExtent = m_VansVKSurface.m_VansVKSwapChainImageExtent;
-		const VkExtent2D actualExtent = output.HasExplicitExtent() ? requestedExtent :
-			(surfaceExtent.width && surfaceExtent.height ? surfaceExtent : VkExtent2D{m_RenderWidth, m_RenderHeight});
-		if (!VansUpscaleResolutionPolicy::ValidateOutputExtent(
-			{actualExtent.width, actualExtent.height}, false,
-			m_DeviceProperties.limits.maxImageDimension2D, rejected.error))
+		const auto surface = m_VansVKSurface.m_VansVKSwapChainImageExtent;
+		VansExtent2D extent{output.width, output.height};
+		if (output.UsesWindowExtent())
+			extent = surface.width && surface.height ? VansExtent2D{surface.width, surface.height}
+				: VansExtent2D{m_RenderWidth, m_RenderHeight};
+		if (m_PresentFinalDisplayToSwapchain)
+		{
+			const auto heap = VansVKMemoryAllocator::Get().QueryLargestDeviceLocalHeap();
+			auto reserve = VansVKMemoryAllocator::StreamingHeapReserveBytes;
+			if (project && project->transparency.enabled && !m_UpscalerOutputExtent.width)
+				reserve += VkDeviceSize(project->transparency.captureBudgetMiB) << 20;
+			const auto requested = extent;
+			extent = VansUpscaleResolutionPolicy::FitRuntimeOutput(requested, limit, heap.budget, heap.usage,
+				reserve, m_UpscalerOutputExtent.width ? VansExtent2D{m_RenderWidth, m_RenderHeight} : VansExtent2D{});
+			VANS_LOG("[Upscaler] requested=" << requested.width << "x" << requested.height
+				<< " output=" << extent.width << "x" << extent.height << " limit=" << limit
+				<< " budget=" << heap.budget << " usage=" << heap.usage << " reserve=" << reserve
+				<< " driverBudget=" << m_MemoryBudgetEnabled);
+			if (!extent.IsValid())
+			{
+				rejected.error = "Device limits or available graphics memory cannot fit the minimum output";
+				return rejected;
+			}
+		}
+		else if (!VansUpscaleResolutionPolicy::ValidateOutputExtent(extent, false, limit, rejected.error))
 			return rejected;
+		const VkExtent2D actualExtent{extent.width, extent.height};
 
 		VansUpscalerCapabilitySet capabilities;
 		capabilities.off = GetUpscalerCapabilities(VansUpscalerBackend::Off);
@@ -978,7 +941,7 @@ namespace VansGraphics
 			capabilities.fsr = GetUpscalerCapabilities(VansUpscalerBackend::FSR);
 		if (requestedConfig.backend == VansUpscalerBackend::DLSS)
 			capabilities.dlss = GetUpscalerCapabilities(VansUpscalerBackend::DLSS);
-		if (!allowFsrFallback && requestedConfig.backend == VansUpscalerBackend::FSR &&
+		if (!project && !m_PresentFinalDisplayToSwapchain && requestedConfig.backend == VansUpscalerBackend::FSR &&
 			(!capabilities.fsr.deviceSupported || !capabilities.fsr.Supports(requestedConfig.quality)))
 		{
 			rejected.error = capabilities.fsr.unavailableReason.empty()
@@ -1004,6 +967,11 @@ namespace VansGraphics
 		m_FSRController.SetDebugViewEnabled(effective.fsrDebugView);
 		m_UpscalerConfigDirty =
 			m_UpscalerConfigDirty || change.RequiresContextRebuild() || extentChanged;
+		const auto render = CalculateUpscalerRenderExtent();
+		const auto& transparency = project ? project->transparency : m_TransparencyConfig;
+		const auto slots = project ? project->commandRecording.framesInFlight : GetEffectiveFramesInFlight();
+		if (!ValidateTransparencySceneBudget(transparency, render.width, render.height, slots, rejected.error))
+			return rejected;
 
 		if (sharpnessChanged)
 			VANS_LOG("[FSR] RCAS sharpness=" << effective.fsrSharpness);
@@ -1030,16 +998,12 @@ namespace VansGraphics
 	{
 		if (!ValidateTransparencyConfig(config.transparency, error))
 			return false;
-		const auto selection = RequestUpscalerConfig(config.upscaler, config.output);
+		const auto selection = RequestUpscalerConfig(config.upscaler, config.output, &config);
 		if (!selection.accepted)
 		{
 			error = selection.error;
 			return false;
 		}
-		const VkExtent2D renderExtent = CalculateUpscalerRenderExtent();
-		if (!ValidateTransparencySceneBudget(config.transparency, renderExtent.width, renderExtent.height,
-			config.commandRecording.framesInFlight, error))
-			return false;
 		if (preparedOutput && !PreparePendingUpscalerConfig(*preparedOutput, error))
 			return false;
 		if ((config.transparency.enabled != m_TransparencyConfig.enabled ||
@@ -1150,7 +1114,7 @@ namespace VansGraphics
 			else
 			{
 				const auto& settings = std::get<VansUpscalerSettingsChange>(change);
-				const auto selection = RequestUpscalerConfig(settings.config, settings.output, false);
+				const auto selection = RequestUpscalerConfig(settings.config, settings.output);
 				error = selection.error;
 				staged = selection.accepted && PreparePendingUpscalerConfig(preparedOutput, error);
 			}
@@ -1296,7 +1260,7 @@ namespace VansGraphics
 			renderPassManager->SetupVansDisplayPostProcessPass(
 				m_VansVKLogicDevice, m_UpscalerOutputImage, requestedExtent);
 			renderPassManager->SetupVansSceneUIRenderPass(
-				m_VansVKLogicDevice, m_VansVKPhysicalDevice,
+				m_VansVKLogicDevice,
 				renderPassManager->GetFinalDisplayColor().GetImageView(), requestedExtent);
 		}
 		if (m_Scene != nullptr)
@@ -1360,6 +1324,11 @@ namespace VansGraphics
 			return 1u << static_cast<std::uint32_t>(quality);
 		};
 
+		const auto temporalQualities = qualityBit(VansUpscaleQualityMode::NativeAA) |
+			qualityBit(VansUpscaleQualityMode::Quality) |
+			qualityBit(VansUpscaleQualityMode::Balanced) |
+			qualityBit(VansUpscaleQualityMode::Performance) |
+			qualityBit(VansUpscaleQualityMode::UltraPerformance);
 		switch (backend)
 		{
 		case VansUpscalerBackend::Off:
@@ -1374,42 +1343,25 @@ namespace VansGraphics
 			capabilities.compiledIn = true;
 			if (m_FSRController.HasContextDestructionFailure())
 			{
-				capabilities.runtimeAvailable = false;
 				capabilities.unavailableReason =
 					"FSR context destruction failed; restart the renderer before using FSR";
-				capabilities.unavailableReasonCode =
-					VansUpscalerFallbackReason::RuntimeUnavailable;
 			}
 			else
 			{
 				capabilities.runtimeAvailable = VansFSR::QueryRuntimeCapability(
-					capabilities.featureVersion,
-					capabilities.unavailableReason);
+					capabilities.featureVersion, capabilities.unavailableReason);
 			}
-			capabilities.deviceSupported = capabilities.runtimeAvailable &&
-				m_VansVKPhysicalDevice != VK_NULL_HANDLE &&
-				m_VansVKLogicDevice != VK_NULL_HANDLE;
-			if (!capabilities.runtimeAvailable &&
-				capabilities.unavailableReasonCode == VansUpscalerFallbackReason::None)
+			if (!capabilities.runtimeAvailable)
+				capabilities.unavailableReasonCode = VansUpscalerFallbackReason::RuntimeUnavailable;
+			else if (!m_VansVKLogicDevice || !VansFSR::SupportsMasks(m_VansVKPhysicalDevice))
 			{
-				capabilities.unavailableReasonCode =
-					VansUpscalerFallbackReason::RuntimeUnavailable;
-			}
-			else if (!capabilities.deviceSupported)
-			{
-				capabilities.unavailableReasonCode =
-					VansUpscalerFallbackReason::UnsupportedDevice;
-				capabilities.unavailableReason =
-					"FidelityFX FSR requires an initialized Vulkan device";
+				capabilities.unavailableReasonCode = VansUpscalerFallbackReason::UnsupportedDevice;
+				capabilities.unavailableReason = "FSR requires a Vulkan device with R32f to R8 storage mask conversion";
 			}
 			else
 			{
-				capabilities.supportedQualityMask =
-					qualityBit(VansUpscaleQualityMode::NativeAA) |
-					qualityBit(VansUpscaleQualityMode::Quality) |
-					qualityBit(VansUpscaleQualityMode::Balanced) |
-					qualityBit(VansUpscaleQualityMode::Performance) |
-					qualityBit(VansUpscaleQualityMode::UltraPerformance);
+				capabilities.deviceSupported = true;
+				capabilities.supportedQualityMask = temporalQualities;
 			}
 			break;
 		case VansUpscalerBackend::DLSS:
@@ -1438,12 +1390,7 @@ namespace VansGraphics
 					VansUpscalerFallbackReason::DriverOutOfDate;
 				break;
 			case VansStreamlineDLSSAvailability::Available:
-				capabilities.supportedQualityMask =
-					qualityBit(VansUpscaleQualityMode::NativeAA) |
-					qualityBit(VansUpscaleQualityMode::Quality) |
-					qualityBit(VansUpscaleQualityMode::Balanced) |
-					qualityBit(VansUpscaleQualityMode::Performance) |
-					qualityBit(VansUpscaleQualityMode::UltraPerformance);
+				capabilities.supportedQualityMask = temporalQualities;
 				break;
 			case VansStreamlineDLSSAvailability::NotInitialized:
 			case VansStreamlineDLSSAvailability::RuntimeUnavailable:

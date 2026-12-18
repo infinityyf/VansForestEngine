@@ -26,8 +26,7 @@ namespace VansGraphics
 		std::vector<VansRenderNode*> allRenderNodes =
 			m_Scene->CollectSSBOManagedRenderNodes();
 
-		VkPhysicalDeviceProperties properties{};
-		vkGetPhysicalDeviceProperties(m_VansVKPhysicalDevice, &properties);
+		const auto& properties = m_DeviceProperties;
 		const VkDeviceSize limitBytes = (std::min)(
 			static_cast<VkDeviceSize>(properties.limits.maxStorageBufferRange),
 			static_cast<VkDeviceSize>(properties.limits.maxTexelBufferElements) * sizeof(float));

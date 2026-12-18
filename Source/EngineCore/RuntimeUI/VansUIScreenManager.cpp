@@ -86,7 +86,7 @@ std::shared_ptr<VansUIScreen> VansUIScreenManager::CreateScreenFromConfig(
         }
     }
 
-    auto uiDocument = m_UISystem.LoadDocument(config.xamlAssetGuid, usage);
+    auto uiDocument = m_UISystem.LoadDocument(config.xamlAssetGuid, usage, &config);
     if (!uiDocument)
     {
         VANS_LOG_ERROR("[RuntimeUI] Failed to resolve UI screen XAML '" << config.xamlAssetGuid
@@ -178,7 +178,7 @@ void VansUIScreenManager::BindConfiguredEvents(const std::shared_ptr<VansUIScree
     }
 }
 
-void VansUIScreenManager::UnloadScreen(const std::shared_ptr<VansUIScreen>& screen)
+void VansUIScreenManager::UnloadScreen(std::shared_ptr<VansUIScreen> screen)
 {
     if (!screen)
         return;
@@ -229,7 +229,7 @@ std::shared_ptr<VansUIScreen> VansUIScreenManager::LoadScreen(
     const std::string& configPath,
     std::shared_ptr<VansUIViewModel> vm)
 {
-    if (auto preloaded = TakePreloadedScreen(configPath, std::move(vm)))
+    if (auto preloaded = TakePreloadedScreen(configPath, vm))
         return preloaded;
     return CreateScreenFromConfig(configPath, std::move(vm));
 }
@@ -238,18 +238,11 @@ std::shared_ptr<VansUIScreen> VansUIScreenManager::PushScreenConfig(
     const std::string& configPath,
     std::shared_ptr<VansUIViewModel> vm)
 {
+    auto screen = LoadScreen(configPath, std::move(vm));
+    if (!screen) return {};
     if (!m_ConfigScreenStack.empty() && m_ConfigScreenStack.back())
         m_ConfigScreenStack.back()->Hide();
-
-    if (auto preloaded = TakePreloadedScreen(configPath, std::move(vm)))
-    {
-        m_ConfigScreenStack.push_back(preloaded);
-        return preloaded;
-    }
-
-    auto screen = CreateScreenFromConfig(configPath, std::move(vm));
-    if (screen)
-        m_ConfigScreenStack.push_back(screen);
+    m_ConfigScreenStack.push_back(screen);
     return screen;
 }
 
@@ -257,6 +250,8 @@ std::shared_ptr<VansUIScreen> VansUIScreenManager::ReplaceScreenConfig(
     const std::string& configPath,
     std::shared_ptr<VansUIViewModel> vm)
 {
+    auto screen = LoadScreen(configPath, std::move(vm));
+    if (!screen) return {};
     if (!m_ConfigScreenStack.empty())
     {
         auto top = m_ConfigScreenStack.back();
@@ -264,9 +259,7 @@ std::shared_ptr<VansUIScreen> VansUIScreenManager::ReplaceScreenConfig(
         UnloadScreen(top);
     }
 
-    auto screen = LoadScreen(configPath, std::move(vm));
-    if (screen)
-        m_ConfigScreenStack.push_back(screen);
+    m_ConfigScreenStack.push_back(screen);
     return screen;
 }
 
@@ -281,6 +274,8 @@ bool VansUIScreenManager::PreloadScreen(const std::string& configPath)
     if (!screen)
         return false;
 
+    // 在隐藏前完成初次布局与字形准备。仅显示时才会提交到渲染线程。
+    screen->GetDocument()->Update(0.0);
     screen->Hide();
     m_PreloadedScreens[configPath] = screen;
     return true;
@@ -301,24 +296,38 @@ std::shared_ptr<VansUIScreen> VansUIScreenManager::ReloadScreen(
     const std::string& configPath,
     std::shared_ptr<VansUIViewModel> vm)
 {
-    ReleaseScreen(configPath);
-
     std::vector<std::shared_ptr<VansUIScreen>> matching;
     for (const auto& screen : m_Screens)
     {
         if (screen && screen->GetConfig().sourceAssetGuid == configPath)
             matching.push_back(screen);
     }
-    for (const auto& screen : matching)
-        UnloadScreen(screen);
-
-    return CreateScreenFromConfig(configPath, std::move(vm));
+    // 先构造新文档，再一次性切换引用。编译或资源解析失败时保留当前界面。
+    if (!vm && !matching.empty()) vm = matching.back()->GetViewModel();
+    auto candidate = CreateScreenFromConfig(configPath, std::move(vm));
+    if (!candidate) return {};
+    for (const auto& old : matching)
+    {
+        if (m_HUDDocument == old->GetDocument()) m_HUDDocument = candidate->GetDocument();
+        if (m_ModalDocument == old->GetDocument()) m_ModalDocument = candidate->GetDocument();
+        for (auto& overlay : m_Overlays)
+            if (overlay.second == old->GetDocument()) overlay.second = candidate->GetDocument();
+        for (auto& entry : m_ConfigScreenStack)
+            if (entry == old) entry = candidate;
+        UnloadScreen(old);
+    }
+    if (!m_ConfigScreenStack.empty() && m_ConfigScreenStack.back() != candidate &&
+        std::find(m_ConfigScreenStack.begin(),m_ConfigScreenStack.end(),candidate) != m_ConfigScreenStack.end())
+        candidate->Hide();
+    return candidate;
 }
 
 std::shared_ptr<VansUIScreen> VansUIScreenManager::SetHUDConfig(
     const std::string& configPath,
     std::shared_ptr<VansUIViewModel> vm)
 {
+    auto screen = CreateScreenFromConfig(configPath, std::move(vm));
+    if (!screen) return {};
     if (m_HUDDocument)
     {
         const auto existing = std::find_if(m_Screens.begin(), m_Screens.end(),
@@ -328,7 +337,8 @@ std::shared_ptr<VansUIScreen> VansUIScreenManager::SetHUDConfig(
             });
         if (existing != m_Screens.end())
         {
-            UnloadScreen(*existing);
+            auto previous = *existing;
+            UnloadScreen(previous);
         }
         else
         {
@@ -337,9 +347,7 @@ std::shared_ptr<VansUIScreen> VansUIScreenManager::SetHUDConfig(
         }
     }
 
-    auto screen = CreateScreenFromConfig(configPath, std::move(vm));
-    if (screen)
-        m_HUDDocument = screen->GetDocument();
+    m_HUDDocument = screen->GetDocument();
     return screen;
 }
 
@@ -347,10 +355,10 @@ std::shared_ptr<VansUIScreen> VansUIScreenManager::ShowModalConfig(
     const std::string& configPath,
     std::shared_ptr<VansUIViewModel> vm)
 {
-    HideModal();
     auto screen = CreateScreenFromConfig(configPath, std::move(vm));
-    if (screen)
-        m_ModalDocument = screen->GetDocument();
+    if (!screen) return {};
+    HideModal();
+    m_ModalDocument = screen->GetDocument();
     return screen;
 }
 
@@ -361,19 +369,14 @@ std::shared_ptr<VansUIScreen> VansUIScreenManager::ShowModalConfig(
 void VansUIScreenManager::PushScreen(const std::string& xamlAssetGuid,
                                       std::shared_ptr<VansUIViewModel> vm)
 {
-    // Hide the current top screen before pushing a new one
+    auto doc = m_UISystem.LoadDocument(xamlAssetGuid);
+    if (!doc) return;
     if (!m_ScreenStack.empty() && m_ScreenStack.top())
     {
         m_ScreenStack.top()->Hide();
     }
 
-    auto doc = m_UISystem.LoadDocument(xamlAssetGuid);
-    if (!doc) return;
-
-    if (vm)
-    {
-        doc->SetDataContext(vm.get());
-    }
+    doc->SetOwnedDataContext(std::move(vm));
     doc->Show();
     m_ScreenStack.push(std::move(doc));
 }
@@ -410,7 +413,8 @@ void VansUIScreenManager::PopScreen()
 void VansUIScreenManager::ReplaceScreen(const std::string& xamlAssetGuid,
                                          std::shared_ptr<VansUIViewModel> vm)
 {
-    // Unload current top without revealing the one beneath it
+    auto doc = m_UISystem.LoadDocument(xamlAssetGuid);
+    if (!doc) return;
     if (!m_ScreenStack.empty())
     {
         auto top = m_ScreenStack.top();
@@ -421,13 +425,7 @@ void VansUIScreenManager::ReplaceScreen(const std::string& xamlAssetGuid,
         }
     }
 
-    auto doc = m_UISystem.LoadDocument(xamlAssetGuid);
-    if (!doc) return;
-
-    if (vm)
-    {
-        doc->SetDataContext(vm.get());
-    }
+    doc->SetOwnedDataContext(std::move(vm));
     doc->Show();
     m_ScreenStack.push(std::move(doc));
 }
@@ -439,17 +437,21 @@ void VansUIScreenManager::ReplaceScreen(const std::string& xamlAssetGuid,
 void VansUIScreenManager::SetHUD(const std::string& xamlAssetGuid,
                                    std::shared_ptr<VansUIViewModel> vm)
 {
+    VansUIScreenConfig hud;
+    hud.layer = VansUIScreenLayer::HUD;
+    hud.inputPolicy.mouse = VansUIInputMode::ConsumeIfHit;
+    auto candidate = m_UISystem.LoadDocument(xamlAssetGuid, VansUIDocumentUsage::Scene, &hud);
+    if (!candidate) return;
     if (m_HUDDocument)
     {
-        m_UISystem.UnloadDocument(m_HUDDocument);
-        m_HUDDocument.reset();
+        auto found = std::find_if(m_Screens.begin(),m_Screens.end(),
+            [&](const auto& screen){ return screen && screen->GetDocument()==m_HUDDocument; });
+        if (found!=m_Screens.end()) UnloadScreen(*found);
+        else m_UISystem.UnloadDocument(m_HUDDocument);
     }
-
-    m_HUDDocument = m_UISystem.LoadDocument(xamlAssetGuid);
-    if (m_HUDDocument && vm)
-    {
-        m_HUDDocument->SetDataContext(vm.get());
-    }
+    m_HUDDocument = std::move(candidate);
+    m_HUDDocument->SetOwnedDataContext(std::move(vm));
+    m_HUDDocument->Show();
 }
 
 void VansUIScreenManager::ShowHUD()
@@ -469,19 +471,11 @@ void VansUIScreenManager::HideHUD()
 void VansUIScreenManager::ShowModal(const std::string& xamlAssetGuid,
                                      std::shared_ptr<VansUIViewModel> vm)
 {
-    // Only one modal at a time
-    if (m_ModalDocument)
-    {
-        HideModal();
-    }
-
-    m_ModalDocument = m_UISystem.LoadDocument(xamlAssetGuid);
-    if (!m_ModalDocument) return;
-
-    if (vm)
-    {
-        m_ModalDocument->SetDataContext(vm.get());
-    }
+    auto candidate = m_UISystem.LoadDocument(xamlAssetGuid);
+    if (!candidate) return;
+    HideModal();
+    m_ModalDocument = std::move(candidate);
+    m_ModalDocument->SetOwnedDataContext(std::move(vm));
     m_ModalDocument->Show();
 }
 
@@ -517,16 +511,10 @@ void VansUIScreenManager::ShowOverlay(const std::string& name,
                                        const std::string& xamlAssetGuid,
                                        std::shared_ptr<VansUIViewModel> vm)
 {
-    // Hide existing overlay with the same name first
-    HideOverlay(name);
-
     auto doc = m_UISystem.LoadDocument(xamlAssetGuid);
     if (!doc) return;
-
-    if (vm)
-    {
-        doc->SetDataContext(vm.get());
-    }
+    HideOverlay(name);
+    doc->SetOwnedDataContext(std::move(vm));
     doc->Show();
     m_Overlays[name] = std::move(doc);
 }

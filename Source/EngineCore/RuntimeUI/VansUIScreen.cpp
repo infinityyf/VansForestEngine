@@ -41,7 +41,7 @@ namespace VansRuntime
 	void VansUIScreen::Close()
 	{
 		m_Open = false;
-		// 文档可能仍在 Noesis 的延迟退役队列中，先解绑再释放其借用的模型。
+		// 文档可能仍被预览持有，先解绑再释放其借用的模型。
 		SetViewModel(nullptr);
 		if (m_Document)
 			m_Document->Hide();

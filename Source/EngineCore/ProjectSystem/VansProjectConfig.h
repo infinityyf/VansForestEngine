@@ -51,21 +51,19 @@ struct VansProjectConfig
 	bool LoadFromFile(const std::string& filePath);
 	/// Save (create / overwrite) a ForestProject.json file.
 	bool SaveToFile(const std::string& filePath) const;
+	std::string UserKey() const;
 
 	/// Populate with sensible defaults for a new project.
 	void SetDefaults(const std::string& projectName);
 };
 
-/// Utility: load / save the global recent-projects list
+/// Refresh the per-user recent-projects list
 /// stored in %APPDATA%/ForestEngine/RecentProjects.json.
 namespace RecentProjects {
 	std::vector<RecentProjectEntry> Load();
-	void Save(const std::vector<RecentProjectEntry>& entries);
 	void AddOrUpdate(const std::string& name,
 		const std::string& path,
 		const std::string& engineVersion);
-	/// Returns the platform-specific path to the recent-projects file.
-	std::string GetRecentProjectsFilePath();
 }
 
 } // namespace Vans

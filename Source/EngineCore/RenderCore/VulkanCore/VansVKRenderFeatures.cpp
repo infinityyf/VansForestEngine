@@ -11,6 +11,7 @@
 #include "../AtmosphereCore/VansAtmosphereSystem.h"
 
 #include "../VansRenderBootstrapSettings.h"
+#include "../../Util/VansJobSystem.h"
 #include "../../Util/VansProfiler.h"
 #include "../GICore/VansGIFrameCost.h"
 
@@ -900,6 +901,13 @@ namespace VansGraphics
                 m_AsyncComputeEnabled?Vans::VansGpuQueueLane::Compute:Vans::VansGpuQueueLane::Graphics);
         m_SSGI.RecordLightingHistory(computeCmd,frameSlot,temporalData,rayTracingContext.GetProbeLightingFeedback());
         }
+        // Start only the selected reconstruction, after GI resources are ready. Its inputs
+        // are independent of receiver visibility and the probe cache until dispatch.
+        VansPipelineBuild reconstruct;
+        if (CurrentFrameContext().frameNumber == 1 && Vans::VansJobSystem::Get().IsRunning())
+            m_SSGI.shader->GetComputePipeline(GetLogicDevice(),
+                { m_Scene->GetGlobalDescriptorSetLayout(), m_SSGI.layout }, &reconstruct);
+
         m_SSGI.BeginSamplingStats(frameSlot,GetFrameRecordingSerial());
 
 		const VkCommandBuffer commandBuffer = computeCmd.GetVKCommandBuffer();
@@ -926,6 +934,7 @@ namespace VansGraphics
 
 		{
 			VANS_GPU_SCOPE_LANE(commandBuffer, GIProfileScope(GICostStage::ScreenReconstruct), queueLane);
+			reconstruct.Publish();
 			UpdateSSGI(renderPassManager, computeCmd);
 		}
 

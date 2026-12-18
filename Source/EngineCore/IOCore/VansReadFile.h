@@ -115,6 +115,7 @@ public:
     std::filesystem::path Root() const;
     bool BindContentRoot() const;
     bool ContainsDirectory(const std::filesystem::path& entry) const;
+    std::uint64_t PackageIndexHash() const;
     bool ContainsPacked(const std::filesystem::path& entry) const;
     VansIOError ResolvePath(const std::filesystem::path& entry, std::filesystem::path& path) const;
     VansIOError Locate(const std::filesystem::path& entry, VansContentLocator& locator) const;

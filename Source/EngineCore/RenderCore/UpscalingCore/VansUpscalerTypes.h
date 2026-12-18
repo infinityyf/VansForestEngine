@@ -2,6 +2,7 @@
 
 #include <cstdint>
 #include <string>
+#include <string_view>
 
 namespace VansGraphics
 {
@@ -176,4 +177,6 @@ namespace VansGraphics
 	const char* ToString(VansUpscalerBackend backend);
 	const char* ToString(VansUpscaleQualityMode quality);
 	const char* ToString(VansUpscalerFallbackReason reason);
+	bool ParseUpscalerBackend(std::string_view value, VansUpscalerBackend& backend);
+	bool ParseUpscaleQuality(std::string_view value, VansUpscaleQualityMode& quality);
 }

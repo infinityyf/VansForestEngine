@@ -12,20 +12,7 @@ namespace Vans
 {
 	void VansProjectSettings::SetDefaults()
 	{
-		m_PhysicsTiming = {};
-		m_PhysicsQueryProfiles.clear();
-		m_UpscalerSettings = {};
-		m_CommandRecordingSettings = {};
-		m_RenderOutputSettings = {};
-		m_ProjectRenderPasses.clear();
-		m_TextureStreaming = VansTextureStreamingMode::Disabled;
-		m_AtmosphereQualitySettings = {};
-		m_NearMediaQualitySettings = {};
-		m_CloudShadowQualitySettings = {};
-		m_TransparencySettings = {};
-		m_MainCameraHiZCullSettings = {};
-		m_CameraLensLimits = {};
-		m_NavigationSettings = {};
+		*this = VansProjectSettings{};
 	}
 
 	bool VansProjectSettings::SetNavigationSettings(
@@ -103,7 +90,7 @@ namespace Vans
 			if (error) *error = std::move(validationError);
 			return false;
 		}
-		m_UpscalerSettings = settings;
+		m_Render.upscaler = settings;
 		if (error)
 			error->clear();
 		return true;
@@ -120,7 +107,7 @@ namespace Vans
 			if (error) *error = std::move(validationError);
 			return false;
 		}
-		m_RenderOutputSettings = settings;
+		m_Render.output = settings;
 		if (error)
 			error->clear();
 		return true;
@@ -133,26 +120,26 @@ namespace Vans
 	{
 		if (!VansProjectCommandRecordingSettings::ValidFramesInFlight(framesInFlight))
 			return false;
-		m_CommandRecordingSettings.parallelEnabled = parallelEnabled;
-		m_CommandRecordingSettings.framesInFlight = framesInFlight;
-		m_CommandRecordingSettings.asyncComputeEnabled = asyncComputeEnabled;
+		m_Render.commandRecording.parallelEnabled = parallelEnabled;
+		m_Render.commandRecording.framesInFlight = framesInFlight;
+		m_Render.commandRecording.asyncComputeEnabled = asyncComputeEnabled;
 		return true;
+	}
+
+	void VansProjectMainCameraHiZCullSettings::Normalize()
+	{
+		depthBiasMeters = std::max(depthBiasMeters, 0.0f);
+		cameraMotionDisableDistance = std::max(cameraMotionDisableDistance, 0.0f);
+		cameraMotionDisableAngleRadians = std::max(cameraMotionDisableAngleRadians, 0.0f);
+		forceVisibleFramesAfterChange = std::max(forceVisibleFramesAfterChange, 1u);
+		refreshCulledEveryNFrames = std::max(refreshCulledEveryNFrames, 1u);
+		maxScreenCoverageForCull = std::clamp(maxScreenCoverageForCull, 0.05f, 1.0f);
 	}
 
 	void VansProjectSettings::SetMainCameraHiZCullSettings(const VansProjectMainCameraHiZCullSettings& settings)
 	{
 		m_MainCameraHiZCullSettings = settings;
-		m_MainCameraHiZCullSettings.depthBiasMeters = std::max(m_MainCameraHiZCullSettings.depthBiasMeters, 0.0f);
-		m_MainCameraHiZCullSettings.cameraMotionDisableDistance =
-			std::max(m_MainCameraHiZCullSettings.cameraMotionDisableDistance, 0.0f);
-		m_MainCameraHiZCullSettings.cameraMotionDisableAngleRadians =
-			std::max(m_MainCameraHiZCullSettings.cameraMotionDisableAngleRadians, 0.0f);
-		m_MainCameraHiZCullSettings.forceVisibleFramesAfterChange =
-			std::max(m_MainCameraHiZCullSettings.forceVisibleFramesAfterChange, 1u);
-		m_MainCameraHiZCullSettings.refreshCulledEveryNFrames =
-			std::max(m_MainCameraHiZCullSettings.refreshCulledEveryNFrames, 1u);
-		m_MainCameraHiZCullSettings.maxScreenCoverageForCull =
-			std::clamp(m_MainCameraHiZCullSettings.maxScreenCoverageForCull, 0.05f, 1.0f);
+		m_MainCameraHiZCullSettings.Normalize();
 	}
 
 	bool VansProjectSettings::SetCameraLensLimits(
@@ -172,7 +159,7 @@ namespace Vans
 			error = "transparency.captureBudgetMiB must be positive";
 			return false;
 		}
-		m_TransparencySettings = settings;
+		m_Render.transparency = settings;
 		error.clear();
 		return true;
 	}
@@ -196,9 +183,9 @@ namespace Vans
 			return false;
 		if (!candidate.SetRenderResourceSettings(renderSettings.textureStreaming, renderSettings.projectRenderPasses, error))
 			return false;
-		candidate.m_AtmosphereQualitySettings = renderSettings.atmosphereQualitySettings;
-		candidate.m_NearMediaQualitySettings = renderSettings.nearMediaQualitySettings;
-		candidate.m_CloudShadowQualitySettings = renderSettings.cloudShadowQualitySettings;
+		candidate.m_Render.atmosphere = renderSettings.atmosphereQualitySettings;
+		candidate.m_Render.nearMedia = renderSettings.nearMediaQualitySettings;
+		candidate.m_Render.cloudShadow = renderSettings.cloudShadowQualitySettings;
 		if (!candidate.SetTransparencySettings(renderSettings.transparencySettings, error)) return false;
 		candidate.SetMainCameraHiZCullSettings(renderSettings.mainCameraHiZCullSettings);
 		if (!candidate.SetCameraLensLimits(renderSettings.cameraLensLimits, error))
@@ -224,15 +211,15 @@ namespace Vans
 	VansProjectRenderSettingsData VansProjectSettings::BuildRenderSettingsData() const
 	{
 		VansProjectRenderSettingsData settings;
-		settings.upscalerSettings = m_UpscalerSettings;
-		settings.commandRecordingSettings = m_CommandRecordingSettings;
-		settings.renderOutputSettings = m_RenderOutputSettings;
+		settings.upscalerSettings = m_Render.upscaler;
+		settings.commandRecordingSettings = m_Render.commandRecording;
+		settings.renderOutputSettings = m_Render.output;
 		settings.projectRenderPasses = m_ProjectRenderPasses;
 		settings.textureStreaming = m_TextureStreaming;
-		settings.atmosphereQualitySettings = m_AtmosphereQualitySettings;
-		settings.nearMediaQualitySettings = m_NearMediaQualitySettings;
-		settings.cloudShadowQualitySettings = m_CloudShadowQualitySettings;
-		settings.transparencySettings = m_TransparencySettings;
+		settings.atmosphereQualitySettings = m_Render.atmosphere;
+		settings.nearMediaQualitySettings = m_Render.nearMedia;
+		settings.cloudShadowQualitySettings = m_Render.cloudShadow;
+		settings.transparencySettings = m_Render.transparency;
 		settings.mainCameraHiZCullSettings = m_MainCameraHiZCullSettings;
 		settings.cameraLensLimits = m_CameraLensLimits;
 		return settings;

@@ -2,6 +2,7 @@
 #include "VansSkinnedMeshLoader.h"
 #include "VansPoseMath.h"
 #include "../AssetCore/Importers/VansAssimpFileReader.h"
+#include "../AssetCore/Importers/VansAssimpMeshTransform.h"
 #include "../AssetCore/Importers/VansAssimpSkeletonTopology.h"
 #include "../AssetCore/VansAssetGuid.h"
 #include "../Util/VansLog.h"
@@ -18,7 +19,6 @@
 #include <../../GLM/gtx/matrix_decompose.hpp>
 
 #include <algorithm>
-#include <cctype>
 #include <cmath>
 #include <filesystem>
 #include <functional>
@@ -86,34 +86,9 @@ static glm::mat4 ConvertMat4(const aiMatrix4x4& m)
 	);
 }
 
-static std::string ToLowerAscii(std::string value)
-{
-	std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) {
-		return static_cast<char>(std::tolower(c));
-	});
-	return value;
-}
-
-static bool ShouldBakeSkinnedMeshNodeTransform(const Vans::VansSkeletalMeshImportSettings& importSettings)
-{
-	const std::string policy = ToLowerAscii(importSettings.meshNodeTransformPolicy);
-	return policy == "bakeskinned" ||
-		policy == "bakeskinnedmeshes" ||
-		policy == "bakeall" ||
-		policy == "bakenodetransform";
-}
-
-static bool IsAutoMeshNodeTransformPolicy(const Vans::VansSkeletalMeshImportSettings& importSettings)
-{
-	const std::string policy = ToLowerAscii(importSettings.meshNodeTransformPolicy);
-	return policy.empty() ||
-		policy == "auto" ||
-		policy == "automatic";
-}
-
 static bool ShouldUseHierarchyBindPose(const Vans::VansSkeletalMeshImportSettings& importSettings)
 {
-	const std::string source = ToLowerAscii(importSettings.bindPoseSource);
+	const std::string source = Vans::AssimpMesh::ToLowerAscii(importSettings.bindPoseSource);
 	return source == "hierarchy" ||
 		source == "nodehierarchy" ||
 		source == "skeletonhierarchy" ||
@@ -122,23 +97,13 @@ static bool ShouldUseHierarchyBindPose(const Vans::VansSkeletalMeshImportSetting
 
 static bool ShouldRigidBindUnskinnedBoneChildren(const Vans::VansSkeletalMeshImportSettings& importSettings)
 {
-	const std::string policy = ToLowerAscii(importSettings.rigidAttachmentPolicy);
+	const std::string policy = Vans::AssimpMesh::ToLowerAscii(importSettings.rigidAttachmentPolicy);
 	return policy.empty() ||
 		policy == "auto" ||
 		policy == "preservenodeoffset" ||
 		policy == "rigid" ||
 		policy == "rigidbind" ||
 		policy == "bonechild";
-}
-
-static aiMatrix4x4 MakeIdentityAiMatrix()
-{
-	aiMatrix4x4 transform;
-	transform.a1 = 1.0f; transform.a2 = 0.0f; transform.a3 = 0.0f; transform.a4 = 0.0f;
-	transform.b1 = 0.0f; transform.b2 = 1.0f; transform.b3 = 0.0f; transform.b4 = 0.0f;
-	transform.c1 = 0.0f; transform.c2 = 0.0f; transform.c3 = 1.0f; transform.c4 = 0.0f;
-	transform.d1 = 0.0f; transform.d2 = 0.0f; transform.d3 = 0.0f; transform.d4 = 1.0f;
-	return transform;
 }
 
 static float MaxAbsMatrixDiff(const glm::mat4& a, const glm::mat4& b)
@@ -159,32 +124,16 @@ static float MaxAbsIdentityDiff(const glm::mat4& matrix)
 	return MaxAbsMatrixDiff(matrix, glm::mat4(1.0f));
 }
 
-static bool IsNearlyIdentityAiMatrix(const aiMatrix4x4& transform, float epsilon = 1.0e-4f)
-{
-	const float values[16] = {
-		transform.a1, transform.a2, transform.a3, transform.a4,
-		transform.b1, transform.b2, transform.b3, transform.b4,
-		transform.c1, transform.c2, transform.c3, transform.c4,
-		transform.d1, transform.d2, transform.d3, transform.d4
-	};
-	for (int i = 0; i < 16; ++i)
-	{
-		const float expected = (i == 0 || i == 5 || i == 10 || i == 15) ? 1.0f : 0.0f;
-		if (std::abs(values[i] - expected) > epsilon)
-			return false;
-	}
-	return true;
-}
-
 static bool ShouldBakeSkinnedMeshNodeTransform(
 	const Vans::VansSkeletalMeshImportSettings& importSettings,
 	const aiScene* scene,
 	const std::unordered_map<uint32_t, aiMatrix4x4>& meshToModelTransform)
 {
-	if (ShouldBakeSkinnedMeshNodeTransform(importSettings))
+	const auto policy = Vans::AssimpMesh::ParseNodePolicy(importSettings.meshNodeTransformPolicy);
+	if (policy == Vans::AssimpMesh::NodePolicy::Bake)
 		return true;
 
-	if (!IsAutoMeshNodeTransformPolicy(importSettings) || !scene)
+	if (policy != Vans::AssimpMesh::NodePolicy::Automatic || !scene)
 		return false;
 
 	for (uint32_t meshIndex = 0; meshIndex < scene->mNumMeshes; ++meshIndex)
@@ -195,7 +144,7 @@ static bool ShouldBakeSkinnedMeshNodeTransform(
 
 		const auto transformIt = meshToModelTransform.find(meshIndex);
 		if (transformIt != meshToModelTransform.end() &&
-			!IsNearlyIdentityAiMatrix(transformIt->second))
+			!Vans::AssimpMesh::IsNearlyIdentity(transformIt->second))
 		{
 			return true;
 		}
@@ -865,7 +814,7 @@ void VansGraphics::VansSkinnedMeshLoader::ExtractSkeleton(const aiScene* scene,
 	// This lets a single Skeleton keep stable offsets even when a character is
 	// split into many skinned mesh nodes in the FBX.
 	std::unordered_map<uint32_t, aiMatrix4x4> meshToModelTransform;
-	BuildMeshToModelTransformMap(scene->mRootNode, MakeIdentityAiMatrix(), meshToModelTransform);
+	BuildMeshToModelTransformMap(scene->mRootNode, aiMatrix4x4{}, meshToModelTransform);
 
 	std::unordered_map<std::string, WeightedBoneSource> weightedBones;
 	const bool bakeSkinnedMeshNodeTransform =

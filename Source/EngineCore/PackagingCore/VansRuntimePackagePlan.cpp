@@ -2,7 +2,9 @@
 #include "../SceneCore/VansPackagedResourcePlan.h"
 #include "../AssetCore/Storage/VansFileStorage.h"
 
+#include "../Util/VansLog.h"
 #include <Windows.h>
+#include <DbgHelp.h>
 #include <algorithm>
 #include <cctype>
 #include <cstring>
@@ -63,6 +65,21 @@ void CheckRuntimeManifest(const fs::path& library, const std::string& bytes)
     if (!matches) throw std::runtime_error("Runtime dependency manifest mismatch: " + library.u8string());
 }
 
+void CheckSymbols(const fs::path& image, fs::path pdb)
+{
+    pdb.replace_extension(".pdb");
+    SYMSRV_INDEX_INFOW binary{sizeof(binary)}, symbols{sizeof(symbols)};
+    if (!SymSrvGetFileIndexInfoW(image.c_str(), &binary, 0) ||
+        !SymSrvGetFileIndexInfoW(pdb.c_str(), &symbols, 0) ||
+        binary.guid == GUID{} || binary.guid != symbols.guid || binary.age != symbols.age ||
+        pdb.filename() != fs::path(binary.pdbfile))
+        throw std::runtime_error("Missing or mismatched private symbols for " + image.u8string());
+    wchar_t id[40];
+    StringFromGUID2(binary.guid, id, 40);
+    VANS_LOG("[PackageSymbols] " << image.filename().u8string() << " " << pdb.filename().u8string()
+        << " " << fs::path(id).u8string() << " age=" << binary.age);
+}
+
 // 从文件原始节表读取导入名。不加载被检查的插件，不信任 RVA 或 PE 中的长度。
 class Image
 {
@@ -79,12 +96,14 @@ public:
             pe.FileHeader.SizeOfOptionalHeader < sizeof(IMAGE_OPTIONAL_HEADER64) ||
             pe.OptionalHeader.NumberOfRvaAndSizes <= IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT ||
             pe.FileHeader.NumberOfSections > 96) Invalid();
+        subsystem = pe.OptionalHeader.Subsystem;
         auto offset = dos.e_lfanew + offsetof(IMAGE_NT_HEADERS64, OptionalHeader) + pe.FileHeader.SizeOfOptionalHeader;
         for (unsigned i = 0; i < pe.FileHeader.NumberOfSections; ++i, offset += sizeof(IMAGE_SECTION_HEADER))
             sections.push_back(Read<IMAGE_SECTION_HEADER>(offset));
         Imports(pe.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_IMPORT], false);
         Imports(pe.OptionalHeader.DataDirectory[IMAGE_DIRECTORY_ENTRY_DELAY_IMPORT], true);
     }
+    WORD subsystem;
     struct Import { std::string name; bool delayed; };
     std::vector<Import> imports;
 
@@ -194,12 +213,35 @@ bool VansRuntimePackagePlan::Resolve(VansRuntimeProfile selection, VansGraphics:
     catch (const std::exception& e) { error = e.what(); return false; }
 }
 
-bool VansRuntimePackagePlan::ValidateImports(const fs::path& root, std::string& error) const
+bool VansRuntimePackagePlan::ValidateImports(const fs::path& root, const fs::path& source,
+    const std::string& project, std::string& error) const
 {
     fs::path current;
     try
     {
-        CheckRuntimeManifest(root / "ForestRuntime.dll", manifest);
+        const bool shipping = manifest.substr(0, manifest.find('\n')).find(" Shipping") != std::string::npos;
+        if (shipping)
+        {
+            for (const auto& file : files)
+                if (file.destination == "ForestGameLauncher.exe" || file.destination == "ForestRuntime.dll" ||
+                    file.destination.parent_path() == "Plugins")
+                    CheckSymbols(root / file.destination, source / file.source);
+        }
+        current = root / "ForestGameLauncher.exe";
+        DWORD unused;
+        const auto size = GetFileVersionInfoSizeW(current.c_str(), &unused);
+        if (size)
+        {
+            std::vector<char> bytes(size);
+            void* value = nullptr;
+            UINT length;
+            if (!GetFileVersionInfoW(current.c_str(), 0, size, bytes.data()) ||
+                !VerQueryValueW(bytes.data(), L"\\StringFileInfo\\040904B0\\ProductName", &value, &length) ||
+                !length || fs::u8path(project).native() != static_cast<const wchar_t*>(value))
+                throw std::runtime_error("Launcher product does not match projectName");
+        }
+        current = root / "ForestRuntime.dll";
+        CheckRuntimeManifest(current, manifest);
         // 扫描所有发布入口（含独立插件与项目部署 DLL），查每条边即覆盖传递依赖。
         // Windows / Vulkan 由系统提供，VC Runtime 由发行介质负责，不搜索开发机 PATH。
         static const std::set<std::string> platform = {
@@ -223,6 +265,9 @@ bool VansRuntimePackagePlan::ValidateImports(const fs::path& root, std::string& 
             if (excluded.count(owner))
                 throw std::runtime_error("Excluded library reintroduced into " + profile + " runtime");
             const Image image(current);
+            if (owner == "forestgamelauncher.exe" &&
+                image.subsystem != (shipping ? IMAGE_SUBSYSTEM_WINDOWS_GUI : IMAGE_SUBSYSTEM_WINDOWS_CUI))
+                throw std::runtime_error("Launcher and runtime build modes differ");
             for (const auto& dep : image.imports)
             {
                 if (platform.count(dep.name) || dep.name.rfind("api-ms-win-", 0) == 0 ||

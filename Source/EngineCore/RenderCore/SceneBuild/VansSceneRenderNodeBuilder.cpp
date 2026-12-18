@@ -442,28 +442,22 @@ bool VansSceneRenderNodeBuilder::BuildScreenPassNodes(
 		return false;
 	}
 
-    // Build material directly from the already-loaded "Deferred" shader — no JSON material entry needed.
-    auto* deferredShader = VansShaderManager::Get().FindGraphicsShader("Deferred");
-    if (deferredShader == nullptr)
-    {
-        error = "Required shader 'Deferred' is missing";
-        return false;
-    }
-    VansDeferredMaterial* material = new VansDeferredMaterial();
-    material->m_MaterialType = VansMaterialType::VAN_DEFERRED;
-    material->SetPassShader(VansPass::DEFERRED, deferredShader);
+    auto material = std::make_unique<VansDeferredMaterial>();
+    material->m_MaterialType = VAN_DEFERRED;
+    VansSceneMaterialBuilder::PopulateMaterialPassShaders(material.get(), VAN_DEFERRED);
+    for (const auto& [pass, program] : VansSceneMaterialBuilder::GetDefaultMaterialPasses(VAN_DEFERRED))
+        if (!material->HasPass(pass))
+        {
+            error = "Missing deferred lighting shader: " + std::string(program);
+            return false;
+        }
     material->SetName("DeferredMaterial");
-    scene.AddMaterialAsset(material);
-
-    RenderNodeType type = RenderNodeType::DEFERRED_NODE;
-    VansRenderNode* renderNode = new VansDeferredRenderNode(device, type);
-
+    auto renderNode = std::make_unique<VansDeferredRenderNode>(device, DEFERRED_NODE);
     renderNode->SetMesh(mesh);
-    renderNode->SetMaterial(material);
-
+    renderNode->SetMaterial(material.get());
     renderNode->SetName("DeferredNode");
-
-    scene.RegistRenderNode(renderNode, type);
+    scene.AddMaterialAsset(material.release());
+    scene.RegistRenderNode(renderNode.release(), DEFERRED_NODE);
 
     // Scenes without an authored post-process node still need the standard display conversion.
     if (scene.GetPostProcessRenderNodes().empty())

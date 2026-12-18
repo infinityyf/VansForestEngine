@@ -3,8 +3,6 @@
 #include <unordered_map>
 #include <string>
 #include <string_view>
-#include <vector>
-#include <mutex>
 #include <array>
 
 struct GLFWwindow;
@@ -35,12 +33,14 @@ namespace Vans
     {
         bool isDown      = false;   // Currently held
         bool wasDown     = false;   // Held last frame
+        bool Down() const { return isDown; }
+        bool Pressed() const { return isDown && !wasDown; }
+        bool Released() const { return !isDown && wasDown; }
     };
 
     // Axis binding: map a name to positive/negative keys
     struct InputAxis
     {
-        std::string name;
         int         positiveKey;
         int         negativeKey;
     };
@@ -51,7 +51,7 @@ namespace Vans
     // Usage:
     //   1. Call Initialize(window) once after GLFW window creation
     //   2. Call Update() once per frame BEFORE any input queries
-    //   3. Query state with IsKeyDown / IsKeyPressed / IsKeyReleased etc.
+    //   3. Query state with Key(code).Down() / Pressed() / Released() etc.
     //   4. Optionally register named actions/axes for gameplay input
     //   5. Call Shutdown() on cleanup
     //----------------------------------------------------------------------
@@ -80,29 +80,11 @@ namespace Vans
         // 宿主已筛选/排序原生事件时关闭窗口轮询，避免重新读回被拦截的键鼠；手柄仍轮询。
         void RefreshPolledState(bool pollWindowState = true);
 
-        // -------- Raw Key Queries --------
+        // Snapshot for the current input frame. Unknown bindings return an idle button.
+        KeyState Key(int code) const;
+        KeyState Mouse(MouseButton button) const;
 
-        /// Key is currently held down
-        bool IsKeyDown(int glfwKey) const;
-
-        /// Key was pressed this frame (down now, was up last frame)
-        bool IsKeyPressed(int glfwKey) const;
-
-        /// Key was released this frame (up now, was down last frame)
-        bool IsKeyReleased(int glfwKey) const;
-
-        // -------- Raw Mouse Queries --------
-
-        /// Mouse button is currently held down
-        bool IsMouseButtonDown(MouseButton button) const;
-
-        /// Mouse button pressed this frame
-        bool IsMouseButtonPressed(MouseButton button) const;
-
-        /// Mouse button released this frame
-        bool IsMouseButtonReleased(MouseButton button) const;
-
-        /// Current mouse position in screen coordinates
+        /// Mouse position in logical client coordinates
         void GetMousePosition(double& outX, double& outY) const;
 
         /// Mouse movement delta since last frame
@@ -115,9 +97,7 @@ namespace Vans
         // Player index is zero-based. Focus loss/disconnection clears down
         // and axis values; a formerly held button emits one release edge.
         bool IsGamepadConnected(int player) const;
-        bool IsGamepadButtonDown(int player, int button) const;
-        bool IsGamepadButtonPressed(int player, int button) const;
-        bool IsGamepadButtonReleased(int player, int button) const;
+        KeyState GamepadButton(int player, int button) const;
         float GetGamepadAxis(int player, int axis) const;
 
         // -------- Action / Axis System --------
@@ -128,14 +108,7 @@ namespace Vans
         /// Unregister a named action
         void UnregisterAction(const std::string& name);
 
-        /// Is the action's key currently held
-        bool IsActionDown(const std::string& name) const;
-
-        /// Was the action's key pressed this frame
-        bool IsActionPressed(const std::string& name) const;
-
-        /// Was the action's key released this frame
-        bool IsActionReleased(const std::string& name) const;
+        KeyState Action(const std::string& name) const;
 
         /// Register a named axis with positive/negative keys. Returns -1, 0, or 1.
         void RegisterAxis(const std::string& name, int positiveKey, int negativeKey);
@@ -148,6 +121,7 @@ namespace Vans
 
         // -------- Utility --------
 
+        bool IsWindowFocused() const { return m_WindowFocused; }
         VansWindowLogicalSize GetWindowLogicalSize() const;
         static int ResolveKeyName(std::string_view name);
 
@@ -158,26 +132,21 @@ namespace Vans
         VansInputManager(const VansInputManager&) = delete;
         VansInputManager& operator=(const VansInputManager&) = delete;
 
-        // GLFW callback trampolines (static)
-        static void GLFWKeyCallback(GLFWwindow* window, int key, int scancode, int action, int mods);
-        static void GLFWMousePosCallback(GLFWwindow* window, double xpos, double ypos);
-        static void GLFWMouseButtonCallback(GLFWwindow* window, int button, int action, int mods);
-        static void GLFWScrollCallback(GLFWwindow* window, double xoffset, double yoffset);
-        static void GLFWWindowFocusCallback(GLFWwindow* window, int focused);
+        static VansInputManager* FromWindow(GLFWwindow* source);
         void ApplyCursorMode();
         void ResetMouseDelta();
         void UpdateWindowFocus(bool focused);
+        void ReleaseInput();
 
     private:
         GLFWwindow* m_Window = nullptr;
         GLFWwindow* m_CallbackWindow = nullptr;
-        bool        m_Initialized = false;
 
         // Key states: glfwKey -> state
-        mutable std::unordered_map<int, KeyState> m_KeyStates;
+        std::unordered_map<int, KeyState> m_KeyStates;
 
         // Mouse button states
-        mutable std::unordered_map<int, KeyState> m_MouseButtonStates;
+        std::unordered_map<int, KeyState> m_MouseButtonStates;
 
         // Mouse position
         double m_MouseX     = 0.0;

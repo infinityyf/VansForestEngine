@@ -6,30 +6,19 @@
 #endif
 #include "vulkan/vulkan.h"
 #include <cstddef>
+#include <functional>
+#include <memory>
 #include <vector>
 
 #include "VansVKImage.h"
 #include "VansPipelineDescriptor.h"
 #include "VansVKBuffer.h"
 
+namespace Vans { class VansJobGroup; }
+
 namespace VansGraphics
 {
     class VansVKRenderPass;
-	struct ViewportInfo 
-	{
-		std::vector<VkViewport> Viewports;
-		std::vector<VkRect2D> Scissors;
-	};
-
-	struct ShaderStageParameters
-	{
-		 VkShaderStageFlagBits ShaderStage;
-		 VkShaderModule ShaderModule;
-		 char const* EntryPointName;
-		 //It allows values of the constant variables defined
-		 //in the shader source code to be modified at runtime, during pipeline creation
-		 VkSpecializationInfo const* SpecializationInfo;
-	};
 
 	//全局的绘制参数
 	struct GlobalStateData 
@@ -164,10 +153,9 @@ namespace VansGraphics
 
 	struct GraphicsPipeCreateInfo
 	{
-		VansPipelineProgramDesc pipeline_program_desc;
-
-		std::vector<ShaderStageParameters> shader_stage_params;
-
+		std::vector<VkPipelineShaderStageCreateInfo> stages;
+		VkViewport viewport;
+		VkRect2D scissor;
 		VkPipelineInputAssemblyStateCreateInfo input_assembly_state_create_info;
 
 		VkPipelineTessellationStateCreateInfo tessellation_state_create_info;
@@ -176,24 +164,12 @@ namespace VansGraphics
 
 		VkPipelineMultisampleStateCreateInfo multisample_state_create_info;
 
-		VkStencilOpState stencil_test_parameters;
-
 		VkPipelineDepthStencilStateCreateInfo depth_and_stencil_state_create_info;
 
 		std::vector<VkPipelineColorBlendAttachmentState> attachment_blend_states;
 
 		std::vector<VkDescriptorSetLayout>			descriptorset_layouts;
 
-		int push_constant_size;
-
-		void Clear()
-		{
-			pipeline_program_desc.Clear();
-			shader_stage_params.clear();
-			attachment_blend_states.clear();
-			descriptorset_layouts.clear();
-			push_constant_size = 0;
-		}
 	};
 
 	class VansVKGraphicsPipeline
@@ -211,31 +187,10 @@ namespace VansGraphics
 
 		void BindGraphicsPipeline(VkCommandBuffer& command_buffer);
 
-	private:
-
-		//创建pipeline create info的数据
-		std::vector<VkPipelineShaderStageCreateInfo> shader_stage_create_infos;
-
-		std::vector<VkVertexInputBindingDescription> binding_descriptions;
-		std::vector<VkVertexInputAttributeDescription> attribute_descriptions;
-		VkPipelineVertexInputStateCreateInfo vertex_input_state_create_info;
-		VkPipelineInputAssemblyStateCreateInfo input_assembly_state_create_info;
-		VkPipelineTessellationStateCreateInfo tessellation_state_create_info;
-
-		ViewportInfo viewport_infos;
-		VkPipelineViewportStateCreateInfo viewport_state_create_info;
-		VkPipelineRasterizationStateCreateInfo rasterization_state_create_info;
-		VkPipelineMultisampleStateCreateInfo  multisample_state_create_info;
-		VkPipelineDepthStencilStateCreateInfo depth_and_stencil_state_create_info;
-		VkPipelineColorBlendStateCreateInfo blend_state_create_info;
-
-		std::vector<VkDynamicState> dynamic_states;
-		VkPipelineDynamicStateCreateInfo dynamic_state_creat_info;
-
 	public:
-		bool CreateGraphicsPipelineInfo(VkDevice& logic_device, GraphicsPipeCreateInfo& create_info, GlobalStateData& global_state_data, VkGraphicsPipelineCreateInfo& final_create_info);
+		bool CreateGraphicsPipeline(VkDevice device, VansPipelineDescriptorKey key,
+			const GraphicsPipeCreateInfo& info, const VansPipelineRuntimeDesc& runtime);
 
-		bool CreateGraphicsPipeline(VkDevice& logic_device, const VkGraphicsPipelineCreateInfo& create_info);
 
 		const VansPipelineDescriptorKey& GetDescriptorKey() const { return m_DescriptorKey; }
 
@@ -251,6 +206,25 @@ namespace VansGraphics
 	
 		VkPipeline GetNativePipeline() const { return m_GraphicsPipeline; }
 		VkPipelineLayout GetNativePipelineLayout() const { return m_VansPipelineLayout; }
+	};
+
+	// One frame-owned build. Only the render thread accesses the pipeline registry.
+	class VansPipelineBuild final
+	{
+	public:
+		VansPipelineBuild() = default;
+		VansPipelineBuild(const VansPipelineBuild&) = delete;
+		VansPipelineBuild& operator=(const VansPipelineBuild&) = delete;
+		~VansPipelineBuild();
+		void Publish();
+
+	private:
+		friend class VansGraphicsShader;
+		friend class VansComputeShader;
+		template<class Pipeline, class Create, class Store>
+		void Start(Create create, Store store);
+		std::function<void()> m_Publish;
+		std::shared_ptr<Vans::VansJobGroup> m_Job;
 	};
 
 	class VansVKComputePipeline
@@ -270,7 +244,8 @@ namespace VansGraphics
 		void BindComputePipeline(VkCommandBuffer& command_buffer);
 
 	public:
-		bool CreateComputePipeline(VkDevice& logic_device, VkPipelineShaderStageCreateInfo& compute_shader_stage, const std::vector<VkDescriptorSetLayout>& descriptorset_layouts, int pushConstRangeCount = 0, VkPushConstantRange* pushConstRange = nullptr, const VansPipelineProgramDesc* programDesc = nullptr);
+		bool CreateComputePipeline(VkDevice logic_device, VansPipelineDescriptorKey key, VkShaderModule module,
+			const std::vector<VkDescriptorSetLayout>& layouts, uint32_t pushSize);
 		
 		const VansPipelineDescriptorKey& GetDescriptorKey() const { return m_DescriptorKey; }
 		
@@ -316,7 +291,10 @@ namespace VansGraphics
 
 	public:
 
-		bool CreateRayTracingPipeline(VkDevice& logic_device, std::vector<VkRayTracingShaderGroupCreateInfoKHR>& shaderGroupCreateInfo, std::vector<VkPipelineShaderStageCreateInfo>& shaderStageCreateInfo, const std::vector<VkDescriptorSetLayout>& descriptorset_layouts, int pushConstRangeCount = 0, VkPushConstantRange* pushConstRange = nullptr, const VansPipelineProgramDesc* programDesc = nullptr);
+		bool CreateRayTracingPipeline(VkDevice logic_device, VansPipelineDescriptorKey key,
+			const std::vector<VkRayTracingShaderGroupCreateInfoKHR>& shaderGroupCreateInfo,
+			const std::vector<VkPipelineShaderStageCreateInfo>& shaderStageCreateInfo,
+			const std::vector<VkDescriptorSetLayout>& layouts, uint32_t pushSize);
 
 		const VansPipelineDescriptorKey& GetDescriptorKey() const { return m_DescriptorKey; }
 

@@ -20,6 +20,7 @@
 
 namespace VansGraphics
 {
+	class VansPipelineBuild;
 	struct VansDrawPacket;
     struct VansGraphicsDrawBinding;
     enum class VansRenderNodeChange : std::uint32_t
@@ -229,6 +230,7 @@ namespace VansGraphics
 		bool m_DescriptorsetsSetDone;
 
 		bool CheckRenderNodeState();
+		void DrawPass(VansVKCommandBuffer& cmd, GlobalStateData& state, const char* pass, uint32_t count = 1);
 
 		bool ValidateDescriptorBindings(
 			const char* passName,
@@ -367,17 +369,7 @@ namespace VansGraphics
 			return true;
 		}
 
-		bool PreparePipelineForDraw(VkDevice& device, GlobalStateData global_state);
-		bool PreparePipelineForShader(
-			VkDevice& device,
-			GlobalStateData global_state,
-			VansGraphicsShader* shader,
-			const std::vector<VkDescriptorSetLayout>& layouts,
-			const std::vector<VkDescriptorSet>& sets);
-
-
-
-		//void DrawWithMaterial(VansMaterial* material ,VansVKCommandBuffer& cmd, GlobalStateData& global_state);
+		void PrewarmDrawPipeline(VkDevice& device, GlobalStateData state, VansPipelineBuild* build, const char* pass);
 
 		void SetNodeName(std::string name)
 		{

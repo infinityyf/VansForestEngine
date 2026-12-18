@@ -222,80 +222,25 @@ namespace Vans::EditorAPI
 			}
 		}
 
-		bool TryToRenderBackend(
-			UpscalerBackend backend,
-			VansGraphics::VansUpscalerBackend& output)
+		using Backend = VansGraphics::VansUpscalerBackend;
+		using Quality = VansGraphics::VansUpscaleQualityMode;
+		static_assert(unsigned(Backend::Off) == unsigned(UpscalerBackend::Off) &&
+			unsigned(Backend::FSR) == unsigned(UpscalerBackend::FSR) &&
+			unsigned(Backend::DLSS) == unsigned(UpscalerBackend::DLSS));
+		static_assert(unsigned(Quality::NativeAA) == unsigned(UpscaleQualityMode::NativeAA) &&
+			unsigned(Quality::Quality) == unsigned(UpscaleQualityMode::Quality) &&
+			unsigned(Quality::Balanced) == unsigned(UpscaleQualityMode::Balanced) &&
+			unsigned(Quality::Performance) == unsigned(UpscaleQualityMode::Performance) &&
+			unsigned(Quality::UltraPerformance) == unsigned(UpscaleQualityMode::UltraPerformance));
+
+		UpscalerBackend ToEditorBackend(Backend backend)
 		{
-			switch (backend)
-			{
-			case UpscalerBackend::Off:
-				output = VansGraphics::VansUpscalerBackend::Off;
-				return true;
-			case UpscalerBackend::FSR:
-				output = VansGraphics::VansUpscalerBackend::FSR;
-				return true;
-			case UpscalerBackend::DLSS:
-				output = VansGraphics::VansUpscalerBackend::DLSS;
-				return true;
-			default:
-				return false;
-			}
+			return backend <= Backend::DLSS ? static_cast<UpscalerBackend>(backend) : UpscalerBackend::Off;
 		}
 
-		UpscalerBackend ToEditorBackend(VansGraphics::VansUpscalerBackend backend)
+		UpscaleQualityMode ToEditorQuality(Quality quality)
 		{
-			switch (backend)
-			{
-			case VansGraphics::VansUpscalerBackend::Off: return UpscalerBackend::Off;
-			case VansGraphics::VansUpscalerBackend::FSR: return UpscalerBackend::FSR;
-			case VansGraphics::VansUpscalerBackend::DLSS: return UpscalerBackend::DLSS;
-			default: return UpscalerBackend::Off;
-			}
-		}
-
-		bool TryToRenderQuality(
-			UpscaleQualityMode quality,
-			VansGraphics::VansUpscaleQualityMode& output)
-		{
-			switch (quality)
-			{
-			case UpscaleQualityMode::NativeAA:
-				output = VansGraphics::VansUpscaleQualityMode::NativeAA;
-				return true;
-			case UpscaleQualityMode::Quality:
-				output = VansGraphics::VansUpscaleQualityMode::Quality;
-				return true;
-			case UpscaleQualityMode::Balanced:
-				output = VansGraphics::VansUpscaleQualityMode::Balanced;
-				return true;
-			case UpscaleQualityMode::Performance:
-				output = VansGraphics::VansUpscaleQualityMode::Performance;
-				return true;
-			case UpscaleQualityMode::UltraPerformance:
-				output = VansGraphics::VansUpscaleQualityMode::UltraPerformance;
-				return true;
-			default:
-				return false;
-			}
-		}
-
-		UpscaleQualityMode ToEditorQuality(VansGraphics::VansUpscaleQualityMode quality)
-		{
-			switch (quality)
-			{
-			case VansGraphics::VansUpscaleQualityMode::NativeAA:
-				return UpscaleQualityMode::NativeAA;
-			case VansGraphics::VansUpscaleQualityMode::Quality:
-				return UpscaleQualityMode::Quality;
-			case VansGraphics::VansUpscaleQualityMode::Balanced:
-				return UpscaleQualityMode::Balanced;
-			case VansGraphics::VansUpscaleQualityMode::Performance:
-				return UpscaleQualityMode::Performance;
-			case VansGraphics::VansUpscaleQualityMode::UltraPerformance:
-				return UpscaleQualityMode::UltraPerformance;
-			default:
-				return UpscaleQualityMode::NativeAA;
-			}
+			return quality <= Quality::UltraPerformance ? static_cast<UpscaleQualityMode>(quality) : UpscaleQualityMode::NativeAA;
 		}
 
 		UpscalerCapabilitiesSnapshot ToEditorCapabilities(
@@ -3441,12 +3386,14 @@ namespace Vans::EditorAPI
 	{
 		ApplyUpscalerSettingsResult result;
 		VansGraphics::VansUpscalerConfig config;
-		if (!TryToRenderBackend(settings.desiredBackend, config.backend) ||
-			!TryToRenderQuality(settings.desiredQuality, config.quality))
+		if (settings.desiredBackend > UpscalerBackend::DLSS ||
+			settings.desiredQuality > UpscaleQualityMode::UltraPerformance)
 		{
 			result.message = "Unknown upscaler backend or quality";
 			return result;
 		}
+		config.backend = static_cast<Backend>(settings.desiredBackend);
+		config.quality = static_cast<Quality>(settings.desiredQuality);
 		Vans::VansProjectRenderOutputSettings outputSettings{settings.outputWidth, settings.outputHeight};
 		if (!VansGraphics::VansUpscaleResolutionPolicy::ValidateOutputExtent(
 			{outputSettings.width, outputSettings.height}, false, 0u, result.message))
@@ -4098,6 +4045,8 @@ namespace Vans::EditorAPI
 
 		if (!loaded.document)
 		{
+			if (result.error.empty() && assetRecord->type != Vans::VansAssetType::UIComponent)
+				result.error = ui.LastDocumentError();
 			if (result.error.empty())
 				result.error = "Failed to load UI document: " + path;
 			return result;
@@ -4121,8 +4070,6 @@ namespace Vans::EditorAPI
 
 		DestroyUIPreviewsForDocument(documentId);
 		const auto& loaded = it->second;
-		if (loaded.previewRequested && m_RenderSystem)
-			VansGraphics::VansVKUIDocumentPreview::ShutdownDocumentRenderer(*m_RenderSystem, loaded.document);
 		VansRuntime::VansUISystem::Get().UnloadDocument(loaded.document);
 		m_UIDocuments.erase(it);
 	}
@@ -4231,9 +4178,6 @@ namespace Vans::EditorAPI
 		const std::uint32_t width = std::max<std::uint32_t>(1, request.width);
 		const std::uint32_t height = std::max<std::uint32_t>(1, request.height);
 		auto& loaded = docIt->second;
-		loaded.document->SetSize(width, height);
-		loaded.document->Update(0.0);
-		loaded.previewRequested = true;
 
 		auto preview = VansGraphics::VansVKUIDocumentPreview::Render(*m_RenderSystem, m_EditorPreviewRegistry,
 			loaded.document, "ui-document:" + std::to_string(request.documentId), width, height, result.message);

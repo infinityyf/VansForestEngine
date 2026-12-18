@@ -17,53 +17,17 @@ namespace Vans
 {
 	namespace
 	{
-		void AddDiagnostic(
-			VansProjectConfigDiagnostics& diagnostics,
-			VansProjectConfigDiagnosticSeverity severity,
-			std::string propertyPointer,
-			std::string message)
-		{
-			VansProjectConfigDiagnostic diagnostic;
-			diagnostic.severity = severity;
-			diagnostic.propertyPointer = std::move(propertyPointer);
-			diagnostic.message = std::move(message);
-			diagnostics.push_back(std::move(diagnostic));
-		}
-
-		bool IsAllowedTopLevelDirectory(const std::string& normalized)
-		{
-			const std::string first = normalized.substr(0, normalized.find('/'));
-			return first == "Assets" ||
-				first == "Library" ||
-				first == "ProjectSettings" ||
-				first == "Scenes" ||
-				first == "Scripts";
-		}
+		using Severity = VansProjectConfigDiagnosticSeverity;
 
 		bool NormalizeScriptRoot(const std::string& input, fs::path& entry)
-	{
-		std::string path = input;
-		std::replace(path.begin(), path.end(), '\\', '/');
-		while (path.size() > 1 && path.back() == '/')
-			path.pop_back();
-		return path.find_first_of(";?") == std::string::npos &&
-			!VansNormalizeContentEntry(fs::u8path(path), entry) &&
-			VansProjectConfigValidator::IsSafeProjectRelativePath(entry.generic_u8string());
-	}
-
-	void ValidateRequiredPath(
-			VansProjectConfigDiagnostics& diagnostics,
-			const std::string& propertyPointer,
-			const std::string& value)
 		{
-			if (!VansProjectConfigValidator::IsSafeProjectRelativePath(value))
-			{
-				AddDiagnostic(
-					diagnostics,
-					VansProjectConfigDiagnosticSeverity::Error,
-					propertyPointer,
-					"Path must be project-relative and must not contain parent-directory traversal.");
-			}
+			std::string path = input;
+			std::replace(path.begin(), path.end(), '\\', '/');
+			while (path.size() > 1 && path.back() == '/')
+				path.pop_back();
+			return path.find_first_of(";?") == std::string::npos &&
+				!VansNormalizeContentEntry(fs::u8path(path), entry) &&
+				VansProjectConfigValidator::IsSafeProjectRelativePath(entry.generic_u8string());
 		}
 	}
 
@@ -80,22 +44,16 @@ namespace Vans
 
 	bool VansProjectConfigValidator::IsSafeProjectRelativePath(const std::string& relativePath)
 	{
+		if (relativePath.empty() || relativePath.front() == '/' || relativePath.front() == '\\' ||
+			relativePath.find('\0') != std::string::npos)
+			return false;
 		const std::string normalized = NormalizeProjectRelativePath(relativePath);
-		if (normalized.empty())
+		const auto first = normalized.substr(0, normalized.find('/'));
+		if (first != "Assets" && first != "Library" && first != "ProjectSettings" &&
+			first != "Scenes" && first != "Scripts")
 			return false;
-
-		const fs::path path(normalized);
-		if (path.is_absolute())
-			return false;
-
-		for (const fs::path& part : path)
-		{
-			const std::string value = part.string();
-			if (value == "..")
-				return false;
-		}
-
-		return IsAllowedTopLevelDirectory(normalized);
+		const auto path = fs::u8path(normalized);
+		return std::find(path.begin(), path.end(), "..") == path.end();
 	}
 
 	bool VansProjectConfigValidator::NormalizeScriptSearchPaths(
@@ -130,30 +88,28 @@ namespace Vans
 	{
 		VansProjectConfigDiagnostics diagnostics;
 
-		if (config.projectName.empty())
+		const auto requirePath = [&](const std::string& pointer, const std::string& value)
 		{
-			AddDiagnostic(
-				diagnostics,
-				VansProjectConfigDiagnosticSeverity::Error,
-				"/projectName",
-				"Project name must not be empty.");
-		}
+			if (!IsSafeProjectRelativePath(value))
+				diagnostics.push_back({Severity::Error, pointer,
+					"Path must be project-relative and must not contain parent-directory traversal."});
+		};
+		if (config.projectName.empty())
+			diagnostics.push_back({Severity::Error, "/projectName", "Project name must not be empty."});
 
 		if (config.packaging.runtimeProfile != VansRuntimeProfile::Full &&
 			config.packaging.runtimeProfile != VansRuntimeProfile::Compact)
-			AddDiagnostic(diagnostics, VansProjectConfigDiagnosticSeverity::Error,
-				"/packaging/runtimeProfile", "Unknown runtime profile.");
+			diagnostics.push_back({Severity::Error, "/packaging/runtimeProfile", "Unknown runtime profile."});
 		if (config.packaging.zstdLevel < 1 || config.packaging.zstdLevel > VansPackageSettings::MaxZstdLevel)
-			AddDiagnostic(diagnostics, VansProjectConfigDiagnosticSeverity::Error,
-				"/packaging/zstdLevel", "Zstd level must be between 1 and 19.");
-		ValidateRequiredPath(diagnostics, "/defaultScene", config.defaultScene);
-		ValidateRequiredPath(diagnostics, "/assetDatabase/assetsRoot", config.assetsRoot);
-		ValidateRequiredPath(diagnostics, "/assetDatabase/importedArtifactRoot", config.importedArtifactRoot);
-		ValidateRequiredPath(diagnostics, "/renderSettings", config.renderSettings);
-		ValidateRequiredPath(diagnostics, "/physicsSettings", config.physicsSettings);
-		ValidateRequiredPath(diagnostics, "/navigationSettings", config.navigationSettings);
-		ValidateRequiredPath(diagnostics, "/audioSettings", config.audioSettings);
-		ValidateRequiredPath(diagnostics, "/collisionLayerSettings", config.collisionLayerSettings);
+			diagnostics.push_back({Severity::Error, "/packaging/zstdLevel", "Zstd level must be between 1 and 19."});
+		requirePath("/defaultScene", config.defaultScene);
+		requirePath("/assetDatabase/assetsRoot", config.assetsRoot);
+		requirePath("/assetDatabase/importedArtifactRoot", config.importedArtifactRoot);
+		requirePath("/renderSettings", config.renderSettings);
+		requirePath("/physicsSettings", config.physicsSettings);
+		requirePath("/navigationSettings", config.navigationSettings);
+		requirePath("/audioSettings", config.audioSettings);
+		requirePath("/collisionLayerSettings", config.collisionLayerSettings);
 
 		std::unordered_set<std::string> assetDirectoryPaths;
 		for (const auto& item : config.assetDirectories)
@@ -161,22 +117,15 @@ namespace Vans
 			const std::string pointer = "/assetDirectories/" + item.first;
 			if (item.first.empty())
 			{
-				AddDiagnostic(
-					diagnostics,
-					VansProjectConfigDiagnosticSeverity::Error,
-					pointer,
-					"Asset directory key must not be empty.");
+				diagnostics.push_back({Severity::Error, pointer, "Asset directory key must not be empty."});
 			}
-			ValidateRequiredPath(diagnostics, pointer, item.second);
+			requirePath(pointer, item.second);
 
 			const std::string normalizedPath = NormalizeProjectRelativePath(item.second);
 			if (!normalizedPath.empty() && !assetDirectoryPaths.insert(normalizedPath).second)
 			{
-				AddDiagnostic(
-					diagnostics,
-					VansProjectConfigDiagnosticSeverity::Warning,
-					pointer,
-					"Asset directory duplicates another logical directory path.");
+				diagnostics.push_back({Severity::Warning, pointer,
+					"Asset directory duplicates another logical directory path."});
 			}
 		}
 
@@ -184,21 +133,16 @@ namespace Vans
 		{
 			fs::path entry;
 			if (!NormalizeScriptRoot(config.scriptSearchPaths[index], entry))
-				AddDiagnostic(diagnostics, VansProjectConfigDiagnosticSeverity::Error,
-					"/scriptSearchPaths/" + std::to_string(index), "Invalid project script root.");
+				diagnostics.push_back({Severity::Error, "/scriptSearchPaths/" + std::to_string(index), "Invalid project script root."});
 		}
 
 		std::string pluginError;
 		if (!VansPluginHost::ValidateIds(config.plugins, pluginError))
-			AddDiagnostic(diagnostics, VansProjectConfigDiagnosticSeverity::Error, "/plugins", pluginError);
+			diagnostics.push_back({Severity::Error, "/plugins", pluginError});
 
 		if (config.scriptSearchPaths.empty())
 		{
-			AddDiagnostic(
-				diagnostics,
-				VansProjectConfigDiagnosticSeverity::Warning,
-				"/scriptSearchPaths",
-				"Script search paths are empty.");
+			diagnostics.push_back({Severity::Warning, "/scriptSearchPaths", "Script search paths are empty."});
 		}
 
 		return diagnostics;
@@ -206,13 +150,8 @@ namespace Vans
 
 	bool VansProjectConfigValidator::HasErrors(const VansProjectConfigDiagnostics& diagnostics)
 	{
-		return std::any_of(
-			diagnostics.begin(),
-			diagnostics.end(),
-			[](const VansProjectConfigDiagnostic& diagnostic)
-			{
-				return diagnostic.severity == VansProjectConfigDiagnosticSeverity::Error;
-			});
+		return std::any_of(diagnostics.begin(), diagnostics.end(),
+			[](const auto& issue) { return issue.severity == Severity::Error; });
 	}
 
 	bool VansProjectConfigValidator::ValidateForSave(
@@ -221,19 +160,13 @@ namespace Vans
 		std::string& error)
 	{
 		diagnostics = Validate(config);
-		if (!HasErrors(diagnostics))
-			return true;
-
-		for (const VansProjectConfigDiagnostic& diagnostic : diagnostics)
+		for (const auto& issue : diagnostics)
 		{
-			if (diagnostic.severity == VansProjectConfigDiagnosticSeverity::Error)
-			{
-				error = diagnostic.propertyPointer + ": " + diagnostic.message;
-				break;
-			}
+			if (issue.severity != Severity::Error)
+				continue;
+			error = issue.propertyPointer + ": " + issue.message;
+			return false;
 		}
-		if (error.empty())
-			error = "Project config validation failed.";
-		return false;
+		return true;
 	}
 }

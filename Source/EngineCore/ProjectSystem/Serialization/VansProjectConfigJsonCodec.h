@@ -24,8 +24,6 @@ namespace Vans
 			std::vector<RecentProjectEntry>& entries,
 			std::string& error);
 
-		static nlohmann::json EncodeRecentProjects(
-			const std::vector<RecentProjectEntry>& entries,
-			int maxRecentCount);
+		static nlohmann::json EncodeRecentProjects(const std::vector<RecentProjectEntry>& entries);
 	};
 }

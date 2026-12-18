@@ -570,6 +570,9 @@ bool VansPackagedResourcePlanIO::PrepareRuntime(VansPackagedResourcePlan& plan,
                 record.artifactFormat = VansAssetArtifactFormat::Source;
                 record.sourcePath = record.artifactPath;
             }
+            else if (item.artifactFormat == "ui-cooked" && record.type == VansAssetType::UIXaml &&
+                     record.artifactPath.extension() == ".fuib")
+                record.artifactFormat = VansAssetArtifactFormat::Cooked;
             else if (item.artifactFormat == "gaf-cooked")
                 record.artifactFormat = VansAssetArtifactFormat::Cooked;
             else if (item.artifactFormat != "none")

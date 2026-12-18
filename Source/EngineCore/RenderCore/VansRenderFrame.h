@@ -1,6 +1,7 @@
 #pragma once
 
 #include "VansRenderSerial.h"
+#include "../RuntimeUI/Public/VansUIDrawFrame.h"
 #include "VansRenderSceneSnapshot.h"
 #include "../CameraCore/VansCameraCore.h"
 
@@ -122,6 +123,7 @@ namespace VansGraphics
 		const VansRenderViewSnapshot& View() const { return m_View; }
 		const VansRenderFrameTimingSnapshot& Timing() const { return m_Timing; }
 		const VansRenderSceneFrameSnapshot& Scene() const { return m_Scene; }
+		const VansRuntime::VansUIFrameList& UI() const { return m_UI; }
 
 	private:
 		friend class VansRenderFrameBuilder;
@@ -149,6 +151,7 @@ namespace VansGraphics
 		VansRenderViewSnapshot m_View;
 		VansRenderFrameTimingSnapshot m_Timing;
 		VansRenderSceneFrameSnapshot m_Scene;
+		VansRuntime::VansUIFrameList m_UI;
 	};
 
 	// 一个 work serial 下的 proxy/resource mutation、frame 与 overlay 原子排序，

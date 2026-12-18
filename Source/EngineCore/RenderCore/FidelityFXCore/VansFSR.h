@@ -21,6 +21,7 @@ namespace VansGraphics
 		VansFSR(const VansFSR&) = delete;
 		VansFSR& operator=(const VansFSR&) = delete;
 
+		static bool SupportsMasks(VkPhysicalDevice device);
 		static bool QueryRuntimeCapability(
 			std::string& featureVersion,
 			std::string& unavailableReason);
@@ -44,6 +45,7 @@ namespace VansGraphics
 			const VkImageCreateInfo& colorPreUpscaleCreateInfo);
 		void Cleanup();
 
+		VansVKImage& GetAutoReactiveImage() { return *m_AutoReactiveImage; }
 		VansVKImage& GetReactiveMaskImage() { return *m_ReactiveMaskImage; }
 		VansVKImage& GetTransparencyAndCompositionImage() { return *m_TransparencyAndCompositionImage; }
 		VkExtent2D GetDisplayExtent() const { return { m_DisplayWidth, m_DisplayHeight }; }
@@ -71,6 +73,7 @@ namespace VansGraphics
 		int32_t m_JitterPhaseCount = 0;
 		// The unified upscaler layer owns the stable output image. FSR only writes it.
 		VansVKImage* m_OutputImage = nullptr;
+		std::unique_ptr<VansVKImage> m_AutoReactiveImage;
 		std::unique_ptr<VansVKImage> m_ReactiveMaskImage;
 		std::unique_ptr<VansVKImage> m_TransparencyAndCompositionImage;
 		VansFSRDiagnostics m_Diagnostics;

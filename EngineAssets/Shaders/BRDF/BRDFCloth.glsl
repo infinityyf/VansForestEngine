@@ -164,6 +164,10 @@ void CalculateDirectLight_Cloth(BRDFData brdf, ClothMaterialPayload cloth,
     for (TileLightIterator ptk = GetTilePointLights(tileLightHdr); AdvanceTileLight(ptk);)
     {
         uint i = ptk.lightIndex;
+#else
+    for (uint i = 0u; i < uPointLightCount; ++i)
+    {
+#endif
         PointLightData pl = GetPointLight(int(i));
         vec3 lightDir = pl.position.xyz - brdf.positionWS;
         float dist = length(lightDir);
@@ -175,6 +179,7 @@ void CalculateDirectLight_Cloth(BRDFData brdf, ClothMaterialPayload cloth,
         attenuation *= attenuation;
         vec3 shadowNormal = ClothLightFacingNormal(brdf.normal,lightDir);
         float shadowValue = SamplePointShadowMapBRDF(brdf.positionWS, shadowNormal, lightDir, punctualShadowMap, int(i));
+#ifdef TILE_LIGHT
         if (IsPointShadowFallbackSelected(tileLightHdr, i))
         {
             shadowValue = BlendPunctualShadowFallback(
@@ -182,6 +187,7 @@ void CalculateDirectLight_Cloth(BRDFData brdf, ClothMaterialPayload cloth,
                 SamplePunctualScreenSpaceShadow(brdf.positionWS, shadowNormal, lightDir, dist),
                 0u, int(i));
         }
+#endif
         attenuation *= shadowValue;
 
 #ifdef IES_PROFILE_ENABLED
@@ -197,9 +203,14 @@ void CalculateDirectLight_Cloth(BRDFData brdf, ClothMaterialPayload cloth,
         lightResult.directSpecular += sR * pl.color.rgb * pl.intensity * attenuation;
     }
 
+#ifdef TILE_LIGHT
     for (TileLightIterator spk = GetTileSpotLights(tileLightHdr); AdvanceTileLight(spk);)
     {
         uint i = spk.lightIndex;
+#else
+    for (uint i = 0u; i < uSpotLightCount; ++i)
+    {
+#endif
         SpotLightData sl = GetSpotLight(int(i));
         vec3 lightDir = sl.position.xyz - brdf.positionWS;
         float dist = length(lightDir);
@@ -219,6 +230,7 @@ void CalculateDirectLight_Cloth(BRDFData brdf, ClothMaterialPayload cloth,
 
         vec3 shadowNormal = ClothLightFacingNormal(brdf.normal,lightDir);
         float shadowValue = SampleSpotShadowMapBRDF(brdf.positionWS, shadowNormal, lightDir, punctualShadowMap, int(i));
+#ifdef TILE_LIGHT
         if (IsSpotShadowFallbackSelected(tileLightHdr, i))
         {
             shadowValue = BlendPunctualShadowFallback(
@@ -226,6 +238,7 @@ void CalculateDirectLight_Cloth(BRDFData brdf, ClothMaterialPayload cloth,
                 SamplePunctualScreenSpaceShadow(brdf.positionWS, shadowNormal, lightDir, dist),
                 1u, int(i));
         }
+#endif
         attenuation *= shadowValue;
 
 #ifdef IES_PROFILE_ENABLED
@@ -240,71 +253,6 @@ void CalculateDirectLight_Cloth(BRDFData brdf, ClothMaterialPayload cloth,
         lightResult.directDiffuse += dR * sl.color.rgb * sl.intensity * attenuation * coneAtten;
         lightResult.directSpecular += sR * sl.color.rgb * sl.intensity * attenuation * coneAtten;
     }
-#else
-    for (uint i = 0u; i < uPointLightCount; ++i)
-    {
-        PointLightData pl = GetPointLight(int(i));
-        pl.color.rgb *= SampleSurfaceLightCookie(1 + int(i), brdf.positionWS);
-        vec3 lightDir = pl.position.xyz - brdf.positionWS;
-        float dist = length(lightDir);
-        if (dist > pl.radius) continue;
-        lightDir /= max(dist, 1e-5);
-
-        float attenuation = 1.0 - (dist / pl.radius);
-        attenuation *= attenuation;
-        vec3 shadowNormal = ClothLightFacingNormal(brdf.normal,lightDir);
-        float shadowValue = SamplePointShadowMapBRDF(brdf.positionWS, shadowNormal, lightDir, punctualShadowMap, int(i));
-        attenuation *= shadowValue;
-
-#ifdef IES_PROFILE_ENABLED
-        int iesIdx = int(pl.iesProfileIndex);
-        if (iesIdx >= 0)
-            attenuation *= SampleIESProfile(iesIdx, lightDir, vec3(0.0, -1.0, 0.0));
-#endif
-
-        vec3 dR = vec3(0.0);
-        vec3 sR = vec3(0.0);
-        DirectBRDF_Cloth(brdf, cloth, clothTangent, lightDir, dR, sR);
-        lightResult.directDiffuse += dR * pl.color.rgb * pl.intensity * attenuation;
-        lightResult.directSpecular += sR * pl.color.rgb * pl.intensity * attenuation;
-    }
-
-    for (uint i = 0u; i < uSpotLightCount; ++i)
-    {
-        SpotLightData sl = GetSpotLight(int(i));
-        sl.color.rgb *= SampleSurfaceLightCookie(LIGHT_COOKIE_SPOT_OFFSET + int(i), brdf.positionWS);
-        vec3 lightDir = sl.position.xyz - brdf.positionWS;
-        float dist = length(lightDir);
-        if (dist > sl.radius) continue;
-        lightDir /= max(dist, 1e-5);
-
-        float attenuation = 1.0 - (dist / sl.radius);
-        attenuation *= attenuation;
-
-        float coneAngle = dot(normalize(sl.direction.xyz), lightDir);
-        if (coneAngle < cos(sl.outerConeAngle)) continue;
-
-        float innerCone = cos(sl.innerConeAngle);
-        float outerCone = cos(sl.outerConeAngle);
-        float coneAtten = clamp((coneAngle - outerCone) / max(innerCone - outerCone, 1e-4), 0.0, 1.0);
-
-        vec3 shadowNormal = ClothLightFacingNormal(brdf.normal,lightDir);
-        float shadowValue = SampleSpotShadowMapBRDF(brdf.positionWS, shadowNormal, lightDir, punctualShadowMap, int(i));
-        attenuation *= shadowValue;
-
-#ifdef IES_PROFILE_ENABLED
-        int iesIdx = int(sl.iesProfileIndex);
-        if (iesIdx >= 0)
-            attenuation *= SampleIESProfile(iesIdx, lightDir, sl.direction.xyz) * sl.iesIntensityScale;
-#endif
-
-        vec3 dR = vec3(0.0);
-        vec3 sR = vec3(0.0);
-        DirectBRDF_Cloth(brdf, cloth, clothTangent, lightDir, dR, sR);
-        lightResult.directDiffuse += dR * sl.color.rgb * sl.intensity * attenuation * coneAtten;
-        lightResult.directSpecular += sR * sl.color.rgb * sl.intensity * attenuation * coneAtten;
-    }
-#endif
 
 #ifdef TILE_LIGHT
     uint clothRectCount = tileLightHdr.rectCount;

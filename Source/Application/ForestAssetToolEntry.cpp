@@ -1855,8 +1855,11 @@ namespace
 	}
 }
 
+#include "../EngineCore/UICompiler/VansUIAuthoring.h"
+
 int main(int argc, char** argv)
 {
+    VansRuntime::InstallVansUIAuthoring();
 	Options options;
 	std::string error;
 	if (!ParseOptions(argc, argv, options, error))

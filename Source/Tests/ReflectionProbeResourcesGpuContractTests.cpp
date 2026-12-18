@@ -32,9 +32,9 @@
 namespace
 {
     using namespace VansGraphics;
-    uint32_t errors = 0, candidateViews = 0, injectedFailures = 0;
-    PFN_vkCreateImageView originalCreateView = nullptr;
-    PFN_vkCreateSampler originalCreateSampler = nullptr;
+    uint32_t errors = 0, buffersUntilFailure = 0;
+    PFN_vkGetDeviceProcAddr resolveDevice = nullptr;
+    PFN_vkCreateBuffer createBuffer = nullptr;
     PFN_vkWaitForFences originalFenceWait = nullptr;
     uint32_t fenceWaits = 0;
     void Check(bool valid, const std::string& message)
@@ -48,34 +48,23 @@ namespace
         { ++errors; std::cerr << "[ReflectionResourcesGPU validation] " << message->pMessage << std::endl; }
         return VK_FALSE;
     }
-    VKAPI_ATTR VkResult VKAPI_CALL CountCreateView(VkDevice device, const VkImageViewCreateInfo* info,
-        const VkAllocationCallbacks* allocator, VkImageView* view)
+    VKAPI_ATTR VkResult VKAPI_CALL CreateCandidateBuffer(VkDevice device, const VkBufferCreateInfo* info,
+        const VkAllocationCallbacks* allocator, VkBuffer* buffer)
     {
-        const auto result = originalCreateView(device, info, allocator, view);
-        if (result == VK_SUCCESS) ++candidateViews;
-        return result;
-    }
-    VKAPI_ATTR VkResult VKAPI_CALL FailCreateSampler(VkDevice, const VkSamplerCreateInfo*,
-        const VkAllocationCallbacks*, VkSampler* sampler)
-    {
-        ++injectedFailures;
-        *sampler = VK_NULL_HANDLE;
-        return VK_ERROR_OUT_OF_HOST_MEMORY;
-    }
-    struct LateAllocationFailure
-    {
-        LateAllocationFailure()
+        if (buffersUntilFailure && info->usage == VK_BUFFER_USAGE_STORAGE_BUFFER_BIT && --buffersUntilFailure == 0)
         {
-            candidateViews = injectedFailures = 0;
-            originalCreateView = vkCreateImageView;
-            originalCreateSampler = vkCreateSampler;
-            vkCreateImageView = CountCreateView;
-            // 在候选页已经拥有 VkImage、内存和视图后注入失败。
-            vkCreateSampler = FailCreateSampler;
+            *buffer = VK_NULL_HANDLE;
+            return VK_ERROR_OUT_OF_HOST_MEMORY;
         }
-        ~LateAllocationFailure()
-        { vkCreateImageView = originalCreateView; vkCreateSampler = originalCreateSampler; }
-    };
+        return createBuffer(device, info, allocator, buffer);
+    }
+    VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL ResolveBuffer(VkDevice device, const char* name)
+    {
+        const auto fn = resolveDevice(device, name);
+        if (!fn || std::strcmp(name, "vkCreateBuffer") != 0) return fn;
+        createBuffer = reinterpret_cast<PFN_vkCreateBuffer>(fn);
+        return reinterpret_cast<PFN_vkVoidFunction>(CreateCandidateBuffer);
+    }
     VKAPI_ATTR VkResult VKAPI_CALL ObserveFenceWait(VkDevice device, uint32_t count,
         const VkFence* fences, VkBool32 all, uint64_t timeout)
     {
@@ -95,8 +84,22 @@ namespace
     struct Window final : INativeWindowProvider
     {
         GLFWwindow* handle = nullptr;
-        ~Window() { if (handle) glfwDestroyWindow(handle); glfwTerminate(); }
-        void* GetNativeWindowHandle() const override { return handle; }
+        ~Window()
+        {
+            if (vkGetDeviceProcAddr == ResolveBuffer) vkGetDeviceProcAddr = resolveDevice;
+            if (handle) glfwDestroyWindow(handle);
+            glfwTerminate();
+        }
+        void* GetNativeWindowHandle() const override
+        {
+            // VMA resolves its own buffer entry point after the instance and surface are ready.
+            if (!resolveDevice && vkGetDeviceProcAddr)
+            {
+                resolveDevice = vkGetDeviceProcAddr;
+                vkGetDeviceProcAddr = ResolveBuffer;
+            }
+            return handle;
+        }
     };
 
     struct ValidationMessenger
@@ -111,6 +114,16 @@ namespace
             handle = VK_NULL_HANDLE;
         }
     };
+
+    void AllocateReflectionSets(VkDescriptorSetLayout& layout, std::vector<VkDescriptorSet>& sets)
+    {
+        Check(VansDescriptorSetLayoutFactory::CreateAndAllocate_Custom({
+            {GLOBAL_BINDING_REFLECTION_PROBE_SPECULAR, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, ReflectionProbeMaxTexturePages, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {GLOBAL_BINDING_REFLECTION_PROBE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {GLOBAL_BINDING_REFLECTION_PROBE_INDEX, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}}, layout, sets, 2),
+            "Reflection descriptor allocation failed");
+        Check(sets.size() == 2, "Both reflection frame descriptor sets must be allocated");
+    }
 
     glm::vec4 StreamColor(uint32_t ordinal, uint32_t face, uint32_t mip, bool bottom)
     {
@@ -195,10 +208,9 @@ namespace
         using Guid = Vans::VansAssetGuid;
         struct Output
         {
-            const fs::path path = fs::current_path() / "LOG" / ("RU-" + std::to_string(GetCurrentProcessId()));
+            const fs::path path = fs::temp_directory_path() / ("RU-" + std::to_string(GetCurrentProcessId()));
             Output()
             {
-                fs::create_directories(path.parent_path());
                 Check(fs::create_directory(path), "Stream upload fixture already exists");
             }
             ~Output() { std::error_code error; fs::remove_all(path, error); }
@@ -386,7 +398,9 @@ bool TestReflectionProbeResourcesGpuContract()
         window.handle = glfwCreateWindow(64, 64, "Reflection resources contract", nullptr, nullptr);
         Check(window.handle != nullptr, "Hidden window creation failed");
         auto device = std::make_unique<VansVKDevice>(VkExtent2D{64, 64}, &window);
-        Check(device->IsInitialized(), "Engine Vulkan device initialization failed");
+        if (vkGetDeviceProcAddr == ResolveBuffer) vkGetDeviceProcAddr = resolveDevice;
+        if (vkCreateBuffer == CreateCandidateBuffer) vkCreateBuffer = createBuffer;
+        Check(device->IsInitialized() && createBuffer, "Engine Vulkan device or buffer dispatch initialization failed");
         m_GraphicsDevice = device.get();
         const auto createMessenger = reinterpret_cast<PFN_vkCreateDebugUtilsMessengerEXT>(
             vkGetInstanceProcAddr(device->GetInstance(), "vkCreateDebugUtilsMessengerEXT"));
@@ -450,11 +464,7 @@ bool TestReflectionProbeResourcesGpuContract()
             VansReflectionProbePageUpload upload(*device);
             VkDescriptorSetLayout layout = VK_NULL_HANDLE;
             std::vector<VkDescriptorSet> sets;
-            Check(VansDescriptorSetLayoutFactory::CreateAndAllocate_Custom({
-                {GLOBAL_BINDING_REFLECTION_PROBE_SPECULAR, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, ReflectionProbeMaxTexturePages, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-                {GLOBAL_BINDING_REFLECTION_PROBE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-                {GLOBAL_BINDING_REFLECTION_PROBE_INDEX, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}}, layout, sets, 2),
-                "Reflection descriptor allocation failed");
+            AllocateReflectionSets(layout, sets);
             const auto prepare = [&](VansReflectionProbeSystem& probes, const auto& source)
             {
                 probes.SetContentIO(io);
@@ -623,12 +633,15 @@ bool TestReflectionProbeResourcesGpuContract()
             prediction.partitions.resize(1);
             prediction.partitions[0].probes[0].residencyClass = Vans::VansReflectionProbeResidencyClass::Detail;
             prediction.streaming.releaseDistanceMeters = 50.0f;
-            view = {};
-            view.cameraIdentity = 1;
-            cameraX(-64.0f);
-            prepare(probes, prediction);
-            frame(probes, 0, 0.0);
-            cameraX(-59.0f);
+            const auto startPrediction = [&] {
+                view = {};
+                view.cameraIdentity = 1;
+                cameraX(-64.0f);
+                prepare(probes, prediction);
+                frame(probes, 0, 0.0);
+                cameraX(-59.0f);
+            };
+            startPrediction();
             wait(probes, [&] { return result(0).valid; }, 0.2);
             Check(upload.AllocatedPageBytes() <= pressureBudget / 2, "Prefetch crossed the physical low watermark");
             frame(probes, 0, 2.0);
@@ -637,12 +650,7 @@ bool TestReflectionProbeResourcesGpuContract()
             probes.Clear(device->GetLogicDevice());
 
             prediction.streaming.gpuBudgetMiB = uint32_t((cubeBytes + MiB - 1) / MiB);
-            view = {};
-            view.cameraIdentity = 1;
-            cameraX(-64.0f);
-            prepare(probes, prediction);
-            frame(probes, 0, 0.0);
-            cameraX(-59.0f);
+            startPrediction();
             frame(probes, 1, 0.2);
             Check(upload.AllocatedPageBytes() == 0, "Prefetch admitted a page larger than the entire low-water cap");
             cameraX(0.0f);
@@ -703,27 +711,25 @@ bool TestReflectionProbeResourcesGpuContract()
                 "Cold reflection allocation must be one neutral cube and two slots of metadata");
             VkDescriptorSetLayout layout = VK_NULL_HANDLE;
             std::vector<VkDescriptorSet> sets;
-            Check(VansDescriptorSetLayoutFactory::CreateAndAllocate_Custom({
-                {GLOBAL_BINDING_REFLECTION_PROBE_SPECULAR, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, ReflectionProbeMaxTexturePages, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-                {GLOBAL_BINDING_REFLECTION_PROBE_BUFFER, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-                {GLOBAL_BINDING_REFLECTION_PROBE_INDEX, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}}, layout, sets, 2),
-                "Reflection descriptor allocation failed");
-            Check(sets.size() == 2, "Both reflection frame descriptor sets must be allocated");
+            AllocateReflectionSets(layout, sets);
             probes.UpdateGlobalDescriptors(sets);
             const auto originalCount = probes.GetProbes().size();
             Check(probes.GetEditorSnapshot()->bytes == 0, "Cold scene has a local page");
             auto resized = probes.GetProbes();
             resized[0].resolution = 64; resized[0].mipCount = 7;
+            const auto apply = [&](const auto& edits) {
+                return probes.ApplySettings(*scene, *device, probes.GetPlacementSettings(), probes.GetLightingSettings(),
+                    probes.GetEditorState(), edits, false);
+            };
             for (uint32_t attempt = 0; attempt != 3; ++attempt)
             {
-                {
-                    LateAllocationFailure failure;
-                    const bool applied = attempt == 0 ? probes.CreateGPUResources(*device, command) :
-                        probes.ApplySettings(*scene, *device, probes.GetPlacementSettings(), probes.GetLightingSettings(),
-                            probes.GetEditorState(), resized, false);
-                    Check(!applied, "Late allocation failure was not reported");
-                }
-                Check(candidateViews >= 1 && injectedFailures == 1, "Failure did not occur after candidate image allocation");
+                const auto before = allocator.QueryMemorySnapshot();
+                buffersUntilFailure = 4; // Fail the second slot's index after three candidate allocations.
+                const bool applied = attempt == 0 ? probes.CreateGPUResources(*device, command) : apply(resized);
+                const auto after = allocator.QueryMemorySnapshot();
+                Check(!applied && !buffersUntilFailure, "Late metadata allocation failure was not reported");
+                Check(before.allocationCount == after.allocationCount && before.allocationBytes == after.allocationBytes,
+                    "Failed reflection candidate leaked GPU allocations");
                 Check(probes.GetProbes().size() == originalCount && probes.GetEditorSnapshot()->bytes == 0 &&
                     probes.GetProbes()[0].resolution == 32 && probes.BuildAuthoringConfig().partitions[0].probes[0].resolution == 32,
                     "Failed rebuild replaced the authored layout or cold residency");
@@ -731,14 +737,12 @@ bool TestReflectionProbeResourcesGpuContract()
             }
             auto edits = probes.GetProbes();
             edits[0].position.x = 1.0f; edits[0].intensity = 0.75f;
-            Check(probes.ApplySettings(*scene, *device, probes.GetPlacementSettings(), probes.GetLightingSettings(),
-                probes.GetEditorState(), edits, false), probes.GetPlacementError());
+            Check(apply(edits), probes.GetPlacementError());
             Check(probes.GetGPUProbes()[0].positionAndRadius.x == 1.0f &&
                 probes.GetGPUProbes()[0].fadeAndIntensity.y == 0.75f && probes.GetGPUProbes()[0].specularAndMip.z == 5.0f,
                 "Metadata-only edit lost influence, intensity or mip");
             edits[0].resolution = 64; edits[0].mipCount = 7;
-            Check(probes.ApplySettings(*scene, *device, probes.GetPlacementSettings(), probes.GetLightingSettings(),
-                probes.GetEditorState(), edits, false), probes.GetPlacementError());
+            Check(apply(edits), probes.GetPlacementError());
             Check(probes.GetProbeResolution(0) == 64 &&
                 probes.BuildAuthoringConfig().partitions[0].probes[0].resolution == 64 && probes.GetPlacementError().empty(),
                 "Successful rebuild did not publish new author configuration and clear the error");

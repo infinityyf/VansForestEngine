@@ -8632,7 +8632,8 @@ bool TestEditorSceneInteractionContract()
 			editorWindowSource.find("m_WindowCatalog.ApplyDefaults(configuration->windowDefaults)") != std::string::npos &&
 			editorPlayToolbarSource.find("62.0f") == std::string::npos &&
 			editorWindowSource.find("selectedPlatform = m_EditorConfiguration->packagePlatform") != std::string::npos &&
-			packageToolSource.find("return Vans::ParseGamePackagePlatform(value, platform);") != std::string::npos &&
+			countText(packageToolSource, "Vans::ParseGamePackagePlatform(") == 1 &&
+			packageToolSource.find("bool ParsePlatform(") == std::string::npos &&
 			countText(packageBuilderSource, "value == \"Windows\"") == 1,
 			"Editor defaults, layout, fonts, or package platform escaped the strict configuration path");
         Check(countText(editorWindowSource,"m_WindowRegistry.Add<")==33 &&

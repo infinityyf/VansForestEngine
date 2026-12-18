@@ -3655,38 +3655,39 @@ int LuaTimelineState(lua_State* L)
 	return 2;
 }
 
-int KeyFromLua(lua_State* L, int index)
+Vans::KeyState KeyFromLua(lua_State* L)
 {
-	if (lua_isinteger(L, index))
-		return static_cast<int>(lua_tointeger(L, index));
-	return Vans::VansInputManager::ResolveKeyName(luaL_checkstring(L, index));
+    const int key = lua_isinteger(L, 1) ? static_cast<int>(lua_tointeger(L, 1)) :
+        Vans::VansInputManager::ResolveKeyName(luaL_checkstring(L, 1));
+    return Vans::VansInputManager::Get().Key(key);
 }
 
-Vans::MouseButton MouseButtonFromLua(lua_State* L, int index)
+Vans::KeyState MouseButtonFromLua(lua_State* L)
 {
-	if (lua_isinteger(L, index))
-		return static_cast<Vans::MouseButton>(static_cast<int>(lua_tointeger(L, index)));
-
-	const std::string button = luaL_checkstring(L, index);
-	if (button == "LEFT") return Vans::MouseButton::Left;
-	if (button == "RIGHT") return Vans::MouseButton::Right;
-	if (button == "MIDDLE") return Vans::MouseButton::Middle;
-	if (button == "BUTTON4") return Vans::MouseButton::Button4;
-	if (button == "BUTTON5") return Vans::MouseButton::Button5;
-	if (button == "BUTTON6") return Vans::MouseButton::Button6;
-	if (button == "BUTTON7") return Vans::MouseButton::Button7;
-	if (button == "BUTTON8") return Vans::MouseButton::Button8;
-	return Vans::MouseButton::Left;
+    static constexpr std::string_view names[] = {
+        "LEFT", "RIGHT", "MIDDLE", "BUTTON4", "BUTTON5", "BUTTON6", "BUTTON7", "BUTTON8"
+    };
+    int button = 0;
+    if (lua_isinteger(L, 1))
+        button = static_cast<int>(lua_tointeger(L, 1));
+    else
+    {
+        const std::string_view name = luaL_checkstring(L, 1);
+        auto found = std::find(std::begin(names), std::end(names), name);
+        if (found != std::end(names)) button = static_cast<int>(found - names);
+    }
+    return Vans::VansInputManager::Get().Mouse(static_cast<Vans::MouseButton>(button));
 }
 
-int GamepadButtonFromLua(lua_State* L)
+Vans::KeyState GamepadButtonFromLua(lua_State* L)
 {
     static const char* const names[] = {
         "A", "B", "X", "Y", "LEFT_BUMPER", "RIGHT_BUMPER", "BACK", "START",
         "GUIDE", "LEFT_THUMB", "RIGHT_THUMB", "DPAD_UP", "DPAD_RIGHT",
         "DPAD_DOWN", "DPAD_LEFT", nullptr
     };
-    return luaL_checkoption(L, 1, nullptr, names);
+    const int button = luaL_checkoption(L, 1, nullptr, names);
+    return Vans::VansInputManager::Get().GamepadButton(static_cast<int>(luaL_optinteger(L, 2, 0)), button);
 }
 
 int GamepadAxisFromLua(lua_State* L)
@@ -3958,52 +3959,17 @@ int LuaPhysicsOverlapSphere(lua_State* L)
 	return 1;
 }
 
-int LuaInputIsKeyDown(lua_State* L)
+template<auto readButton, auto query>
+int LuaInputButton(lua_State* L)
 {
-	lua_pushboolean(L, Vans::VansInputManager::Get().IsKeyDown(KeyFromLua(L, 1)));
-	return 1;
-}
-
-int LuaInputIsKeyPressed(lua_State* L)
-{
-	lua_pushboolean(L, Vans::VansInputManager::Get().IsKeyPressed(KeyFromLua(L, 1)));
-	return 1;
-}
-
-int LuaInputIsKeyReleased(lua_State* L)
-{
-	lua_pushboolean(L, Vans::VansInputManager::Get().IsKeyReleased(KeyFromLua(L, 1)));
-	return 1;
+    lua_pushboolean(L, (readButton(L).*query)());
+    return 1;
 }
 
 int LuaInputIsGamepadConnected(lua_State* L)
 {
     const int player = static_cast<int>(luaL_optinteger(L, 1, 0));
     lua_pushboolean(L, Vans::VansInputManager::Get().IsGamepadConnected(player));
-    return 1;
-}
-
-int LuaInputIsGamepadButtonDown(lua_State* L)
-{
-    const int button = GamepadButtonFromLua(L);
-    const int player = static_cast<int>(luaL_optinteger(L, 2, 0));
-    lua_pushboolean(L, Vans::VansInputManager::Get().IsGamepadButtonDown(player, button));
-    return 1;
-}
-
-int LuaInputIsGamepadButtonPressed(lua_State* L)
-{
-    const int button = GamepadButtonFromLua(L);
-    const int player = static_cast<int>(luaL_optinteger(L, 2, 0));
-    lua_pushboolean(L, Vans::VansInputManager::Get().IsGamepadButtonPressed(player, button));
-    return 1;
-}
-
-int LuaInputIsGamepadButtonReleased(lua_State* L)
-{
-    const int button = GamepadButtonFromLua(L);
-    const int player = static_cast<int>(luaL_optinteger(L, 2, 0));
-    lua_pushboolean(L, Vans::VansInputManager::Get().IsGamepadButtonReleased(player, button));
     return 1;
 }
 
@@ -4015,49 +3981,16 @@ int LuaInputGetGamepadAxis(lua_State* L)
     return 1;
 }
 
-int LuaInputGetMouseDelta(lua_State* L)
+template<auto readPoint, bool ui = false>
+int LuaInputPoint(lua_State* L)
 {
-	double x = 0.0;
-	double y = 0.0;
-	Vans::VansInputManager::Get().GetMouseDelta(x, y);
-	lua_pushnumber(L, x);
-	lua_pushnumber(L, y);
-	return 2;
-}
-
-int LuaInputGetScrollDelta(lua_State* L)
-{
-	double x = 0.0;
-	double y = 0.0;
-	Vans::VansInputManager::Get().GetScrollDelta(x, y);
-	lua_pushnumber(L, x);
-	lua_pushnumber(L, y);
-	return 2;
-}
-
-int LuaInputGetMousePosition(lua_State* L)
-{
-	double x = 0.0;
-	double y = 0.0;
-	Vans::VansInputManager::Get().GetMousePosition(x, y);
-	lua_pushnumber(L, x);
-	lua_pushnumber(L, y);
-	return 2;
-}
-
-int LuaInputGetUIMousePosition(lua_State* L)
-{
-	double rawX = 0.0;
-	double rawY = 0.0;
-	Vans::VansInputManager::Get().GetMousePosition(rawX, rawY);
-
-	double uiX = rawX;
-	double uiY = rawY;
-	VansRuntime::VansUISystem::Get().TransformMouseToView(rawX, rawY, uiX, uiY);
-
-	lua_pushnumber(L, uiX);
-	lua_pushnumber(L, uiY);
-	return 2;
+    double x, y;
+    (Vans::VansInputManager::Get().*readPoint)(x, y);
+    if constexpr (ui)
+        VansRuntime::VansUISystem::Get().TransformMouseToView(x, y, x, y);
+    lua_pushnumber(L, x);
+    lua_pushnumber(L, y);
+    return 2;
 }
 
 int LuaInputGetWindowSize(lua_State* L)
@@ -4073,33 +4006,10 @@ int LuaInputGetUIViewSize(lua_State* L)
 	double width = 0.0;
 	double height = 0.0;
 	if (!VansRuntime::VansUISystem::Get().GetViewSize(width, height))
-	{
-		const auto size = Vans::VansInputManager::Get().GetWindowLogicalSize();
-		width = size.width;
-		height = size.height;
-	}
-
+        return LuaInputGetWindowSize(L);
 	lua_pushnumber(L, width);
 	lua_pushnumber(L, height);
 	return 2;
-}
-
-int LuaInputIsMouseButtonDown(lua_State* L)
-{
-	lua_pushboolean(L, Vans::VansInputManager::Get().IsMouseButtonDown(MouseButtonFromLua(L, 1)));
-	return 1;
-}
-
-int LuaInputIsMouseButtonPressed(lua_State* L)
-{
-	lua_pushboolean(L, Vans::VansInputManager::Get().IsMouseButtonPressed(MouseButtonFromLua(L, 1)));
-	return 1;
-}
-
-int LuaInputIsMouseButtonReleased(lua_State* L)
-{
-	lua_pushboolean(L, Vans::VansInputManager::Get().IsMouseButtonReleased(MouseButtonFromLua(L, 1)));
-	return 1;
 }
 
 int LuaInputSetCursorMode(lua_State* L)
@@ -4237,26 +4147,7 @@ void PushSerializedField(lua_State* L, const VansScriptSerializedFieldValue& fie
 	}
 }
 
-void PushPhysicsEvent(lua_State* L, const VansScriptPhysicsEventInfo& info)
-{
-	lua_createtable(L, 0, 5);
-	lua_pushstring(L, info.otherName.c_str());
-	lua_setfield(L, -2, "other_name");
-	lua_pushinteger(L, info.otherTransformID);
-	lua_setfield(L, -2, "other_transform_id");
-	lua_pushnumber(L, info.impulse);
-	lua_setfield(L, -2, "impulse");
-	lua_createtable(L, 0, 3);
-	lua_pushnumber(L, info.contactPoint[0]); lua_setfield(L, -2, "x");
-	lua_pushnumber(L, info.contactPoint[1]); lua_setfield(L, -2, "y");
-	lua_pushnumber(L, info.contactPoint[2]); lua_setfield(L, -2, "z");
-	lua_setfield(L, -2, "contact_point");
-	lua_createtable(L, 0, 3);
-	lua_pushnumber(L, info.contactNormal[0]); lua_setfield(L, -2, "x");
-	lua_pushnumber(L, info.contactNormal[1]); lua_setfield(L, -2, "y");
-	lua_pushnumber(L, info.contactNormal[2]); lua_setfield(L, -2, "z");
-	lua_setfield(L, -2, "contact_normal");
-}
+
 }
 
 void VansScriptComponent::SetEnabled(bool enabled)
@@ -4845,53 +4736,35 @@ void VansLuaScriptComponent::Disable()
 		m_State = VansLuaScriptState::Disabled;
 }
 
+template<class... Push>
+bool VansLuaScriptComponent::InvokeCallback(int ref, const char* name, Push... push)
+{
+	if (ref == LUA_NOREF) return true;
+	auto* L = VansScriptContext::GetInstance()->GetLuaState();
+	LuaScriptSourceScope sourceScope(L, m_ComponentGuid);
+	lua_rawgeti(L, LUA_REGISTRYINDEX, ref);
+	lua_rawgeti(L, LUA_REGISTRYINDEX, m_InstanceRef);
+	(push(L), ...);
+	std::string error;
+	if (ProtectedCall(L, 1 + sizeof...(Push), 0, error)) return true;
+	EnterFaultedState(name, error);
+	return false;
+}
+
 void VansLuaScriptComponent::OnEnable()
 {
 	if (!m_IsValid) return;
 	m_State = VansLuaScriptState::Active;
-	lua_State* L = VansScriptContext::GetInstance()->GetLuaState();
-	LuaScriptSourceScope sourceScope(L, m_ComponentGuid);
-
-	if (!m_HasStarted && m_OnStartRef != LUA_NOREF)
-	{
-		lua_rawgeti(L, LUA_REGISTRYINDEX, m_OnStartRef);
-		lua_rawgeti(L, LUA_REGISTRYINDEX, m_InstanceRef);
-		std::string startError;
-		if (!ProtectedCall(L, 1, 0, startError))
-		{
-			EnterFaultedState("on_start", startError);
-			return;
-		}
-	}
+	if (!m_HasStarted && !InvokeCallback(m_OnStartRef, "on_start")) return;
 	m_HasStarted = true;
-
-	if (m_OnEnableRef == LUA_NOREF) return;
-	lua_rawgeti(L, LUA_REGISTRYINDEX, m_OnEnableRef);
-	lua_rawgeti(L, LUA_REGISTRYINDEX, m_InstanceRef);
-	std::string error;
-	if (!ProtectedCall(L, 1, 0, error))
-		EnterFaultedState("on_enable", error);
-	else
+	if (m_OnEnableRef != LUA_NOREF && InvokeCallback(m_OnEnableRef, "on_enable"))
 		m_State = VansLuaScriptState::Active;
 }
 
 void VansLuaScriptComponent::OnDisable()
 {
 	Vans::VansRuntimePhaseGuard navigationCleanup([this]() { VansRuntime::VansLuaNavigationBridge::CancelOwner(m_ComponentGuid); });
-	if (!m_IsValid) return;
-	if (m_OnDisableRef == LUA_NOREF)
-	{
-		m_State = VansLuaScriptState::Disabled;
-		return;
-	}
-	lua_State* L = VansScriptContext::GetInstance()->GetLuaState();
-	LuaScriptSourceScope sourceScope(L, m_ComponentGuid);
-	lua_rawgeti(L, LUA_REGISTRYINDEX, m_OnDisableRef);
-	lua_rawgeti(L, LUA_REGISTRYINDEX, m_InstanceRef);
-	std::string error;
-	if (!ProtectedCall(L, 1, 0, error))
-		EnterFaultedState("on_disable", error);
-	else
+	if (m_IsValid && InvokeCallback(m_OnDisableRef, "on_disable"))
 		m_State = VansLuaScriptState::Disabled;
 }
 
@@ -4942,142 +4815,106 @@ void VansLuaScriptComponent::OnDestroy()
 
 void VansLuaScriptComponent::CallOnMovementUpdated(const VansEngine::VansCharacterMovementUpdatedEvent& event)
 {
-	if (!m_IsValid || m_State != VansLuaScriptState::Active || m_MovementUpdatedRef == LUA_NOREF) return;
-	lua_State* L = VansScriptContext::GetInstance()->GetLuaState();
-	LuaScriptSourceScope sourceScope(L, m_ComponentGuid);
-	lua_rawgeti(L, LUA_REGISTRYINDEX, m_MovementUpdatedRef);
-	lua_rawgeti(L, LUA_REGISTRYINDEX, m_InstanceRef);
-	lua_newtable(L);
-	lua_pushnumber(L, event.deltaTime); lua_setfield(L, -2, "delta_time");
-	PushVec3(L, event.position); lua_setfield(L, -2, "position");
-	PushVec3(L, event.velocity); lua_setfield(L, -2, "velocity");
-	if (event.motionVelocity)
-	{
-		PushVec3(L, *event.motionVelocity); lua_setfield(L, -2, "motion_velocity");
-	}
-	lua_pushinteger(L, event.simulationSteps); lua_setfield(L, -2, "simulation_steps");
-	lua_pushboolean(L, event.animationRootMotion); lua_setfield(L, -2, "animation_root_motion");
-	lua_pushnumber(L, event.baseRotationDeltaYaw); lua_setfield(L, -2, "base_rotation_delta_yaw");
-	lua_pushboolean(L, event.grounded); lua_setfield(L, -2, "grounded");
-	std::string error;
-	if (!ProtectedCall(L, 2, 0, error)) EnterFaultedState("on_movement_updated", error);
+	if (!m_IsValid || m_State != VansLuaScriptState::Active) return;
+	InvokeCallback(m_MovementUpdatedRef, "on_movement_updated", [&](lua_State* L) {
+		lua_newtable(L);
+		lua_pushnumber(L, event.deltaTime); lua_setfield(L, -2, "delta_time");
+		PushVec3(L, event.position); lua_setfield(L, -2, "position");
+		PushVec3(L, event.velocity); lua_setfield(L, -2, "velocity");
+		if (event.motionVelocity)
+		{
+			PushVec3(L, *event.motionVelocity); lua_setfield(L, -2, "motion_velocity");
+		}
+		lua_pushinteger(L, event.simulationSteps); lua_setfield(L, -2, "simulation_steps");
+		lua_pushboolean(L, event.animationRootMotion); lua_setfield(L, -2, "animation_root_motion");
+		lua_pushnumber(L, event.baseRotationDeltaYaw); lua_setfield(L, -2, "base_rotation_delta_yaw");
+		lua_pushboolean(L, event.grounded); lua_setfield(L, -2, "grounded");
+	});
 }
 
 void VansLuaScriptComponent::CallOnLanded(const VansEngine::VansCharacterLandedEvent& event)
 {
-    if (!m_IsValid || m_State != VansLuaScriptState::Active || m_OnLandedRef == LUA_NOREF) return;
-    lua_State* L = VansScriptContext::GetInstance()->GetLuaState();
-    LuaScriptSourceScope sourceScope(L, m_ComponentGuid);
-    lua_rawgeti(L, LUA_REGISTRYINDEX, m_OnLandedRef);
-    lua_rawgeti(L, LUA_REGISTRYINDEX, m_InstanceRef);
-    lua_newtable(L);
-    PushVec3(L, event.position); lua_setfield(L, -2, "position");
-    PushVec3(L, event.velocity); lua_setfield(L, -2, "velocity");
-    PushVec3(L, event.normal); lua_setfield(L, -2, "normal");
-    std::string error;
-    if (!ProtectedCall(L, 2, 0, error)) EnterFaultedState("on_landed", error);
+	if (!m_IsValid || m_State != VansLuaScriptState::Active) return;
+	InvokeCallback(m_OnLandedRef, "on_landed", [&](lua_State* L) {
+	    lua_newtable(L);
+	    PushVec3(L, event.position); lua_setfield(L, -2, "position");
+	    PushVec3(L, event.velocity); lua_setfield(L, -2, "velocity");
+	    PushVec3(L, event.normal); lua_setfield(L, -2, "normal");
+	});
 }
 
 void VansLuaScriptComponent::CallOnJump()
 {
-	if (!m_IsValid || m_State != VansLuaScriptState::Active || m_OnJumpRef == LUA_NOREF) return;
-	lua_State* L = VansScriptContext::GetInstance()->GetLuaState();
-	LuaScriptSourceScope sourceScope(L, m_ComponentGuid);
-	lua_rawgeti(L, LUA_REGISTRYINDEX, m_OnJumpRef);
-	lua_rawgeti(L, LUA_REGISTRYINDEX, m_InstanceRef);
-	std::string error;
-	if (!ProtectedCall(L, 1, 0, error)) EnterFaultedState("on_jump", error);
+	if (!m_IsValid || m_State != VansLuaScriptState::Active) return;
+	InvokeCallback(m_OnJumpRef, "on_jump");
 }
 
 void VansLuaScriptComponent::CallOnAnimationEvent(const VansGraphics::VansAnimationEventSample& event)
 {
-	if (!m_IsValid || m_State != VansLuaScriptState::Active || m_AnimationEventRef == LUA_NOREF) return;
-	lua_State* L = VansScriptContext::GetInstance()->GetLuaState();
-	LuaScriptSourceScope sourceScope(L, m_ComponentGuid);
-	lua_rawgeti(L, LUA_REGISTRYINDEX, m_AnimationEventRef);
-	lua_rawgeti(L, LUA_REGISTRYINDEX, m_InstanceRef);
-	lua_newtable(L);
-	lua_pushlstring(L, event.name.data(), event.name.size()); lua_setfield(L, -2, "name");
-	lua_pushnumber(L, event.sourceTime); lua_setfield(L, -2, "time");
-	lua_pushnumber(L, event.weight); lua_setfield(L, -2, "weight");
-	lua_pushinteger(L, event.loopIndex); lua_setfield(L, -2, "loop_index");
-	lua_pushboolean(L, event.forward); lua_setfield(L, -2, "forward");
-	const char* phase = "instant";
-	switch (event.phase)
-	{
-	case VansGraphics::VansAnimationEventPhase::Begin: phase = "begin"; break;
-	case VansGraphics::VansAnimationEventPhase::End: phase = "end"; break;
-	case VansGraphics::VansAnimationEventPhase::Tick: phase = "tick"; break;
-	case VansGraphics::VansAnimationEventPhase::Instant: break;
-	}
-	lua_pushstring(L, phase); lua_setfield(L, -2, "phase");
-	lua_pushnumber(L, event.deltaTime); lua_setfield(L, -2, "delta_time");
-	// Stable IDs are strings so the Lua boundary preserves all 64 bits.
-	for (const auto& field : {std::pair<const char*, std::uint64_t>{"id", event.id},
-		{"clip_id", event.clipId}, {"source_node_id", event.sourceNodeId}, {"source_layer_id", event.sourceLayerId},
-		{"source_instance_id", event.sourceInstanceId}})
-	{
-		const auto value = std::to_string(field.second);
-		lua_pushlstring(L, value.data(), value.size()); lua_setfield(L, -2, field.first);
-	}
-	std::visit([&](const auto& value)
-	{
-		using T = std::decay_t<decltype(value)>;
-		if constexpr (std::is_same_v<T, bool>) lua_pushboolean(L, value);
-		else if constexpr (std::is_same_v<T, std::int64_t>) lua_pushinteger(L, value);
-		else if constexpr (std::is_same_v<T, double>) lua_pushnumber(L, value);
-		else if constexpr (std::is_same_v<T, std::string>) lua_pushlstring(L, value.data(), value.size());
-		else if constexpr (std::is_same_v<T, glm::vec3>) PushVec3(L, value);
-		else lua_pushnil(L);
-	}, event.payload);
-	lua_setfield(L, -2, "value");
-	std::string error;
-	if (!ProtectedCall(L, 2, 0, error)) EnterFaultedState("on_animation_event", error);
+	if (!m_IsValid || m_State != VansLuaScriptState::Active) return;
+	InvokeCallback(m_AnimationEventRef, "on_animation_event", [&](lua_State* L) {
+		lua_newtable(L);
+		lua_pushlstring(L, event.name.data(), event.name.size()); lua_setfield(L, -2, "name");
+		lua_pushnumber(L, event.sourceTime); lua_setfield(L, -2, "time");
+		lua_pushnumber(L, event.weight); lua_setfield(L, -2, "weight");
+		lua_pushinteger(L, event.loopIndex); lua_setfield(L, -2, "loop_index");
+		lua_pushboolean(L, event.forward); lua_setfield(L, -2, "forward");
+		const char* phase = "instant";
+		switch (event.phase)
+		{
+		case VansGraphics::VansAnimationEventPhase::Begin: phase = "begin"; break;
+		case VansGraphics::VansAnimationEventPhase::End: phase = "end"; break;
+		case VansGraphics::VansAnimationEventPhase::Tick: phase = "tick"; break;
+		case VansGraphics::VansAnimationEventPhase::Instant: break;
+		}
+		lua_pushstring(L, phase); lua_setfield(L, -2, "phase");
+		lua_pushnumber(L, event.deltaTime); lua_setfield(L, -2, "delta_time");
+		// Stable IDs are strings so the Lua boundary preserves all 64 bits.
+		for (const auto& field : {std::pair<const char*, std::uint64_t>{"id", event.id},
+			{"clip_id", event.clipId}, {"source_node_id", event.sourceNodeId}, {"source_layer_id", event.sourceLayerId},
+			{"source_instance_id", event.sourceInstanceId}})
+		{
+			const auto value = std::to_string(field.second);
+			lua_pushlstring(L, value.data(), value.size()); lua_setfield(L, -2, field.first);
+		}
+		std::visit([&](const auto& value)
+		{
+			using T = std::decay_t<decltype(value)>;
+			if constexpr (std::is_same_v<T, bool>) lua_pushboolean(L, value);
+			else if constexpr (std::is_same_v<T, std::int64_t>) lua_pushinteger(L, value);
+			else if constexpr (std::is_same_v<T, double>) lua_pushnumber(L, value);
+			else if constexpr (std::is_same_v<T, std::string>) lua_pushlstring(L, value.data(), value.size());
+			else if constexpr (std::is_same_v<T, glm::vec3>) PushVec3(L, value);
+			else lua_pushnil(L);
+		}, event.payload);
+		lua_setfield(L, -2, "value");
+	});
 }
 
-void VansLuaScriptComponent::CallOnCollisionEnter(const VansScriptPhysicsEventInfo& info)
+void VansLuaScriptComponent::CallOnContact(const VansEngine::VansPhysicsContactEvent& event, bool reverse)
 {
-	if (!m_IsValid || m_State != VansLuaScriptState::Active || m_CollisionEnterRef == LUA_NOREF) return;
-	lua_State* L = VansScriptContext::GetInstance()->GetLuaState();
-	LuaScriptSourceScope sourceScope(L, m_ComponentGuid);
-	lua_rawgeti(L, LUA_REGISTRYINDEX, m_CollisionEnterRef);
-	lua_rawgeti(L, LUA_REGISTRYINDEX, m_InstanceRef);
-	PushPhysicsEvent(L, info);
-	std::string error;
-	if (!ProtectedCall(L, 2, 0, error)) EnterFaultedState("on_collision_enter", error);
-}
-void VansLuaScriptComponent::CallOnCollisionExit(const VansScriptPhysicsEventInfo& info)
-{
-	if (!m_IsValid || m_State != VansLuaScriptState::Active || m_CollisionExitRef == LUA_NOREF) return;
-	lua_State* L = VansScriptContext::GetInstance()->GetLuaState();
-	LuaScriptSourceScope sourceScope(L, m_ComponentGuid);
-	lua_rawgeti(L, LUA_REGISTRYINDEX, m_CollisionExitRef);
-	lua_rawgeti(L, LUA_REGISTRYINDEX, m_InstanceRef);
-	PushPhysicsEvent(L, info);
-	std::string error;
-	if (!ProtectedCall(L, 2, 0, error)) EnterFaultedState("on_collision_exit", error);
-}
-void VansLuaScriptComponent::CallOnTriggerEnter(const VansScriptPhysicsEventInfo& info)
-{
-	if (!m_IsValid || m_State != VansLuaScriptState::Active || m_TriggerEnterRef == LUA_NOREF) return;
-	lua_State* L = VansScriptContext::GetInstance()->GetLuaState();
-	LuaScriptSourceScope sourceScope(L, m_ComponentGuid);
-	lua_rawgeti(L, LUA_REGISTRYINDEX, m_TriggerEnterRef);
-	lua_rawgeti(L, LUA_REGISTRYINDEX, m_InstanceRef);
-	PushPhysicsEvent(L, info);
-	std::string error;
-	if (!ProtectedCall(L, 2, 0, error)) EnterFaultedState("on_trigger_enter", error);
-}
-void VansLuaScriptComponent::CallOnTriggerExit(const VansScriptPhysicsEventInfo& info)
-{
-	if (!m_IsValid || m_State != VansLuaScriptState::Active || m_TriggerExitRef == LUA_NOREF) return;
-	lua_State* L = VansScriptContext::GetInstance()->GetLuaState();
-	LuaScriptSourceScope sourceScope(L, m_ComponentGuid);
-	lua_rawgeti(L, LUA_REGISTRYINDEX, m_TriggerExitRef);
-	lua_rawgeti(L, LUA_REGISTRYINDEX, m_InstanceRef);
-	PushPhysicsEvent(L, info);
-	std::string error;
-	if (!ProtectedCall(L, 2, 0, error)) EnterFaultedState("on_trigger_exit", error);
+	if (!m_IsValid || m_State != VansLuaScriptState::Active) return;
+	const auto push = [&](lua_State* L) {
+		lua_createtable(L, 0, 5);
+		lua_pushstring(L, (reverse ? event.nameA : event.nameB).c_str());
+		lua_setfield(L, -2, "other_name");
+		lua_pushinteger(L, reverse ? event.transformID_A : event.transformID_B);
+		lua_setfield(L, -2, "other_transform_id");
+		lua_pushnumber(L, event.impulse);
+		lua_setfield(L, -2, "impulse");
+		PushVec3(L, event.contactPoint);
+		lua_setfield(L, -2, "contact_point");
+		PushVec3(L, reverse ? -event.contactNormal : event.contactNormal);
+		lua_setfield(L, -2, "contact_normal");
+	};
+	using Type = VansEngine::VansPhysicsContactEventType;
+	switch (event.type)
+	{
+	case Type::CollisionEnter: InvokeCallback(m_CollisionEnterRef, "on_collision_enter", push); break;
+	case Type::CollisionExit: InvokeCallback(m_CollisionExitRef, "on_collision_exit", push); break;
+	case Type::TriggerEnter: InvokeCallback(m_TriggerEnterRef, "on_trigger_enter", push); break;
+	case Type::TriggerExit: InvokeCallback(m_TriggerExitRef, "on_trigger_exit", push); break;
+	}
 }
 
 VansScriptContext::~VansScriptContext()
@@ -5100,7 +4937,6 @@ void VansScriptContext::VansScriptSetup()
 		InstallLuaSearchPath();
 		return;
 	}
-	s_Instance = this;
 	m_LuaThreadId = std::this_thread::get_id();
 
 	RefreshActiveProjectRoot();
@@ -5108,6 +4944,7 @@ void VansScriptContext::VansScriptSetup()
 	m_LuaState = luaL_newstate();
 	if (!m_LuaState)
 		throw std::runtime_error("Failed to create Lua state");
+	s_Instance = this;
 	luaL_openlibs(m_LuaState);
 	VansInstallLuaFileReaders(m_LuaState);
 	RegisterLuaBindings();
@@ -5397,6 +5234,13 @@ void VansScriptContext::RegisterLuaBindings()
 	RegisterMethods(L, "Vans.Component", componentMethods);
 
 	const luaL_Reg rootBindings[] = {
+		{ "request_exit", [](lua_State* state) {
+			auto* owner = Context();
+			const bool accepted = owner && owner->m_RequestExit;
+			if (accepted) owner->m_RequestExit();
+			lua_pushboolean(state, accepted);
+			return 1;
+		} },
 		{ "log", LuaLog },
 		{ "particle_diagnostics", LuaParticleDiagnostics },
 		{ "impact_decals", LuaImpactDecalSnapshot },
@@ -5431,23 +5275,27 @@ void VansScriptContext::RegisterLuaBindings()
 		{ nullptr, nullptr }
 	};
 	const luaL_Reg inputBindings[] = {
-		{ "is_key_down", LuaInputIsKeyDown },
-		{ "is_key_pressed", LuaInputIsKeyPressed },
-		{ "is_key_released", LuaInputIsKeyReleased },
+		{ "is_focused", [](lua_State* state) {
+			lua_pushboolean(state, Vans::VansInputManager::Get().IsWindowFocused());
+			return 1;
+		} },
+		{ "is_key_down", LuaInputButton<KeyFromLua, &Vans::KeyState::Down> },
+		{ "is_key_pressed", LuaInputButton<KeyFromLua, &Vans::KeyState::Pressed> },
+		{ "is_key_released", LuaInputButton<KeyFromLua, &Vans::KeyState::Released> },
 		{ "is_gamepad_connected", LuaInputIsGamepadConnected },
-		{ "is_gamepad_button_down", LuaInputIsGamepadButtonDown },
-		{ "is_gamepad_button_pressed", LuaInputIsGamepadButtonPressed },
-		{ "is_gamepad_button_released", LuaInputIsGamepadButtonReleased },
+		{ "is_gamepad_button_down", LuaInputButton<GamepadButtonFromLua, &Vans::KeyState::Down> },
+		{ "is_gamepad_button_pressed", LuaInputButton<GamepadButtonFromLua, &Vans::KeyState::Pressed> },
+		{ "is_gamepad_button_released", LuaInputButton<GamepadButtonFromLua, &Vans::KeyState::Released> },
 		{ "get_gamepad_axis", LuaInputGetGamepadAxis },
-		{ "get_mouse_delta", LuaInputGetMouseDelta },
-		{ "get_scroll_delta", LuaInputGetScrollDelta },
-		{ "get_mouse_position", LuaInputGetMousePosition },
-		{ "get_ui_mouse_position", LuaInputGetUIMousePosition },
+		{ "get_mouse_delta", LuaInputPoint<&Vans::VansInputManager::GetMouseDelta> },
+		{ "get_scroll_delta", LuaInputPoint<&Vans::VansInputManager::GetScrollDelta> },
+		{ "get_mouse_position", LuaInputPoint<&Vans::VansInputManager::GetMousePosition> },
+		{ "get_ui_mouse_position", LuaInputPoint<&Vans::VansInputManager::GetMousePosition, true> },
 		{ "get_window_size", LuaInputGetWindowSize },
 		{ "get_ui_view_size", LuaInputGetUIViewSize },
-		{ "is_mouse_button_down", LuaInputIsMouseButtonDown },
-		{ "is_mouse_button_pressed", LuaInputIsMouseButtonPressed },
-		{ "is_mouse_button_released", LuaInputIsMouseButtonReleased },
+		{ "is_mouse_button_down", LuaInputButton<MouseButtonFromLua, &Vans::KeyState::Down> },
+		{ "is_mouse_button_pressed", LuaInputButton<MouseButtonFromLua, &Vans::KeyState::Pressed> },
+		{ "is_mouse_button_released", LuaInputButton<MouseButtonFromLua, &Vans::KeyState::Released> },
 		{ "set_cursor_mode", LuaInputSetCursorMode },
 		{ "get_cursor_mode", LuaInputGetCursorMode },
 		{ "get_effective_cursor_mode", LuaInputGetEffectiveCursorMode },
@@ -5610,36 +5458,10 @@ bool VansScriptContext::RegisterScriptComponent(VansScriptObject* owner, VansLua
 	scheduled.entityGuid = owner->m_EntityGuid;
 	scheduled.componentGuid = component->m_ComponentGuid;
 	scheduled.cameraScript = cameraScript;
-	if (m_Scene)
-	{
-		if (auto* runtimeWorld = m_Scene->GetRuntimeWorld())
-		{
-			if (!scheduled.entityGuid.empty())
-				scheduled.runtimeEntity = runtimeWorld->Entities().FindByGuid(scheduled.entityGuid);
-			if (!scheduled.componentGuid.empty())
-				scheduled.runtimeComponent = runtimeWorld->FindComponentByGuid(
-					scheduled.componentGuid,
-					Vans::VansRuntimeComponentType_Script);
-		}
-	}
+	// Late-bound scripts can register before their runtime entity is published.
+	ResolveRuntimeHandles(scheduled);
 	m_ScheduledScripts.push_back(std::move(scheduled));
-	ScriptEventSubscriber subscriber;
-	subscriber.component = component;
-	subscriber.entityGuid = owner->m_EntityGuid;
-	subscriber.componentGuid = component->m_ComponentGuid;
-	if (m_Scene)
-	{
-		if (auto* runtimeWorld = m_Scene->GetRuntimeWorld())
-		{
-			if (!subscriber.entityGuid.empty())
-				subscriber.runtimeEntity = runtimeWorld->Entities().FindByGuid(subscriber.entityGuid);
-			if (!subscriber.componentGuid.empty())
-				subscriber.runtimeComponent = runtimeWorld->FindComponentByGuid(
-					subscriber.componentGuid,
-					Vans::VansRuntimeComponentType_Script);
-		}
-	}
-	m_EventSubscribers[owner->m_TransformID].push_back(std::move(subscriber));
+	m_EventSubscribers[owner->m_TransformID].push_back(m_ScheduledScripts.back());
 	return true;
 }
 
@@ -5655,7 +5477,7 @@ void VansScriptContext::UnregisterScriptComponent(VansLuaScriptComponent* compon
 		auto& subscribers = it->second;
 		subscribers.erase(
 			std::remove_if(subscribers.begin(), subscribers.end(),
-				[component](const ScriptEventSubscriber& subscriber)
+				[component](const ScriptBinding& subscriber)
 				{
 					return subscriber.component == component;
 				}),
@@ -5679,35 +5501,7 @@ void VansScriptContext::RebuildScriptSchedule()
 	}
 }
 
-bool VansScriptContext::ResolveRuntimeHandles(ScheduledScript& scheduled) const
-{
-	if (!m_Scene)
-		return true;
-	auto* runtimeWorld = m_Scene->GetRuntimeWorld();
-	if (!runtimeWorld)
-		return true;
-
-	if ((!scheduled.runtimeEntity.IsValid() || !runtimeWorld->IsAlive(scheduled.runtimeEntity)) &&
-		!scheduled.entityGuid.empty())
-	{
-		scheduled.runtimeEntity = runtimeWorld->Entities().FindByGuid(scheduled.entityGuid);
-	}
-	if (!scheduled.runtimeEntity.IsValid() || !runtimeWorld->IsAlive(scheduled.runtimeEntity))
-		return false;
-
-	if ((!scheduled.runtimeComponent.IsValid() ||
-		!runtimeWorld->GetComponentHeader(scheduled.runtimeComponent)) &&
-		!scheduled.componentGuid.empty())
-	{
-		scheduled.runtimeComponent = runtimeWorld->FindComponentByGuid(
-			scheduled.componentGuid,
-			Vans::VansRuntimeComponentType_Script);
-	}
-	return scheduled.runtimeComponent.IsValid() &&
-		runtimeWorld->GetComponentHeader(scheduled.runtimeComponent) != nullptr;
-}
-
-bool VansScriptContext::ResolveRuntimeHandles(ScriptEventSubscriber& subscriber) const
+bool VansScriptContext::ResolveRuntimeHandles(ScriptBinding& subscriber) const
 {
 	if (!m_Scene)
 		return true;
@@ -5832,7 +5626,7 @@ void VansScriptContext::DispatchToEntityScripts(std::uint32_t transformID,
 		const auto current = m_EventSubscribers.find(transformID);
 		if (current == m_EventSubscribers.end()) break;
 		const bool registered = std::any_of(current->second.begin(), current->second.end(),
-			[&](const ScriptEventSubscriber& value) { return value.component == subscriber.component; });
+			[&](const ScriptBinding& value) { return value.component == subscriber.component; });
 		if (registered && subscriber.component && ResolveRuntimeHandles(subscriber))
 			callback(*subscriber.component);
 	}
@@ -5841,56 +5635,15 @@ void VansScriptContext::DispatchToEntityScripts(std::uint32_t transformID,
 void VansScriptContext::HandlePhysicsContactEvent(const VansEngine::VansPhysicsContactEvent& event)
 {
 	if (!m_Scene) return;
-	DispatchEventToObject(event, event.transformID_A, event.transformID_B,
-		event.nameB, event.contactPoint, event.contactNormal, event.impulse);
+	// Callbacks can unregister themselves or other scripts while handling a contact.
+	DispatchToEntityScripts(event.transformID_A, [&](VansLuaScriptComponent& script) {
+		script.CallOnContact(event, false);
+	});
 	if (event.type == VansEngine::VansPhysicsContactEventType::CollisionEnter ||
 		event.type == VansEngine::VansPhysicsContactEventType::CollisionExit)
 	{
-		DispatchEventToObject(event, event.transformID_B, event.transformID_A,
-			event.nameA, event.contactPoint, -event.contactNormal, event.impulse);
-	}
-}
-
-void VansScriptContext::DispatchEventToObject(
-	const VansEngine::VansPhysicsContactEvent& event,
-	std::uint32_t selfTransformID,
-	std::uint32_t otherTransformID,
-	const std::string& otherName,
-	const glm::vec3& contactPoint,
-	const glm::vec3& contactNormal,
-	float impulse)
-{
-	auto subscriberIt = m_EventSubscribers.find(selfTransformID);
-	if (subscriberIt == m_EventSubscribers.end())
-		return;
-
-	VansScriptPhysicsEventInfo info;
-	info.otherName = otherName;
-	info.otherTransformID = otherTransformID;
-	info.contactPoint[0] = contactPoint.x;
-	info.contactPoint[1] = contactPoint.y;
-	info.contactPoint[2] = contactPoint.z;
-	info.contactNormal[0] = contactNormal.x;
-	info.contactNormal[1] = contactNormal.y;
-	info.contactNormal[2] = contactNormal.z;
-	info.impulse = impulse;
-
-	for (ScriptEventSubscriber& subscriber : subscriberIt->second)
-	{
-		auto* component = subscriber.component;
-		if (!component) continue;
-		if (!ResolveRuntimeHandles(subscriber))
-			continue;
-		switch (event.type)
-		{
-		case VansEngine::VansPhysicsContactEventType::CollisionEnter:
-			component->CallOnCollisionEnter(info); break;
-		case VansEngine::VansPhysicsContactEventType::CollisionExit:
-			component->CallOnCollisionExit(info); break;
-		case VansEngine::VansPhysicsContactEventType::TriggerEnter:
-			component->CallOnTriggerEnter(info); break;
-		case VansEngine::VansPhysicsContactEventType::TriggerExit:
-			component->CallOnTriggerExit(info); break;
-		}
+		DispatchToEntityScripts(event.transformID_B, [&](VansLuaScriptComponent& script) {
+			script.CallOnContact(event, true);
+		});
 	}
 }

@@ -6,8 +6,6 @@
 
 #include <nlohmann/json.hpp>
 
-#include <utility>
-
 namespace Vans
 {
 	bool VansProjectConfigJsonCodec::DecodeProjectConfig(
@@ -83,10 +81,7 @@ namespace Vans
 
 			config.assetDirectories.clear();
 			if (root.contains("assetDirectories") && root["assetDirectories"].is_object())
-			{
-				for (const auto& item : root["assetDirectories"].items())
-					config.assetDirectories[item.key()] = item.value().get<std::string>();
-			}
+				root.at("assetDirectories").get_to(config.assetDirectories);
 
 			config.plugins = root.value("plugins", std::vector<std::string>{});
 			if (!VansPluginHost::ValidateIds(config.plugins, error))
@@ -100,8 +95,7 @@ namespace Vans
 					error = "/scriptSearchPaths must be an array";
 					return false;
 				}
-				for (const auto& value : paths)
-					config.scriptSearchPaths.push_back(value.get<std::string>());
+				paths.get_to(config.scriptSearchPaths);
 			}
 			if (!VansProjectConfigValidator::NormalizeScriptSearchPaths(config.scriptSearchPaths, error))
 				return false;
@@ -138,15 +132,14 @@ namespace Vans
 		root["audioSettings"] = config.audioSettings;
 		root["collisionLayerSettings"] = config.collisionLayerSettings;
 
-		nlohmann::json directories = nlohmann::json::object();
-		for (const auto& item : config.assetDirectories)
-			directories[item.first] = item.second;
-		root["assetDirectories"] = directories;
+		root["assetDirectories"] = config.assetDirectories;
 
 		root["scriptSearchPaths"] = config.scriptSearchPaths;
 		if (!config.plugins.empty()) root["plugins"] = config.plugins;
 		return root;
 	}
+
+	NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(RecentProjectEntry, name, path, lastOpened, engineVersion)
 
 	bool VansProjectConfigJsonCodec::DecodeRecentProjects(
 		const nlohmann::json& root,
@@ -157,17 +150,29 @@ namespace Vans
 		entries.clear();
 		try
 		{
-			if (root.contains("recentProjects") && root["recentProjects"].is_array())
+			const auto& items = root.at("recentProjects");
+			static const nlohmann::json fields = RecentProjectEntry{};
+			bool readOnly = root.contains("version") || root.contains("schemaVersion");
+			for (const auto& item : items)
 			{
-				for (const auto& item : root["recentProjects"])
+				if (item.at("path").get_ref<const std::string&>().find('\0') != std::string::npos)
 				{
-					RecentProjectEntry entry;
-					entry.name = item.value("name", "");
-					entry.path = item.value("path", "");
-					entry.lastOpened = item.value("lastOpened", "");
-					entry.engineVersion = item.value("engineVersion", "");
-					entries.push_back(std::move(entry));
+					error = "Invalid recent project path";
+					return false;
 				}
+				for (const auto& field : item.items())
+					readOnly |= !fields.contains(field.key());
+			}
+			if (root.contains("maxRecentCount") && !root["maxRecentCount"].is_number_integer())
+			{
+				error = "Invalid maxRecentCount";
+				return false;
+			}
+			entries = items.get<std::vector<RecentProjectEntry>>();
+			if (readOnly)
+			{
+				error = "Unrecognized recent project format, preserving original file";
+				return false;
 			}
 		}
 		catch (const nlohmann::json::exception& exception)
@@ -178,24 +183,8 @@ namespace Vans
 		return true;
 	}
 
-	nlohmann::json VansProjectConfigJsonCodec::EncodeRecentProjects(
-		const std::vector<RecentProjectEntry>& entries,
-		int maxRecentCount)
+	nlohmann::json VansProjectConfigJsonCodec::EncodeRecentProjects(const std::vector<RecentProjectEntry>& entries)
 	{
-		nlohmann::json array = nlohmann::json::array();
-		for (const RecentProjectEntry& entry : entries)
-		{
-			nlohmann::json item;
-			item["name"] = entry.name;
-			item["path"] = entry.path;
-			item["lastOpened"] = entry.lastOpened;
-			item["engineVersion"] = entry.engineVersion;
-			array.push_back(std::move(item));
-		}
-
-		nlohmann::json root;
-		root["recentProjects"] = std::move(array);
-		root["maxRecentCount"] = maxRecentCount;
-		return root;
+		return entries;
 	}
 }

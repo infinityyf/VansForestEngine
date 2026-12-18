@@ -49,6 +49,7 @@
 #include "VansFrameSubmitOrchestrator.h"
 #include "VansPipelineCacheService.h"
 #include "VansShader.h"
+#include "VansVKUIRenderer.h"
 #include "../RayTracingCore/VansRayTracing.h"
 #include "../RayTracingCore/VansRayTracingGeometry.h"
 #include <vector>
@@ -186,6 +187,8 @@ namespace VansGraphics
 		// Backend-owned value copy. Never retain the producer packet or scene pointers
 		// across the main-thread -> render-backend boundary.
 		VansRenderViewSnapshot m_CurrentRenderView{};
+		VansRuntime::VansUIFrameList m_UIFrames;
+		VansVKUIRenderer m_UIRenderer;
 		VansRenderSceneFrameSnapshot m_CurrentRenderSceneSnapshot{};
 		VansCascadeShadowDrawPlan m_CurrentCascadeShadowDrawPlan;
         VansWorldShadowCache m_WorldShadowCache;
@@ -355,7 +358,7 @@ namespace VansGraphics
 		bool StageRenderRuntimeConfig(const VansRenderRuntimeConfig& config,
 			VansVKImage* preparedOutput, std::string& error);
 		VansUpscalerSelectionChange RequestUpscalerConfig(const VansUpscalerConfig& config,
-			const VansRenderOutputConfig& output, bool allowFsrFallback = true);
+			const VansRenderOutputConfig& output, const VansRenderRuntimeConfig* project = nullptr);
 		bool ApplyCommandRecordingSettings(bool parallelEnabled, uint32_t framesInFlight, bool asyncComputeEnabled);
 		bool ApplyTransparencyConfigAtSafePoint(const VansTransparencyConfig& config, std::string& error);
 		bool RecoverFailedFSRAtSafePoint(std::string& error);
@@ -382,11 +385,11 @@ namespace VansGraphics
         bool RequestSkyLightingRebuild(VansScene& scene);
         Vans::VansSkyLightingRebuildState GetSkyLightingRebuildState(std::uint64_t sceneEpoch) const;
 
-		/// 运行时 UI pass（Noesis → FSR 输出图像）
+		/// 运行时 UI pass（最终显示图像）
 		void BeginSceneUIRenderPass();
 		void EndSceneUIRenderPass();
 
-		/// 返回 Scene UI pass 的 VkRenderPass 句柄，供 Noesis RenderDevice 懒编译 PSO 使用
+		/// 返回 Scene UI pass 的 VkRenderPass 句柄，供界面图形管线使用
 		VkRenderPass GetSceneUIRenderPassHandle();
 
 		/// Return the final display-processed image for editor sampling.
@@ -658,10 +661,8 @@ namespace VansGraphics
 		bool RecordDecalPassParallel(VansRenderPassManager* renderPassManager, VansVKCommandBuffer& commandBuffer, int framebufferIndex);
 
 		// 拆分后的渲染 pass：
-		//   DrawSceneRawOpaqueLighting — Deferred 只写入未经大气的 RawOpaqueSceneColor
 		//   DrawSceneTransparentPost — ForwardOpaquePreAtmosphere + Transparent + Particles + PostProcess（读 SceneColor，写 PostProcess 输出）
 		// 大气合成随后写 SceneColor，透明、水面和头发只消费合成后的颜色。
-		void DrawSceneRawOpaqueLighting(VansRenderPassManager* renderPassManager, VansVKCommandBuffer& commandBuffer);
 		void DrawSceneTransparentPost(VansRenderPassManager* renderPassManager, VansVKCommandBuffer& commandBuffer);
         void PrepareCloudPrefixQueryInputs(VansRenderPassManager* renderPassManager, VansVKCommandBuffer& commandBuffer);
         void RequestHairDebugPreview() { m_Hair.RequestDebugPreview(); }
@@ -1131,7 +1132,7 @@ namespace VansGraphics
 
 	private :
 
-		bool PrepareVulkanLibrary();
+		bool PrepareVulkanSurface(bool allowStreamline);
 
 #ifdef _DEBUG
 		static VkDebugUtilsMessengerCreateInfoEXT MakeDebugMessengerCreateInfo();
@@ -1140,18 +1141,11 @@ namespace VansGraphics
 #endif
 
 	private:
-		//get call avaliable extensions
-		bool CheckAvaliableInstanceExtensions(std::vector<VkExtensionProperties>& available_extensions);
-
-		bool CheckAvaliableDeviceExtensions(VkPhysicalDevice device, std::vector<VkExtensionProperties>& available_extensions);
-
-		bool IsExtensionSupported(const std::vector<VkExtensionProperties>& available_extensions, char const* desire_extension);
-
 		void RequestDeviceQueue(uint32_t queue_family_index, uint32_t queue_index, VkQueue& queue);
 
 		bool CreateVulkanInstance(std::vector<char const*>& desired_extensions);
 
-		bool CreateVulkanLogicDevice();
+		bool CreateVulkanLogicDevice(bool& extensionRejected);
 
 		bool InitVulkanLogicDevice();
 
@@ -1159,7 +1153,7 @@ namespace VansGraphics
 
 		bool DestroyVulkanInstance();
 
-		bool VulkanSetUp(VkExtent2D resolution);
+		bool VulkanSetUp();
 
 		bool VulkanDestroy();
 
@@ -1173,7 +1167,7 @@ namespace VansGraphics
 	public:
 		VansVKDevice(VkExtent2D resolution, INativeWindowProvider* nativeWindowProvider = nullptr,
 			VansPresentationMode presentationMode = VansPresentationMode::Window,
-			bool requirePresentCompletion = false);
+			bool requirePresentCompletion = false, VkPresentModeKHR presentMode = VK_PRESENT_MODE_MAILBOX_KHR);
 		~VansVKDevice() override;
 
 		bool IsInitialized() const { return m_VulkanInitialized; }

@@ -119,11 +119,10 @@ namespace
     }
     struct OutputDirectory
     {
-        const std::filesystem::path path = std::filesystem::current_path() / "LOG" /
+        const std::filesystem::path path = std::filesystem::temp_directory_path() /
             ("RP-" + std::to_string(GetCurrentProcessId()) + "-" + std::to_string(GetTickCount64()));
         OutputDirectory()
         {
-            std::filesystem::create_directories(path.parent_path());
             Check(std::filesystem::create_directory(path), "Test output directory already exists");
         }
         OutputDirectory(const OutputDirectory&) = delete;

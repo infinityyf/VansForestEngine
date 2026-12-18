@@ -120,7 +120,7 @@ namespace VansGraphics { class VansAnimationController; }
 namespace VansGraphics { class VansVegetationCollection; struct GIVoxelSource; }
 namespace VansGraphics { class VansPcgSplineFieldResources; }
 
-namespace VansGraphics { class VansVKCommandBuffer; }
+namespace VansGraphics { class VansVKCommandBuffer; class VansPipelineBuild; }
 
 class VansScriptObject;
 class VansScriptVehicleComponent;
@@ -1729,7 +1729,9 @@ namespace VansGraphics
 
 
 
-		void DeferredShading();
+		void PrewarmDeferredShading(VkDevice& device, GlobalStateData state, VansPipelineBuild (&build)[2]);
+		void PrewarmTransparentShading(VkDevice& device, GlobalStateData state, VansPipelineBuild& build);
+		void DeferredShading(VansVKCommandBuffer& cmd, GlobalStateData state);
 
 
 

@@ -17,7 +17,8 @@ template<class T> void Append(std::string& bytes, T value)
 }
 }
 
-bool VansWritePak(const std::filesystem::path& path, const VansPakInputs& inputs, int zstdLevel, std::string& error)
+bool VansWritePak(const std::filesystem::path& path, const VansPakInputs& inputs, int zstdLevel,
+    VansDirectoryMount& check, std::string& error)
 {
     using namespace PakFormat;
     try
@@ -80,7 +81,6 @@ bool VansWritePak(const std::filesystem::path& path, const VansPakInputs& inputs
         stream.close();
 
         // Verify even shared blocks byte-for-byte. A hash collision or changing input aborts staging.
-        VansDirectoryMount check;
         if (auto issue = VansMountPackage(path.parent_path(), path.filename(), check))
             throw std::runtime_error(issue.Message());
         std::string restored(BlockSize, 0);

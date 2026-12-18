@@ -20,7 +20,7 @@ namespace VansEngine
 {
     // Playback unit for one audio asset.
     //
-    // Each node wraps one OpenAL source and either one static buffer or a streaming buffer ring.
+    // Static library assets share their buffer with bindings, without reserving a playback source.
     // Open(), Close(), Tick(), and transport controls are expected to run on the main thread.
     class VansMediaDecodeSession;
 
@@ -34,6 +34,7 @@ namespace VansEngine
         VansAudioNode& operator=(const VansAudioNode&) = delete;
 
         bool Open(const VansAudioProperties& props, Vans::VansReadFileLease input = {});
+        bool LoadStaticAsset(const VansAudioProperties& props, Vans::VansReadFileLease input);
         void Close();
 
         VansAudioVoiceKind GetKind() const override
@@ -74,6 +75,7 @@ namespace VansEngine
         AudioPCMChunk DecodeNextChunk();
         Vans::VansReadFileLease m_Input;
         bool OpenStatic();
+        bool EnsureStaticSource();
         bool EnsureStreamingReady();
         bool OpenStreaming();
         void SuspendHardwareVoice();
@@ -88,6 +90,7 @@ namespace VansEngine
         static int32_t GetAlFormat(int channels);
     private:
         uint32_t m_StaticBufferId = 0;
+        bool m_StaticAsset = false;
 
         static constexpr int STREAM_BUFFER_COUNT = 4;
         uint32_t m_StreamBuffers[STREAM_BUFFER_COUNT] = {};

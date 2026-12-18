@@ -1899,7 +1899,8 @@ bool RunEditorPresentationGpuContractTests()
         Check(device->GetSurface().m_VansVKImageCount == 0, "Offscreen output created a host swapchain");
         Validation validation(*device);
         {
-            VansTests::ScenePreviewFixture fixture(*device);
+            auto fixtureOwner = std::make_unique<VansTests::ScenePreviewFixture>(*device);
+            auto& fixture = *fixtureOwner;
             fixture.Load(project, {}, true);
             Check(fixture.api.GetPlayState() == Vans::EditorAPI::EnginePlayState::Edit,
                 "Output contract must remain in Editor mode");

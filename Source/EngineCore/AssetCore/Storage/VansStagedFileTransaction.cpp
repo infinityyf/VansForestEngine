@@ -27,6 +27,7 @@ struct VansOwnedFileIdentity
     ULONGLONG index;
     ULONGLONG size;
     ULONGLONG lastWrite;
+    bool readOnly;
 
     bool operator==(const VansOwnedFileIdentity& other) const
     {
@@ -78,7 +79,8 @@ public:
         return VansOwnedFileIdentity{ info.dwVolumeSerialNumber,
             combine(info.nFileIndexHigh, info.nFileIndexLow),
             combine(info.nFileSizeHigh, info.nFileSizeLow),
-            combine(info.ftLastWriteTime.dwHighDateTime, info.ftLastWriteTime.dwLowDateTime) };
+            combine(info.ftLastWriteTime.dwHighDateTime, info.ftLastWriteTime.dwLowDateTime),
+            (info.dwFileAttributes & FILE_ATTRIBUTE_READONLY) != 0 };
     }
 
 private:
@@ -155,6 +157,11 @@ bool MoveFileWithoutReplace(const std::filesystem::path& from, const std::filesy
     std::optional<VansOwnedFileIdentity> identity;
     if (!CheckIdentity(handle, from, expected, identity, error))
         return false;
+    if (expectedTarget && identity->readOnly)
+    {
+        error = "Cannot replace read-only document: " + from.u8string();
+        return false;
+    }
     if (expectedTarget && !MatchesExpectedTarget(handle, *identity, *expectedTarget))
     {
         error = "Document changed on disk after it was loaded: " + from.u8string();

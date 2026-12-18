@@ -235,6 +235,8 @@ namespace VansGraphics
 			} },
 			{ VAN_DEFERRED, {
 				{ VansPass::DEFERRED, "Deferred" },
+				{ VansPass::THIN, "DeferredThin" },
+				{ VansPass::PROBE_VIEW, "DeferredProbe" },
 			} },
 			{ VAN_POST_PROCESS, {
 				{ VansPass::POST_PROCESS, "Postprocess" },

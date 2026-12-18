@@ -39,6 +39,7 @@ namespace Vans
 		std::uint32_t forceVisibleFramesAfterChange = 1;
 		std::uint32_t refreshCulledEveryNFrames = 30;
 		float maxScreenCoverageForCull = 0.65f;
+		void Normalize();
 	};
 
 	class VansProjectSettings
@@ -69,35 +70,27 @@ namespace Vans
 			std::string& error) const;
 		const VansProjectUpscalerSettings& GetUpscalerSettings() const
 		{
-			return m_UpscalerSettings;
+			return m_Render.upscaler;
 		}
 		bool SetUpscalerSettings(
 			const VansProjectUpscalerSettings& settings,
 			std::string* error = nullptr);
-		const VansProjectCommandRecordingSettings& GetCommandRecordingSettings() const { return m_CommandRecordingSettings; }
-		const VansProjectRenderOutputSettings& GetRenderOutputSettings() const { return m_RenderOutputSettings; }
+		const VansProjectCommandRecordingSettings& GetCommandRecordingSettings() const { return m_Render.commandRecording; }
+		const VansProjectRenderOutputSettings& GetRenderOutputSettings() const { return m_Render.output; }
 		const std::vector<VansAssetGuid>& GetProjectRenderPasses() const { return m_ProjectRenderPasses; }
 		VansTextureStreamingMode GetTextureStreamingMode() const { return m_TextureStreaming; }
 		bool SetRenderResourceSettings(VansTextureStreamingMode mode, std::vector<VansAssetGuid> passes, std::string& error);
-		const VansProjectAtmosphereQualitySettings& GetAtmosphereQualitySettings() const { return m_AtmosphereQualitySettings; }
-		const VansProjectNearMediaQualitySettings& GetNearMediaQualitySettings() const { return m_NearMediaQualitySettings; }
-		const VansProjectCloudShadowQualitySettings& GetCloudShadowQualitySettings() const { return m_CloudShadowQualitySettings; }
-		const VansProjectTransparencySettings& GetTransparencySettings() const { return m_TransparencySettings; }
+		const VansProjectAtmosphereQualitySettings& GetAtmosphereQualitySettings() const { return m_Render.atmosphere; }
+		const VansProjectNearMediaQualitySettings& GetNearMediaQualitySettings() const { return m_Render.nearMedia; }
+		const VansProjectCloudShadowQualitySettings& GetCloudShadowQualitySettings() const { return m_Render.cloudShadow; }
+		const VansProjectTransparencySettings& GetTransparencySettings() const { return m_Render.transparency; }
 		bool SetTransparencySettings(const VansProjectTransparencySettings& settings, std::string& error);
 		bool SetRenderOutputSettings(
 			const VansProjectRenderOutputSettings& settings,
 			std::string* error = nullptr);
 		VansGraphics::VansRenderRuntimeConfig GetRenderRuntimeConfig() const
 		{
-			return {
-				m_UpscalerSettings,
-				m_CommandRecordingSettings,
-				m_RenderOutputSettings,
-				m_AtmosphereQualitySettings,
-				m_NearMediaQualitySettings,
-				m_CloudShadowQualitySettings,
-				m_TransparencySettings
-			};
+			return m_Render;
 		}
 		bool SetCommandRecordingSettings(
 			bool parallelEnabled,
@@ -111,15 +104,9 @@ namespace Vans
 private:
 		VansEngine::VansPhysicsTiming m_PhysicsTiming;
 		std::unordered_map<std::string, std::vector<std::string>> m_PhysicsQueryProfiles;
-		VansProjectUpscalerSettings m_UpscalerSettings;
-		VansProjectCommandRecordingSettings m_CommandRecordingSettings;
-		VansProjectRenderOutputSettings m_RenderOutputSettings;
+		VansGraphics::VansRenderRuntimeConfig m_Render;
 		std::vector<VansAssetGuid> m_ProjectRenderPasses;
 		VansTextureStreamingMode m_TextureStreaming = VansTextureStreamingMode::Disabled;
-		VansProjectAtmosphereQualitySettings m_AtmosphereQualitySettings;
-		VansProjectNearMediaQualitySettings m_NearMediaQualitySettings;
-		VansProjectCloudShadowQualitySettings m_CloudShadowQualitySettings;
-		VansProjectTransparencySettings m_TransparencySettings;
 		VansProjectMainCameraHiZCullSettings m_MainCameraHiZCullSettings;
 		VansCameraLensLimits m_CameraLensLimits;
 		VansNavigationSettings m_NavigationSettings;

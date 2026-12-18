@@ -1,6 +1,9 @@
 #include "VansEnginePaths.h"
+#include "VansPathResolver.h"
 
 #include "../IOCore/VansReadFile.h"
+#include "../Util/VansUserPaths.h"
+#include <cstdlib>
 #include <Windows.h>
 
 #include <array>
@@ -8,6 +11,25 @@
 
 namespace Vans
 {
+std::filesystem::path LocalUserPath(const std::filesystem::path& relative)
+{
+    const auto local = _wgetenv(L"LOCALAPPDATA");
+    if (!local || !*local || relative.empty() || relative.has_root_path())
+        return {};
+    std::filesystem::path root(local);
+    if (!root.is_absolute())
+        return {};
+    for (const auto& part : std::filesystem::path("ForestEngine") / relative)
+    {
+        if (part == "..") return {};
+        root /= part;
+        const auto flags = GetFileAttributesW(root.c_str());
+        if (flags != INVALID_FILE_ATTRIBUTES && (flags & FILE_ATTRIBUTE_REPARSE_POINT))
+            return {};
+    }
+    return root;
+}
+
 namespace
 {
 bool IsEngineRoot(const std::filesystem::path& candidate)
@@ -17,10 +39,7 @@ bool IsEngineRoot(const std::filesystem::path& candidate)
 
 std::string NormalizeDirectory(const std::filesystem::path& path)
 {
-	std::string normalized = path.lexically_normal().generic_string();
-	if (!normalized.empty() && normalized.back() != '/')
-		normalized.push_back('/');
-	return normalized;
+	return VansPathResolver::NormaliseDirPath(path.lexically_normal().generic_string());
 }
 } // namespace
 

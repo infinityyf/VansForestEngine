@@ -16,31 +16,19 @@ bool VansGraphics::VansTimer::m_IsInitialized = false;
 // 默认冻结：场景加载完成后处于编辑模式，时间不推进
 bool VansGraphics::VansTimer::m_IsPaused = true;
 
-void VansGraphics::VansTimer::Update()
+void VansGraphics::VansTimer::Update(double gapLimit)
 {
     const auto currentTime = Clock::now();
 
     const std::chrono::duration<double> realDelta = currentTime - m_LastFrameTime;
-    m_RealDeltaTime = realDelta.count();
+    // Only the player supplies a discontinuity threshold. Never replay sleep as gameplay.
+    m_RealDeltaTime = gapLimit > 0 && realDelta.count() > gapLimit ? 0.0 : realDelta.count();
     m_LastFrameTime = currentTime;
 
     // 时间被冻结时（编辑/暂停状态），delta 归零并刷新基准时间点
     // 刷新基准点是为了防止恢复后出现一个巨大的跳帧 delta
-    if (m_IsPaused)
-    {
-        m_LastFrameDelta = 0.0;
-        return;
-    }
-
-    if (!m_IsInitialized)
-    {
-        m_LastFrameDelta = 0.0;
-        m_FrameTime = 0.0;
-        m_IsInitialized = true;
-        return;
-    }
-
-    m_LastFrameDelta = m_RealDeltaTime;
+    m_LastFrameDelta = m_IsPaused || !m_IsInitialized ? 0.0 : m_RealDeltaTime;
+    if (!m_IsPaused) m_IsInitialized = true;
     m_FrameTime += m_LastFrameDelta;
 }
 

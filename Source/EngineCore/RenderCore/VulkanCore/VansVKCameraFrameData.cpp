@@ -145,6 +145,7 @@ VansGraphics::VansVKDevice::PrepareRenderSubmission(
 	const VansRenderFramePacket& frame = submission.Frame();
 	VansVKMemoryAllocator::Get().BeginFrame();
 	m_CurrentRenderView = frame.View();
+	m_UIFrames = frame.UI();
     if (m_CameraRenderFrameIndex != 0 &&
         (m_CurrentRenderView.cameraIdentity != m_AcceptedCameraIdentity ||
          m_CurrentRenderView.cameraCutSerial != m_AcceptedCameraCutSerial))

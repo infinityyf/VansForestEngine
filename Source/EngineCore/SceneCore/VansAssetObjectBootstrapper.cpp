@@ -939,7 +939,14 @@ VansAssetObjectBootstrapResult VansAssetObjectBootstrapper::Publish(
 		else if (record.type == VansAssetType::UIXaml)
 			success = EnsurePublished<VansRuntime::VansUIXamlAsset>(record, repository,
 				[&](VansRuntime::VansUIXamlAsset& asset, std::string& loadError)
-				{ return VansFileStorage::ReadAllBytes(record.sourcePath, asset.bytes, loadError) && !asset.bytes.empty(); },
+				{
+					const bool cooked = record.artifactFormat == VansAssetArtifactFormat::Cooked;
+					const auto& path = cooked ? record.artifactPath : record.sourcePath;
+					std::string bytes;
+					if (!VansFileStorage::ReadAllBytes(path, bytes, loadError, VansRuntime::VansUIXamlAsset::MaxBytes)) return false;
+					return cooked ? VansRuntime::VansUIXamlAsset::Decode(bytes, asset, loadError) :
+						VansRuntime::VansUIXamlAsset::Import(path, bytes, asset, loadError);
+				},
 				{}, published, error);
 		else if (VansGameplayAssetSchemaRegistry::IsGameplayAssetType(record.type))
 			success = EnsurePublished<VansGameplayAssetMemoryObject>(record, repository,

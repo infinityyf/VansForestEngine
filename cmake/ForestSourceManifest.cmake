@@ -4,6 +4,25 @@ include_guard(GLOBAL)
 # the same change; configure fails for missing, duplicate, or unowned sources.
 include("${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/IOCore/VansIOSources.cmake")
 
+set(FOREST_UI_FORMAT_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/RuntimeUI/Format/VansUIBlueprint.cpp")
+set(FOREST_UI_COMPILER_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/UICompiler/VansUICompiler.cpp")
+set(FOREST_UI_TEST_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/Source/Tests/ForestUIContractTests.cpp")
+
+set(FOREST_UI_AUTHORING_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/UICompiler/VansUIAuthoring.cpp")
+list(APPEND FOREST_UI_FORMAT_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/RuntimeUI/Format/VansUIAsset.cpp")
+set(FOREST_UI_CORE_SOURCES
+    "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/RuntimeUI/Platform/VansUIWic.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/RuntimeUI/VansUIElementHandle.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/RuntimeUI/VansUIViewModel.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/RuntimeUI/Core/VansUIRetainedDocument.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/RuntimeUI/Core/VansUIStyle.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/RuntimeUI/Core/VansUIInput.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/RuntimeUI/Core/VansUILayout.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/RuntimeUI/Core/VansUIPath.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/RuntimeUI/Core/VansUIPaint.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/RuntimeUI/Platform/VansUIDirectWrite.cpp"
+)
+
 set(FOREST_UPSCALER_BACKEND_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/Graphics/Vulkan/VansStreamlineRuntime.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/RenderCore/VulkanCore/VansVKUpscalerIntegration.cpp"
@@ -16,6 +35,8 @@ set(FOREST_MEDIA_FLAC_SOURCES
 )
 
 set(FOREST_RUNTIME_CORE_SOURCES
+    "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/RenderCore/VulkanCore/VansVKUIRenderer.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/RuntimeUI/Platform/VansUIInputRouter.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/SceneCore/VansScenePostProcessComponentConfig.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/PostProcessCore/VansPostProcessCompositor.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/PhysicsCore/Hair/VansHairSimulation.cpp"
@@ -567,11 +588,6 @@ set(FOREST_RUNTIME_CORE_SOURCES
 	"${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/RenderCore/Timeline/VansRenderPropertyTimelineIntegration.cpp"
 	"${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/RenderCore/Timeline/VansRenderTransformTimelineAccess.cpp"
 	"${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/RuntimeUI/Timeline/VansUITimelineIntegration.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/RuntimeUI/Private/Noesis/VansNoesisDocument.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/RuntimeUI/Private/Noesis/VansNoesisInputAdapter.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/RuntimeUI/Private/Noesis/VansNoesisProviders.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/RuntimeUI/Private/Noesis/VansNoesisRenderDevice.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/RuntimeUI/Private/Noesis/VansNoesisUISystem.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/RuntimeUI/Serialization/VansUIComponentConfigReader.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/RuntimeUI/Serialization/VansUIDocumentLoader.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/RuntimeUI/Serialization/VansUIDocumentValidator.cpp"
@@ -581,12 +597,10 @@ set(FOREST_RUNTIME_CORE_SOURCES
 	"${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/RuntimeUI/VansUIAssetResolver.cpp"
      "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/RuntimeUI/VansUIComponent.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/RuntimeUI/VansUIComponentRegistry.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/RuntimeUI/VansUIElementHandle.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/RuntimeUI/VansUIResourceRegistry.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/RuntimeUI/VansUIScreen.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/RuntimeUI/VansUIScreenManager.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/RuntimeUI/VansUISystem.cpp"
-    "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/RuntimeUI/VansUIViewModel.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/SceneCore/Storage/VansSceneFileStorage.cpp"
      "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/SceneCore/VansPackagedResourcePlan.cpp"
 	"${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/SceneCore/VansAssetObjectBootstrapper.cpp"
@@ -816,6 +830,7 @@ set(FOREST_COOKED_AUDIO_TEST_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/Source/Tests/C
 set(FOREST_PLUGIN_TEST_SOURCES "${CMAKE_CURRENT_SOURCE_DIR}/Source/Tests/PluginContractTests.cpp")
 
 set(FOREST_CONTRACT_TEST_SOURCES
+    "${CMAKE_CURRENT_SOURCE_DIR}/Source/Tests/ForestUIGpuContractTests.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/Tests/PostProcessCompositionContractTests.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/Tests/IOCoreContractTests.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/Tests/AnimationScenePreviewContractTests.cpp"

@@ -38,15 +38,16 @@
 namespace VansGraphics
 {
 	VansVKDevice::VansVKDevice(VkExtent2D resolution, INativeWindowProvider* nativeWindowProvider,
-		VansPresentationMode presentationMode, bool requirePresentCompletion)
+		VansPresentationMode presentationMode, bool requirePresentCompletion, VkPresentModeKHR presentMode)
 	{
+		m_VansVKSurface.requestedPresentMode = presentMode;
 		m_PresentationMode = presentationMode;
 		m_RequirePresentCompletion = requirePresentCompletion;
 		m_RenderWidth = resolution.width;
 		m_RenderHeight = resolution.height;
 		m_GraphicsAPI = GRAPHICS_API::VULKAN;
 		m_NativeWindowProvider = nativeWindowProvider;
-		m_VulkanInitialized = VulkanSetUp(resolution);
+		m_VulkanInitialized = VulkanSetUp();
 	}
 
 	VansVKDevice::~VansVKDevice()
@@ -257,66 +258,39 @@ namespace VansGraphics
 	}
 
 	//get call avaliable extensions
-	bool VansVKDevice::CheckAvaliableInstanceExtensions(std::vector<VkExtensionProperties>& available_extensions)
+	static bool EnumerateExtensions(VkPhysicalDevice device, std::vector<VkExtensionProperties>& extensions)
 	{
-		uint32_t extensions_count = 0;
-		VkResult result = VK_SUCCESS;
-		result = VansGraphics::vkEnumerateInstanceExtensionProperties(nullptr, &extensions_count, nullptr);
-		if ((result != VK_SUCCESS) || (extensions_count == 0))
+		const auto query = [device](uint32_t& count, VkExtensionProperties* values) {
+			return device ? vkEnumerateDeviceExtensionProperties(device, nullptr, &count, values)
+				: vkEnumerateInstanceExtensionProperties(nullptr, &count, values);
+		};
+		uint32_t count = 0;
+		auto result = query(count, nullptr);
+		if (result == VK_SUCCESS && count)
 		{
-			VANS_LOG_ERROR("Could not get the number of Instance extensions.");
-			return false;
-		}
-
-		available_extensions.resize(extensions_count);
-		result = VansGraphics::vkEnumerateInstanceExtensionProperties(nullptr, &extensions_count, &available_extensions[0]);
-		if ((result != VK_SUCCESS) || (extensions_count == 0))
-		{
-			VANS_LOG_ERROR("Could not enumerate Instance extensions.");
-			return false;
-		}
-		return true;
-	}
-
-	bool VansVKDevice::IsExtensionSupported(const std::vector<VkExtensionProperties>& available_extensions, char const* desire_extension)
-	{
-		for (auto& extension : available_extensions)
-		{
-			if (strcmp(extension.extensionName, desire_extension) == 0)
+			extensions.resize(count);
+			result = query(count, extensions.data());
+			if (result == VK_SUCCESS && count)
 			{
-				VANS_LOG("Extension named '" << desire_extension << "' is supported.");
+				extensions.resize(count);
 				return true;
 			}
 		}
-		VANS_LOG_WARN("Extension named '" << desire_extension << "' is not supported.");
+		extensions.clear();
+		VANS_LOG_ERROR("[Vulkan] Cannot enumerate " << (device ? "device" : "instance")
+			<< " extensions, count=" << count << " result=" << result);
 		return false;
+	}
+
+	static bool HasExtension(const std::vector<VkExtensionProperties>& extensions, const char* name)
+	{
+		return std::any_of(extensions.begin(), extensions.end(),
+			[name](const auto& entry) { return std::strcmp(entry.extensionName, name) == 0; });
 	}
 
 	void VansVKDevice::RequestDeviceQueue(uint32_t queue_family_index, uint32_t queue_index, VkQueue& queue)
 	{
 		VansGraphics::vkGetDeviceQueue(m_VansVKLogicDevice, queue_family_index, queue_index, &queue);
-	}
-
-	bool VansVKDevice::CheckAvaliableDeviceExtensions(VkPhysicalDevice device, std::vector<VkExtensionProperties>& available_extensions)
-	{
-		uint32_t extensions_count = 0;
-		VkResult result = VK_SUCCESS;
-		result = VansGraphics::vkEnumerateDeviceExtensionProperties(device, nullptr, &extensions_count, nullptr);
-		if ((result != VK_SUCCESS) || (extensions_count == 0))
-		{
-			VANS_LOG_ERROR("Could not get the number of device extensions.");
-			return false;
-		}
-
-
-		available_extensions.resize(extensions_count);
-		result = VansGraphics::vkEnumerateDeviceExtensionProperties(device, nullptr, &extensions_count, &available_extensions[0]);
-		if ((result != VK_SUCCESS) || (extensions_count == 0))
-		{
-			VANS_LOG_ERROR("Could not enumerate device extensions.");
-			return false;
-		}
-		return true;
 	}
 
 	bool VansVKDevice::WaitForDevice()
@@ -614,25 +588,6 @@ namespace VansGraphics
 		semaphore = VK_NULL_HANDLE;
 	}
 
-	bool VansVKDevice::PrepareVulkanLibrary()
-	{
-		if (!LoadVulkanLibrary())
-		{
-			return false;
-		}
-		if (!LoadVulkanExportedFunction())
-		{
-			return false;
-		}
-		if (!LoadVulkanGlobalLevelFunctions())
-		{
-			return false;
-		}
-
-
-		return true;
-	}
-
 	bool VansVKDevice::CreateVulkanInstance(std::vector<char const*>& desired_extensions)
 	{
 		uint32_t apiVersion = 0;
@@ -644,30 +599,24 @@ namespace VansGraphics
 		VANS_LOG("Vulkan API version: " << VK_VERSION_MAJOR(apiVersion) << "." << VK_VERSION_MINOR(apiVersion) << "." << VK_VERSION_PATCH(apiVersion));
 
 		std::vector<VkExtensionProperties> available_extensions;
-		if (!CheckAvaliableInstanceExtensions(available_extensions))
-		{
+		if (!EnumerateExtensions(VK_NULL_HANDLE, available_extensions))
 			return false;
-		}
 
 		for (auto& extension : desired_extensions)
 		{
-			if (!IsExtensionSupported(available_extensions, extension))
+			if (!HasExtension(available_extensions, extension))
 			{
+				VANS_LOG_WARN("Extension named '" << extension << "' is not supported.");
 				return false;
 			}
+			VANS_LOG("Extension named '" << extension << "' is supported.");
 		}
 
 #ifndef _DEBUG
 		// GPU capture labels are metadata, independent of validation layers.
 		// A driver without debug-utils must still run the Release renderer.
-		for (const VkExtensionProperties& extension : available_extensions)
-		{
-			if (std::strcmp(extension.extensionName, VK_EXT_DEBUG_UTILS_EXTENSION_NAME) == 0)
-			{
-				desired_extensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
-				break;
-			}
-		}
+		if (HasExtension(available_extensions, VK_EXT_DEBUG_UTILS_EXTENSION_NAME))
+			desired_extensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
 #endif
 
 		//application info
@@ -709,7 +658,7 @@ namespace VansGraphics
 		return true;
 	}
 
-    bool VansVKDevice::CreateVulkanLogicDevice()
+    bool VansVKDevice::CreateVulkanLogicDevice(bool& extensionRejected)
     {
         uint32_t count = 0;
         if (vkEnumeratePhysicalDevices(m_VansVKInstance, &count, nullptr) != VK_SUCCESS || !count)
@@ -722,20 +671,26 @@ namespace VansGraphics
         // 优先保留原有可用的光追设备。所有候选失败后才尝试不带 AS 的 SSGI。
         constexpr const char* rtExtensions[] = {VK_KHR_RAY_TRACING_PIPELINE_EXTENSION_NAME,
             VK_KHR_ACCELERATION_STRUCTURE_EXTENSION_NAME, VK_KHR_DEFERRED_HOST_OPERATIONS_EXTENSION_NAME};
-        for (bool trace : {true, false})
-        for (VkPhysicalDevice device : devices)
+        struct Candidate
         {
             VkPhysicalDeviceProperties properties{};
-            vkGetPhysicalDeviceProperties(device, &properties);
+            std::vector<VkExtensionProperties> extensions;
+        };
+        std::vector<Candidate> candidates(devices.size());
+        for (bool trace : {true, false})
+        for (size_t index = 0; index < devices.size(); ++index)
+        {
+            const auto device = devices[index];
+            auto& candidate = candidates[index];
+            auto& properties = candidate.properties;
+            if (!properties.apiVersion) vkGetPhysicalDeviceProperties(device, &properties);
             const auto& limits = properties.limits;
             if (properties.apiVersion < VK_API_VERSION_1_2 || limits.maxColorAttachments < VansGBufferColorAttachmentCount ||
                 limits.maxFragmentOutputAttachments < VansGBufferColorAttachmentCount)
                 continue;
-            std::vector<VkExtensionProperties> available;
-            if (!CheckAvaliableDeviceExtensions(device, available)) continue;
-            const auto supports = [&](const char* name) {
-                return std::any_of(available.begin(), available.end(), [&](const auto& e) { return !std::strcmp(e.extensionName, name); });
-            };
+            auto& available = candidate.extensions;
+            if (available.empty() && !EnumerateExtensions(device, available)) continue;
+            const auto supports = [&](const char* name) { return HasExtension(available, name); };
             std::vector<const char*> required{VK_KHR_SWAPCHAIN_EXTENSION_NAME};
             if (supports("VK_KHR_portability_subset")) continue; // 现有采样器依赖完整 Vulkan 语义。
             if (m_RequirePresentCompletion) required.push_back(VK_EXT_SWAPCHAIN_MAINTENANCE_1_EXTENSION_NAME);
@@ -797,8 +752,8 @@ namespace VansGraphics
                 }
             }
             if (graphics == VK_QUEUE_FAMILY_IGNORED) continue;
-            if (HasWindowPresentation() && !m_VansVKSurface.CheckVulkanSurfaceFormat(
-                device, m_VansVKSurface.m_VansSwapChainCreateParams.desired_surface_format)) continue;
+            if (HasWindowPresentation() && m_VansVKSurface.SelectSurfaceFormat(device) == VK_FORMAT_UNDEFINED)
+                continue;
             uint32_t compute = graphics;
             for (uint32_t i = 0; i < familyCount; ++i)
                 if (i != graphics && families[i].queueCount && (families[i].queueFlags & VK_QUEUE_COMPUTE_BIT))
@@ -830,6 +785,7 @@ namespace VansGraphics
                 info.enabledExtensionCount = static_cast<uint32_t>(enabled.size());
                 info.ppEnabledExtensionNames = enabled.data();
                 const auto result = vkCreateDevice(device, &info, nullptr, &logical);
+                if (result == VK_ERROR_EXTENSION_NOT_PRESENT) extensionRejected = true;
                 if (result == VK_SUCCESS && logical) return true;
                 VANS_LOG_WARN("[Vulkan] " << properties.deviceName << " RT=" << trace << " Query=" << query.rayQuery
                     << " budget=" << budget << " calibrated=" << bool(calibrated) << " create failed: " << result);
@@ -882,7 +838,6 @@ namespace VansGraphics
                 << " queues=" << graphics << "/" << compute << " timeline=" << m_TimelineSemaphore << " budget=" << budget);
             return true;
         }
-        VANS_LOG_ERROR("[Vulkan] No compatible Vulkan 1.2 device for the active surface");
         return false;
     }
 
@@ -1028,9 +983,6 @@ namespace VansGraphics
 			ClearTextureStreamingAtIdle();
 			m_FrameQueueTimelines.Shutdown();
 			VANS_LOG("[VansVKDevice] Shutdown stage: submit orchestrator released");
-			// Persist cache entries before shader-owned pipeline objects are released.
-			m_PipelineCacheService.Flush(VansPipelineCacheFlushReason::Shutdown);
-			VANS_LOG("[VansVKDevice] Shutdown stage: pipeline cache flushed");
 		}
 
         // 退役代际必须先释放其 Shader 管线变体，不能延后到 VulkanDestroy。
@@ -1042,7 +994,7 @@ namespace VansGraphics
 		VANS_LOG("[VansVKDevice] Shutdown stage: loaded shader assets released");
 		VansPipelineRegistry::Get().Clear();
 		VANS_LOG("[VansVKDevice] Shutdown stage: pipeline registry cleared");
-		m_PipelineCacheService.Shutdown();
+		m_PipelineCacheService.Shutdown(m_DeviceLost);
 		VANS_LOG("[VansVKDevice] Shutdown stage: pipeline cache released");
 
 		VansVKDescriptorManager::GetInstance()->DestroyDescriptorPool();
@@ -1082,18 +1034,10 @@ namespace VansGraphics
 		return true;
 	}
 
-	bool VansVKDevice::VulkanSetUp(VkExtent2D resolution)
+	bool VansVKDevice::PrepareVulkanSurface(bool allowStreamline)
 	{
-		// This is intentionally optional. When launched normally there is no
-		// RenderDoc dependency; when RenderDoc injected its DLL, configure its API
-		// before creating the Vulkan instance.
-		VansRenderDocCapture::Get().Initialize();
-
-		if (!PrepareVulkanLibrary())
-		{
+		if (!LoadVulkanLibrary(allowStreamline) || !LoadVulkanExportedFunction() || !LoadVulkanGlobalLevelFunctions())
 			return false;
-		}
-
 		std::vector<char const*> desired_instance_extrensions =
 		{
 			VK_KHR_SURFACE_EXTENSION_NAME,
@@ -1115,20 +1059,10 @@ namespace VansGraphics
 			desired_instance_extrensions.push_back(VK_EXT_SURFACE_MAINTENANCE_1_EXTENSION_NAME);
 		}
 
-		if (!CreateVulkanInstance(desired_instance_extrensions))
-		{
+		if (!CreateVulkanInstance(desired_instance_extrensions) ||
+			!LoadVulkanInstanceLevelFunctions(m_VansVKInstance) ||
+			!LoadVulkanInstanceLevelFunctionFromExtension(m_VansVKInstance, desired_instance_extrensions))
 			return false;
-		}
-
-		if (!LoadVulkanInstanceLevelFunctions(m_VansVKInstance))
-		{
-			return false;
-		}
-
-		if (!LoadVulkanInstanceLevelFunctionFromExtension(m_VansVKInstance, desired_instance_extrensions))
-		{
-			return false;
-		}
 
 #ifdef _DEBUG
 		SetupDebugMessenger();
@@ -1154,8 +1088,32 @@ namespace VansGraphics
 				static_cast<GLFWwindow*>(m_NativeWindowProvider->GetNativeWindowHandle()))));
 #endif
 
-		if (!CreateVulkanLogicDevice())
-			return false;
+		return true;
+	}
+
+	bool VansVKDevice::VulkanSetUp()
+	{
+		// Configure an injected RenderDoc before the first Vulkan instance.
+		VansRenderDocCapture::Get().Initialize();
+		for (bool allowStreamline : {true, false})
+		{
+			if (!PrepareVulkanSurface(allowStreamline))
+				return false;
+			bool extensionRejected = false;
+			if (CreateVulkanLogicDevice(extensionRejected))
+				break;
+
+			// An interposer can require extensions absent from the engine's request.
+			// Exhaust both device passes first. Never mix dispatch tables or reuse the surface.
+			const bool retry = allowStreamline && extensionRejected && VansStreamlineRuntime::Get().IsInitialized();
+			VulkanDestroy();
+			if (!retry)
+			{
+				VANS_LOG_ERROR("[Vulkan] No compatible Vulkan 1.2 device for the active surface");
+				return false;
+			}
+			VANS_LOG_WARN("[Vulkan] Required extension rejected with Streamline, retrying the system loader");
+		}
 		VansStreamlineRuntime::Get().RefreshDeviceCapabilities(m_VansVKPhysicalDevice);
 
 		// Pipeline cache persistence is an optional optimization. Failure must not
@@ -1165,10 +1123,16 @@ namespace VansGraphics
 			VANS_LOG_WARN("[PipelineCache] Persistent cache disabled for this run");
 		}
 
-		if (HasWindowPresentation() &&
-			!m_VansVKSurface.CreateVulkanSwapChain(m_VansVKPhysicalDevice, m_VansVKLogicDevice))
+		if (HasWindowPresentation())
 		{
-			return false;
+			int width = 0, height = 0;
+			glfwGetFramebufferSize(static_cast<GLFWwindow*>(m_NativeWindowProvider->GetNativeWindowHandle()), &width, &height);
+			if (width <= 0 || height <= 0 || !m_VansVKSurface.CreateVulkanSwapChain(
+				m_VansVKPhysicalDevice, m_VansVKLogicDevice, {uint32_t(width), uint32_t(height)}))
+			{
+				VulkanDestroy();
+				return false;
+			}
 		}
 
 		if (!InitVulkanLogicDevice())
@@ -1242,19 +1206,22 @@ namespace VansGraphics
 
 	bool VansVKDevice::VulkanDestroy()
 	{
-		DrainDeferredDeletesAfterDeviceIdle();
-        if (m_TransparencyCapture.GetLayout() || m_TransparencyCapture.GetMeasurementLayout() ||
-            m_TransparencyResolve.layout || m_TemporalSurface.HasResources())
-            DestroyTransparencyResources();
-		// Normal shutdown already released these on the render thread. Keep this
-		// idempotent fallback for construction failures before RenderThread startup.
-		CleanupUpscalerResources();
+		if (m_VansVKLogicDevice)
+		{
+			DrainDeferredDeletesAfterDeviceIdle();
+	        if (m_TransparencyCapture.GetLayout() || m_TransparencyCapture.GetMeasurementLayout() ||
+	            m_TransparencyResolve.layout || m_TemporalSurface.HasResources())
+	            DestroyTransparencyResources();
+			// Normal shutdown already released these on the render thread. Keep this
+			// idempotent fallback for construction failures before RenderThread startup.
+			CleanupUpscalerResources();
+		}
 		VansStreamlineRuntime::Get().ShutdownBeforeVulkan();
 		{
 			m_VansVKSurface.DestroyVulkanSwapChain(m_VansVKLogicDevice);
 			m_VansVKSurface.DestroyVulkanPresentSurface(m_VansVKInstance);
 		}
-		DestroyVulkanLogicDevice();
+		if (m_VansVKLogicDevice) DestroyVulkanLogicDevice();
 #ifdef _DEBUG
 		DestroyDebugMessenger();
 #endif

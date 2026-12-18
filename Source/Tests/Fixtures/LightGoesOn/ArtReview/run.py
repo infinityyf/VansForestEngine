@@ -6,7 +6,6 @@ sys.dont_write_bytecode=True
 W=Path('D:/WorkSpace/ForestEngine')
 M=W/'LightGoesOnSliceDemoProject'
 INPUTS=Path(__file__).resolve().parent/'Inputs'
-F=W/'RuntimeSnapshots/RendererD5_Scene280_20261204'
 SOURCE=W/'ForestEngine/ForestEngine'
 E=W/'EngineDoc/07_Evidence/Projects/LightGoesOnRefinement_20261203'
 sys.path.insert(0,str(Path(__file__).resolve().parents[1]/'Shadow308'))
@@ -20,8 +19,8 @@ def main():
  p.add_argument('--candidate',type=Path)
  p.add_argument('--stage-project',required=True,type=Path)
  p.add_argument('--baseline-manifest',required=True,type=Path)
- p.add_argument('--engine-root',type=Path,default=F)
- p.add_argument('--editor-sha',default='d5cc3c85677486ddcb24089c8305871797992a1f268b3ac1b7756db12c3be37f')
+ p.add_argument('--engine-root',type=Path,required=True)
+ p.add_argument('--editor-sha',required=True)
  p.add_argument('--output',required=True,type=Path)
  p.add_argument('--execute',action='store_true')
  a=p.parse_args();out=a.output.resolve();S=a.stage_project.resolve(strict=True);engine=a.engine_root.resolve(strict=True)

@@ -36,8 +36,7 @@ namespace VansGraphics
             return a.priority < b.priority;
         });
 
-        VkPhysicalDeviceProperties properties{};
-        vkGetPhysicalDeviceProperties(m_Device.GetPhysicalDevice(), &properties);
+        const auto& properties = m_Device.GetDeviceProperties();
         const auto maxBytes = std::min(MaxBufferBytes, VkDeviceSize(properties.limits.maxStorageBufferRange));
         const auto axis = static_cast<uint32_t>(std::clamp(std::ceil(terrainSize / GridCellMeters),
             1.0f, float(GridMaxAxis)));

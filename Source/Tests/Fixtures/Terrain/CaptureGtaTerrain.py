@@ -45,7 +45,7 @@ def main():
             user.EnumWindows(callback(close),0)
             try:process.wait(timeout=20)
             except subprocess.TimeoutExpired:process.terminate();process.wait(timeout=20)
-        log=ENGINE/'LOG/ForestEngine.log'
+        log=out/'stdout.log'
         if log.exists():shutil.copy2(log,out/'ForestEngine.log')
         text=(out/'ForestEngine.log').read_text(encoding='utf-8-sig',errors='replace') if (out/'ForestEngine.log').exists() else ''
         event=out/'events/gi_event_report.json'

@@ -14,7 +14,6 @@ public:
         const std::filesystem::path& output, bool overwrite, std::string& error);
     ~VansPackagePublication();
 
-    bool CreateStage(std::string& error);
     bool Publish(std::string& error);
     const std::filesystem::path& StagePath() const { return m_Stage; }
 
@@ -33,6 +32,5 @@ private:
     std::filesystem::path m_Journal;
     std::unique_ptr<Lock> m_Lock;
     bool m_Overwrite;
-    bool m_StageCreated = false;
 };
 }

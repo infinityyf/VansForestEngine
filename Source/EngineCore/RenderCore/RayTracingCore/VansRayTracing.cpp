@@ -1538,7 +1538,10 @@ void VansGraphics::VansRayTracing::RecordWorldProbeInvalidation(VansVKCommandBuf
         barrier.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_TRANSFER_READ_BIT;
         command.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,{barrier});
         // 不让已录制请求在后续帧重复清空历史；提交结果仍由既有事务确认。
-        recorded.swap(cleared);
+        if (m_State->m_GIRecordingFence)
+            recorded.swap(cleared);
+        else
+            cleared.clear();
     }
 }
 
@@ -2630,18 +2633,10 @@ void VansGraphics::VansRayTracing::AppendFrameResources(VansFrameSubmitNode& nod
             update ? VansGIWorldFrameAccess::Lighting : VansGIWorldFrameAccess::Sample);
 }
 
-void VansGraphics::VansRayTracing::DispatchRayTracing(VansVKDevice* device, VansVKCommandBuffer* commandBuffer, VansScene* scene)
+void VansGraphics::VansRayTracing::RecordGIProbeInputs(VansVKDevice* device, VansVKCommandBuffer* commandBuffer)
 {
     if (!m_State->m_RTResourcesReady || m_State->m_GIRegions.empty())
-    {
         return;
-    }
-
-    const auto queueLane = device->IsAsyncComputeEnabled()
-        ? Vans::VansGpuQueueLane::Compute : Vans::VansGpuQueueLane::Graphics;
-    VansVKRayTracingPipeline* vansPipeline = m_OffscreenRayPipeline.get();
-    if (!vansPipeline && m_State->hasHardwareGeometry)
-        vansPipeline = m_State->m_VansRayTracingShader->GetRayTracingPipeline(device, {m_State->m_RayTracingSetLayout});
     static_assert(VansGIProbeFrameWork{}.regions.size()==kGIMaximumRegionCount);
     auto& recorded=m_State->m_RecordedGIFrameWork;
     const float surfaceContentChange=recorded.surfaceContentChange;
@@ -2719,6 +2714,23 @@ void VansGraphics::VansRayTracing::DispatchRayTracing(VansVKDevice* device, Vans
     for(uint32_t index=0;index<m_State->m_GIRegions.size();++index)
     {auto& work=recorded.regions[index];const auto& region=m_State->m_GIRegions[index];
         work.stableId=region.resolved.stableId;work.physicalProbes=region.physicalProbeCount;}
+}
+
+void VansGraphics::VansRayTracing::DispatchRayTracing(VansVKDevice* device, VansVKCommandBuffer* commandBuffer, VansScene* scene)
+{
+    if (!m_State->m_RTResourcesReady || m_State->m_GIRegions.empty())
+    {
+        return;
+    }
+    if (!m_State->m_GIRecordingFence)
+        throw std::logic_error("GI queue frame was not prepared");
+    RecordGIProbeInputs(device, commandBuffer);
+    auto& recorded = m_State->m_RecordedGIFrameWork;
+    const auto queueLane = device->IsAsyncComputeEnabled()
+        ? Vans::VansGpuQueueLane::Compute : Vans::VansGpuQueueLane::Graphics;
+    VansVKRayTracingPipeline* vansPipeline = m_OffscreenRayPipeline.get();
+    if (!vansPipeline && m_State->hasHardwareGeometry)
+        vansPipeline = m_State->m_VansRayTracingShader->GetRayTracingPipeline(device, {m_State->m_RayTracingSetLayout});
     // All layout/instance/world uploads precede the current-frame bias measurement.
     if (m_State->settings.mode == VansGIMode::FixedWorldDDGI)
         device->UpdateGIReceiverBias(*commandBuffer);

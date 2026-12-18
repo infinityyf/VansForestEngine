@@ -7,7 +7,6 @@
 
 #include <algorithm>
 #include <cctype>
-#include <iostream>
 #include <utility>
 
 namespace Vans
@@ -31,26 +30,50 @@ namespace Vans
     {
         VANS_ASSERT_MAIN_THREAD();
         if (!window) return;
-        if (m_Initialized)
+        if (m_CallbackWindow)
         {
             VANS_LOG_WARN("[VansInputManager] Already initialized.");
             return;
         }
 
-        m_Window = window;
         m_CallbackWindow = window;
-        m_Initialized = true;
-        m_FirstMouseUpdate = true;
+        SetInputWindow(window);
 
-        m_WindowFocused = glfwGetWindowAttrib(window, GLFW_FOCUSED) == GLFW_TRUE;
-
-        // Install GLFW callbacks
-        glfwSetKeyCallback(window, GLFWKeyCallback);
-        glfwSetCursorPosCallback(window, GLFWMousePosCallback);
-        glfwSetMouseButtonCallback(window, GLFWMouseButtonCallback);
-        glfwSetScrollCallback(window, GLFWScrollCallback);
-        glfwSetWindowFocusCallback(window, GLFWWindowFocusCallback);
-        ApplyCursorMode();
+        // The Editor installs its ImGui chain after these callbacks.
+        glfwSetWindowFocusCallback(window, [](GLFWwindow* source, int focused) {
+            auto& input = Get();
+            if (source == input.m_Window) input.UpdateWindowFocus(focused == GLFW_TRUE);
+        });
+        glfwSetCharCallback(window, [](GLFWwindow* source, unsigned int codepoint) {
+            if (FromWindow(source)) VansEventBus::Get().PublishNow(VansTextInputEvent{codepoint});
+        });
+        glfwSetKeyCallback(window, [](GLFWwindow* source, int key, int scancode, int action, int mods) {
+            auto* input = FromWindow(source);
+            if (!input) return;
+            // GLFW_REPEAT preserves the original press.
+            if (action != GLFW_REPEAT) input->m_KeyStates[key].isDown = action == GLFW_PRESS;
+            VansEventBus::Get().PublishNow(VansKeyEvent{key, scancode, action, mods});
+        });
+        glfwSetCursorPosCallback(window, [](GLFWwindow* source, double x, double y) {
+            auto* input = FromWindow(source);
+            if (!input) return;
+            const double lastX = std::exchange(input->m_MouseX, x);
+            const double lastY = std::exchange(input->m_MouseY, y);
+            VansEventBus::Get().PublishNow(VansMouseMoveEvent{x, y, x - lastX, y - lastY});
+        });
+        glfwSetMouseButtonCallback(window, [](GLFWwindow* source, int button, int action, int mods) {
+            auto* input = FromWindow(source);
+            if (!input) return;
+            input->m_MouseButtonStates[button].isDown = action == GLFW_PRESS;
+            VansEventBus::Get().PublishNow(VansMouseButtonEvent{button, action, mods});
+        });
+        glfwSetScrollCallback(window, [](GLFWwindow* source, double x, double y) {
+            auto* input = FromWindow(source);
+            if (!input) return;
+            input->m_ScrollAccumX += x;
+            input->m_ScrollAccumY += y;
+            VansEventBus::Get().PublishNow(VansMouseScrollEvent{x, y});
+        });
 
         VANS_LOG("[VansInputManager] Initialized.");
     }
@@ -58,28 +81,23 @@ namespace Vans
     void VansInputManager::Shutdown()
     {
         VANS_ASSERT_MAIN_THREAD();
-        if (!m_Initialized) return;
+        if (!m_CallbackWindow) return;
 
-        SetCursorMode(VansCursorMode::Visible);
-
+        SetInputWindow(nullptr);
         // Remove callbacks
-        if (m_CallbackWindow)
-        {
-            glfwSetKeyCallback(m_CallbackWindow, nullptr);
-            glfwSetCursorPosCallback(m_CallbackWindow, nullptr);
-            glfwSetMouseButtonCallback(m_CallbackWindow, nullptr);
-            glfwSetScrollCallback(m_CallbackWindow, nullptr);
-            glfwSetWindowFocusCallback(m_CallbackWindow, nullptr);
-        }
+        glfwSetKeyCallback(m_CallbackWindow, nullptr);
+        glfwSetCharCallback(m_CallbackWindow, nullptr);
+        glfwSetCursorPosCallback(m_CallbackWindow, nullptr);
+        glfwSetMouseButtonCallback(m_CallbackWindow, nullptr);
+        glfwSetScrollCallback(m_CallbackWindow, nullptr);
+        glfwSetWindowFocusCallback(m_CallbackWindow, nullptr);
 
         m_KeyStates.clear();
         m_MouseButtonStates.clear();
         m_Gamepads = {};
         m_ActionBindings.clear();
         m_AxisBindings.clear();
-        m_Window = nullptr;
         m_CallbackWindow = nullptr;
-        m_Initialized = false;
         m_CursorContext = VansCursorContext::Inactive;
         m_RequestedCursorMode = VansCursorMode::Visible;
         m_EffectiveCursorMode = VansCursorMode::Visible;
@@ -91,7 +109,19 @@ namespace Vans
     void VansInputManager::SetInputWindow(GLFWwindow* window)
     {
         VANS_ASSERT_MAIN_THREAD();
-        if (!m_Initialized || m_Window == window) return;
+        if (!m_CallbackWindow || m_Window == window) return;
+        if (m_Window) ReleaseInput();
+        m_Window = window;
+        m_WindowFocused = window && glfwGetWindowAttrib(window, GLFW_FOCUSED);
+        ApplyCursorMode();
+        ResetMouseDelta();
+    }
+
+    void VansInputManager::ReleaseInput()
+    {
+        m_WindowFocused = false;
+        ApplyCursorMode();
+        VansEventBus::Get().PublishNow(VansInputFocusEvent{false});
         // 上一来源上的按住状态必须结束，事件消费者也应收到释放。
         for (auto& [key, state] : m_KeyStates)
             if (state.isDown)
@@ -105,16 +135,7 @@ namespace Vans
                 state.isDown = false;
                 VansEventBus::Get().PublishNow(VansMouseButtonEvent{button, GLFW_RELEASE, 0});
             }
-        if (m_Window)
-        {
-            if (m_EffectiveCursorMode == VansCursorMode::Captured && glfwRawMouseMotionSupported())
-                glfwSetInputMode(m_Window, GLFW_RAW_MOUSE_MOTION, GLFW_FALSE);
-            glfwSetInputMode(m_Window, GLFW_CURSOR, GLFW_CURSOR_NORMAL);
-        }
-        m_Window = window;
-        m_WindowFocused = window && glfwGetWindowAttrib(window, GLFW_FOCUSED) == GLFW_TRUE;
-        m_EffectiveCursorMode = VansCursorMode::Visible;
-        m_MouseX = m_MouseY = m_LastMouseX = m_LastMouseY = m_MouseDeltaX = m_MouseDeltaY = 0.0;
+        m_MouseX = m_MouseY = m_MouseDeltaX = m_MouseDeltaY = 0.0;
         m_ScrollDeltaX = m_ScrollDeltaY = m_ScrollAccumX = m_ScrollAccumY = 0.0;
         m_FirstMouseUpdate = true;
         for (auto& gamepad : m_Gamepads)
@@ -122,8 +143,6 @@ namespace Vans
             for (auto& button : gamepad.buttons) button.isDown = false;
             gamepad.axes.fill(0.0f);
         }
-        ApplyCursorMode();
-        ResetMouseDelta();
     }
 
     void VansInputManager::SetCursorContext(VansCursorContext context)
@@ -142,11 +161,7 @@ namespace Vans
 
     void VansInputManager::ApplyCursorMode()
     {
-        if (!m_Initialized || !m_Window)
-        {
-            m_EffectiveCursorMode = VansCursorMode::Visible;
-            return;
-        }
+        if (!m_Window) return;
         const auto effective = ResolveCursorMode(m_RequestedCursorMode, m_CursorContext, m_WindowFocused);
         if (m_EffectiveCursorMode == effective) return;
         const bool captureChanged = (m_EffectiveCursorMode == VansCursorMode::Captured) !=
@@ -167,8 +182,6 @@ namespace Vans
     {
         if (!m_Window) return;
         glfwGetCursorPos(m_Window, &m_MouseX, &m_MouseY);
-        m_LastMouseX = m_MouseX;
-        m_LastMouseY = m_MouseY;
         m_MouseDeltaX = 0.0;
         m_MouseDeltaY = 0.0;
         m_FirstMouseUpdate = true;
@@ -177,16 +190,24 @@ namespace Vans
     void VansInputManager::UpdateWindowFocus(bool focused)
     {
         if (m_WindowFocused == focused) return;
-        m_WindowFocused = focused;
+        if (!focused)
+        {
+            ReleaseInput();
+            return;
+        }
+        m_WindowFocused = true;
+        VansEventBus::Get().PublishNow(VansInputFocusEvent{true});
         ApplyCursorMode();
         ResetMouseDelta();
     }
 
-    void VansInputManager::GLFWWindowFocusCallback(GLFWwindow* window, int focused)
+    VansInputManager* VansInputManager::FromWindow(GLFWwindow* source)
     {
-        auto& self = Get();
-        if (self.m_Initialized && self.m_Window == window)
-            self.UpdateWindowFocus(focused == GLFW_TRUE);
+        // Editor routes the selected viewport after ImGui filters events.
+        auto& input = Get();
+        if (input.m_Window != source) return nullptr;
+        if (!input.m_WindowFocused && input.m_CursorContext == VansCursorContext::Standalone) return nullptr;
+        return &input;
     }
 
     // -------------------------------------------------------------------------
@@ -194,7 +215,7 @@ namespace Vans
     // -------------------------------------------------------------------------
     void VansInputManager::Update()
     {
-        if (!m_Initialized)
+        if (!m_CallbackWindow)
             return;
 
         // 开始输入帧：保存上一帧按住状态，随后 PollEvents/RefreshPolledState 写入当前状态。
@@ -222,26 +243,20 @@ namespace Vans
 
     void VansInputManager::RefreshPolledState(bool pollWindowState)
     {
-        if (!m_Initialized || !m_Window)
+        if (!m_Window)
             return;
 
         UpdateWindowFocus(glfwGetWindowAttrib(m_Window, GLFW_FOCUSED) == GLFW_TRUE);
+        if (!m_WindowFocused && pollWindowState) return;
 
         // GLFW callbacks are still the event source for listeners, but polling keeps
         // gameplay input robust if a held key starts before a callback is observed.
         if (pollWindowState)
-        for (int key = GLFW_KEY_SPACE; key <= GLFW_KEY_LAST; ++key)
         {
-            const int state = glfwGetKey(m_Window, key);
-            if (state == GLFW_PRESS || state == GLFW_RELEASE)
-                m_KeyStates[key].isDown = (state == GLFW_PRESS);
-        }
-        if (pollWindowState)
-        for (int button = GLFW_MOUSE_BUTTON_1; button <= GLFW_MOUSE_BUTTON_LAST; ++button)
-        {
-            const int state = glfwGetMouseButton(m_Window, button);
-            if (state == GLFW_PRESS || state == GLFW_RELEASE)
-                m_MouseButtonStates[button].isDown = (state == GLFW_PRESS);
+            for (int key = GLFW_KEY_SPACE; key <= GLFW_KEY_LAST; ++key)
+                m_KeyStates[key].isDown = glfwGetKey(m_Window, key) == GLFW_PRESS;
+            for (int button = 0; button <= GLFW_MOUSE_BUTTON_LAST; ++button)
+                m_MouseButtonStates[button].isDown = glfwGetMouseButton(m_Window, button) == GLFW_PRESS;
         }
 
         static_assert(GLFW_GAMEPAD_BUTTON_LAST + 1 == 15);
@@ -262,27 +277,18 @@ namespace Vans
 
         // Mouse delta
         if (pollWindowState) glfwGetCursorPos(m_Window, &m_MouseX, &m_MouseY);
-        if (m_FirstMouseUpdate)
-        {
-            m_LastMouseX = m_MouseX;
-            m_LastMouseY = m_MouseY;
-            m_MouseDeltaX = 0.0;
-            m_MouseDeltaY = 0.0;
-            m_FirstMouseUpdate = false;
-        }
-        else
+        if (!m_FirstMouseUpdate)
         {
             m_MouseDeltaX = m_MouseX - m_LastMouseX;
             m_MouseDeltaY = m_MouseY - m_LastMouseY;
-            m_LastMouseX = m_MouseX;
-            m_LastMouseY = m_MouseY;
         }
+        m_LastMouseX = m_MouseX;
+        m_LastMouseY = m_MouseY;
+        m_FirstMouseUpdate = false;
 
         // Scroll — consume accumulated values
-        m_ScrollDeltaX = m_ScrollAccumX;
-        m_ScrollDeltaY = m_ScrollAccumY;
-        m_ScrollAccumX = 0.0;
-        m_ScrollAccumY = 0.0;
+        m_ScrollDeltaX = std::exchange(m_ScrollAccumX, 0.0);
+        m_ScrollDeltaY = std::exchange(m_ScrollAccumY, 0.0);
     }
 
     // -------------------------------------------------------------------------
@@ -292,7 +298,7 @@ namespace Vans
     {
         VANS_ASSERT_MAIN_THREAD();
         VansWindowLogicalSize size;
-        if (m_Window)
+        if (m_Window && !glfwGetWindowAttrib(m_Window, GLFW_ICONIFIED))
             glfwGetWindowSize(m_Window, &size.width, &size.height);
         return size;
     }
@@ -328,58 +334,17 @@ namespace Vans
         return GLFW_KEY_UNKNOWN;
     }
 
-    bool VansInputManager::IsKeyDown(int glfwKey) const
+    KeyState VansInputManager::Key(int code) const
     {
-        auto it = m_KeyStates.find(glfwKey);
-        if (it != m_KeyStates.end())
-            return it->second.isDown;
-        return false;
+        auto it = m_KeyStates.find(code);
+        return it == m_KeyStates.end() ? KeyState{} : it->second;
     }
 
-    bool VansInputManager::IsKeyPressed(int glfwKey) const
-    {
-        auto it = m_KeyStates.find(glfwKey);
-        if (it != m_KeyStates.end())
-            return it->second.isDown && !it->second.wasDown;
-        return false;
-    }
-
-    bool VansInputManager::IsKeyReleased(int glfwKey) const
-    {
-        auto it = m_KeyStates.find(glfwKey);
-        if (it != m_KeyStates.end())
-            return !it->second.isDown && it->second.wasDown;
-        return false;
-    }
-
-    // -------------------------------------------------------------------------
     // Raw Mouse Queries
-    // -------------------------------------------------------------------------
-    bool VansInputManager::IsMouseButtonDown(MouseButton button) const
+    KeyState VansInputManager::Mouse(MouseButton button) const
     {
-        int btn = static_cast<int>(button);
-        auto it = m_MouseButtonStates.find(btn);
-        if (it != m_MouseButtonStates.end())
-            return it->second.isDown;
-        return false;
-    }
-
-    bool VansInputManager::IsMouseButtonPressed(MouseButton button) const
-    {
-        int btn = static_cast<int>(button);
-        auto it = m_MouseButtonStates.find(btn);
-        if (it != m_MouseButtonStates.end())
-            return it->second.isDown && !it->second.wasDown;
-        return false;
-    }
-
-    bool VansInputManager::IsMouseButtonReleased(MouseButton button) const
-    {
-        int btn = static_cast<int>(button);
-        auto it = m_MouseButtonStates.find(btn);
-        if (it != m_MouseButtonStates.end())
-            return !it->second.isDown && it->second.wasDown;
-        return false;
+        auto it = m_MouseButtonStates.find(static_cast<int>(button));
+        return it == m_MouseButtonStates.end() ? KeyState{} : it->second;
     }
 
     void VansInputManager::GetMousePosition(double& outX, double& outY) const
@@ -406,27 +371,11 @@ namespace Vans
             m_WindowFocused && m_Gamepads[static_cast<std::size_t>(player)].connected;
     }
 
-    bool VansInputManager::IsGamepadButtonDown(int player, int button) const
-    {
-        if (!IsGamepadConnected(player) || button < 0 ||
-            button >= static_cast<int>(m_Gamepads[0].buttons.size())) return false;
-        return m_Gamepads[static_cast<std::size_t>(player)].buttons[static_cast<std::size_t>(button)].isDown;
-    }
-
-    bool VansInputManager::IsGamepadButtonPressed(int player, int button) const
-    {
-        if (!IsGamepadConnected(player) || button < 0 ||
-            button >= static_cast<int>(m_Gamepads[0].buttons.size())) return false;
-        const auto& state = m_Gamepads[static_cast<std::size_t>(player)].buttons[static_cast<std::size_t>(button)];
-        return state.isDown && !state.wasDown;
-    }
-
-    bool VansInputManager::IsGamepadButtonReleased(int player, int button) const
+    KeyState VansInputManager::GamepadButton(int player, int button) const
     {
         if (player < 0 || player >= static_cast<int>(m_Gamepads.size()) || button < 0 ||
-            button >= static_cast<int>(m_Gamepads[0].buttons.size())) return false;
-        const auto& state = m_Gamepads[static_cast<std::size_t>(player)].buttons[static_cast<std::size_t>(button)];
-        return !state.isDown && state.wasDown;
+            button >= static_cast<int>(m_Gamepads[0].buttons.size())) return {};
+        return m_Gamepads[player].buttons[button];
     }
 
     float VansInputManager::GetGamepadAxis(int player, int axis) const
@@ -449,30 +398,15 @@ namespace Vans
         m_ActionBindings.erase(name);
     }
 
-    bool VansInputManager::IsActionDown(const std::string& name) const
+    KeyState VansInputManager::Action(const std::string& name) const
     {
         auto it = m_ActionBindings.find(name);
-        if (it == m_ActionBindings.end()) return false;
-        return IsKeyDown(it->second);
-    }
-
-    bool VansInputManager::IsActionPressed(const std::string& name) const
-    {
-        auto it = m_ActionBindings.find(name);
-        if (it == m_ActionBindings.end()) return false;
-        return IsKeyPressed(it->second);
-    }
-
-    bool VansInputManager::IsActionReleased(const std::string& name) const
-    {
-        auto it = m_ActionBindings.find(name);
-        if (it == m_ActionBindings.end()) return false;
-        return IsKeyReleased(it->second);
+        return it == m_ActionBindings.end() ? KeyState{} : Key(it->second);
     }
 
     void VansInputManager::RegisterAxis(const std::string& name, int positiveKey, int negativeKey)
     {
-        m_AxisBindings[name] = { name, positiveKey, negativeKey };
+        m_AxisBindings[name] = { positiveKey, negativeKey };
     }
 
     void VansInputManager::UnregisterAxis(const std::string& name)
@@ -485,77 +419,6 @@ namespace Vans
         auto it = m_AxisBindings.find(name);
         if (it == m_AxisBindings.end()) return 0.0f;
 
-        float value = 0.0f;
-        if (IsKeyDown(it->second.positiveKey))  value += 1.0f;
-        if (IsKeyDown(it->second.negativeKey))  value -= 1.0f;
-        return value;
-    }
-
-    // -------------------------------------------------------------------------
-    // GLFW Callback Trampolines
-    // -------------------------------------------------------------------------
-    void VansInputManager::GLFWKeyCallback(GLFWwindow* window, int key, int scancode, int action, int mods)
-    {
-        // Let ImGui process the event first
-        // (ImGui backend hooks are installed separately via ImGui_ImplGlfw_InitForVulkan)
-
-        VansInputManager* self = &VansInputManager::Get();
-        if (!self->m_Initialized || self->m_Window != window) return;
-
-        // Update key state
-        auto& state = self->m_KeyStates[key];
-        if (action == GLFW_PRESS)
-        {
-            state.isDown = true;
-        }
-        else if (action == GLFW_RELEASE)
-        {
-            state.isDown = false;
-        }
-        // GLFW_REPEAT — isDown stays true, no state change needed
-
-
-        VansEventBus::Get().PublishNow(VansKeyEvent{ key, scancode, action, mods });
-    }
-
-    void VansInputManager::GLFWMousePosCallback(GLFWwindow* window, double xpos, double ypos)
-    {
-        VansInputManager* self = &VansInputManager::Get();
-        if (!self->m_Initialized || self->m_Window != window) return;
-
-        const double previousX = self->m_MouseX;
-        const double previousY = self->m_MouseY;
-        self->m_MouseX = xpos;
-        self->m_MouseY = ypos;
-
-        VansEventBus::Get().PublishNow(VansMouseMoveEvent{
-            xpos,
-            ypos,
-            xpos - previousX,
-            ypos - previousY
-        });
-    }
-
-    void VansInputManager::GLFWMouseButtonCallback(GLFWwindow* window, int button, int action, int mods)
-    {
-        VansInputManager* self = &VansInputManager::Get();
-        if (!self->m_Initialized || self->m_Window != window) return;
-
-        auto& state = self->m_MouseButtonStates[button];
-        state.isDown = (action == GLFW_PRESS);
-
-
-        VansEventBus::Get().PublishNow(VansMouseButtonEvent{ button, action, mods });
-    }
-
-    void VansInputManager::GLFWScrollCallback(GLFWwindow* window, double xoffset, double yoffset)
-    {
-        VansInputManager* self = &VansInputManager::Get();
-        if (!self->m_Initialized || self->m_Window != window) return;
-
-        self->m_ScrollAccumX += xoffset;
-        self->m_ScrollAccumY += yoffset;
-
-        VansEventBus::Get().PublishNow(VansMouseScrollEvent{ xoffset, yoffset });
+        return float(Key(it->second.positiveKey).Down()) - float(Key(it->second.negativeKey).Down());
     }
 }

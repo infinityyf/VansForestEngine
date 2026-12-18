@@ -24,7 +24,7 @@
 #include "../AssetCore/Storage/VansJsonFileStorage.h"
 #include "../ProjectSystem/Storage/VansProjectSettingsStorage.h"
 #include "../AssetCore/Storage/VansFileStorage.h"
-#include "../AssetCore/Serialization/VansJsonDocumentCodec.h"
+#include "../RuntimeUI/Format/VansUIAsset.h"
 #include "../AssetCore/Serialization/VansSerializedValueJsonAdapter.h"
 #include "../ProjectSystem/VansProjectSettingsData.h"
 #include "../RenderCore/ReflectionProbeCore/VansReflectionProbePartitionStorage.h"
@@ -52,7 +52,6 @@
 #include <ctime>
 #include <filesystem>
 #include <functional>
-#include <fstream>
 #include <iterator>
 #include <nlohmann/json.hpp>
 #include <optional>
@@ -86,37 +85,9 @@ namespace
 
 	fs::path GetCurrentExecutableDirectory()
 	{
-#ifdef _WIN32
-		char buffer[MAX_PATH]{};
-		const DWORD length = GetModuleFileNameA(nullptr, buffer, MAX_PATH);
-		if (length > 0 && length < MAX_PATH)
-			return fs::path(buffer).parent_path();
-#endif
-		return fs::current_path();
-	}
-
-	bool SamePathPrefix(const fs::path& childPath, const fs::path& parentPath)
-	{
-		const fs::path child = childPath.lexically_normal();
-		const fs::path parent = parentPath.lexically_normal();
-
-		auto childIt = child.begin();
-		auto parentIt = parent.begin();
-		for (; parentIt != parent.end(); ++parentIt, ++childIt)
-		{
-			if (childIt == child.end())
-				return false;
-
-			std::string childPart = childIt->string();
-			std::string parentPart = parentIt->string();
-			std::transform(childPart.begin(), childPart.end(), childPart.begin(),
-				[](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-			std::transform(parentPart.begin(), parentPart.end(), parentPart.begin(),
-				[](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-			if (childPart != parentPart)
-				return false;
-		}
-		return true;
+		wchar_t path[32768];
+		const auto length = GetModuleFileNameW(nullptr, path, 32768);
+		return length && length < 32768 ? fs::path(path).parent_path() : fs::path{};
 	}
 
 	std::string SanitizeName(std::string value)
@@ -140,124 +111,44 @@ namespace
 
 	std::string UtcTimestamp()
 	{
-		const auto now = std::chrono::system_clock::now();
-		const std::time_t nowTime = std::chrono::system_clock::to_time_t(now);
-		std::tm utcTime{};
-#ifdef _WIN32
-		gmtime_s(&utcTime, &nowTime);
-#else
-		gmtime_r(&nowTime, &utcTime);
-#endif
+		const auto now = std::time(nullptr);
+		std::tm utc{};
+		gmtime_s(&utc, &now);
 		char buffer[32]{};
-		std::strftime(buffer, sizeof(buffer), "%Y-%m-%dT%H:%M:%SZ", &utcTime);
+		std::strftime(buffer, sizeof(buffer), "%Y-%m-%dT%H:%M:%SZ", &utc);
 		return buffer;
 	}
 
-	bool CopyFileTo(const fs::path& source, const fs::path& destination, std::uint64_t& copiedFiles,
-		std::string& error, bool required = false)
+	void CopyFileTo(const fs::path& source, const fs::path& destination, std::uint64_t& copiedFiles,
+		bool required = true)
 	{
-		std::error_code ec;
-		if (!fs::is_regular_file(source, ec))
-		{
-			if (!required && (!ec || ec == std::errc::no_such_file_or_directory))
-				return true;
-			error = "Cannot read package input: " + NormalizeForLog(source) + " " + ec.message();
-			return false;
-		}
-
-		fs::create_directories(destination.parent_path(), ec);
-		if (ec)
-		{
-			error = "Cannot create directory: " + NormalizeForLog(destination.parent_path());
-			return false;
-		}
-
-		fs::copy_file(source, destination, fs::copy_options::overwrite_existing, ec);
-		if (ec)
-		{
-			error = "Cannot copy file: " + NormalizeForLog(source) + " -> " + NormalizeForLog(destination);
-			return false;
-		}
-
+		const auto status = fs::status(source);
+		if (!required && status.type() == fs::file_type::not_found)
+			return;
+		if (!fs::is_regular_file(status))
+			throw std::runtime_error("Cannot read package input: " + NormalizeForLog(source) + " (expected a regular file)");
+		fs::create_directories(destination.parent_path());
+		fs::copy_file(source, destination, fs::copy_options::overwrite_existing);
 		++copiedFiles;
-		return true;
 	}
 
-	bool CopyDirectoryTo(
-		const fs::path& sourceDir,
-		const fs::path& destinationDir,
-		const std::function<bool(const fs::path&)>& shouldCopyRelativePath,
-		std::uint64_t& copiedFiles,
-		std::string& error,
-		bool preserveStagedInputs = false)
+	void CopyDirectoryTo(const fs::path& source, const fs::path& target, std::uint64_t& copiedFiles,
+		bool preserveStaged = false, const std::function<bool(const fs::path&)>& include = {})
 	{
-		std::error_code ec;
-		if (!fs::exists(sourceDir, ec))
-			return true;
-		if (!fs::is_directory(sourceDir, ec))
+		if (!fs::exists(source))
+			return;
+		fs::create_directories(target);
+		for (const auto& entry : fs::recursive_directory_iterator(source))
 		{
-			error = "Expected directory: " + NormalizeForLog(sourceDir);
-			return false;
+			const auto relative = entry.path().lexically_relative(source);
+			const auto destination = target / relative;
+			if (GetFileAttributesW(entry.path().c_str()) & FILE_ATTRIBUTE_REPARSE_POINT)
+				throw std::runtime_error("Invalid linked package input: " + entry.path().u8string());
+			if (entry.is_directory())
+				fs::create_directories(destination);
+			else if ((!include || include(relative)) && !(preserveStaged && fs::is_regular_file(destination)))
+				CopyFileTo(entry.path(), destination, copiedFiles);
 		}
-
-		fs::create_directories(destinationDir, ec);
-		if (ec)
-		{
-			error = "Cannot create directory: " + NormalizeForLog(destinationDir);
-			return false;
-		}
-
-		for (const fs::directory_entry& entry : fs::recursive_directory_iterator(sourceDir, ec))
-		{
-			if (ec)
-			{
-				error = "Cannot enumerate directory: " + NormalizeForLog(sourceDir);
-				return false;
-			}
-
-			const fs::path relativePath = entry.path().lexically_relative(sourceDir);
-			if (relativePath.empty())
-			{
-				error = "Cannot calculate relative path for: " + NormalizeForLog(entry.path());
-				return false;
-			}
-
-			const fs::path destination = destinationDir / relativePath;
-			if (entry.is_directory(ec))
-			{
-				fs::create_directories(destination, ec);
-				if (ec)
-				{
-					error = "Cannot create directory: " + NormalizeForLog(destination);
-					return false;
-				}
-			}
-			else if (entry.is_regular_file(ec))
-			{
-				if (shouldCopyRelativePath && !shouldCopyRelativePath(relativePath))
-					continue;
-				if (preserveStagedInputs)
-				{
-					const bool staged = fs::is_regular_file(destination, ec);
-					if (staged)
-						continue;
-					if (ec && ec != std::errc::no_such_file_or_directory)
-					{
-						error = "Cannot inspect staged package input: " + NormalizeForLog(destination);
-						return false;
-					}
-					if (entry.is_symlink(ec) && !SamePathPrefix(ExistingCanonicalOrAbsolute(entry.path()), sourceDir))
-					{
-						error = "Package authoring input escapes its directory: " + NormalizeForLog(entry.path());
-						return false;
-					}
-				}
-				if (!CopyFileTo(entry.path(), destination, copiedFiles, error, true))
-					return false;
-			}
-		}
-
-		return true;
 	}
 
 	std::string NormalizeLookupPath(fs::path path)
@@ -345,10 +236,7 @@ namespace
 		};
 
 		std::map<std::string, fs::path> inputs;
-		bool prewarmEnabled = false;
-		double prewarmMilliseconds = 0;
-		double assetScanMilliseconds = 0;
-		double dependencyPlanMilliseconds = 0;
+		std::map<std::string, std::string> uiArtifacts;
 		VansGraphics::VansSceneResourceArtifactPrewarmResult prewarmResult;
 		Vans::VansPackagedResourcePlan packagePlan;
 		std::vector<VansGraphics::VansShaderEntry> projectShaders;
@@ -381,7 +269,7 @@ namespace
 		const fs::path absolutePath = path.is_absolute()
 			? path.lexically_normal()
 			: (projectRoot / path).lexically_normal();
-		if (!SamePathPrefix(absolutePath, projectRoot))
+		if (!Vans::VansPackagePathWithin(absolutePath, projectRoot))
 			return false;
 		outRelativePath = fs::relative(absolutePath, projectRoot, ec);
 		return !ec;
@@ -431,7 +319,7 @@ namespace
                 fs::path entry;
                 if (text.empty() || file.has_root_path() || Vans::VansNormalizeContentEntry(
                         (model.parent_path() / file).lexically_normal(), entry) ||
-                    !SamePathPrefix(ExistingCanonicalOrAbsolute(base / entry), base))
+                    !Vans::VansPackagePathWithin(ExistingCanonicalOrAbsolute(base / entry), base))
                 {
                     error = "Invalid glTF companion path: " + text;
                     return false;
@@ -458,69 +346,19 @@ namespace
 		const Vans::VansRuntimePackagePlan& binaries,
 		std::string& error)
 	{
-		try
-		{
-			nlohmann::ordered_json root;
-			root["format"] = "ForestPackageResourcePlanReport";
-			root["runtimeProfile"] = binaries.profile;
-			auto& files = root["runtimeFiles"] = nlohmann::ordered_json::array();
-			for (const auto& file : binaries.files)
-				files.push_back(file.destination.generic_u8string());
-			root["resourcePlan"] = cookedPlan.planRelativePath.generic_string();
-			root["assetScanMilliseconds"] = cookedPlan.assetScanMilliseconds;
-			root["dependencyPlanMilliseconds"] = cookedPlan.dependencyPlanMilliseconds;
-			root["prewarm"] = {
-				{ "enabled", cookedPlan.prewarmEnabled },
-				{ "elapsedMilliseconds", cookedPlan.prewarmMilliseconds },
-				{ "meshChecked", cookedPlan.prewarmResult.meshChecked },
-				{ "meshCooked", cookedPlan.prewarmResult.meshCooked },
-				{ "meshUpToDate", cookedPlan.prewarmResult.meshUpToDate },
-				{ "meshNotEligible", cookedPlan.prewarmResult.meshNotEligible },
-				{ "meshFailed", cookedPlan.prewarmResult.meshFailed },
-				{ "textureChecked", cookedPlan.prewarmResult.textureChecked },
-				{ "textureCooked", cookedPlan.prewarmResult.textureCooked },
-				{ "textureUpToDate", cookedPlan.prewarmResult.textureUpToDate },
-				{ "textureNotEligible", cookedPlan.prewarmResult.textureNotEligible },
-				{ "textureFailed", cookedPlan.prewarmResult.textureFailed }
-			};
-			root["prewarmErrors"] = nlohmann::ordered_json::array();
-			for (const std::string& prewarmError : cookedPlan.prewarmResult.errors)
-				root["prewarmErrors"].push_back(prewarmError);
-            root["indexedInputCount"] = cookedPlan.inputs.size();
-            root["sourceFormatMeshCount"] = cookedPlan.prewarmResult.sourceMeshes.size();
-			root["missingCookedArtifacts"] = nlohmann::ordered_json::array();
-			for (const MissingCookedResource& missing : cookedPlan.missingResources)
-			{
-				nlohmann::ordered_json entry;
-				entry["type"] = missing.type;
-				entry["name"] = missing.name;
-				entry["sourcePath"] = missing.sourcePath;
-				entry["artifactPath"] = missing.artifactPath;
-				root["missingCookedArtifacts"].push_back(std::move(entry));
-			}
-
-			std::error_code ec;
-			fs::create_directories(reportPath.parent_path(), ec);
-			if (ec)
-			{
-				error = "Cannot create package report directory: " + NormalizeForLog(reportPath.parent_path());
-				return false;
-			}
-
-			std::ofstream file(reportPath, std::ios::binary | std::ios::trunc);
-			if (!file)
-			{
-				error = "Cannot write package resource report: " + NormalizeForLog(reportPath);
-				return false;
-			}
-			file << root.dump(2) << '\n';
-			return true;
-		}
-		catch (const std::exception& exception)
-		{
-			error = exception.what();
-			return false;
-		}
+		nlohmann::ordered_json root;
+		root["format"] = "ForestPackageResourcePlanReport";
+		root["runtimeProfile"] = binaries.profile;
+		auto& files = root["runtimeFiles"] = nlohmann::ordered_json::array();
+		for (const auto& file : binaries.files)
+			files.push_back(file.destination.generic_u8string());
+		root["resourcePlan"] = cookedPlan.planRelativePath.generic_string();
+		root["prewarmErrors"] = nlohmann::ordered_json::array();
+		root["indexedInputCount"] = cookedPlan.inputs.size();
+		root["sourceFormatMeshCount"] = cookedPlan.prewarmResult.sourceMeshes.size();
+		root["missingCookedArtifacts"] = nlohmann::ordered_json::array();
+		return Vans::VansFileStorage::WriteAtomicBytes(
+			reportPath, root.dump(2) + '\n', error);
 	}
 
 	bool BuildCookedPackagePlan(
@@ -550,7 +388,7 @@ namespace
 		};
 		auto phaseStart = Clock::now();
 		const Vans::VansAssetScanResult scanResult = database.Scan(Vans::VansAssetOperationPolicy::ReadOnly());
-		cookedPlan.assetScanMilliseconds = elapsedMs(phaseStart);
+		VANS_LOG("[PackageResourcePlan] assetScanMilliseconds=" << elapsedMs(phaseStart));
 		for (const std::string& scanError : scanResult.errors)
 			VANS_LOG_ERROR("[PackageResourcePlan] " << scanError);
 		if (!scanResult)
@@ -610,7 +448,7 @@ namespace
 				projectConfig.runtimeAssetBindings,
 				objectRepository,
 				&builtInDatabase, renderSettings.projectRenderPasses, renderSettings.textureStreaming);
-		cookedPlan.dependencyPlanMilliseconds = elapsedMs(phaseStart);
+		VANS_LOG("[PackageResourcePlan] dependencyPlanMilliseconds=" << elapsedMs(phaseStart));
 		if (!dependencyResult.success)
 		{
 			error = "Cannot build scene dependency plan for package";
@@ -644,7 +482,6 @@ namespace
 		}
 
 		{
-			cookedPlan.prewarmEnabled = prewarmResourceCaches;
 			phaseStart = Clock::now();
 			cookedPlan.prewarmResult = VansGraphics::VansSceneResourceArtifactPrewarmer::Prewarm(
 				projectRoot,
@@ -658,10 +495,13 @@ namespace
                     error += "\n" + issue;
                 return false;
             }
-			cookedPlan.prewarmMilliseconds = elapsedMs(phaseStart);
+			VANS_LOG("[PackageResourcePlan] prewarm=" << prewarmResourceCaches << " elapsedMilliseconds=" << elapsedMs(phaseStart));
 		}
 		// Prewarming may refresh artifact keys. Use the same post-warmup records for GAF and the index.
 		auto indexedAssets = collectAssets();
+		std::sort(indexedAssets.begin(), indexedAssets.end(), [](const auto& a, const auto& b) {
+			return a.guid < b.guid;
+		});
 		std::vector<std::string> gafSeeds(
 			dependencyResult.requiredAssets.begin(), dependencyResult.requiredAssets.end());
 		// GAF 中的 Tag、Attribute、Payload 等运行时注册项允许按稳定名称引用，
@@ -807,19 +647,21 @@ namespace
 				});
 				continue;
 			}
-			const auto ui = projectConfig.assetDirectories.find("ui");
-            fs::path uiEntry;
-            if (type == Type::UIXaml && ui != projectConfig.assetDirectories.end() &&
-                MakeProjectRelative(projectRoot, sourceAsset.sourcePath, uiEntry) &&
-                SamePathPrefix(uiEntry, fs::u8path(ui->second)))
-            {
-                // XAML resolves relative URIs against its owner, including nested dictionaries.
-                record->artifactPath = uiEntry.generic_u8string();
-                cookedPlan.inputs.emplace(record->artifactPath, sourceAsset.sourcePath);
-            }
-            else
-                record->artifactPath = RegisterSourceFormatCache(
-                    sourceAsset.guid.ToString(), sourceAsset.sourcePath, false, cookedPlan).generic_u8string();
+			if (type == Type::UIXaml)
+			{
+				const auto asset = objectRepository.ResolveLatest<VansRuntime::VansUIXamlAsset>(sourceAsset.guid);
+				record->artifactPath = Vans::VansDerivedArtifactLayout::PackagedSourceCache(
+					sourceAsset.guid, "document.fuib", false).path.generic_u8string();
+				record->artifactFormat = "ui-cooked";
+				if (!asset || !asset->Encode(cookedPlan.uiArtifacts[record->artifactPath], error))
+				{
+					error = "Cannot cook UI asset " + sourceAsset.guid.ToString() + " " + error;
+					return false;
+				}
+				continue;
+			}
+			record->artifactPath = RegisterSourceFormatCache(
+				sourceAsset.guid.ToString(), sourceAsset.sourcePath, false, cookedPlan).generic_u8string();
 			record->artifactFormat = "source";
 			if (projectAuthoring)
 				record->authoringPath = record->artifactPath;
@@ -1054,6 +896,7 @@ namespace Vans
     }
 
     VansGamePackageResult VansGamePackageBuilder::Freeze(const VansGamePackageRequest& request)
+    try
     {
 		VansGamePackageResult result;
 
@@ -1063,10 +906,13 @@ namespace Vans
 			return result;
 		}
 		const fs::path projectRoot = ExistingCanonicalOrAbsolute(request.projectRootPath);
-		const fs::path binarySourceDirectory = ExistingCanonicalOrAbsolute(
-			request.binarySourceDirectory.empty()
-				? GetCurrentExecutableDirectory()
-				: fs::path(request.binarySourceDirectory));
+		const auto binarySourceDirectory = request.binarySourceDirectory.empty()
+			? GetCurrentExecutableDirectory() : ExistingCanonicalOrAbsolute(request.binarySourceDirectory);
+		if (request.includeBinaries && binarySourceDirectory.empty())
+		{
+			result.message = "Cannot resolve executable directory for player binaries";
+			return result;
+		}
 		fs::path engineRoot = request.engineRootPath.empty()
 			? fs::current_path()
 			: ExistingCanonicalOrAbsolute(request.engineRootPath);
@@ -1079,14 +925,11 @@ namespace Vans
 		}
 		VansProjectConfig projectConfig;
 		VansProjectConfigDiagnostics diagnostics;
-		std::string error;
+		auto& error = result.message;
 		if (!VansProjectConfigStorage::LoadProjectConfig(
 			(projectRoot / "ForestProject.json").string(), projectConfig, error) ||
 			!VansProjectConfigValidator::ValidateForSave(projectConfig, diagnostics, error))
-		{
-			result.message = error;
 			return result;
-		}
 
 		VansDirectoryMount projectInputs;
 		if (const auto mountError = VansMountDirectory(projectRoot, projectInputs))
@@ -1143,7 +986,7 @@ namespace Vans
 				return result;
 			}
 		}
-		if (SamePathPrefix(assetsRoot, configuredArtifacts))
+		if (Vans::VansPackagePathWithin(assetsRoot, configuredArtifacts))
 		{
 			result.message = "Project assets root cannot be inside the imported artifact root";
 			return result;
@@ -1156,8 +999,8 @@ namespace Vans
             ToString(request.platform);
 		const std::string packageDirectoryName = projectName + "_" + sceneName;
 		const fs::path outputDir = platformOutputRoot / packageDirectoryName;
-		if (!SamePathPrefix(ExistingCanonicalOrAbsolute(platformOutputRoot), artifactRoot) ||
-            !SamePathPrefix(ExistingCanonicalOrAbsolute(projectRoot / "Builds" / ToString(request.platform)), projectRoot))
+		if (!Vans::VansPackagePathWithin(ExistingCanonicalOrAbsolute(platformOutputRoot), artifactRoot) ||
+            !Vans::VansPackagePathWithin(ExistingCanonicalOrAbsolute(projectRoot / "Builds" / ToString(request.platform)), projectRoot))
 		{
 			result.message = "Package output path failed safety validation";
 			return result;
@@ -1165,16 +1008,8 @@ namespace Vans
 
 		auto publication = VansPackagePublication::Begin(outputDir, request.overwriteExisting, error);
 		if (!publication)
-		{
-			result.message = error;
 			return result;
-		}
 
-		if (!publication->CreateStage(error))
-		{
-			result.message = error;
-			return result;
-		}
 		const auto& stagingDir = publication->StagePath();
 		const fs::path binaryRoot = stagingDir / "Binaries" / ToString(request.platform);
 		const fs::path contentRoot = stagingDir / "Content";
@@ -1187,40 +1022,25 @@ namespace Vans
 			return result;
 		}
 
-		const auto copyProjectFile = [&](const fs::path& entry, bool required)
+		if (!VansProjectConfigStorage::SaveProjectConfig(
+			(contentRoot / "ForestProject.json").string(), projectConfig, error))
+			return result;
+		++copiedFiles;
+		const auto projectSource = [&](const fs::path& entry)
 		{
 			fs::path source;
-			if (const auto resolve = projectInputs.ResolvePath(entry, source))
-			{
-				error = entry.generic_u8string() + ": " + resolve.Message();
-				return false;
-			}
-			std::error_code statusError;
-			const auto status = fs::status(source, statusError);
-			if (!required && (!statusError || statusError == std::errc::no_such_file_or_directory)
-				&& status.type() == fs::file_type::not_found)
-				return true;
-			if (statusError || !fs::is_regular_file(status))
-			{
-				error = "Missing or invalid project package input: " + entry.generic_u8string();
-				return false;
-			}
-			return CopyFileTo(source, contentRoot / entry, copiedFiles, error, true);
+			if (const auto issue = projectInputs.ResolvePath(entry, source))
+				throw std::runtime_error(entry.generic_u8string() + ": " + issue.Message());
+			return source;
 		};
-
-		if (!VansProjectConfigStorage::SaveProjectConfig(
-			(contentRoot / "ForestProject.json").string(), projectConfig, error) ||
-			!copyProjectFile(sceneRelativePath, true) ||
-			!copyProjectFile(fs::u8path(projectConfig.renderSettings), true) ||
-			!copyProjectFile(fs::u8path(projectConfig.navigationSettings), true) ||
-			!copyProjectFile(fs::u8path(projectConfig.physicsSettings), false) ||
-			!copyProjectFile(fs::u8path(projectConfig.collisionLayerSettings), false) ||
-			!copyProjectFile(fs::u8path(projectConfig.audioSettings), false))
+		for (const auto& entry : {sceneRelativePath, fs::u8path(projectConfig.renderSettings),
+			fs::u8path(projectConfig.navigationSettings)})
+			CopyFileTo(projectSource(entry), contentRoot / entry, copiedFiles);
+		for (const auto& name : {projectConfig.physicsSettings, projectConfig.collisionLayerSettings, projectConfig.audioSettings})
 		{
-			result.message = error;
-			return result;
+			const auto entry = fs::u8path(name);
+			CopyFileTo(projectSource(entry), contentRoot / entry, copiedFiles, false);
 		}
-		++copiedFiles;
 
 		VansProjectRenderSettingsData renderSettings;
 		VansNavigationSettings navigationSettings;
@@ -1258,11 +1078,7 @@ namespace Vans
 				binaries.files.push_back({plugin, plugin});
 			}
 			for (const auto& file : binaries.files)
-			{
-				if (!CopyFileTo(binarySourceDirectory / file.source, binaryRoot / file.destination,
-					copiedFiles, result.message, true))
-					return result;
-			}
+				CopyFileTo(binarySourceDirectory / file.source, binaryRoot / file.destination, copiedFiles);
 		}
 
 		const fs::path packagedShaderArtifacts = contentRoot /
@@ -1271,10 +1087,7 @@ namespace Vans
 			Vans::VansDerivedArtifactLayout::ProjectShaderCache(projectRoot / projectConfig.importedArtifactRoot);
 		if (!CookRuntimeShaders(engineRoot, projectShaderCache.path, cookedPlan.projectShaders,
 			packagedShaderArtifacts, copiedFiles, error))
-		{
-			result.message = error;
 			return result;
-		}
 
 		// 外部 GAF 模板已由配置加载器并入文档，不随包重复复制作者目录。
 		gafConfiguration.settings.templateDirectory = "ProjectSettings/GAFTemplates";
@@ -1293,70 +1106,27 @@ namespace Vans
 			}
 			++copiedFiles;
 		}
-		const auto copyProjectDirectory = [&](const fs::path& entry, const auto& filter)
-		{
-			fs::path source;
-			if (const auto resolve = projectInputs.ResolvePath(entry, source))
-			{
-				error = entry.generic_u8string() + ": " + resolve.Message();
-				return false;
-			}
-			return CopyDirectoryTo(source, contentRoot / entry, filter, copiedFiles, error, true);
-		};
-        const auto ui = projectConfig.assetDirectories.find("ui");
-        if (ui != projectConfig.assetDirectories.end())
-        {
-            fs::path entry;
-            if (VansNormalizeContentEntry(fs::u8path(ui->second), entry) || SamePathPrefix(entry, configuredArtifacts))
-            {
-                result.message = "Invalid UI content root: " + ui->second;
-                return result;
-            }
-            if (!copyProjectDirectory(entry, [&](const fs::path& relative)
-            {
-                static const std::unordered_set<std::string> types{
-                    ".xaml", ".ttf", ".otf", ".ttc", ".png", ".jpg", ".jpeg", ".bmp", ".tga", ".gif"};
-                return !SamePathPrefix(entry / relative, configuredArtifacts) &&
-                    types.count(NormalizeLookupPath(relative.extension())) != 0;
-            }))
-            {
-                result.message = error;
-                return result;
-            }
-        }
 		std::unordered_set<std::string> copiedScriptRoots;
 		const auto copyScriptRoot = [&](const fs::path& root)
 		{
 			if (!copiedScriptRoots.insert(NormalizeLookupPath(root)).second)
-				return true;
-			return copyProjectDirectory(root, [&](const fs::path& relativePath)
+				return;
+			CopyDirectoryTo(projectSource(root), contentRoot / root, copiedFiles, true, [&](const fs::path& relativePath)
 			{
 				const auto file = root / relativePath;
-				return !SamePathPrefix(file, configuredArtifacts) &&
+				return !Vans::VansPackagePathWithin(file, configuredArtifacts) &&
 					NormalizeLookupPath(relativePath.extension()) == ".lua";
 			});
 		};
 		// 场景组件的项目相对路径不依赖模块搜索根。
-		if (!copyScriptRoot("Scripts"))
-		{
-			result.message = error;
-			return result;
-		}
+		copyScriptRoot("Scripts");
 		for (const auto& configuredRoot : projectConfig.scriptSearchPaths)
-		{
-			if (!copyScriptRoot(fs::u8path(configuredRoot)))
-			{
-				result.message = error;
-				return result;
-			}
-		}
+			copyScriptRoot(fs::u8path(configuredRoot));
 
 		{
-			std::string bytes;
 			nlohmann::ordered_json document;
 			VansSceneReflectionProbeConfig reflection;
-			if (!VansFileStorage::ReadAllBytes(contentRoot / sceneRelativePath, bytes, error) ||
-				!VansJsonDocumentCodec::Parse(bytes, document, error) ||
+			if (!VansJsonFileStorage::Read(contentRoot / sceneRelativePath, document, error) ||
 				!VansSceneReflectionProbeConfigReader::Read(DecodeSerializedValueJson(document), reflection, error))
 			{
 				result.message = "Cannot build reflection package dependencies: " + error;
@@ -1364,18 +1134,9 @@ namespace Vans
 			}
 			if (!reflection.partitions.empty())
 			{
-				VansDirectoryMount source;
-				if (const auto mountError = VansMountDirectory(projectRoot, source))
-				{
-					result.message = "Cannot mount reflection package source: " + mountError.Message();
-					return result;
-				}
 				if (!VansGraphics::VansReflectionProbePartitionStorage::CopyForPackage(
-					source, contentRoot, reflection, copiedFiles, error))
-				{
-					result.message = error;
+					projectInputs, contentRoot, reflection, copiedFiles, error))
 					return result;
-				}
 			}
 		}
 
@@ -1397,28 +1158,32 @@ namespace Vans
                     return result;
                 }
             }
-            for (const auto& [name, input] : cookedPlan.inputs)
+            const auto frozenDestination = [&](const std::string& name)
             {
                 fs::path entry;
                 if (VansNormalizeContentEntry(fs::u8path(name), entry))
+                    throw std::runtime_error("Invalid frozen content path: " + name);
+                return contentRoot / entry;
+            };
+            for (const auto& [name, bytes] : cookedPlan.uiArtifacts)
+            {
+                const auto target = frozenDestination(name);
+                if (cookedPlan.inputs.count(name) || !VansFileStorage::WriteAtomicBytes(target, bytes, error))
                 {
-                    result.message = "Invalid frozen content path: " + name;
+                    result.message = "Cannot publish cooked UI " + name + " " + error;
                     return result;
                 }
-                if (!CopyFileTo(input, contentRoot / entry, copiedFiles, result.message, true))
-                    return result;
+                ++copiedFiles;
             }
+            for (const auto& [name, input] : cookedPlan.inputs)
+                CopyFileTo(input, frozenDestination(name), copiedFiles);
 			for (const CookedPackagePlanBuild::CacheCopy& cacheCopy : cookedPlan.cacheCopies)
 			{
 				const fs::path destination = contentRoot / cacheCopy.packageRelativePath;
-				const bool copied = cacheCopy.directory
-					? CopyDirectoryTo(cacheCopy.sourcePath, destination, {}, copiedFiles, error)
-                    : CopyFileTo(cacheCopy.sourcePath, destination, copiedFiles, error, true);
-				if (!copied)
-				{
-					result.message = error;
-					return result;
-				}
+				if (cacheCopy.directory)
+					CopyDirectoryTo(cacheCopy.sourcePath, destination, copiedFiles);
+				else
+					CopyFileTo(cacheCopy.sourcePath, destination, copiedFiles);
 				if (cacheCopy.expectedHash)
 				{
 					Vans::VansFileFingerprint staged;
@@ -1437,30 +1202,15 @@ namespace Vans
 				cookedPlan.packagePlan,
 				projectRoot,
 				error))
-			{
-				result.message = error;
 				return result;
-			}
 			++copiedFiles;
 		}
 		if (request.includeEngineAssets)
 		{
 			for (const auto* relative : EngineCommonAssetDirectories)
-			{
-				if (!CopyDirectoryTo(engineRoot / relative, contentRoot / relative, {}, copiedFiles, error, true))
-				{
-					result.message = error;
-					return result;
-				}
-			}
+				CopyDirectoryTo(engineRoot / relative, contentRoot / relative, copiedFiles, true);
 			for (const auto* relative : EngineCommonAssetFiles)
-			{
-				if (!CopyFileTo(engineRoot / relative, contentRoot / relative, copiedFiles, error, true))
-				{
-					result.message = error;
-					return result;
-				}
-			}
+				CopyFileTo(engineRoot / relative, contentRoot / relative, copiedFiles);
 		}
         for (const auto& file : request.deploymentFiles)
         {
@@ -1475,25 +1225,23 @@ namespace Vans
                 result.message = "Invalid or conflicting deployment input: " + file;
                 return result;
             }
-            if (!CopyFileTo(source, target, copiedFiles, result.message, true))
-                return result;
+            CopyFileTo(source, target, copiedFiles);
             if (module) binaries.files.push_back({name, name.filename()});
         }
         for (const auto& [name, input] : request.scriptInputs)
         {
             fs::path entry, source;
             if (VansNormalizeContentEntry(fs::u8path(name), entry) || entry.extension() != ".lua" ||
-                !SamePathPrefix(entry, "Scripts") || !fs::is_regular_file(contentRoot / entry, ec) ||
+                !Vans::VansPackagePathWithin(entry, "Scripts") || !fs::is_regular_file(contentRoot / entry, ec) ||
                 projectInputs.ResolvePath(fs::u8path(input), source) || source.extension() != ".lua")
             {
                 result.message = "Invalid deployment script: " + name;
                 return result;
             }
-            if (!CopyFileTo(source, contentRoot / entry, copiedFiles, result.message, true))
-                return result;
+            CopyFileTo(source, contentRoot / entry, copiedFiles);
         }
 
-		if (request.includeBinaries && !binaries.ValidateImports(binaryRoot, result.message))
+		if (request.includeBinaries && !binaries.ValidateImports(binaryRoot, binarySourceDirectory, projectConfig.projectName, result.message))
 			return result;
 		if (!WriteCookedResourcePlanReport(contentRoot / cookedPlan.reportRelativePath,
 			cookedPlan, binaries, result.message))
@@ -1509,31 +1257,30 @@ namespace Vans
 		manifest.shaderArtifacts = fs::relative(packagedShaderArtifacts, contentRoot).generic_string();
 		manifest.copiedFileCount = copiedFiles + 1;
 		if (!VansPackageManifestIO::Save(contentRoot / "ForestPackage.json", manifest, error))
-		{
-			result.message = error;
 			return result;
-		}
 		++copiedFiles;
 
 		if (!VansSealFrozenPackage(stagingDir, projectConfig.packaging.zstdLevel, error) || !publication->Publish(error))
-		{
-			result.message = error;
 			return result;
-		}
 
 		result.success = true;
 		result.outputPath = outputDir.generic_u8string();
 		result.copiedFileCount = copiedFiles;
 		result.missingCookedArtifactCount = cookedPlan.missingResources.size();
+		const auto warning = std::move(result.message);
 		result.message = "Frozen inputs published";
-		if (!error.empty())
+		if (!warning.empty())
 		{
-			result.message += "; " + error;
-			VANS_LOG_WARN("[Package] " << error);
+			result.message += "; " + warning;
+			VANS_LOG_WARN("[Package] " << warning);
 		}
 		VANS_LOG("[Package] Frozen inputs published: " << result.outputPath
 			<< " (" << copiedFiles << " files, missing cooked artifacts="
 			<< result.missingCookedArtifactCount << ")");
 		return result;
+	}
+	catch (const std::exception& ex)
+	{
+		return {false, ex.what()};
 	}
 }

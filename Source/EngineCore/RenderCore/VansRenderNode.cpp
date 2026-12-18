@@ -1,5 +1,6 @@
 #include "../SceneRuntime/Transform/VansTransformStore.h"
 #include "VansRenderNode.h"
+#include "../../../EngineAssets/Shaders/Deferred/SurfaceTiles.h"
 #include "Animation/VansAnimationRenderBinding.h"
 #include "PcgCore/VansPcgSplineFieldResources.h"
 #include "VansDrawSubmission.h"
@@ -559,7 +560,12 @@ static const char* GetPrimaryPassName(VansGraphics::RenderNodeType type, bool ro
 
 static bool UsesDrawSubmission(VansGraphics::RenderNodeType type);
 
-void VansGraphics::VansRenderNode::Draw(VansVKCommandBuffer& cmd, GlobalStateData& globalStateData)
+void VansGraphics::VansRenderNode::Draw(VansVKCommandBuffer& cmd, GlobalStateData& state)
+{
+	DrawPass(cmd, state, GetPrimaryPassName(m_NodeType, m_UsesRoadDecalPass, m_UsesSplineDecalPass));
+}
+
+void VansGraphics::VansRenderNode::DrawPass(VansVKCommandBuffer& cmd, GlobalStateData& globalStateData, const char* pass, uint32_t count)
 {
 	if (!CheckRenderNodeState())
 		return;
@@ -570,10 +576,8 @@ void VansGraphics::VansRenderNode::Draw(VansVKCommandBuffer& cmd, GlobalStateDat
 		return;
 	}
 
-	VansGraphicsShader* shader = m_MaterialValue->GetPassShader(GetPrimaryPassName(m_NodeType, m_UsesRoadDecalPass, m_UsesSplineDecalPass));
-	if (!shader) return;
-
-	if (!ValidateDescriptorBindings(GetPrimaryPassName(m_NodeType, m_UsesRoadDecalPass, m_UsesSplineDecalPass), m_UsedDescSetLayouts, m_UsedDescSets))
+	auto* shader = m_MaterialValue->GetPassShader(pass);
+	if (!shader || !ValidateDescriptorBindings(pass, m_UsedDescSetLayouts, m_UsedDescSets))
 		return;
 
 	VansMesh* drawMesh = GetDrawMesh();
@@ -587,7 +591,7 @@ void VansGraphics::VansRenderNode::Draw(VansVKCommandBuffer& cmd, GlobalStateDat
 
 	cmd.BindDescriptorSets(VK_PIPELINE_BIND_POINT_GRAPHICS, *pipeline, 0, m_UsedDescSets, {});
 
-	cmd.DrawMesh(*drawMesh, *pipeline, 1);
+	cmd.DrawMesh(*drawMesh, *pipeline, count);
 }
 
 static bool UsesDrawSubmission(VansGraphics::RenderNodeType type)
@@ -663,52 +667,20 @@ bool VansGraphics::VansRenderNode::BuildPassDrawPacket(
 		packet);
 }
 
-bool VansGraphics::VansRenderNode::PreparePipelineForDraw(VkDevice& device, GlobalStateData global_state)
+void VansGraphics::VansRenderNode::PrewarmDrawPipeline(VkDevice& device, GlobalStateData state, VansPipelineBuild* build, const char* pass)
 {
-	if (GetDrawMesh() == nullptr || m_MaterialValue == nullptr)
-		return true;
+	auto* mesh = GetDrawMesh();
+	if (!mesh || !m_MaterialValue)
+		return;
+	auto* shader = m_MaterialValue->GetPassShader(pass);
+	// Descriptor sets are selected at draw time. Compilation only needs valid layouts.
+	if (!shader || std::find(m_UsedDescSetLayouts.begin(), m_UsedDescSetLayouts.end(), VK_NULL_HANDLE) != m_UsedDescSetLayouts.end())
+		return;
 
-	VansGraphicsShader* shader = m_MaterialValue->GetPassShader(GetPrimaryPassName(m_NodeType, m_UsesRoadDecalPass, m_UsesSplineDecalPass));
-	return PreparePipelineForShader(device, global_state, shader, m_UsedDescSetLayouts, m_UsedDescSets);
+	state.vertexInputAttributeDescriptions = &mesh->m_VertexInputAttributeDescriptions;
+	state.vertexInputBindingDescriptions = &mesh->m_VertexInputBindingDescriptions;
+	shader->GetGraphicsPipeline(device, state, m_UsedDescSetLayouts, build);
 }
-
-bool VansGraphics::VansRenderNode::PreparePipelineForShader(
-	VkDevice& device,
-	GlobalStateData global_state,
-	VansGraphicsShader* shader,
-	const std::vector<VkDescriptorSetLayout>& layouts,
-	const std::vector<VkDescriptorSet>& sets)
-{
-	VansMesh* drawMesh = GetDrawMesh();
-	if (drawMesh == nullptr || shader == nullptr)
-		return true;
-
-	if (layouts.size() != sets.size())
-		return true;
-	for (size_t i = 0; i < layouts.size(); ++i)
-	{
-		if (layouts[i] == VK_NULL_HANDLE || sets[i] == VK_NULL_HANDLE)
-			return true;
-	}
-
-	global_state.vertexInputAttributeDescriptions = &drawMesh->m_VertexInputAttributeDescriptions;
-	global_state.vertexInputBindingDescriptions = &drawMesh->m_VertexInputBindingDescriptions;
-	return shader->GetGraphicsPipeline(device, global_state, layouts) != nullptr;
-}
-
-//void VansGraphics::VansRenderNode::DrawWithMaterial(VansMaterial* material, VansVKCommandBuffer& cmd, GlobalStateData& global_state)
-//{
-//	BeforeDrawCall();
-//
-//	//apply mesh
-//	cmd.BindMesh(*m_MeshValue, 0, global_state);
-//
-//	cmd.EnsureGraphicsShader(*(material->m_Shader), global_state, m_UsedDescSetLayouts);
-//
-//	cmd.BindDescriptorSets(VK_PIPELINE_BIND_POINT_GRAPHICS, *(material->m_Shader), 0, m_UsedDescSets, {});
-//
-//	cmd.DrawMesh(*m_MeshValue, *(material->m_Shader), 1);
-//}
 
 void VansGraphics::VansCommonRenderNode::CreateDescriptorSets(VansCamera* camera, VansLightManager& lightManager, VansMaterialManager& materialManager)
 {
@@ -1242,6 +1214,8 @@ void VansGraphics::VansDeferredRenderNode::UpdateDescriptorSets(VansMaterialMana
 	descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_GBUFFER_3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
 		{ { rp->GetGbuffer2(gbufferTargetSlot).GetSampler(), rp->GetGbuffer2(gbufferTargetSlot).GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } });
     auto& treeVisibility=rp->GetTreeLocalVisibility(gbufferTargetSlot);
+    descMgr->WriteBufferDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_MATERIAL_TILES,
+        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, {{rp->MaterialTiles(gbufferTargetSlot).GetNativeBuffer(), 0, VK_WHOLE_SIZE}});
     descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex],DEFERRED_BINDING_TREE_LOCAL_VISIBILITY,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
         {{treeVisibility.GetSampler(),treeVisibility.GetImageView(),VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}});
 	descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_DEPTH, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
@@ -1311,16 +1285,15 @@ void VansGraphics::VansDeferredRenderNode::Draw(VansVKCommandBuffer& cmd, Global
     const bool hasDecal = device && device->GetCurrentRenderSceneSnapshot().features.hasDecal;
     const std::uint32_t frameSlot = device ? device->GetFrameResourceSlot() : 0u;
     m_UsedDescSets[1] = frameBufferInputDescriptorSets[2u * frameSlot + (hasDecal ? 0u : 1u)];
-    VansRenderNode::Draw(cmd, globalState);
+    if (!device) return;
+    const uint32_t tiles = SurfaceTileCount(device->GetRenderWidth(), device->GetRenderHeight(), SURFACE_DRAW_SIZE);
+    DrawPass(cmd, globalState, VansPass::DEFERRED, tiles);
+    DrawPass(cmd, globalState, VansPass::THIN, tiles);
+    const auto& frame = device->GetCurrentRenderSceneSnapshot();
+    if (frame.gi.prepared && frame.gi.settings.probeOnlyDeferredOutput &&
+        !frame.reflectionProbeIsolatedDebugOutput && device->SupportsRayTracing())
+        DrawPass(cmd, globalState, VansPass::PROBE_VIEW);
 }
-
-
-
-
-
-
-
-// VansShadowRenderNode removed – shadow pass now uses DrawWithPassShader() on opaque nodes
 
 // ===========================================================================
 // VansWaterRenderNode — 水面渲染节点（复用 Common GBuffer 管线绘制水面平面）

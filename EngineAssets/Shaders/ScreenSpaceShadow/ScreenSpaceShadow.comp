@@ -13,7 +13,8 @@ layout(set = 1, binding = 6) uniform sampler2DArrayShadow cascadeCompare;
 #include "../Lights/LightsData.glsl"
 #include "ScreenSpaceContactShadow.glsl"
 
-layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+#include "../Deferred/SurfaceTiles.h"
+layout(local_size_x = SURFACE_MASK_SIZE, local_size_y = SURFACE_MASK_SIZE, local_size_z = 1) in;
 
 layout(set = 1, binding = 0) uniform sampler2D normalInput;
 layout(set = 1, binding = 1) uniform sampler2D gbuffer2Input;
@@ -69,11 +70,28 @@ vec2 QueryCascadeMinMax(vec2 uv, int cascadeIdx, float radiusTexels, ivec2 shado
 
 #include "DirectionalContactShadow.glsl"
 
+#include "../Decal/DecalResponse.glsl"
+#include "../Deferred/SurfaceClass.glsl"
+layout(set=1,binding=12,std430) writeonly buffer SurfaceTiles { uint tiles[]; };
+shared uint surfaceBits[SURFACE_MASK_SIZE * SURFACE_MASK_SIZE];
+
 void main()
 {
     ivec2 outSize = imageSize(outShadow);
     ivec2 pix = ivec2(gl_GlobalInvocationID.xy);
+    // Every lane, including the border padding, participates before shadow-specific exits.
+    ivec2 clampedPixel = min(pix, outSize - 1);
+    vec4 receiverMaterial = texelFetch(receiverMaterialInput, clampedPixel, 0);
+    vec4 surfaceNormal = texelFetch(normalInput, clampedPixel, 0);
+    surfaceBits[gl_LocalInvocationIndex] = IsThinSurface(DecodeDecalReceiverMaterialID(receiverMaterial.z), surfaceNormal.w) ? 2u : 1u;
+    // The workgroup barrier in this load also publishes surfaceBits to lane zero.
     LoadShadowSurfacePositions(textureSize(gbuffer2Input, 0));
+    if (gl_LocalInvocationIndex == 0u)
+    {
+        uint mask = 0;
+        for (uint i = 0; i < SURFACE_MASK_SIZE * SURFACE_MASK_SIZE; ++i) mask |= surfaceBits[i];
+        tiles[gl_WorkGroupID.y * gl_NumWorkGroups.x + gl_WorkGroupID.x] = mask;
+    }
     if (any(greaterThanEqual(pix, outSize)))
         return;
 
@@ -96,7 +114,6 @@ void main()
     normalWS = normalize(normalWS);
     float receiverFootprint;
     vec3 geometricNormalWS = ShadowGeometricNormal(posData, normalWS, receiverFootprint);
-    vec4 receiverMaterial = texelFetch(receiverMaterialInput, pix, 0);
     bool terrainReceiver = receiverMaterial.w == -1024.0;
 
     // 普通不透明表面的几何背面不能接收太阳直射。

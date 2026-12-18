@@ -22,8 +22,6 @@ public:
         std::shared_ptr<IVansVKPreviewTextureSink> sink,
         std::shared_ptr<VansRuntime::VansUIDocument> document, std::string owner,
         std::uint32_t width, std::uint32_t height, std::string& error);
-    static void ShutdownDocumentRenderer(VansRenderSystem& renderer,
-        const std::shared_ptr<VansRuntime::VansUIDocument>& document);
     static void Retire(VansRenderSystem& renderer, std::shared_ptr<VansVKUIDocumentPreview> preview);
 
 private:

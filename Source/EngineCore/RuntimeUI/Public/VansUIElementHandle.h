@@ -1,6 +1,8 @@
 #pragma once
 #include <string>
 #include <functional>
+#include <memory>
+#include <cstdint>
 
 namespace VansRuntime
 {
@@ -40,11 +42,11 @@ namespace VansRuntime
 		bool TryGetProperty(const std::string& property, std::string& value) const;
 
     private:
-        // 持有 Noesis::UIElement 的弱引用原始指针，由 VansNoesisDocument 填充
-        // 不在此处包含 NsGui 头文件，保持与 Noesis 的解耦
-        void* m_NativeElement = nullptr;
-
-        friend class VansNoesisDocument;
+        // 文档重载创建新树。树内槽位固定，旧句柄不会命中新树同名控件。
+        std::weak_ptr<struct VansUITree> m_Tree;
+        std::uint32_t m_Index = UINT32_MAX;
+        std::shared_ptr<struct VansUITree> Lock() const;
+        friend class VansUIRetainedDocument;
     };
 
 } // namespace VansRuntime

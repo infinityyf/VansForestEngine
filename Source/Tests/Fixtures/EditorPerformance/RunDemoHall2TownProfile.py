@@ -33,7 +33,6 @@ def main():
         'editor_sha256':sha(editor.read_bytes()),'fixture_sha256':sha(fixture.read_bytes()),'scenarios':[],
         'render_settings_sha256':sha((project/'ProjectSettings/RenderSettings.json').read_bytes()),
         'scene_sha256':sha((project/'Scenes/DemoHall2.json').read_bytes()),'scope':'Native Release Editor Play, production LeonMove and crowd dialogue, scripted keyboard state; no debugger/RenderDoc'}
-    logpath=engine/'LOG/ForestEngine.log'
     process=None
     def save(): (out/'run_report.json').write_text(json.dumps(report,indent=2),encoding='utf-8')
     try:
@@ -59,7 +58,8 @@ def main():
             row={'scenario':scenario,'phase':'starting','measurement_frames':measurement_frames,'fixture_telemetry_hz':'in-memory every update; one CSV write during disable','extra_diagnostics':extra_diagnostics,'post_measurement_display_readback':args.capture_display,'skip_arrival':args.skip_arrival}
             report['scenarios'].append(row);save()
             start=time.monotonic();wall_started=time.time();begun=False
-            with (dest/'stdout.log').open('wb') as stdout,(dest/'stderr.log').open('wb') as stderr:
+            logpath=dest/'stdout.log'
+            with logpath.open('wb') as stdout,(dest/'stderr.log').open('wb') as stderr:
                 process=subprocess.Popen([str(editor)],cwd=engine,env=env,stdout=stdout,stderr=stderr,creationflags=subprocess.CREATE_NO_WINDOW)
                 row.update(phase='running',pid=process.pid);save()
                 while process.poll() is None:

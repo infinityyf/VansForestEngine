@@ -1955,7 +1955,7 @@ namespace
 					decoded, encodedAgain, error), error.c_str()) ||
 					!Check(Vans::SerializedValuesEqual(encoded, encodedAgain),
 						"Motion Matching current-schema encode/decode is not stable")) return false;
-				if (config->motionMatching->enabled && config->name != "Belica")
+				if (config->motionMatching->enabled)
 				{
 					if (!Check(config->motionMatching->contactProvider == "locomotion"
 						&& config->motionMatching->contactChannels.size() == 2,
@@ -2509,14 +2509,15 @@ namespace
 			&& std::filesystem::exists(workspace / "DemoHallProject"),
 			"Animation project fixtures could not be located")) return false;
 		const std::unordered_map<std::string, std::string> animationV2Rigs = {
-			{ "TwinBlast", "4dbe6fc1-88c9-4b06-82b5-e4c6c9f37002" },
-			{ "SWAT", "4dbe6fc1-88c9-4b06-82b5-e4c6c9f37004" },
-			{ "Survival", "4dbe6fc1-88c9-4b06-82b5-e4c6c9f37005" },
-			{ "Belica", "4dbe6fc1-88c9-4b06-82b5-e4c6c9f37003" }
+			{ "SWAT_ALS", "4dbe6fc1-88c9-4b06-82b5-e4c6c9f37004" },
+			{ "Bow", "d421b80c-d64b-42b7-a695-1ac3228debe3" }
 		};
 		const std::unordered_map<std::string, std::string> demoHallRigs = {
 			{ "UEFN_Mannequin", "65af9371-2a97-43f1-93a8-04dc2e4f1001" },
-			{ "Survival", "65af9371-2a97-43f1-93a8-04dc2e4f1002" }
+			{ "SurvivalAnimationPreview", "65af9371-2a97-43f1-93a8-04dc2e4f1002" },
+			{ "Survival", "c3b3d0d4-c99b-5311-b6a0-87e9fa9f7203" },
+			{ "Whisper", "873c655f-18a8-4aea-8632-ff095e6cc7cc" },
+			{ "Pistol9mm", "6a368e49-6f45-5e46-8382-fae529988962" }
 		};
 		return ValidateProjectScene(
 			workspace / "AnimationV2Project" / "Scenes" / "MainScene.json", animationV2Rigs)

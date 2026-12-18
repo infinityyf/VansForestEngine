@@ -81,10 +81,7 @@ bool VansProjectManager::ConfigureEngineRoot(const std::filesystem::path& engine
 bool VansProjectManager::CreateProject(const std::string& folderPath, const std::string& projectName)
 {
 	VansScopedIOContext ioContext(VansIODomain::Authoring, "Project.Create", true);
-	std::string root = folderPath;
-	std::replace(root.begin(), root.end(), '\\', '/');
-	if (!root.empty() && root.back() != '/')
-		root += '/';
+	const std::string root = VansPathResolver::NormaliseDirPath(folderPath);
 
 	VANS_LOG("[ProjectManager] Creating project '" << projectName << "' at " << root);
 
@@ -157,10 +154,7 @@ VansProjectOpenResult VansProjectManager::OpenProject(const VansProjectOpenReque
 		return result;
 	};
 
-	std::string root = request.m_ProjectRootPath;
-	std::replace(root.begin(), root.end(), '\\', '/');
-	if (!root.empty() && root.back() != '/')
-		root += '/';
+	const std::string root = VansPathResolver::NormaliseDirPath(request.m_ProjectRootPath);
 
 	VANS_LOG("[ProjectManager] Opening project at " << root);
 

@@ -61,9 +61,12 @@ bool VansAudioManager::Load(
         EditBus(props.m_BusName);
 
         auto node = std::make_unique<VansAudioNode>();
-        if (!node->Open(props, entry.input))
+        const bool loaded = props.m_PlayMode == VansAudioPlayMode::Static
+            ? node->LoadStaticAsset(props, entry.input)
+            : node->Open(props, entry.input);
+        if (!loaded)
         {
-            VANS_LOG_ERROR("[VansAudioManager] VansAudioNode::Open failed: " << fullPath);
+            VANS_LOG_ERROR("[VansAudioManager] Audio resource load failed: " << fullPath);
             success = false;
             continue;
         }

@@ -79,11 +79,18 @@ namespace VansRuntime
 
     void VansUIViewModel::NotifyPropertyChanged(const std::string& propertyName)
     {
-        for (const auto& [token, handler] : m_PropertyChangedHandlers)
+        // 回调可能解除订阅、关闭整个界面或销毁模型。
+        auto life = Lifetime();
+        std::vector<std::uint64_t> tokens;
+        tokens.reserve(m_PropertyChangedHandlers.size());
+        for (const auto& entry : m_PropertyChangedHandlers) tokens.push_back(entry.first);
+        for (auto token : tokens)
         {
-            (void)token;
-            if (handler)
-                handler(propertyName);
+            if (life.expired()) return;
+            const auto it = m_PropertyChangedHandlers.find(token);
+            if (it == m_PropertyChangedHandlers.end()) continue;
+            auto handler = it->second;
+            handler(propertyName);
         }
     }
 
@@ -145,7 +152,8 @@ namespace VansRuntime
         if (it == m_Commands.end() || !it->second)
             return false;
 
-        it->second();
+        auto execute = it->second;
+        execute();
         return true;
     }
 
@@ -159,7 +167,8 @@ namespace VansRuntime
         if (it == m_ParameterizedCommands.end() || !it->second)
             return false;
 
-        it->second(parameter);
+        auto execute = it->second;
+        execute(parameter);
         return true;
     }
 }

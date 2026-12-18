@@ -1,9 +1,9 @@
 #include <fstream>
 #include <filesystem>
 #include <thread>
-#include <fstream>
 #include "../EngineCore/AssetCore/Importers/VansTextureCooker.h"
 #include "../EngineCore/AssetCore/Storage/VansAssetMetaStorage.h"
+#include "../EngineCore/SceneCore/Storage/VansSceneFileStorage.h"
 #include "../EngineCore/Util/VansFileFingerprint.h"
 #include "../EngineCore/SceneCore/VansSceneResourcePlan.h"
 #define VK_NO_PROTOTYPES
@@ -12,6 +12,7 @@
 #include "../Graphics/Vulkan/VansVKFunctions.h"
 #include "../EngineCore/RenderCore/RayTracingCore/VansRayTracing.h"
 #include "../EngineCore/RenderCore/VansScene.h"
+#include "EditorScenePreviewFixture.h"
 #include "../EngineCore/RenderCore/VansRenderSceneSnapshot.h"
 #include "../EngineCore/RenderCore/BRDFData/VansIESProfile.h"
 #include "../EngineCore/RenderCore/BRDFData/VansLight.h"
@@ -19,6 +20,7 @@
 #include "../EngineCore/RenderCore/VansShaderPrograms.h"
 #include "../EngineCore/RenderCore/VulkanCore/VansVKDevice.h"
 #include "../EngineCore/RenderCore/VulkanCore/VansTexture.h"
+#include "../EngineCore/RenderCore/VulkanCore/VansDescriptorSetLayouts.h"
 #include "../EngineCore/RenderCore/VulkanCore/VansMesh.h"
 #include "../EngineCore/RenderCore/VegetationCore/VansVegetationCollection.h"
 #include "../EngineCore/RenderCore/GeometryCore/VansSceneGeometrySnapshot.h"
@@ -145,7 +147,7 @@ namespace
             Vans::VansGpuProfiler::Get().Destroy();
             profiler.SetPaused(paused); profiler.SetCaptureEnabled(captured);
         }
-        void CompleteAfterSubmission(uint32_t expectedSamples)
+        void CompleteAfterSubmission(uint32_t expectedSamples, bool shade = false)
         {
             // Submit 已等待本 CB fence；只有此时才能退役时间戳池。
             Vans::VansGpuProfiler::Get().MarkSubmittedFrameRetired(frame);
@@ -166,9 +168,22 @@ namespace
             if(cost.frameIndex!=frame || !cost.gpuValid || upload.samples!=expectedSamples)
                 std::cerr << "[GIFrameCostGPU] expectedFrame=" << frame << " actualFrame=" << cost.frameIndex
                     << " gpuValid=" << cost.gpuValid << " samples=" << upload.samples << '\n';
+            double expected = upload.milliseconds;
+            // The direct queue and probe dispatches are siblings, without render-pass parent scopes.
+            if (shade)
+            {
+                for (auto stage : {GICostStage::QueueUpload, GICostStage::QueueInit, GICostStage::QueueClassify,
+                    GICostStage::QueuePrefix, GICostStage::QueueScatter, GICostStage::QueueSelect,
+                    GICostStage::ProbeWorldTrace, GICostStage::ProbeRadiance, GICostStage::ProbeAtlas, GICostStage::ProbeState})
+                {
+                    const auto& sample = cost.stages[size_t(stage)];
+                    Check(sample.samples > 0, GIProfileScope(stage));
+                    expected += sample.milliseconds;
+                }
+            }
             Check(cost.gpuValid && cost.frameIndex == frame && upload.samples == expectedSamples &&
                 std::isfinite(upload.milliseconds) && upload.milliseconds >= 0.0 &&
-                std::abs(cost.gpuScopedMilliseconds-upload.milliseconds) < 1e-8,
+                std::abs(cost.gpuScopedMilliseconds-expected) < 1e-8,
                 "Production world upload timestamp did not reach the retired GI cost snapshot");
             std::cout << "[GIFrameCostGPU] PASS: production world upload, native timestamp retirement, frame=" << frame
                 << " samples=" << upload.samples << " measuredMs=" << upload.milliseconds << '\n';
@@ -710,16 +725,23 @@ namespace
         std::cout<<"[GIColorGPU] colorCases="<<cases<<" everyPixelEveryMip=1 CPURecordedExact=1 maximumCpuGpuByteDifference="<<maximumDifference<<" linearLUTExact=1\n";
     }
 
+    struct FixtureDirectory
+    {
+        std::filesystem::path path = std::filesystem::temp_directory_path() /
+            ("forest-gi-" + std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
+        FixtureDirectory() { Check(std::filesystem::create_directory(path), "GI fixture directory collision"); }
+        ~FixtureDirectory()
+        {
+            std::error_code error;
+            std::filesystem::remove_all(path, error);
+        }
+    };
+
     void VerifyRetainedColorEncoding(VansVKDevice& device)
     {
         using Vans::VansColorEncoding;
         namespace fs=std::filesystem;
-        struct Fixture
-        {
-            fs::path path=fs::temp_directory_path()/("forest-gi-color-"+std::to_string(std::chrono::steady_clock::now().time_since_epoch().count()));
-            ~Fixture(){std::error_code error;fs::remove_all(path,error);}
-        } fixture;
-        fs::create_directories(fixture.path);
+        FixtureDirectory fixture;
         const auto sourcePath=fixture.path/"color.tga";
         {
             std::ofstream file(sourcePath,std::ios::binary);
@@ -999,6 +1021,12 @@ namespace
         scene.PublishRayTracingGeometry(std::move(geometry));
     }
 
+    bool CreateProbes(VansVKDevice& device, VansVKCommandBuffer& command, VansScene& scene, const VansGISettings& settings)
+    {
+        return device.GetRayTracingContext().CreateRayTracingResource(&device, &command, &scene,
+            scene.GetRayTracingGeometry(), settings, scene.GetMaterialManager()->GetGIVoxelMaterialInputs());
+    }
+
     void VerifyEmptyGIConsumerResources(VansVKDevice& device)
     {
         auto& gi = device.GetRayTracingContext();
@@ -1018,8 +1046,7 @@ namespace
         settings.regions[0].raysPerProbe = 100;
         auto create = [&]()
         {
-            Check(gi.CreateRayTracingResource(&device, &command, &scene, scene.GetRayTracingGeometry(), settings,
-                scene.GetMaterialManager()->GetGIVoxelMaterialInputs()), gi.GetResourceError());
+            Check(CreateProbes(device, command, scene, settings), gi.GetResourceError());
         };
         auto verifyEmpty = [&]()
         {
@@ -1091,8 +1118,7 @@ namespace
         const auto retained = gi.BuildGIConsumerDescriptors(); const auto views = observer.views.size();
         const auto memory = device.GetGIMemorySnapshot().probes.ActiveAllocationBytes();
         observer.failAfter = 2;
-        Check(!gi.CreateRayTracingResource(&device, &command, &scene, scene.GetRayTracingGeometry(), settings,
-            scene.GetMaterialManager()->GetGIVoxelMaterialInputs()), "Empty GI image-view failure was ignored");
+        Check(!CreateProbes(device, command, scene, settings), "Empty GI image-view failure was ignored");
         Check(gi.BuildGIConsumerDescriptors()->irradiance[0].imageView == retained->irradiance[0].imageView &&
             gi.BuildGIConsumerDescriptors()->layout[GI_PROBE_LAYOUT_STATE].buffer == retained->layout[GI_PROBE_LAYOUT_STATE].buffer &&
             gi.BuildGIConsumerDescriptors()->layout[GI_PROBE_LAYOUT_TOPOLOGY].buffer == retained->layout[GI_PROBE_LAYOUT_TOPOLOGY].buffer && observer.views.size() == views &&
@@ -1171,8 +1197,7 @@ namespace
         const auto create = [&](const VansGISettings& requested)
         {
             cacheMessages.clear();
-            const bool success = gi.CreateRayTracingResource(&device, &command, scene.get(), scene->GetRayTracingGeometry(),
-                requested, scene->GetMaterialManager()->GetGIVoxelMaterialInputs());
+            const bool success = CreateProbes(device, command, *scene, requested);
             bus.Flush(Vans::VansEventLane::Diagnostics);
             return success;
         };
@@ -1229,8 +1254,8 @@ namespace
         gi.RequestGIRTPreviews(0, 0, 1.0f, 1.0f);
         Check(command.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT), "Preview begin failed");
         // 空工作表只发布真实区域寻址；执行实际预览 pass，不伪造命中或探针更新。
-        gi.DispatchRayTracing(&device, &command, &scene);
-        gi.UpdateGIProbe(&device, &command, scene.GetMaterialManager());
+        gi.RecordGIProbeInputs(&device, &command);
+        gi.DispatchGIRTPreview(&command, scene.GetMaterialManager());
         VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT; barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
         command.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, {barrier});
@@ -1249,8 +1274,12 @@ namespace
                 "Actual GI preview sampled a different region or failed to consume its request");
     }
 
-    void VerifyCompletedFrameWork(VansVKDevice& device,VansScene& scene,VansGISettings settings)
+    void VerifyCompletedFrameWork(VansTests::ScenePreviewFixture& fixture, VansGISettings settings)
     {
+        auto& device = fixture.device;
+        auto& scene = fixture.scene;
+        auto& api = fixture.api;
+        std::cout << "[GIFrameWorkGPU] Preparing zero-ray submission" << std::endl;
         // 两个地址都位于真实 PCG 木质体素内：合法完整射线预算下，布局排除它们。
         // 零射线批次仍执行真实上传、提交、fence 退役和 API 发布。
         settings.placement.maxRaysPerFrame=100;
@@ -1264,10 +1293,10 @@ namespace
         }
         NormalizeGISettings(settings);
         auto& gi=device.GetRayTracingContext();auto& command=device.GetImmediateGraphicsCommandBuffer();
-        Check(gi.CreateRayTracingResource(&device,&command, &scene, scene.GetRayTracingGeometry(), settings, scene.GetMaterialManager()->GetGIVoxelMaterialInputs()),gi.GetResourceError());
+        Check(CreateProbes(device, command, scene, settings), gi.GetResourceError());
         for(const auto& region:settings.regions)
             Check(!gi.GetGIWorld()->IsPositionValid(region.center,0),"Zero-work fixture probe is outside its opaque source");
-        Vans::EditorAPI::EngineAPIImpl api(&scene,&device),withoutDevice(&scene,nullptr);
+        auto withoutDevice = std::make_unique<Vans::EditorAPI::EngineAPIImpl>(&scene, nullptr);
         struct UnrelatedFence
         {
             VkDevice device;VkFence fence{};
@@ -1275,17 +1304,30 @@ namespace
         } unrelated{device.GetLogicDevice()};
         VkFenceCreateInfo fenceInfo{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
         Check(vkCreateFence(unrelated.device,&fenceInfo,nullptr,&unrelated.fence)==VK_SUCCESS,"Unrelated work fence creation failed");
-        Check(!api.GetGIFrameWork().probes.available && !withoutDevice.GetGIFrameWork().probes.available,"New GI owner fabricated completed work");
+        Check(!api.GetGIFrameWork().probes.available && !withoutDevice->GetGIFrameWork().probes.available,"New GI owner fabricated completed work");
+        const auto lights = std::make_unique<VansRenderLightFrameData>();
+        const auto prepare = [&] {
+            gi.PrepareGIProbeUpdate(*lights, device.GetSSGI().history, command.m_CommandBufferFinishSubmitFence,
+                {}, device.GetFrameRecordingSerial());
+        };
+        const auto record = [&] {
+            gi.DispatchRayTracing(&device, &command, &scene);
+            VkMemoryBarrier ready{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            ready.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+            ready.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            command.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, {ready});
+            gi.UpdateGIProbe(&device, &command, scene.GetMaterialManager());
+        };
         uint64_t uploaded=0;
         VansGIProbeFrameWork completed;
         {
             Check(command.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT),"Work publication begin failed");
             GICostCapture capture(device,command);
-            gi.PrepareGIProbeUpdate(VansRenderLightFrameData{},device.GetSSGI().history,command.m_CommandBufferFinishSubmitFence,{},device.GetFrameRecordingSerial());
+            prepare();
             {
                 BufferUpdateObserver observer(command.GetVKCommandBuffer());
-                gi.DispatchRayTracing(&device,&command,&scene);
-                gi.UpdateGIProbe(&device,&command,scene.GetMaterialManager());
+                record();
                 uploaded=observer.bytes;
             }
             Check(!api.GetGIFrameWork().probes.available,"Recorded but unsubmitted work was published");
@@ -1307,28 +1349,31 @@ namespace
                     region.probeUpdates==0 && region.primaryRays==0 && region.hardwareRays==0 && region.worldRays==0 && region.rejectedFeedback==0,
                     "Zero-ray batch lost regional identity or fabricated work");
             }
-            capture.CompleteAfterSubmission(1);
+            capture.CompleteAfterSubmission(1, true);
             Check(api.GetGIFrameCost().frameIndex==completed.profilerFrameIndex,"Work and native timing lost the shared profiler frame identity");
         }
         gi.CompleteGIProbeUpdate(command.m_CommandBufferFinishSubmitFence);
         Check(api.GetGIFrameWork().probes.probeUploadBytes==completed.probeUploadBytes,"Repeated retirement accumulated work twice");
-        {LateAllocationFailure failure(1);Check(!gi.CreateRayTracingResource(&device,&command, &scene, scene.GetRayTracingGeometry(), settings, scene.GetMaterialManager()->GetGIVoxelMaterialInputs()),"Work fixture failure injection missed");}
+        {
+            LateAllocationFailure failure(1);
+            Check(!CreateProbes(device, command, scene, settings), "Work fixture failure injection missed");
+        }
         Check(api.GetGIFrameWork().probes.available && api.GetGIFrameWork().probes.profilerFrameIndex==completed.profilerFrameIndex,
             "Failed resource candidate erased completed work from the retained owner");
         {
             Check(command.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT),"Cancelled work begin failed");
             GICostCapture capture(device,command);
-            gi.PrepareGIProbeUpdate(VansRenderLightFrameData{},device.GetSSGI().history,command.m_CommandBufferFinishSubmitFence,{},device.GetFrameRecordingSerial());
-            gi.DispatchRayTracing(&device,&command,&scene);gi.UpdateGIProbe(&device,&command,scene.GetMaterialManager());
+            prepare();
+            record();
             Check(command.EndCommandBufferRecord() && command.ResetCommandBuffer(false),"Cancelled work reset failed");
             gi.DiscardGIProbeUpdate(device.GetFrameRecordingSerial());gi.CompleteGIProbeUpdate(command.m_CommandBufferFinishSubmitFence);
             Check(api.GetGIFrameWork().probes.available && api.GetGIFrameWork().probes.profilerFrameIndex==completed.profilerFrameIndex,
                 "Cancelled work replaced the last completed batch");
         }
-        Check(gi.CreateRayTracingResource(&device,&command, &scene, scene.GetRayTracingGeometry(), settings, scene.GetMaterialManager()->GetGIVoxelMaterialInputs()),gi.GetResourceError());
+        Check(CreateProbes(device, command, scene, settings), gi.GetResourceError());
         Check(!api.GetGIFrameWork().probes.available,"Replacement resource owner inherited stale completed work");
         Check(command.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT),"Unrecorded batch begin failed");
-        gi.PrepareGIProbeUpdate(VansRenderLightFrameData{},device.GetSSGI().history,command.m_CommandBufferFinishSubmitFence,{},device.GetFrameRecordingSerial());
+        prepare();
         Submit(device,command);gi.CompleteGIProbeUpdate(command.m_CommandBufferFinishSubmitFence);
         Check(!api.GetGIFrameWork().probes.available,"Prepared but unrecorded batch published work");
         gi.CleanupSceneResources(device.GetLogicDevice());
@@ -1471,7 +1516,7 @@ namespace
         settings.regions[1].worldOnly=true;settings.regions[1].followView=true;
         settings.regions[1].gridDimensions={9,10,11};settings.regions[1].probeSpacing=1;settings.regions[1].center={0,0,0};
         auto& gi=device.GetRayTracingContext();auto& command=device.GetImmediateGraphicsCommandBuffer();
-        Check(gi.CreateRayTracingResource(&device,&command, &scene, scene.GetRayTracingGeometry(), settings, scene.GetMaterialManager()->GetGIVoxelMaterialInputs()),gi.GetResourceError());
+        Check(CreateProbes(device, command, scene, settings), gi.GetResourceError());
         VerifyMemoryPublication(device, scene);
         auto* radiance=gi.GetGIRegionRadianceAtlas(1);
         const auto& radianceInfo=radiance->GetImage().GetImageCreateInfo();
@@ -1485,7 +1530,7 @@ namespace
         auto candidate=settings;candidate.regions[1].gridDimensions.x+=1;
         {
             LateAllocationFailure failure(2u);
-            Check(!gi.CreateRayTracingResource(&device,&command, &scene, scene.GetRayTracingGeometry(), candidate, scene.GetMaterialManager()->GetGIVoxelMaterialInputs()),"World candidate failure was not reported");
+            Check(!CreateProbes(device, command, scene, candidate),"World candidate failure was not reported");
         }
         Check(createdViews>=6&&injectedFailures==1&&layoutCalls==2&&
             gi.GetGIRegionRadianceAtlas(1)->GetImage().GetImage()==radianceHandle&&candidateViews.empty(),
@@ -1542,7 +1587,7 @@ namespace
             std::unique_ptr<GICostCapture> costCapture;
             if(step==1)costCapture=std::make_unique<GICostCapture>(device,command);
             // 工作表为空，仅执行真实帧入口的布局发布与回收槽清理，不伪造几何追踪结果。
-            gi.DispatchRayTracing(&device,&command,&scene);
+            gi.RecordGIProbeInputs(&device, &command);
             transfer.srcAccessMask=VK_ACCESS_MEMORY_WRITE_BIT;transfer.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT;
             command.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,{transfer});
             for(size_t i=0;i<3;++i)command.CopyBuffer(source[i]->GetNativeBuffer(),readback.buffers[i].GetNativeBuffer(),0,0,source[i]->GetBufferSize());
@@ -1690,20 +1735,41 @@ namespace
 
     void VerifyPcgInstancePublication(VansVKDevice& device)
     {
-        struct Workers { Workers(){Vans::VansJobSystem::Get().Initialize(2);} ~Workers(){Vans::VansJobSystem::Get().Shutdown();} } workers;
         const auto meshId=Vans::VansAssetGuid::FromStableName("gi-test","quad");
         const auto materialId=Vans::VansAssetGuid::FromStableName("gi-test","wood");
         struct Vertex { glm::vec3 position; glm::vec2 uv; glm::vec3 normal; };
         const std::array<Vertex,4> vertices{{{{0,-1,-1},{0,0},{1,0,0}},{{0,1,-1},{1,0},{1,0,0}},
             {{0,1,1},{1,1},{1,0,0}},{{0,-1,1},{0,1},{1,0,0}}}};
         const std::array<uint32_t,6> indices{0,1,2,0,2,3};
-        VansMesh mesh;mesh.SetName(meshId.ToString());
+        FixtureDirectory project;
+        std::filesystem::copy("Source/Tests/Fixtures/PostProcess/Project", project.path,
+            std::filesystem::copy_options::recursive);
+        std::string sceneError;
+        Check(Vans::VansSceneFileStorage::CreateEmptySceneDocument(project.path / "Scenes/GI.json", sceneError), sceneError);
+        VansShaderManager::Get().Clear();
+        auto fixture = std::make_unique<VansTests::ScenePreviewFixture>(device);
+        fixture->Load(project.path.generic_string(), "Scenes/GI.json");
+        auto& scene = fixture->scene;
+        auto meshOwner = std::make_unique<VansMesh>();
+        auto& mesh = *meshOwner;
+        mesh.SetName(meshId.ToString());
         mesh.InitFromRawData(device.GetLogicDevice(),vertices.data(),4,sizeof(Vertex),indices.data(),6,
             {{0,sizeof(Vertex),VK_VERTEX_INPUT_RATE_VERTEX}},{{0,0,VK_FORMAT_R32G32B32_SFLOAT,0},
             {1,0,VK_FORMAT_R32G32_SFLOAT,offsetof(Vertex,uv)},{2,0,VK_FORMAT_R32G32B32_SFLOAT,offsetof(Vertex,normal)}});
-        VansPBRMaterial material{};material.m_MaterialType=VansMaterialType::VAN_PBR;material.SetName(materialId.ToString());
+        auto materialOwner = std::make_unique<VansPBRMaterial>();
+        auto& material = *materialOwner;
+        material.m_MaterialType = VansMaterialType::VAN_PBR;
+        material.SetName(materialId.ToString());
         material.m_BasePBRParam.m_albedo=glm::vec3(.5f);material.m_BasePBRParam.m_metallic=0;material.m_BasePBRParam.m_roughness=1;
-        VansScene scene;scene.AddMeshAsset(&mesh);scene.AddMaterialAsset(&material);
+        auto& command=device.GetImmediateGraphicsCommandBuffer();
+        const auto visibilityId=Vans::VansAssetGuid::FromStableName("gi-test","opaque-visibility");
+        auto visibilityOwner = std::make_unique<VansTexture>();
+        auto& visibility = *visibilityOwner;
+        const uint32_t opaque=0xffffffffu;
+        visibility.LoadFromMemory(command,&opaque,sizeof(opaque),1,1,VK_FORMAT_R8G8B8A8_UNORM);
+        scene.AddMeshAsset(meshOwner.release());
+        scene.AddMaterialAsset(materialOwner.release());
+        scene.AddTextureAsset(visibilityOwner.release(), visibilityId.ToString());
         scene.SetVegetationCollection(std::make_unique<VansVegetationCollection>());
         VansGISettings settings;settings.world.enabled=true;
         settings.world.levelCount=1;settings.world.maxBricks=64;settings.world.bricksPerFrame=1;
@@ -1721,24 +1787,40 @@ namespace
         // geometry with explicit runtime bounds, as required by the PCG owner.
         variant.lod.centerRadius={0,0,0,std::sqrt(2.0f)};
         variant.lod.levels.push_back({{{meshId,materialId,-1,0,2,0}}});
-        variant.lodSettings.ratios={.5f};plant->render.lodDistances={60.0f};
+        variant.lodSettings.ratios={.5f};
+        variant.shadowProxy=variant.giProxy=variant.lod;
+        // The quad occludes equally from either side, so both billboard directions share the same mask.
+        variant.billboard=Vans::VansPlantBillboardAsset{"gi-test",meshId,materialId,visibilityId,visibilityId};
+        variant.billboard->anchorRadius=variant.lod.centerRadius;
         plant->variants.push_back(variant);
-        auto& command=device.GetImmediateGraphicsCommandBuffer();
         auto& gi=device.GetRayTracingContext();
-        struct GiLifetime { VansVKDevice& device; ~GiLifetime(){device.GetRayTracingContext().CleanupSceneResources(device.GetLogicDevice());} } lifetime{device};
+        using Batches = std::map<float, std::shared_ptr<const Vans::VansPcgBatchSource>>;
+        Batches previous;
         const auto apply=[&](std::vector<float> positions)
         {
             Vans::VansPcgBatchUpdate update;update.region="test";update.layer="trees";update.replaceAll=true;update.cellSize=16;
+            Batches next;
             for(const auto x:positions)
             {
+                if (auto it = previous.find(x); it != previous.end() && it->second->plant == plant)
+                {
+                    update.batches.emplace(it->second->key, it->second);
+                    next.emplace(*it);
+                    continue;
+                }
                 auto batch=std::make_shared<Vans::VansPcgBatchSource>();batch->key={"test","trees","tree",int64_t(std::floor(x/16)),0};batch->plant=plant;
                 Vans::VansPcgPoint point;point.id=x<16?1:2;point.position={x,0,0};point.scale={1,1,1};point.rotation={0,0,0,1};batch->points.Reset({point});
                 update.batches.emplace(batch->key,batch);
+                next.emplace(x, batch);
             }
-            std::string error;Check(scene.GetVegetationCollection()->Apply(scene,device,update,error),error);
+            auto& vegetation=*scene.GetVegetationCollection();
+            std::string error;
+            Check(vegetation.Apply(scene,device,update,error),error);
+            Check(vegetation.UpdateResidency(scene,device,glm::vec3(0),glm::mat4(1),0,error),error);
+            previous.swap(next);
         };
         apply({0,40});
-        Check(gi.CreateRayTracingResource(&device,&command, &scene, scene.GetRayTracingGeometry(), settings, scene.GetMaterialManager()->GetGIVoxelMaterialInputs()),gi.GetResourceError());
+        Check(CreateProbes(device, command, scene, settings), gi.GetResourceError());
         VansGIWorld world;world.Initialize(device,scene,settings.world,false,settings.placement.maxRaysPerFrame,scene.GetMaterialManager()->GetGIVoxelMaterialInputs());
         // 测试通过中间来源管理器绑定实际 GI 接收端，保持 PCG 不依赖设备/RT 类型。
         scene.GetGIVoxelSourceManager().Bind([&gi](GIVoxelSourceChanges changes)
@@ -1776,7 +1858,7 @@ namespace
                 observedUploadedBricks+=lastWorldWork.uploadedBricks;
                 observedMaterialBytes+=lastWorldWork.materialBytes;
             }
-            gi.DispatchRayTracing(&device,&command,&scene);Submit(device,command);
+            gi.RecordGIProbeInputs(&device, &command);Submit(device,command);
             if(costCapture)
             {
                 costCapture->CompleteAfterSubmission(2);costCapture.reset();
@@ -1875,16 +1957,20 @@ namespace
             "Local PCG edit resubmitted or rebuilt an unchanged chunk");
         Check(hit.z==1 && hit.x>3.5f && hit.x<4.5f,"Moving a PCG tree retained old voxel contents");
         VerifyAtlas(device,command,indoor);
-        size_t cleared=0,preserved=0;
-        for(uint32_t region=0;region<2;++region)for(const auto* buffer:{gi.GetGIRegionWorkingProbeStateBuffer(region),gi.GetGIRegionPreviousProbeStateBuffer(region)})
-        {
-            Check(command.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT),"PCG state readback begin failed");
+        const auto readProbeState = [&](const auto* buffer, const char* failure) {
+            Check(command.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT),failure);
             VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};barrier.srcAccessMask=VK_ACCESS_MEMORY_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT;
             command.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,{barrier});
             command.CopyBuffer(buffer->GetNativeBuffer(),readback.buffer.GetNativeBuffer(),0,0,buffer->GetBufferSize());
             barrier.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
             command.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,{barrier});Submit(device,command);
-            readback.buffer.InvalidateMappedRange(0,buffer->GetBufferSize());const auto* words=static_cast<const uint32_t*>(readback.buffer.GetMappedPtr());
+            readback.buffer.InvalidateMappedRange(0,buffer->GetBufferSize());
+            return static_cast<const uint32_t*>(readback.buffer.GetMappedPtr());
+        };
+        size_t cleared=0,preserved=0;
+        for(uint32_t region=0;region<2;++region)for(const auto* buffer:{gi.GetGIRegionWorkingProbeStateBuffer(region),gi.GetGIRegionPreviousProbeStateBuffer(region)})
+        {
+            const auto* words=readProbeState(buffer,"PCG state readback begin failed");
             for(size_t i=0;i<buffer->GetBufferSize()/4;++i)
             {
                 if(region==0)Check(words[i]==0x12345678u,"PCG edit cleared indoor probe state");
@@ -1895,7 +1981,7 @@ namespace
         // 启动 A 的候选规划后，在轮询完成之前提交 B；任何一帧都不得发布已经过时的 A。
         refresh({6,40});
         Check(command.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT),"PCG stale candidate begin failed");
-        world.RecordUpdates(command);gi.DispatchRayTracing(&device,&command,&scene);Submit(device,command);
+        world.RecordUpdates(command);gi.RecordGIProbeInputs(&device, &command);Submit(device,command);
         refresh({4,40});
         const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(10);
         while(world.HasPendingUpdates() || gi.HasPendingWorldUpdates())
@@ -1909,7 +1995,7 @@ namespace
         // 两个不同区块的连续编辑必须合并，不能因丢弃 A 的后台批次而丢掉 A 的改动。
         refresh({8,40});
         Check(command.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT),"PCG cross-chunk candidate begin failed");
-        world.RecordUpdates(command);gi.DispatchRayTracing(&device,&command,&scene);Submit(device,command);
+        world.RecordUpdates(command);gi.RecordGIProbeInputs(&device, &command);Submit(device,command);
         refresh({8,42});drain();hit=sample(-2,12);
         Check(hit.z==1 && hit.x>9.5f && hit.x<10.5f,"Coalescing B lost the unpublished change to chunk A");
         hit=sample(38,6);Check(hit.z==1 && hit.x>3.5f && hit.x<4.5f,"Coalescing A lost the latest change to chunk B");
@@ -1931,13 +2017,7 @@ namespace
         refresh({-42,42});drain();size_t middleWords=0;
         for(const auto* buffer:{gi.GetGIRegionWorkingProbeStateBuffer(1),gi.GetGIRegionPreviousProbeStateBuffer(1)})
         {
-            Check(command.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT),"Separated edit readback begin failed");
-            VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};barrier.srcAccessMask=VK_ACCESS_MEMORY_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT;
-            command.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,{barrier});
-            command.CopyBuffer(buffer->GetNativeBuffer(),readback.buffer.GetNativeBuffer(),0,0,buffer->GetBufferSize());
-            barrier.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
-            command.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,{barrier});Submit(device,command);
-            readback.buffer.InvalidateMappedRange(0,buffer->GetBufferSize());const auto* words=static_cast<const uint32_t*>(readback.buffer.GetMappedPtr());
+            const auto* words=readProbeState(buffer,"Separated edit readback begin failed");
             for(size_t i=0;i<buffer->GetBufferSize()/4;++i){Check(words[i]==0x12345678u,"Separated edits cleared unchanged middle probe state");++middleWords;}
         }
         hit=sample(-44,6);Check(hit.z==1 && hit.x>1.5f && hit.x<2.5f,"Separated left edit failed to publish");
@@ -2420,7 +2500,7 @@ namespace
             std::cout<<"[GILeafEditGPU] PASS: authoring projection, live-edit service, native/GI frame agreement, cutoff queries, defaults and immutable frames"<<std::endl;
             std::cout<<"[GILeafCoverageGPU] PASS: native Leaves alpha, independent cutoff, immutable input, same-slot refresh, shared-material opaque trunk"<<std::endl;
         }
-        VerifyCompletedFrameWork(device,scene,settings);
+        VerifyCompletedFrameWork(*fixture, settings);
     }
 
     void VerifyTerrainFootprint(VansVKDevice& device)
@@ -2933,7 +3013,9 @@ namespace
         Check(manager->CreateDesciptorSetLayout({{1,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr},
             {37,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr},
             {38,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,VANS_LIGHT_COOKIE_COUNT,VK_SHADER_STAGE_COMPUTE_BIT,nullptr},
-            {39,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr}},resources.layouts[0]),"Sun global layout failed");
+            {39,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr},
+            {GLOBAL_BINDING_PUNCTUAL_SHADOW_RAW,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                VANS_PUNCTUAL_SHADOW_ATLAS_COUNT,VK_SHADER_STAGE_COMPUTE_BIT,nullptr}},resources.layouts[0]),"Sun global layout failed");
         std::vector<VkDescriptorSetLayoutBinding> bindings;
         for(uint32_t binding:{0u,1u,2u,3u,10u,13u,14u,15u,17u,18u,19u})
             bindings.push_back({binding,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,binding==15?GI_PROBE_LAYOUT_BUFFER_COUNT:
@@ -2949,6 +3031,9 @@ namespace
         manager->WriteBufferDescriptor(resources.sets[0],1,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,{{buffers[16].GetNativeBuffer(),0,sizes[16]}});
         manager->WriteBufferDescriptor(resources.sets[0],37,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,{{buffers[17].GetNativeBuffer(),0,sizes[17]}});
         manager->WriteBufferDescriptor(resources.sets[0],39,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,{{buffers[18].GetNativeBuffer(),0,sizes[18]}});
+        manager->WriteImageDescriptor(resources.sets[0],GLOBAL_BINDING_PUNCTUAL_SHADOW_RAW,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            std::vector<VkDescriptorImageInfo>(VANS_PUNCTUAL_SHADOW_ATLAS_COUNT,
+                {image.GetImage().GetSampler(),resources.depth.GetImageView(),resources.depth.GetImageLayout()}));
         auto& initialCookie=blackCookie.GetImage();
         manager->WriteImageDescriptor(resources.sets[0],38,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
             std::vector<VkDescriptorImageInfo>(VANS_LIGHT_COOKIE_COUNT,{initialCookie.GetSampler(),initialCookie.GetImageView(),initialCookie.GetImageLayout()}));
@@ -2982,6 +3067,17 @@ namespace
         VansGIProbeDispatchParameters params{};
         params.gridParams={1,1,1,0};params.dispatchParams={1,1,1,rays};params.regionParams={.5f,.5f,.5f,0};
         params.lightingParams={10,100,0,0};params.traceParams={64,0,0,0};
+        const auto dispatchLighting = [&](VansComputeShader& consumer)
+        {
+            const VkMemoryBarrier ready{VK_STRUCTURE_TYPE_MEMORY_BARRIER,nullptr,VK_ACCESS_HOST_WRITE_BIT,
+                VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT};
+            command.PipelineBarrier(VK_PIPELINE_STAGE_HOST_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,{ready});
+            command.EnsureComputeShader(consumer,resources.layouts);
+            command.DispatchCompute(consumer,(rays+63u)/64u,1,1,resources.sets,&params,sizeof(params));
+            const VkMemoryBarrier readback{VK_STRUCTURE_TYPE_MEMORY_BARRIER,nullptr,VK_ACCESS_SHADER_WRITE_BIT,VK_ACCESS_HOST_READ_BIT};
+            command.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,{readback});
+            Submit(device,command);
+        };
         for(uint32_t test=0;test<9;++test)
         {
             pages.fill(GIWorldPageGPU{});voxels.fill(GIWorldVoxel{});
@@ -3000,12 +3096,7 @@ namespace
             for(size_t i:{size_t(0),size_t(3),size_t(4),size_t(7),size_t(9),size_t(10),size_t(12),size_t(16)})
                 Check(buffers[i].SetBufferData(i==16?lightData.data():initial[i],0,sizes[i]),"Sun case upload failed");
             Check(command.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT),"Sun lighting begin failed");
-            VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};barrier.srcAccessMask=VK_ACCESS_HOST_WRITE_BIT;
-            barrier.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT;
-            command.PipelineBarrier(VK_PIPELINE_STAGE_HOST_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,{barrier});
-            command.EnsureComputeShader(shader,resources.layouts);command.DispatchCompute(shader,(rays+63u)/64u,1,1,resources.sets,&params,sizeof(params));
-            barrier.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
-            command.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,{barrier});Submit(device,command);
+            dispatchLighting(shader);
             buffers[8].InvalidateMappedRange(0,sizes[8]);buffers[10].InvalidateMappedRange(0,sizes[10]);
             const auto* result=static_cast<const glm::uvec2*>(buffers[10].GetMappedPtr());
             const float validity=test==0?-float(GIProbeVoxelPage):test==3?-float(GIProbeVoxelBudget):1.0f;
@@ -3048,13 +3139,7 @@ namespace
                 work[kGIWorkHeaderWords]={0,0,cycle,0};
                 Check(buffers[14].SetBufferData(work.data(),0,sizeof(work)),"Stable scatter work upload failed");
                 Check(command.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT),"Stable scatter begin failed");
-                VkMemoryBarrier ready{VK_STRUCTURE_TYPE_MEMORY_BARRIER};ready.srcAccessMask=VK_ACCESS_HOST_WRITE_BIT;
-                ready.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT;
-                command.PipelineBarrier(VK_PIPELINE_STAGE_HOST_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,{ready});
-                command.EnsureComputeShader(trace,resources.layouts);
-                command.DispatchCompute(trace,(rays+63u)/64u,1,1,resources.sets,&params,sizeof(params));
-                ready.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;ready.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
-                command.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,{ready});Submit(device,command);
+            dispatchLighting(trace);
                 buffers[7].InvalidateMappedRange(0,sizes[7]);
                 if(cycle==1u)
                 {
@@ -3137,13 +3222,7 @@ namespace
                 Check(buffers[i].SetBufferData(initial[i],0,sizes[i]),"Probe light input upload failed");
             Check(buffers[16].SetBufferData(lightData.data(),0,sizes[16]),"Probe light payload upload failed");
             Check(command.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT),"Probe light begin failed");
-            VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};barrier.srcAccessMask=VK_ACCESS_HOST_WRITE_BIT;
-            barrier.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT;
-            command.PipelineBarrier(VK_PIPELINE_STAGE_HOST_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,{barrier});
-            auto& consumer=useWorld?shader:hardware;
-            command.EnsureComputeShader(consumer,resources.layouts);command.DispatchCompute(consumer,(rays+63u)/64u,1,1,resources.sets,&params,sizeof(params));
-            barrier.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
-            command.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,{barrier});Submit(device,command);
+            dispatchLighting(useWorld?shader:hardware);
             buffers[10].InvalidateMappedRange(0,sizes[10]);
             const auto* result=static_cast<const glm::uvec2*>(buffers[10].GetMappedPtr());
             for(size_t ray=0;ray<rays;++ray)
@@ -3174,14 +3253,7 @@ namespace
             for(size_t i:{size_t(7),size_t(8),size_t(9),size_t(10),size_t(11),size_t(12),size_t(18)})
                 Check(buffers[i].SetBufferData(initial[i],0,sizes[i]),"Hit provenance input upload failed");
             Check(command.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT),"Hit provenance shading begin failed");
-            VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};barrier.srcAccessMask=VK_ACCESS_HOST_WRITE_BIT;
-            barrier.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT;
-            command.PipelineBarrier(VK_PIPELINE_STAGE_HOST_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,{barrier});
-            auto& consumer=useWorld?shader:hardware;
-            command.EnsureComputeShader(consumer,resources.layouts);
-            command.DispatchCompute(consumer,(rays+63u)/64u,1,1,resources.sets,&params,sizeof(params));
-            barrier.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
-            command.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,{barrier});Submit(device,command);
+            dispatchLighting(useWorld?shader:hardware);
             buffers[10].InvalidateMappedRange(0,sizes[10]);
             const auto* result=static_cast<const glm::uvec2*>(buffers[10].GetMappedPtr());
             const glm::vec3 expected=facing==-1.0f || facing==-2.0f?glm::vec3(0):glm::vec3(2,1,.5f);
@@ -3239,14 +3311,7 @@ namespace
             clear(transport.GetImage(),test==4?glm::vec4(0,0,0,1):glm::vec4(2,4,1,test==2?.5f:1.0f),VK_IMAGE_LAYOUT_GENERAL);
             clear(transportVisibility.GetImage(),glm::vec4(1,1,0,0),VK_IMAGE_LAYOUT_GENERAL);
             clear(cube.GetImage(),glm::vec4(.5f,.25f,.125f,1),VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
-            VkMemoryBarrier ready{VK_STRUCTURE_TYPE_MEMORY_BARRIER};ready.srcAccessMask=VK_ACCESS_HOST_WRITE_BIT;
-            ready.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT;
-            command.PipelineBarrier(VK_PIPELINE_STAGE_HOST_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,{ready});
-            auto& consumer=useWorld?shader:hardware;
-            command.EnsureComputeShader(consumer,resources.layouts);
-            command.DispatchCompute(consumer,(rays+63u)/64u,1,1,resources.sets,&params,sizeof(params));
-            ready.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT;ready.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
-            command.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_PIPELINE_STAGE_HOST_BIT,{ready});Submit(device,command);
+            dispatchLighting(useWorld?shader:hardware);
             buffers[10].InvalidateMappedRange(0,sizes[10]);
             const auto* result=static_cast<const glm::uvec2*>(buffers[10].GetMappedPtr());
             for(uint32_t ray=0;ray<rays;++ray)
@@ -4221,36 +4286,7 @@ static bool RunGIProbeResourcesGpuContract(ResourceTest test)
             return true;
         }
         auto& shaders = VansShaderManager::Get();
-        shaders.RegisterRayTracingShader("RayTracingTest", "EngineAssets/Shaders/RayTracingTest", sizeof(VansGIProbeDispatchParameters));
-        for (const char* name : {"GIPointLight", "GIVisibilityUpdate", "GIProbeState", "GIProbeGeometry"})
-            shaders.RegisterComputeShader(name, std::string("EngineAssets/Shaders/") + name, sizeof(VansGIProbeDispatchParameters));
-        for (const char* name : {"GILightingHistogram", "GILightingPrefix", "GILightingScatter"})
-            shaders.RegisterComputeShaderFile(name,"EngineAssets/Shaders/GILightingWork",std::string(name)+".comp",sizeof(VansGIProbeDispatchParameters));
-        for (const char* name : {"GIProbeQueueInit", "GIProbeQueueClassify", "GIProbeQueuePrefix", "GIProbeQueueScatter", "GIProbeQueueSelect"})
-            shaders.RegisterComputeShaderFile(name, "EngineAssets/Shaders/GIProbeQueue", std::string(name) + ".comp");
-        shaders.RegisterComputeShaderFile("GIProbeQueueRetire","EngineAssets/Shaders/GIProbeQueue",
-            "GIProbeQueueRetire.comp",sizeof(uint32_t));
-        if (fixedWorldCacheOnly)
-        {
-            // 固定世界资源采用现行引擎目录中的需求/分配程序；规则布局夹具不需要这些程序。
-            for (const char* name : {"GIWorldProbeDemand", "GIWorldProbeDemandCollect", "GIWorldProbeDemandIndirect", "GIWorldProbeDemandSparse"})
-                shaders.RegisterComputeShaderFile(name, "EngineAssets/Shaders/GIProbeQueue", std::string(name) + ".comp", sizeof(glm::vec4));
-            for (const char* name : {"GIWorldProbeAllocate", "GIWorldProbeAllocatePrepare", "GIWorldProbeAllocatePrepared"})
-                shaders.RegisterComputeShaderFile(name, "EngineAssets/Shaders/GIProbeQueue", std::string(name) + ".comp");
-            shaders.RegisterComputeShaderFile("SSGIUniformProbeSurface", "EngineAssets/Shaders/SSGIProbeCache",
-                "SSGIUniformProbeSurface.comp", sizeof(float));
-        }
-        shaders.RegisterComputeShader("GIRTPreview", "EngineAssets/Shaders/GIRTPreview", sizeof(GIRTPreviewPushConstant));
-        shaders.RegisterComputeShaderFile("GIWorldPreview", "EngineAssets/Shaders/GIWorld", "GIWorldPreview.comp", sizeof(GIRTPreviewPushConstant));
-        shaders.RegisterComputeShader("AmbientSkyTransmittance", "EngineAssets/Shaders/AmbientSkyTransmittance", sizeof(VansAmbientSkyCachePushConstants));
-        for (const char* name : {"SSGI", "SSGIProbeCache", "SSGITemporal"})
-            shaders.RegisterComputeShader(name, std::string("EngineAssets/Shaders/") + name);
-        shaders.RegisterComputeShaderFile("SSGIAdvanceLighting","EngineAssets/Shaders/SSGI","SSGIAdvanceLighting.comp");
-        shaders.RegisterComputeShader("SSGIAtrous", "EngineAssets/Shaders/SSGIAtrous", sizeof(VansSSGIAtrousPushConstants));
-        shaders.RegisterComputeShaderFile("SSGIClipmapFilter","EngineAssets/Shaders/SSGI","SSGIClipmapFilter.comp");
-        shaders.RegisterComputeShader("GIReceiverVisibilityPrepare", "EngineAssets/Shaders/GIReceiverVisibilityPrepare", 32);
-        shaders.RegisterComputeShader("GIReceiverVisibilityReproject", "EngineAssets/Shaders/GIReceiverVisibilityReproject", 80);
-        shaders.RegisterComputeShader("GIReceiverVisibilityInvalidate", "EngineAssets/Shaders/GIReceiverVisibilityInvalidate", 96);
+        RegisterEngineShaders(device->GetShaderTarget());
         Check(shaders.LoadAll(std::filesystem::current_path().generic_string() + "/",
             std::filesystem::current_path()/"Library/Artifacts/Shaders", device->GetLogicDevice()), "GI shader load failed");
         if (fixedWorldCacheOnly)
@@ -4279,7 +4315,6 @@ static bool RunGIProbeResourcesGpuContract(ResourceTest test)
         VerifyProbeLightingPublication(*device);
         VerifyNearestHitQueries(*device);
         VerifyWorldQueries(*device);
-        VerifyPcgInstancePublication(*device);
         {
             auto scene = std::make_unique<VansScene>();
             PublishProbeLayoutFixtureGeometry(*scene);
@@ -4300,7 +4335,7 @@ static bool RunGIProbeResourcesGpuContract(ResourceTest test)
             auto& command = device->GetImmediateGraphicsCommandBuffer();
             Check(device->DrainDeferredDeletesAfterDeviceIdle(), "Memory fixture retirement drain failed");
             ConsumerMemoryFixture consumers(*device);
-            Check(gi.CreateRayTracingResource(device.get(), &command, scene.get(), scene->GetRayTracingGeometry(), settings, scene->GetMaterialManager()->GetGIVoxelMaterialInputs()), gi.GetResourceError());
+            Check(CreateProbes(*device, command, *scene, settings), gi.GetResourceError());
             VerifyMemoryPublication(*device, *scene);
             const auto initialMemory = device->GetGIMemorySnapshot();
             consumers.Verify();
@@ -4321,7 +4356,7 @@ static bool RunGIProbeResourcesGpuContract(ResourceTest test)
             for (uint32_t attempt = 0; attempt != 3; ++attempt)
             {
                 { LateAllocationFailure failure(1u + attempt * 2u);
-                  Check(!gi.CreateRayTracingResource(device.get(), &command, scene.get(), scene->GetRayTracingGeometry(), resized, scene->GetMaterialManager()->GetGIVoxelMaterialInputs()), "Allocation failure was not reported"); }
+                  Check(!CreateProbes(*device, command, *scene, resized), "Allocation failure was not reported"); }
                 Check(createdViews >= 4 && injectedFailures == 1 && layoutCalls == 1u + attempt * 2u && candidateViews.empty(),
                     "Late failure did not reach its target or release candidate image views");
                 Check(gi.IsReady() && gi.GetGIRegionIrradianceAtlas(0) == texture && gi.GetGIRTPreviewTexture(0) == preview &&
@@ -4388,7 +4423,7 @@ static bool RunGIProbeResourcesGpuContract(ResourceTest test)
             std::cout << "[GIResourcesGPU] diagnostic region selection preserves atlas pixels, layout and state identity; resizes only preview targets PASS\n";
             const auto beforeRebuildMemory = device->GetGIMemorySnapshot();
             const auto allocationBeforeRebuild = VansVKMemoryAllocator::Get().QueryMemorySnapshot().allocationBytes;
-            Check(gi.CreateRayTracingResource(device.get(), &command, scene.get(), scene->GetRayTracingGeometry(), resized, scene->GetMaterialManager()->GetGIVoxelMaterialInputs()), gi.GetResourceError());
+            Check(CreateProbes(*device, command, *scene, resized), gi.GetResourceError());
             const auto rebuiltMemory = device->GetGIMemorySnapshot();
             consumers.Verify();
             const auto allocationAfterRebuild = VansVKMemoryAllocator::Get().QueryMemorySnapshot().allocationBytes;
@@ -4523,7 +4558,7 @@ static bool RunGIProbeResourcesGpuContract(ResourceTest test)
             }
             for(uint32_t cycle=0;cycle<3;++cycle)
             {
-                Check(gi.CreateRayTracingResource(device.get(),&command, scene.get(), scene->GetRayTracingGeometry(), worldSettings, scene->GetMaterialManager()->GetGIVoxelMaterialInputs()),gi.GetResourceError());
+                Check(CreateProbes(*device, command, *scene, worldSettings), gi.GetResourceError());
                 Check(gi.IsReady()&&device->GetGIMemorySnapshot().probes.world.bufferCapacityBytes>0,"Terrain/PCG-only GI did not allocate without ordinary BLAS");
                 VerifyMemoryPublication(*device, *scene);
                 if(cycle==0)
@@ -4542,7 +4577,7 @@ static bool RunGIProbeResourcesGpuContract(ResourceTest test)
                     gi.PrepareGIProbeUpdate(VansRenderLightFrameData{},device->GetSSGI().history,feedback.fence,{},device->GetFrameRecordingSerial());
                     gi.DiscardGIProbeUpdate(device->GetFrameRecordingSerial());
                     Check(gi.NeedsResourceRebuild(),"Cancelled publication retained trusted CPU page readiness");
-                    Check(gi.CreateRayTracingResource(device.get(),&command, scene.get(), scene->GetRayTracingGeometry(), worldSettings, scene->GetMaterialManager()->GetGIVoxelMaterialInputs()),gi.GetResourceError());
+                    Check(CreateProbes(*device, command, *scene, worldSettings), gi.GetResourceError());
                     Check(!gi.NeedsResourceRebuild() && gi.GetWorldQueryPublication().generation!=generation,
                         "Recovery must replace the untrusted query owner and clear failed publication state");
                     std::cout<<"[GIWorldGPU] cancelled publication invalidates readiness; safe rebuild changes owner PASS"<<std::endl;
@@ -4552,11 +4587,12 @@ static bool RunGIProbeResourcesGpuContract(ResourceTest test)
                     std::cerr<<"[GIResourcesGPU] cancelled publication exception: "<<error.what()<<std::endl;
                     gi.CleanupSceneResources(device->GetLogicDevice());throw;
                 }
-                Check(gi.CreateRayTracingResource(device.get(),&command, scene.get(), scene->GetRayTracingGeometry(), settings, scene->GetMaterialManager()->GetGIVoxelMaterialInputs()),gi.GetResourceError());
+                Check(CreateProbes(*device, command, *scene, settings), gi.GetResourceError());
                 Check(device->GetGIMemorySnapshot().probes.world.bufferCapacityBytes==0,"Disabling retained world resources");
             }
             gi.CleanupSceneResources(device->GetLogicDevice());
         }
+        VerifyPcgInstancePublication(*device);
         Check(errors == 0, "Vulkan validation errors during GI transaction checks");
         std::cout << "[GIResourcesGPU] CHECKS PASS: three late failures; candidate view cleanup; retained irradiance readback; metadata edit; resized publication; preview retirement; validationErrors=0" << std::endl;
         destroyMessenger(device->GetInstance(), messenger, nullptr);

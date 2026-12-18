@@ -1,16 +1,11 @@
 #include "../EngineCore/PackagingCore/VansGamePackageBuilder.h"
 
 #include "../EngineCore/ProjectSystem/VansPackageSettings.h"
+#include "../EngineCore/UICompiler/VansUIAuthoring.h"
 #include <charconv>
-#include <filesystem>
+#include <string_view>
 #include <iostream>
 #include <string>
-
-#ifdef _WIN32
-#include <Windows.h>
-#endif
-
-namespace fs = std::filesystem;
 
 namespace
 {
@@ -25,17 +20,6 @@ namespace
         std::optional<int> levelOverride;
 		bool showHelp = false;
 	};
-
-	fs::path GetExecutableDirectory(char* argv0)
-	{
-#ifdef _WIN32
-		char buffer[MAX_PATH]{};
-		const DWORD length = GetModuleFileNameA(nullptr, buffer, MAX_PATH);
-		if (length > 0 && length < MAX_PATH)
-			return fs::path(buffer).parent_path();
-#endif
-		return fs::absolute(argv0).parent_path();
-	}
 
 	void PrintUsage()
 	{
@@ -58,24 +42,25 @@ namespace
 			<< "  --help                   Show this help.\n";
 	}
 
-	bool ParsePlatform(const std::string& value, Vans::VansGamePackagePlatform& platform)
-	{
-		return Vans::ParseGamePackagePlatform(value, platform);
-	}
-
 	bool ParseOptions(int argc, char** argv, PackageToolOptions& options, std::string& error)
 	{
 		for (int i = 1; i < argc; ++i)
 		{
 			const std::string arg = argv[i];
-			const auto requireValue = [&](const char* optionName) -> const char*
+			const auto requireValue = [&]() -> const char*
 			{
 				if (i + 1 >= argc)
 				{
-					error = std::string("Missing value for ") + optionName;
+					error = "Missing value for " + arg;
 					return nullptr;
 				}
 				return argv[++i];
+			};
+
+			const auto readString = [&](std::string& target)
+			{
+				if (const auto value = requireValue())
+					target = value;
 			};
 
 			if (arg == "--help" || arg == "-h")
@@ -94,7 +79,7 @@ namespace
                 int level = 0;
                 if (arg == "--zstd-level")
                 {
-                    const auto value = requireValue("--zstd-level");
+                    const auto value = requireValue();
                     if (!value) return false;
                     const std::string_view text(value);
                     const auto end = text.data() + text.size();
@@ -107,26 +92,20 @@ namespace
                 }
                 options.levelOverride = level;
             }
-            else if (arg == "--pack-frozen")
-            {
-                if (const auto value = requireValue("--pack-frozen"))
-                    options.frozen = value;
-            }
-            else if (arg == "--output")
-            {
-                if (const auto value = requireValue("--output"))
-                    options.output = value;
-            }
+			else if (arg == "--pack-frozen")
+				readString(options.frozen);
+			else if (arg == "--output")
+				readString(options.output);
             else if (arg == "--deploy")
             {
-                if (const auto value = requireValue("--deploy"))
+                if (const auto value = requireValue())
                     options.deploymentFiles.emplace_back(value);
             }
             else if (arg == "--script")
             {
-                const auto entry = requireValue("--script");
+                const auto entry = requireValue();
                 if (!entry) return false;
-                const auto file = requireValue("--script");
+                const auto file = requireValue();
                 if (!file) return false;
                 if (!options.scriptInputs.emplace(entry, file).second)
                 {
@@ -134,31 +113,19 @@ namespace
                     return false;
                 }
             }
-            else if (arg == "--project")
-			{
-				if (const char* value = requireValue("--project"))
-					options.projectRootPath = value;
-			}
+			else if (arg == "--project")
+				readString(options.projectRootPath);
 			else if (arg == "--scene")
-			{
-				if (const char* value = requireValue("--scene"))
-					options.scenePath = value;
-			}
+				readString(options.scenePath);
 			else if (arg == "--engine-root")
-			{
-				if (const char* value = requireValue("--engine-root"))
-					options.engineRootPath = value;
-			}
+				readString(options.engineRootPath);
 			else if (arg == "--binary-dir")
-			{
-				if (const char* value = requireValue("--binary-dir"))
-					options.binarySourceDirectory = value;
-			}
+				readString(options.binarySourceDirectory);
 			else if (arg == "--platform")
 			{
-				if (const char* value = requireValue("--platform"))
+				if (const char* value = requireValue())
 				{
-					if (!ParsePlatform(value, options.platform))
+					if (!Vans::ParseGamePackagePlatform(value, options.platform))
 					{
 						error = std::string("Unknown platform: ") + value;
 						return false;
@@ -192,15 +159,13 @@ namespace
 		}
 		return true;
 	}
-
-
 }
 
 int main(int argc, char** argv)
 {
+    VansRuntime::InstallVansUIAuthoring();
 	PackageToolOptions options;
     options.engineRootPath = FOREST_ENGINE_SOURCE_ROOT;
-	options.binarySourceDirectory = GetExecutableDirectory(argc > 0 ? argv[0] : "").string();
 
 	std::string error;
 	if (!ParseOptions(argc, argv, options, error))

@@ -169,8 +169,12 @@ namespace VansGraphics
 		               allocInfo.usage, allocInfo.flags, allocInfo.requiredFlags);
 
 		VmaAllocationInfo outInfo{};
-		VkResult result = vmaCreateBuffer(
-			m_Allocator, &bufferInfo, &allocInfo,
+		// AS instance arrays and SBT regions have address requirements beyond buffer binding.
+		VkDeviceSize alignment = (bufferInfo.usage & VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR) ? 16 : 1;
+		if (bufferInfo.usage & VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR)
+			alignment = std::max<VkDeviceSize>(alignment, m_Device->GetRayTracingProperties().shaderGroupBaseAlignment);
+		VkResult result = vmaCreateBufferWithAlignment(
+			m_Allocator, &bufferInfo, &allocInfo, alignment,
 			&outBuffer, &outAllocation, &outInfo);
 		if (result != VK_SUCCESS)
 		{

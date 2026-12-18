@@ -3,8 +3,10 @@
 #include "../Interfaces/INativeWindowProvider.h"
 
 #include <string>
+#include <string_view>
 
 struct GLFWwindow;
+struct GLFWmonitor;
 
 namespace Vans
 {
@@ -24,10 +26,11 @@ namespace Vans
 
 		// GLFW window operations belong to the host main thread.
 
-		bool Create(int width, int height, const char* title, std::string& error);
+		bool Create(int width, int height, const char* title, std::string& error, bool standalone = false);
+		static bool ValidDisplayRequest(std::string_view mode, int monitor, int width, int height, int refresh);
+		bool SetDisplay(std::string_view mode, int monitor, int width, int height, int refresh);
 		void Destroy();
-		void PollEvents();
-		void WaitEventsTimeout(double seconds);
+		void PollEvents(int foregroundFps = 0, int backgroundFps = -1);
 		bool ShouldClose() const;
 		void RequestClose();
 		FramebufferSize GetFramebufferSize() const;
@@ -38,11 +41,11 @@ namespace Vans
 		void* GetNativeWindowHandle() const override { return m_Window; }
 
 	private:
-		static void ErrorCallback(int error, const char* description);
-		static void FramebufferResizeCallback(GLFWwindow* window, int, int);
-
-		static void WindowIconifyCallback(GLFWwindow* window, int);
+		GLFWmonitor* m_Target = nullptr;
+		FramebufferSize m_Windowed;
+		bool m_Recover = false;
 		GLFWwindow* m_Window = nullptr;
+		double m_LastPoll = 0;
 		bool m_ResizeRequested = false;
 	};
 }

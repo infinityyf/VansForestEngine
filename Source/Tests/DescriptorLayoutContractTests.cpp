@@ -154,20 +154,20 @@ bool TestDescriptorLayoutSharingContract()
         VkDescriptorSetLayout deferred{};
         std::vector<VkDescriptorSet> sets;
         VansDescriptorSetLayoutFactory::CreateAndAllocate_DeferredLighting(deferred, sets, 0);
-        Check(deferred && sets.empty() && createdBindings.size() == 32, "Deferred layout lost bindings or filled reserved slots");
+        Check(deferred && sets.empty() && createdBindings.size() == 33, "Deferred layout lost bindings or filled reserved slots");
         uint32_t index = 0;
-        for (uint32_t binding = 0; binding <= 39; ++binding)
+        for (uint32_t binding = 0; binding <= 40; ++binding)
         {
             if (binding == 13 || (binding >= 23 && binding <= 29)) continue;
             const auto& value = createdBindings.at(index++);
             const auto type = binding == 5 || binding == 7 ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE :
-                binding == 22 || binding == 33 || binding == 34 ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER :
+                binding == 22 || binding == 33 || binding == 34 || binding == 40 ? VK_DESCRIPTOR_TYPE_STORAGE_BUFFER :
                 binding == 18 || binding == 19 || binding == 38 ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER :
                 VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
             const uint32_t count = binding == 33 ? GI_PROBE_LAYOUT_BUFFER_COUNT :
                 binding == 9 ? 2u : binding >= 20 && binding <= 22 ? 16u : 1u;
             Check(value.binding == binding && value.descriptorType == type && value.descriptorCount == count &&
-                value.stageFlags == VK_SHADER_STAGE_FRAGMENT_BIT && !value.pImmutableSamplers,
+                value.stageFlags == (binding == 40 ? VK_SHADER_STAGE_VERTEX_BIT : VK_SHADER_STAGE_FRAGMENT_BIT) && !value.pImmutableSamplers,
                 "Deferred binding/type/count/stage/sampler differs from the supported Shader ABI");
         }
         std::cout << "[DeferredLayout]";
@@ -175,6 +175,13 @@ bool TestDescriptorLayoutSharingContract()
             std::cout << ' ' << value.binding << ':' << value.descriptorType << ':' << value.descriptorCount << ':' << value.stageFlags;
         std::cout << '\n';
         manager->ReleaseDescriptorSetLayout(deferred);
+        VkDescriptorSetLayout shadow{};
+        VansDescriptorSetLayoutFactory::CreateAndAllocate_ScreenSpaceShadow(shadow, sets, 0);
+        const auto& tiles = createdBindings.at(12);
+        Check(shadow && sets.empty() && createdBindings.size() == 13 && tiles.binding == 12 &&
+            tiles.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && tiles.descriptorCount == 1 &&
+            tiles.stageFlags == VK_SHADER_STAGE_COMPUTE_BIT && !tiles.pImmutableSamplers, "Surface classification output ABI changed");
+        manager->ReleaseDescriptorSetLayout(shadow);
         manager->DestroyDescriptorPool();
         Check(destroys == creates && manager->GetDiagnostics().sharedLayoutCount == 0, "Device teardown leaked or double-destroyed layouts");
         std::cout << "[DescriptorSharing] PASS: 256 equivalent instances; reordered bindings; independent release; incompatible flags/types/counts/stages; repeated effects; device cleanup\n";

@@ -26,6 +26,7 @@ struct VansPakEntry
 
 struct VansPak
 {
+    std::uint64_t indexHash;
     std::map<std::filesystem::path, VansPakEntry> entries;
     std::set<std::filesystem::path> directories;
 };
@@ -138,12 +139,18 @@ VansIOError VansMountPackage(const std::filesystem::path& root, const std::files
         auto pak = std::make_shared<VansPak>();
         if (Hash(bytes) != hash || !DecodeIndex({bytes}, file, end - size, *pak))
             return corrupt;
+        pak->indexHash = hash;
         candidate.m_State->pak = std::move(pak);
         mount = std::move(candidate);
         return {};
     }
     catch (const std::filesystem::filesystem_error&) { return corrupt; }
     catch (const std::bad_alloc&) { return {VansIOErrorCode::WouldBlock}; }
+}
+
+std::uint64_t VansDirectoryMount::PackageIndexHash() const
+{
+    return m_State && m_State->pak ? m_State->pak->indexHash : 0;
 }
 
 bool VansDirectoryMount::ContainsPacked(const std::filesystem::path& entry) const

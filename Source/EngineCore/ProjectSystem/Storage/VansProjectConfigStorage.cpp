@@ -17,10 +17,9 @@ namespace Vans
 		VansFileReadSnapshot* snapshot)
 	{
 		nlohmann::json root;
-		std::string readError;
-		if (!VansJsonFileStorage::Read(filePath, root, readError, snapshot))
+		if (!VansJsonFileStorage::Read(filePath, root, error, snapshot))
 		{
-			error = "Cannot read: " + filePath + " (" + readError + ")";
+			error = "Cannot read: " + filePath + " (" + error + ")";
 			return false;
 		}
 		return VansProjectConfigJsonCodec::DecodeProjectConfig(root, config, error);
@@ -32,33 +31,38 @@ namespace Vans
 		std::string& error)
 	{
 		const nlohmann::json root = VansProjectConfigJsonCodec::EncodeProjectConfig(config);
-		std::string writeError;
-		if (!VansJsonFileStorage::WriteAtomic(filePath, root, writeError))
-		{
-			error = "Cannot write: " + filePath + " (" + writeError + ")";
-			return false;
-		}
-		return true;
+		if (VansJsonFileStorage::WriteAtomic(filePath, root, error))
+			return true;
+		error = "Cannot write: " + filePath + " (" + error + ")";
+		return false;
 	}
 
-	bool VansProjectConfigStorage::LoadRecentProjects(
-		const std::string& filePath,
+	bool VansProjectConfigStorage::RefreshRecentProjects(
+		const std::filesystem::path& file,
 		std::vector<RecentProjectEntry>& entries,
-		std::string& error)
+		std::string& error,
+		const RecentProjectEntry* opened)
 	{
+		entries.clear();
 		nlohmann::json root;
-		if (!VansJsonFileStorage::Read(filePath, root, error))
-			return false;
-		if (!VansProjectConfigJsonCodec::DecodeRecentProjects(root, entries, error))
+		VansFileReadSnapshot snapshot;
+		if (VansJsonFileStorage::Read(file, root, error, &snapshot))
 		{
-			entries.clear(); // 不用部分解析结果覆盖损坏的偏好文件。
-			return false;
+			if (!VansProjectConfigJsonCodec::DecodeRecentProjects(root, entries, error))
+				return false;
+		}
+		else
+		{
+			if (snapshot.state != VansFileReadSnapshot::State::Missing)
+				return false;
+			error.clear();
+			if (!opened) return true;
 		}
 		const auto oldSize = entries.size();
 		entries.erase(std::remove_if(entries.begin(), entries.end(),
-			[](const RecentProjectEntry& entry)
+			[opened](const RecentProjectEntry& entry)
 			{
-				if (entry.path.empty()) return true;
+				if (entry.path.empty() || (opened && entry.path == opened->path)) return true;
 				std::error_code statusError;
 				const auto status = std::filesystem::status(
 					std::filesystem::u8path(entry.path) / "ForestProject.json", statusError);
@@ -68,30 +72,16 @@ namespace Vans
 						statusError == std::errc::not_a_directory;
 				return !std::filesystem::is_regular_file(status);
 			}), entries.end());
-		if (entries.size() != oldSize)
+		if (!opened && entries.size() == oldSize)
+			return true;
+		if (opened)
 		{
-			// 持久清理，不只在 UI 隐藏。其余偏好字段和条目顺序保持不变。
-			root["recentProjects"] = VansProjectConfigJsonCodec::EncodeRecentProjects(entries, 20)["recentProjects"];
-			if (!VansJsonFileStorage::WriteAtomic(filePath, root, error))
-				return false;
+			constexpr std::size_t limit = 20;
+			entries.insert(entries.begin(), *opened);
+			if (entries.size() > limit) entries.resize(limit);
+			root["maxRecentCount"] = limit;
 		}
-		return true;
-	}
-
-	bool VansProjectConfigStorage::SaveRecentProjects(
-		const std::string& filePath,
-		const std::vector<RecentProjectEntry>& entries,
-		int maxRecentCount,
-		std::string& error)
-	{
-		const nlohmann::json root =
-			VansProjectConfigJsonCodec::EncodeRecentProjects(entries, maxRecentCount);
-		std::string writeError;
-		if (!VansJsonFileStorage::WriteAtomic(filePath, root, writeError))
-		{
-			error = "Cannot write recent projects: " + filePath + " (" + writeError + ")";
-			return false;
-		}
-		return true;
+		root["recentProjects"] = VansProjectConfigJsonCodec::EncodeRecentProjects(entries);
+		return VansJsonFileStorage::WriteAtomic(file, root, error, &snapshot);
 	}
 }

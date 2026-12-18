@@ -9,8 +9,11 @@
 
 #include <cstdlib>
 
+#include "../EngineCore/UICompiler/VansUIAuthoring.h"
+
 int main()
 {
+    VansRuntime::InstallVansUIAuthoring();
 	VANS_INIT_MAIN_THREAD();
 	VANS_LOG("=== ForestEngine Starting ===");
 
@@ -40,8 +43,9 @@ int main()
 		return -1;
 
 	runtime.Run();
+	const bool success = runtime.GetState() == Vans::VansRuntimeLifecycleState::Quiesced;
 	runtime.Stop();
 
 	VANS_LOG("=== ForestEngine Exited ===");
-	return 0;
+	return success && runtime.GetState() == Vans::VansRuntimeLifecycleState::Stopped ? 0 : -1;
 }

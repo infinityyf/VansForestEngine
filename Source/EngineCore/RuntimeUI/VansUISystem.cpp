@@ -1,170 +1,156 @@
 #include "Public/VansUISystem.h"
-#include "Public/VansUIDocument.h"
 #include "Public/VansUIComponentRegistry.h"
 #include "Public/VansUIResourceRegistry.h"
 #include "Public/VansUIScreen.h"
 #include "Public/VansUIScreenManager.h"
 #include "Public/VansUIEvents.h"
 #include "VansUIAssetResolver.h"
+#include "Platform/VansUIInputRouter.h"
+#include "Platform/VansUIWic.h"
+#include "../AssetCore/VansBuiltInAssetCatalog.h"
+#include "../ProjectSystem/VansProjectManager.h"
 #include "../EventCore/VansEventBus.h"
 #include "../Util/VansLog.h"
-
-#include "Private/Noesis/VansNoesisUISystem.h"
-#include "Private/Noesis/VansNoesisDocument.h"
-
-// Forward: VansVKDevice is needed to construct VansNoesisUISystem.
-// We access it via the singleton pattern similar to other engine systems.
-#include "../RenderCore/VulkanCore/VansVKDevice.h"
-
+#include "../Util/VansProfiler.h"
 #include <cassert>
-#include <memory>
-#include <utility>
 
 namespace VansRuntime
 {
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Pimpl implementation struct
-// ─────────────────────────────────────────────────────────────────────────────
+namespace
+{
+    std::shared_ptr<const VansUIXamlAsset> Resolve(const std::string& id,std::string& error)
+    {
+        std::string uri;
+        Vans::VansAssetGuid guid;
+        if (!VansUIAssetResolver::ResolveXamlUri(id,uri,error) || !Vans::VansAssetGuid::TryParse(id,guid)) return {};
+        return Vans::VansProjectManager::Get().GetAssetObjectRepository().ResolveLatest<VansUIXamlAsset>(guid);
+    }
+}
 
 struct VansUISystem::Impl
 {
-    std::unique_ptr<VansNoesisUISystem> m_NoesisSystem;
     std::unique_ptr<VansUIScreenManager> m_ScreenManager;
+    std::unique_ptr<VansUIInputRouter> input;
+    VansUIEnvironment environment;
+    std::vector<std::weak_ptr<VansUIRetainedDocument>> previews;
+    double time=0;
+    std::string lastDocumentError;
 };
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Singleton
-// ─────────────────────────────────────────────────────────────────────────────
 
 VansUISystem& VansUISystem::Get()
 {
-    static VansUISystem s_Instance;
-    return s_Instance;
+    static VansUISystem instance;
+    return instance;
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Lifecycle
-// ─────────────────────────────────────────────────────────────────────────────
 
 bool VansUISystem::Initialize(const VansUIInitDesc& desc)
 {
-    if (m_Impl) return true; // already initialized
-
-    // VansVKDevice is the engine's Vulkan device singleton.
-    // The UI system is initialized by the render core after device creation.
-    // The caller is expected to pass the device via the rendering pipeline —
-    // here we access it through the design: the InitDesc could carry it, or
-    // the VansNoesisUISystem is initialized from the render pass setup code.
-    //
-    // For now, VansUISystem::Initialize is called from main rendering setup
-    // which has direct access to VansVKDevice.  We store a reference to be
-    // consistent with the rest of the engine, but we rely on the caller to
-    // call InitializeWithDevice() when they have the device handle.
-    //
-    // If called without a device (e.g., from test code), m_NoesisSystem stays
-    // null and the system silently no-ops.
-
-    m_Impl = std::make_unique<Impl>();
-    m_Impl->m_ScreenManager = std::make_unique<VansUIScreenManager>(*this);
-
-    // Note: Noesis initialization requires a VansVKDevice pointer.
-    // Use InitializeWithDevice() after calling this function.
-    (void)desc; // Saved by the render-core caller for InitializeWithDevice
+    if (m_Impl) return true;
+    m_Impl=std::make_unique<Impl>();
+    m_Impl->m_ScreenManager=std::make_unique<VansUIScreenManager>(*this);
+    m_Impl->input=std::make_unique<VansUIInputRouter>(*m_Impl->m_ScreenManager);
+    SetScreenSize(desc.m_Width,desc.m_Height);
     return true;
-}
-
-bool VansUISystem::InitializeWithDevice(const VansUIInitDesc& desc,
-                                         VansGraphics::VansVKDevice* device)
-{
-    if (!m_Impl)
-    {
-        m_Impl = std::make_unique<Impl>();
-        m_Impl->m_ScreenManager = std::make_unique<VansUIScreenManager>(*this);
-    }
-
-    if (m_Impl->m_NoesisSystem) return true; // already done
-
-    m_Impl->m_NoesisSystem = std::make_unique<VansNoesisUISystem>(device);
-    return m_Impl->m_NoesisSystem->Initialize(desc);
 }
 
 bool VansUISystem::ApplyGlobalThemeFromMemory(std::string& error)
 {
     error.clear();
-    if (!m_Impl || !m_Impl->m_NoesisSystem || !m_Impl->m_NoesisSystem->IsInitialized())
-    {
-        error = "Runtime UI must be initialized before applying the global theme";
-        return false;
-    }
-    return m_Impl->m_NoesisSystem->ApplyGlobalThemeFromMemory(error);
+    if (!m_Impl) { error="UI is not initialized"; return false; }
+    auto asset=Resolve(std::string(Vans::VansBuiltInAssetCatalog::BaseThemeGuid),error);
+    if (!asset) return false;
+    if (asset->blueprint.nodes.empty() || asset->blueprint.nodes.front().kind!=VansUIKind::ResourceDictionary)
+    { error="Invalid global UI dictionary"; return false; }
+    m_Impl->environment.theme=std::shared_ptr<const VansUIBlueprint>(asset,&asset->blueprint);
+    m_Impl->environment.text.reset();
+    return true;
 }
 
 void VansUISystem::Shutdown()
 {
     if (!m_Impl) return;
-
-    VANS_LOG("[RuntimeUI] Shutdown: components");
     VansUIComponentRegistry::Get().CloseAll();
-    VANS_LOG("[RuntimeUI] Shutdown: resources");
     VansUIResourceRegistry::Get().Clear();
-
-    if (m_Impl->m_ScreenManager)
-    {
-        VANS_LOG("[RuntimeUI] Shutdown: screens");
-        m_Impl->m_ScreenManager->CloseAll();
-        m_Impl->m_ScreenManager.reset();
-    }
-
-    if (m_Impl->m_NoesisSystem)
-    {
-        VANS_LOG("[RuntimeUI] Shutdown: Noesis core");
-        m_Impl->m_NoesisSystem->Shutdown();
-        m_Impl->m_NoesisSystem.reset();
-    }
-
+    m_Impl->m_ScreenManager->CloseAll();
+    for (auto& surface:m_Impl->input->documents) surface.document->Close();
+    for (auto& ref:m_Impl->previews) if (auto doc=ref.lock()) doc->Close();
     m_Impl.reset();
-    VANS_LOG("[RuntimeUI] Shutdown: complete");
 }
-
-void VansUISystem::ShutdownRendering()
-{
-    if (!m_Impl || !m_Impl->m_NoesisSystem)
-        return;
-    m_Impl->m_NoesisSystem->ShutdownRendering();
-}
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Per-frame
-// ─────────────────────────────────────────────────────────────────────────────
 
 void VansUISystem::Update(float deltaTime)
 {
-    if (!m_Impl || !m_Impl->m_NoesisSystem) return;
-    double width = 0.0, height = 0.0;
-    if (GetViewSize(width, height) && width > 0.0 && height > 0.0)
-        Vans::VansEventBus::Get().PublishNow(VansUIPrepareEvent{ deltaTime, width, height });
-    m_Impl->m_NoesisSystem->Update(deltaTime);
+    if (!m_Impl) return;
+    VANS_PROFILE_SCOPE("RuntimeUI::Update", Vans::ProfileCategory::RuntimeUI);
+    double width=0,height=0;
+    if (GetViewSize(width,height))
+    {
+        VANS_PROFILE_SCOPE("RuntimeUI::Prepare", Vans::ProfileCategory::RuntimeUI);
+        Vans::VansEventBus::Get().PublishNow(VansUIPrepareEvent{deltaTime,width,height});
+    }
+    if (!m_Impl) return;
+    m_Impl->time+=deltaTime;
+    if (!m_Impl->input->documents.empty())
+    {
+        VANS_PROFILE_SCOPE("RuntimeUI::UpdateDocuments", Vans::ProfileCategory::RuntimeUI);
+        for (auto& surface:m_Impl->input->documents) surface.document->Update(m_Impl->time);
+    }
+    m_Impl->input->Update();
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Document management
-// ─────────────────────────────────────────────────────────────────────────────
-
-std::shared_ptr<VansUIDocument> VansUISystem::LoadDocument(
-    const std::string& xamlAssetGuid, VansUIDocumentUsage usage)
+std::string VansUISystem::LastDocumentError() const
 {
-    if (!m_Impl || !m_Impl->m_NoesisSystem) return nullptr;
-    std::string uri;
+    return m_Impl ? m_Impl->lastDocumentError : "Runtime UI is not initialized";
+}
+
+std::shared_ptr<VansUIDocument> VansUISystem::LoadDocument(const std::string& id,VansUIDocumentUsage usage,
+    const VansUIScreenConfig* config)
+{
+    if (!m_Impl) return {};
+    m_Impl->lastDocumentError.clear();
+    const auto fail=[&](const std::string& reason) -> std::shared_ptr<VansUIDocument> {
+        m_Impl->lastDocumentError="asset://"+id+" "+reason;
+        VANS_LOG_ERROR("[RuntimeUI] " << m_Impl->lastDocumentError);
+        return {};
+    };
     std::string error;
-    if (!VansUIAssetResolver::ResolveXamlUri(xamlAssetGuid, uri, error))
-        return nullptr;
-    return m_Impl->m_NoesisSystem->LoadDocument(uri, usage);
+    auto asset=Resolve(id,error);
+    if (!asset) return fail(error);
+    auto& defaults=m_Impl->environment;
+    if (!defaults.text) defaults.text=CreateVansUITextService();
+    auto env=defaults;
+    if (!asset->fonts.empty())
+    {
+        std::vector<VansUIXamlAsset::Bytes> fonts;
+        for (auto& entry:asset->fonts) fonts.push_back(entry.second);
+        env.text=CreateVansUITextService(fonts);
+    }
+    if (!env.text) return fail("Font service failed");
+    std::unordered_map<std::string,VansUITexturePtr> textures;
+    env.image=[&](const std::string& name) -> VansUITexturePtr {
+        auto found=asset->images.find(name);
+        if (found==asset->images.end()) return {};
+        auto& texture=textures[name];
+        if (!texture) texture=DecodeVansUIImage(found->second->data(),found->second->size());
+        return texture;
+    };
+    auto doc=VansUIRetainedDocument::Create(asset->blueprint,"asset://"+id,env,error);
+    if (!doc) return fail(error);
+    const auto& view = m_Impl->input->viewport;
+    doc->SetSize(view.Width(), view.Height());
+    if (usage==VansUIDocumentUsage::Scene) m_Impl->input->Add(doc,config);
+    else
+    {
+        auto& previews=m_Impl->previews;
+        previews.erase(std::remove_if(previews.begin(),previews.end(),[](auto& p){return p.expired();}),previews.end());
+        previews.push_back(doc);
+    }
+    return doc;
 }
 
 std::shared_ptr<VansUIScreen> VansUISystem::LoadScreenPreview(const std::string& screenAssetGuid)
 {
     if (!m_Impl || !m_Impl->m_ScreenManager) return nullptr;
+    m_Impl->lastDocumentError.clear();
     return m_Impl->m_ScreenManager->LoadScreenPreview(screenAssetGuid);
 }
 
@@ -214,137 +200,68 @@ void VansUISystem::CloseScreenByName(const std::string& name)
     m_Impl->m_ScreenManager->CloseScreenByName(name);
 }
 
+
 void VansUISystem::UnloadDocument(const std::shared_ptr<VansUIDocument>& document)
 {
-    if (!m_Impl || !m_Impl->m_NoesisSystem) return;
-
-    // VansUIDocument is the public interface; the concrete type is VansNoesisDocument.
-    // We need to cast: both share_ptrs point to the same object due to the covariant type.
-    auto noesisDoc = std::dynamic_pointer_cast<VansNoesisDocument>(document);
-    if (noesisDoc)
-    {
-        m_Impl->m_NoesisSystem->UnloadDocument(noesisDoc);
-    }
+    auto doc=std::dynamic_pointer_cast<VansUIRetainedDocument>(document);
+    if (!doc || !m_Impl) return;
+    doc->Close();
+    auto& docs=m_Impl->input->documents;
+    docs.erase(std::remove_if(docs.begin(),docs.end(),[&](auto& entry){ return entry.document==doc; }),docs.end());
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Screen size
-// ─────────────────────────────────────────────────────────────────────────────
-
-void VansUISystem::SetScreenSize(uint32_t width, uint32_t height)
+void VansUISystem::SetScreenSize(uint32_t width,uint32_t height)
 {
-    if (!m_Impl || !m_Impl->m_NoesisSystem) return;
-    m_Impl->m_NoesisSystem->SetScreenSize(width, height);
+    if (!m_Impl) return;
+    auto& input = *m_Impl->input;
+    if (input.viewport.Width() == width && input.viewport.Height() == height) return;
+    input.viewport.SetOutputSize(width, height);
+    for (auto& surface:input.documents) surface.document->SetSize(width,height);
 }
 
-void VansUISystem::SetSceneViewport(float screenX, float screenY,
-                                     float screenW, float screenH)
+void VansUISystem::SetSceneViewport(float x,float y,float w,float h)
 {
-    if (!m_Impl || !m_Impl->m_NoesisSystem) return;
-    m_Impl->m_NoesisSystem->SetSceneViewport(screenX, screenY, screenW, screenH);
+    if (m_Impl) m_Impl->input->viewport.SetSceneViewport(x,y,w,h);
 }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// ScreenManager
-// ─────────────────────────────────────────────────────────────────────────────
-
-bool VansUISystem::TransformMouseToView(double rawX, double rawY,
-                                         double& outX, double& outY) const
+bool VansUISystem::TransformMouseToView(double rawX,double rawY,double& x,double& y) const
 {
-    if (!m_Impl || !m_Impl->m_NoesisSystem)
-        return false;
-    return m_Impl->m_NoesisSystem->TransformMouseToView(rawX, rawY, outX, outY);
+    return m_Impl && m_Impl->input->viewport.TransformMouseToView(rawX,rawY,x,y);
 }
-
-bool VansUISystem::GetViewSize(double& outW, double& outH) const
+bool VansUISystem::GetViewSize(double& w,double& h) const
 {
-    if (!m_Impl || !m_Impl->m_NoesisSystem)
-        return false;
-    return m_Impl->m_NoesisSystem->GetViewSize(outW, outH);
+    return m_Impl && m_Impl->input->viewport.GetViewSize(w,h);
 }
-
 VansUIScreenManager& VansUISystem::GetScreenManager()
 {
-    assert(m_Impl && m_Impl->m_ScreenManager &&
-           "VansUISystem: GetScreenManager() called before Initialize()");
+    assert(m_Impl && m_Impl->m_ScreenManager);
     return *m_Impl->m_ScreenManager;
 }
+bool VansUISystem::WantsMouse() const { return m_Impl && m_Impl->input->mouse; }
+bool VansUISystem::WantsKeyboard() const { return m_Impl && m_Impl->input->keyboard; }
+bool VansUISystem::WantsTextInput() const { return m_Impl && m_Impl->input->WantsTextInput(); }
+bool VansUISystem::IsInitialized() const { return !!m_Impl; }
 
-// ─────────────────────────────────────────────────────────────────────────────
-// Input capture query
-// ─────────────────────────────────────────────────────────────────────────────
-
-bool VansUISystem::WantsMouse() const
+void VansUISystem::CollectFrames(VansUIFrameList& output) const
 {
-    if (!m_Impl || !m_Impl->m_NoesisSystem) return false;
-    return m_Impl->m_NoesisSystem->WantsMouse();
+    output.clear();
+    if (!m_Impl || m_Impl->input->documents.empty()) return;
+    VANS_PROFILE_SCOPE("RuntimeUI::CollectFrames", Vans::ProfileCategory::RuntimeUI);
+    auto modal=m_Impl->m_ScreenManager->ModalDocument();
+    for (auto& surface:m_Impl->input->documents)
+        if (surface.document!=modal)
+            if (auto frame=surface.document->Frame()) output.push_back(std::move(frame));
+    if (auto doc=std::dynamic_pointer_cast<VansUIRetainedDocument>(modal))
+        if (auto frame=doc->Frame()) output.push_back(std::move(frame));
 }
 
-bool VansUISystem::WantsKeyboard() const
+VansUIFramePtr VansUISystem::PreparePreview(const std::shared_ptr<VansUIDocument>& document,
+    uint32_t width,uint32_t height,double time)
 {
-    if (!m_Impl || !m_Impl->m_NoesisSystem) return false;
-    return m_Impl->m_NoesisSystem->WantsKeyboard();
+    auto doc=std::dynamic_pointer_cast<VansUIRetainedDocument>(document);
+    if (!doc) return {};
+    doc->SetSize(width,height);
+    doc->Update(time);
+    return doc->Frame();
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// Debug
-// ─────────────────────────────────────────────────────────────────────────────
-
-bool VansUISystem::IsInitialized() const
-{
-    return m_Impl && m_Impl->m_NoesisSystem && m_Impl->m_NoesisSystem->IsInitialized();
 }
-
-// ─────────────────────────────────────────────────────────────────────────────
-// 渲染接口（转发到 VansNoesisUISystem）
-// ─────────────────────────────────────────────────────────────────────────────
-
-void VansUISystem::RenderOffscreen(void* nativeCmdBuffer)
-{
-    if (!m_Impl || !m_Impl->m_NoesisSystem) return;
-    m_Impl->m_NoesisSystem->RenderOffscreenPass(
-        static_cast<VkCommandBuffer>(nativeCmdBuffer));
-}
-
-void VansUISystem::RenderDocuments(void* nativeRenderPass, uint32_t sampleCount)
-{
-    if (!m_Impl || !m_Impl->m_NoesisSystem) return;
-    m_Impl->m_NoesisSystem->RenderDocumentsPass(
-        static_cast<VkRenderPass>(nativeRenderPass), sampleCount);
-}
-
-void VansUISystem::ShutdownDocumentPreviewRenderer(const std::shared_ptr<VansUIDocument>& document)
-{
-    if (m_Impl && m_Impl->m_NoesisSystem)
-        m_Impl->m_NoesisSystem->ShutdownDocumentPreviewRenderer(document);
-}
-
-bool VansUISystem::PrepareDocumentPreview(
-    const std::shared_ptr<VansUIDocument>& document,
-    void* nativeCmdBuffer,
-    double totalTimeSeconds)
-{
-    if (!m_Impl || !m_Impl->m_NoesisSystem || !document)
-        return false;
-
-    return m_Impl->m_NoesisSystem->PrepareDocumentPreview(
-        document,
-        static_cast<VkCommandBuffer>(nativeCmdBuffer),
-        totalTimeSeconds);
-}
-
-bool VansUISystem::RenderDocumentPreviewPass(
-    const std::shared_ptr<VansUIDocument>& document,
-    void* nativeRenderPass,
-    uint32_t sampleCount)
-{
-    if (!m_Impl || !m_Impl->m_NoesisSystem || !document)
-        return false;
-
-    return m_Impl->m_NoesisSystem->RenderDocumentPreviewPass(
-        document,
-        static_cast<VkRenderPass>(nativeRenderPass),
-        sampleCount);
-}
-
-} // namespace VansRuntime

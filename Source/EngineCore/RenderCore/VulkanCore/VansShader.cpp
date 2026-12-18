@@ -1,3 +1,5 @@
+#include "../../Util/VansJobSystem.h"
+#include <stdexcept>
 #include "../../../Graphics/Vulkan/VansVKFunctions.h"
 #include "VansPipeline.h"
 #include "VansShader.h"
@@ -677,7 +679,43 @@ void VansGraphics::VansGraphicsShader::ReleaseDrawBinding(const VansGraphicsDraw
     --const_cast<VansGraphicsDrawBinding&>(binding).activeNodeReferences;
 }
 
-VansGraphics::VansVKGraphicsPipeline* VansGraphics::VansGraphicsShader::GetGraphicsPipeline(VkDevice& logic_device, GlobalStateData& global_state_data,const std::vector<VkDescriptorSetLayout>& descriptorset_layouts)
+VansGraphics::VansPipelineBuild::~VansPipelineBuild()
+{
+	// Even an aborted frame must join before modules, layouts or the pass can retire.
+	if (m_Job)
+		m_Job->Wait();
+}
+
+template<class Pipeline, class Create, class Store>
+void VansGraphics::VansPipelineBuild::Start(Create create, Store store)
+{
+	auto candidate = std::make_shared<Pipeline>();
+	// Keep the registry winner alive until the consumer has acquired its own reference.
+	m_Publish = [candidate, store]() mutable {
+		candidate = (VansPipelineRegistry::Get().*store)(candidate);
+	};
+	m_Job = Vans::VansJobSystem::Get().QueueJobGroup({
+		[candidate, create = std::move(create)]() mutable {
+			if (!create(*candidate))
+				throw std::runtime_error("Pipeline prewarm failed");
+		}
+	});
+}
+
+void VansGraphics::VansPipelineBuild::Publish()
+{
+	if (!m_Job)
+		return;
+	m_Job->Wait();
+	if (m_Job->HasErrors())
+		VANS_LOG_WARN("[Pipeline] " << m_Job->GetError() << ". Retrying at first use.");
+	else
+		m_Publish();
+	m_Job.reset();
+}
+
+VansGraphics::VansVKGraphicsPipeline* VansGraphics::VansGraphicsShader::GetGraphicsPipeline(VkDevice& logic_device, GlobalStateData& global_state_data,
+	const std::vector<VkDescriptorSetLayout>& descriptorset_layouts, VansPipelineBuild* prewarm)
 {
 	std::lock_guard<std::mutex> lock(m_GraphicsPipelineMutex);
 	m_PipelineProgramDesc.kind = VansPipelineProgramKind::Graphics;
@@ -722,22 +760,6 @@ VansGraphics::VansVKGraphicsPipeline* VansGraphics::VansGraphicsShader::GetGraph
 		return m_GraphicsPipeline.get();
 	}
 
-	// The expensive canonical descriptor and Vulkan create-info are cold-path
-	// work: only build them when this shader/runtime combination is new.
-	m_GraphicsPipelineCreateInfo.Clear();
-	m_GraphicsPipelineCreateInfo.descriptorset_layouts = descriptorset_layouts;
-	m_GraphicsPipelineCreateInfo.push_constant_size = m_PushConstantSize;
-	m_GraphicsPipelineCreateInfo.pipeline_program_desc = m_PipelineProgramDesc;
-
-	//创建pipeline
-	InitGraphicsPipelinInfo(global_state_data);
-	bool result = CreateGraphicsPipeline(logic_device, global_state_data);
-	if (!result)
-	{
-		VANS_LOG_ERROR("create graphics pipeline failed");
-		return NULL;
-	}
-
 	const uint32_t vertexBindingCount = vertexBindings
 		? static_cast<uint32_t>(vertexBindings->size()) : 0;
 	const uint32_t vertexAttributeCount = vertexAttributes
@@ -756,6 +778,29 @@ VansGraphics::VansVKGraphicsPipeline* VansGraphics::VansGraphicsShader::GetGraph
 	if (vertexAttributes)
 		runtimeDesc.vertexAttributes = *vertexAttributes;
 
+	auto key = VansPipelineDescriptorBuilder::BuildPipelineKey(m_PipelineProgramDesc, runtimeDesc);
+	auto& registry = VansPipelineRegistry::Get();
+	auto pipeline = registry.FindGraphicsPipeline(key);
+	if (!pipeline)
+	{
+		GraphicsPipeCreateInfo info{};
+		info.descriptorset_layouts = descriptorset_layouts;
+		InitGraphicsPipelineInfo(info, global_state_data);
+		// Custom sample masks are caller-owned. Only enqueue fully owned requests.
+		if (prewarm && !prewarm->m_Publish && !global_state_data.pSampleMask)
+		{
+			prewarm->Start<VansVKGraphicsPipeline>(
+				[logic_device, key = std::move(key), info = std::move(info), runtime = std::move(runtimeDesc)](auto& p) mutable {
+					return p.CreateGraphicsPipeline(logic_device, std::move(key), info, runtime);
+				}, &VansPipelineRegistry::StoreGraphicsPipeline);
+			return nullptr;
+		}
+		pipeline = std::make_shared<VansVKGraphicsPipeline>();
+		if (!pipeline->CreateGraphicsPipeline(logic_device, std::move(key), info, runtimeDesc))
+			return nullptr;
+		pipeline = registry.StoreGraphicsPipeline(pipeline);
+	}
+	m_GraphicsPipeline = std::move(pipeline);
 	VansPipelineVariantIdentity identity;
 	identity.hash = variantHash;
 	identity.shaderBinaryHash = m_PipelineProgramDesc.shaderBinaryHash;
@@ -1004,24 +1049,18 @@ void InitAttachmentBlendStates(std::vector<VkPipelineColorBlendAttachmentState>&
 	}
 }
 
-void VansGraphics::VansGraphicsShader::InitGraphicsPipelinInfo(GlobalStateData& global_state_data)
+void VansGraphics::VansGraphicsShader::InitGraphicsPipelineInfo(GraphicsPipeCreateInfo& info, const GlobalStateData& global_state_data)
 {
-	bool enableDeferred = m_SupportMRTOutput;
-
-	//便利所有的module data来创建params
-	for (auto& shader_module_data : m_ShaderModuleDataMap)
+	const bool enableDeferred = m_SupportMRTOutput;
+	info.viewport = global_state_data.viewport;
+	info.scissor = global_state_data.scissor;
+	for (const auto& module : m_ShaderModuleDataMap)
 	{
-		ShaderStageParameters shader_stage_params =
-		{
-			shader_module_data.first,
-			shader_module_data.second.m_ShaderModule,
-			"main",
-			nullptr
-		};
-		m_GraphicsPipelineCreateInfo.shader_stage_params.push_back(shader_stage_params);
+		info.stages.push_back({ VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO, nullptr, 0,
+			module.first, module.second.m_ShaderModule, "main", nullptr });
 	}
 
-	m_GraphicsPipelineCreateInfo.input_assembly_state_create_info =
+	info.input_assembly_state_create_info =
 	{
 		 VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO,
 		 nullptr,
@@ -1030,7 +1069,7 @@ void VansGraphics::VansGraphicsShader::InitGraphicsPipelinInfo(GlobalStateData& 
 		 m_DrawStateData.primitiveRestartEnable
 	};
 
-	m_GraphicsPipelineCreateInfo.tessellation_state_create_info =
+	info.tessellation_state_create_info =
 	{
 		 VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO,
 		 nullptr,
@@ -1038,7 +1077,7 @@ void VansGraphics::VansGraphicsShader::InitGraphicsPipelinInfo(GlobalStateData& 
 		 m_DrawStateData.patchControlPoints
 	};
 
-	m_GraphicsPipelineCreateInfo.rasterization_state_create_info =
+	info.rasterization_state_create_info =
 	{
 		 VK_STRUCTURE_TYPE_PIPELINE_RASTERIZATION_STATE_CREATE_INFO,
 		 nullptr,
@@ -1055,7 +1094,7 @@ void VansGraphics::VansGraphicsShader::InitGraphicsPipelinInfo(GlobalStateData& 
 		 m_DrawStateData.lineWidth
 	};
 
-	m_GraphicsPipelineCreateInfo.multisample_state_create_info =
+	info.multisample_state_create_info =
 	{
 		 VK_STRUCTURE_TYPE_PIPELINE_MULTISAMPLE_STATE_CREATE_INFO,
 		 nullptr,
@@ -1069,18 +1108,7 @@ void VansGraphics::VansGraphicsShader::InitGraphicsPipelinInfo(GlobalStateData& 
 		 m_DrawStateData.alphaToOneEnable
 	};
 
-	m_GraphicsPipelineCreateInfo.stencil_test_parameters =
-	{
-		 VK_STENCIL_OP_KEEP,
-		 VK_STENCIL_OP_KEEP,
-		 VK_STENCIL_OP_KEEP,
-		 VK_COMPARE_OP_ALWAYS,
-		 0,
-		 0,
-		 0
-	};
-
-	m_GraphicsPipelineCreateInfo.depth_and_stencil_state_create_info =
+	info.depth_and_stencil_state_create_info =
 	{
 		 VK_STRUCTURE_TYPE_PIPELINE_DEPTH_STENCIL_STATE_CREATE_INFO,
 		 nullptr,
@@ -1098,12 +1126,12 @@ void VansGraphics::VansGraphicsShader::InitGraphicsPipelinInfo(GlobalStateData& 
 
 	//需要根据deferred的模式，设置每个rt的blend state，不然shader写不到对应的rt上
 	
-	InitAttachmentBlendStates(m_GraphicsPipelineCreateInfo.attachment_blend_states, enableDeferred, m_DrawStateData.enableAlphaBlend, m_DrawStateData.enableDecalBlend, m_DrawStateData.enableAdditiveBlend, m_DrawStateData.enablePremultipliedAlphaBlend, m_ColorAttachmentCount, m_DrawStateData.additiveBlendAttachmentMask);
-	for (auto& state : m_GraphicsPipelineCreateInfo.attachment_blend_states)
+	InitAttachmentBlendStates(info.attachment_blend_states, enableDeferred, m_DrawStateData.enableAlphaBlend, m_DrawStateData.enableDecalBlend, m_DrawStateData.enableAdditiveBlend, m_DrawStateData.enablePremultipliedAlphaBlend, m_ColorAttachmentCount, m_DrawStateData.additiveBlendAttachmentMask);
+	for (auto& state : info.attachment_blend_states)
 		state.colorWriteMask = m_ColorWriteMask;
     for (size_t i = 0; i < m_ColorAttachmentBlends.size(); ++i)
     {
-        auto& state = m_GraphicsPipelineCreateInfo.attachment_blend_states.at(i);
+        auto& state = info.attachment_blend_states.at(i);
         const auto& blend = m_ColorAttachmentBlends[i];
         if (blend == "disabled") continue;
         state.blendEnable = VK_TRUE;
@@ -1122,35 +1150,6 @@ void VansGraphics::VansGraphicsShader::InitGraphicsPipelinInfo(GlobalStateData& 
     }
 }
 
-bool VansGraphics::VansGraphicsShader::CreateGraphicsPipeline(VkDevice& logic_device, GlobalStateData& global_state_data)
-{
-	m_PipelineProgramDesc.kind = VansPipelineProgramKind::Graphics;
-	m_PipelineProgramDesc.pushConstantSize = m_PushConstantSize;
-
-	std::shared_ptr<VansVKGraphicsPipeline> pipeline = std::make_shared<VansVKGraphicsPipeline>();
-	bool result = pipeline->CreateGraphicsPipelineInfo(logic_device, m_GraphicsPipelineCreateInfo, global_state_data, m_VkGraphicsPipelineCreateInfo);
-	if (!result)
-	{
-		VANS_LOG_ERROR("create graphics pipeline info failed");
-		return false;
-	}
-
-	if (std::shared_ptr<VansVKGraphicsPipeline> cachedPipeline = VansPipelineRegistry::Get().FindGraphicsPipeline(pipeline->GetDescriptorKey()))
-	{
-		m_GraphicsPipeline = cachedPipeline;
-		return true;
-	}
-
-	result = pipeline->CreateGraphicsPipeline(logic_device, m_VkGraphicsPipelineCreateInfo);
-	if (!result)
-	{
-		return false;
-	}
-
-	m_GraphicsPipeline = VansPipelineRegistry::Get().StoreGraphicsPipeline(pipeline);
-	return true;
-}
-
 void VansGraphics::VansGraphicsShader::TriggerReCreateGraphicsPipeline()
 {
 	std::lock_guard<std::mutex> lock(m_GraphicsPipelineMutex);
@@ -1160,7 +1159,6 @@ void VansGraphics::VansGraphicsShader::TriggerReCreateGraphicsPipeline()
 	m_GraphicsPipeline.reset();
 	m_LastGraphicsPipelineVariant = nullptr;
 	m_GraphicsPipelineVariants.clear();
-	m_GraphicsPipelineCreateInfo.Clear();
 }
 void VansGraphics::VansGraphicsShader::RetireRenderPassPipelineVariants(VkRenderPass renderPass)
 {
@@ -1181,7 +1179,8 @@ void VansGraphics::VansGraphicsShader::RetireRenderPassPipelineVariants(VkRender
 }
 
 
-VansGraphics::VansVKComputePipeline* VansGraphics::VansComputeShader::GetComputePipeline(VkDevice& logic_device, const std::vector<VkDescriptorSetLayout>& descriptorset_layouts)
+VansGraphics::VansVKComputePipeline* VansGraphics::VansComputeShader::GetComputePipeline(VkDevice& logic_device,
+	const std::vector<VkDescriptorSetLayout>& descriptorset_layouts, VansPipelineBuild* prewarm)
 {
 	m_PipelineProgramDesc.kind = VansPipelineProgramKind::Compute;
 	m_PipelineProgramDesc.pushConstantSize = m_PushConstantSize;
@@ -1230,77 +1229,43 @@ VansGraphics::VansVKComputePipeline* VansGraphics::VansComputeShader::GetCompute
 		return m_ComputePipeline.get();
 	}
 
-	bool result = CreateComputePipeline(logic_device, descriptorset_layouts);
-	if (!result)
+	auto runtime = VansPipelineDescriptorBuilder::BuildRuntimeDesc(descriptorset_layouts, pushConstantSize);
+	auto key = VansPipelineDescriptorBuilder::BuildPipelineKey(m_PipelineProgramDesc, runtime);
+	auto& registry = VansPipelineRegistry::Get();
+	auto pipeline = registry.FindComputePipeline(key);
+	if (!pipeline)
 	{
-		VANS_LOG_ERROR("create compute pipeline failed");
-		return NULL;
+		const auto it = m_ShaderModuleDataMap.find(VK_SHADER_STAGE_COMPUTE_BIT);
+		if (it == m_ShaderModuleDataMap.end())
+		{
+			VANS_LOG_ERROR("Missing compute shader module");
+			return nullptr;
+		}
+		const auto module = it->second.m_ShaderModule;
+		if (prewarm && !prewarm->m_Publish)
+		{
+			prewarm->Start<VansVKComputePipeline>(
+				[logic_device, key = std::move(key), module, descriptorset_layouts, pushConstantSize](auto& p) mutable {
+					return p.CreateComputePipeline(logic_device, std::move(key), module, descriptorset_layouts, pushConstantSize);
+				}, &VansPipelineRegistry::StoreComputePipeline);
+			return nullptr;
+		}
+		pipeline = std::make_shared<VansVKComputePipeline>();
+		if (!pipeline->CreateComputePipeline(logic_device, std::move(key), module, descriptorset_layouts, pushConstantSize))
+			return nullptr;
+		pipeline = registry.StoreComputePipeline(pipeline);
 	}
+	m_ComputePipeline = std::move(pipeline);
 
 	VansPipelineVariantIdentity identity;
 	identity.hash = variantHash;
 	identity.shaderBinaryHash = m_PipelineProgramDesc.shaderBinaryHash;
 	identity.pushConstantSize = m_PipelineProgramDesc.pushConstantSize;
-	identity.runtimeDesc = VansPipelineDescriptorBuilder::BuildRuntimeDesc(
-		descriptorset_layouts, pushConstantSize);
+	identity.runtimeDesc = std::move(runtime);
 	ComputePipelineVariantEntry entry{ std::move(identity), m_ComputePipeline };
 	auto inserted = m_ComputePipelineVariants.emplace(variantHash, std::move(entry));
 	m_LastComputePipelineVariant = &inserted->second;
 	return m_ComputePipeline.get();
-}
-
-bool VansGraphics::VansComputeShader::CreateComputePipeline(VkDevice& logic_device, const std::vector<VkDescriptorSetLayout>& descriptorset_layouts)
-{
-	m_PipelineProgramDesc.kind = VansPipelineProgramKind::Compute;
-	m_PipelineProgramDesc.pushConstantSize = m_PushConstantSize;
-
-	std::map<VkShaderStageFlagBits, ShaderModuleData>::iterator it = m_ShaderModuleDataMap.find(VK_SHADER_STAGE_COMPUTE_BIT);
-	if (it == m_ShaderModuleDataMap.end())
-	{
-		return false;
-	}
-	VkPipelineShaderStageCreateInfo compute_shader_stage =
-	{
-		 VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO,
-		 nullptr,
-		 0,
-		 VK_SHADER_STAGE_COMPUTE_BIT,
-		 it->second.m_ShaderModule,
-		 "main",
-		 nullptr
-	};
-
-	int pushConstRangeCount = 0;
-	VkPushConstantRange* pushConstRangePtr = nullptr;
-	VkPushConstantRange pushConstantRange = {};
-	if (m_PushConstantSize > 0)
-	{
-		pushConstantRange.stageFlags = VK_SHADER_STAGE_COMPUTE_BIT;
-		pushConstantRange.offset = 0;
-		pushConstantRange.size = m_PushConstantSize;
-		pushConstRangePtr = &pushConstantRange;
-		pushConstRangeCount = 1;
-	}
-
-	const VansPipelineRuntimeDesc runtimeDesc = VansPipelineDescriptorBuilder::BuildRuntimeDesc(
-		descriptorset_layouts,
-		m_PushConstantSize > 0 ? static_cast<uint32_t>(m_PushConstantSize) : 0);
-	const VansPipelineDescriptorKey key = VansPipelineDescriptorBuilder::BuildPipelineKey(m_PipelineProgramDesc, runtimeDesc);
-	if (std::shared_ptr<VansVKComputePipeline> cachedPipeline = VansPipelineRegistry::Get().FindComputePipeline(key))
-	{
-		m_ComputePipeline = cachedPipeline;
-		return true;
-	}
-
-	std::shared_ptr<VansVKComputePipeline> pipeline = std::make_shared<VansVKComputePipeline>();
-	const bool result = pipeline->CreateComputePipeline(logic_device, compute_shader_stage, descriptorset_layouts, pushConstRangeCount, pushConstRangePtr, &m_PipelineProgramDesc);
-	if (!result)
-	{
-		return false;
-	}
-
-	m_ComputePipeline = VansPipelineRegistry::Get().StoreComputePipeline(pipeline);
-	return true;
 }
 
 VansGraphics::VansVKRayTracingPipeline* VansGraphics::VansRayTracingShader::GetRayTracingPipeline(VansVKDevice* device, const std::vector<VkDescriptorSetLayout>& descriptorset_layouts)
@@ -1342,96 +1307,34 @@ VansGraphics::VansVKRayTracingPipeline* VansGraphics::VansRayTracingShader::GetR
 
 bool VansGraphics::VansRayTracingShader::CreateShaderBindingTable(VansVKDevice* device,VansVKRayTracingPipeline& pipeline)
 {
-	//Shader Binding Table(SBT) : 
-	//the structure that makes this runtime shader selection possible.
-	//This is essentially a table of opaque shader handles(probably device addresses), 
-	//analagous to a C++ vtable
-
-	// 定义SBT条目大小
-	//注意这里要和property 里面的对齐值对齐，并且要和pipeLine中的stage顺序对齐
-	const uint32_t raygenCount = 1;
-	const uint32_t missCount = 1;
-	const uint32_t hitCount = 1;
-	const uint32_t groupCount = raygenCount + missCount + hitCount;
-
-
-	auto properties = device->GetRayTracingProperties();
-	uint32_t handleSize = properties.shaderGroupHandleSize;
-
-	// The SBT (buffer) need to have starting groups to be aligned and handles in the group to be aligned.
-	uint32_t handleSizeAligned = AlignUp(handleSize, properties.shaderGroupHandleAlignment);
-	
-	pipeline.m_RaygenShaderBindingTable.stride = AlignUp(handleSizeAligned, properties.shaderGroupBaseAlignment);
-	pipeline.m_RaygenShaderBindingTable.size = pipeline.m_RaygenShaderBindingTable.stride;  // The size member of pRayGenShaderBindingTable must be equal to its stride member
-	
-	pipeline.m_MissShaderBindingTable.stride = handleSizeAligned;
-	pipeline.m_MissShaderBindingTable.size = AlignUp(missCount * handleSizeAligned, properties.shaderGroupBaseAlignment);
-	
-	pipeline.m_HitShaderBindingTable.stride = handleSizeAligned;
-	pipeline.m_HitShaderBindingTable.size = AlignUp(hitCount * handleSizeAligned, properties.shaderGroupBaseAlignment);
-
-	if (!pipeline.m_ShaderBindingTable.CreatVulkanBuffer(
-		pipeline.m_Device,
-		pipeline.m_RaygenShaderBindingTable.size + 
-		pipeline.m_MissShaderBindingTable.size + 
-		pipeline.m_HitShaderBindingTable.size +
-		pipeline.m_CallableShaderBindingTable.size,
-		VK_FORMAT_R32_SFLOAT,
-		VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) return false;
-
-	//从pipeline中获取handle的数据
-	std::vector<uint8_t> handles(groupCount * handleSize);
-
-	// 获取所有着色器组句柄
-	VkResult result = pipeline.GetShaderGroupHandles(
-		pipeline.m_Device,
-		0,
-		groupCount,
-		groupCount * handleSize,
-		handles.data());
-	if (result != VK_SUCCESS)
+	// One record per group in CreateRayTracingPipeline order. Pad each region to the device base alignment.
+	const auto properties = device->GetRayTracingProperties();
+	const uint32_t handleSize = properties.shaderGroupHandleSize;
+	const uint32_t stride = AlignUp(AlignUp(handleSize, properties.shaderGroupHandleAlignment),
+		properties.shaderGroupBaseAlignment);
+	VkStridedDeviceAddressRegionKHR* regions[] = { &pipeline.m_RaygenShaderBindingTable,
+		&pipeline.m_MissShaderBindingTable, &pipeline.m_HitShaderBindingTable };
+	constexpr uint32_t count = std::size(regions);
+	std::vector<uint8_t> handles(count * handleSize);
+	if (pipeline.GetShaderGroupHandles(pipeline.m_Device, 0, count, handles.size(), handles.data()) != VK_SUCCESS)
 	{
-		VANS_LOG_ERROR("Could not get ray tracing shader group handles. VkResult: " << result);
+		VANS_LOG_ERROR("Could not get ray tracing shader group handles");
 		return false;
 	}
 
-	uint8_t* handleData = handles.data();
-	VkDeviceSize offset = 0;
-	if (!pipeline.m_ShaderBindingTable.SetBufferData(handleData, offset, handleSize)) return false;
-	handleData += handleSize;
-	offset = pipeline.m_RaygenShaderBindingTable.size;
-	//miss
-	for (uint32_t i = 0; i < missCount; i++)
+	auto& table = pipeline.m_ShaderBindingTable;
+	if (!table.CreatVulkanBuffer(pipeline.m_Device, count * stride, VK_FORMAT_R32_SFLOAT,
+		VK_BUFFER_USAGE_SHADER_BINDING_TABLE_BIT_KHR | VK_BUFFER_USAGE_TRANSFER_DST_BIT |
+		VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) return false;
+	const auto base = table.GetDeviceAddress(pipeline.m_Device);
+	if (!base || base % properties.shaderGroupBaseAlignment) return false;
+	for (uint32_t i = 0; i < count; ++i)
 	{
-		if (!pipeline.m_ShaderBindingTable.SetBufferData(handleData, offset, handleSize)) return false;
-		handleData += handleSize;
-		offset += pipeline.m_MissShaderBindingTable.stride;
+		const auto offset = i * stride;
+		if (!table.SetBufferData(handles.data() + i * handleSize, offset, handleSize)) return false;
+		*regions[i] = {base + offset, stride, stride};
 	}
-
-	offset = pipeline.m_RaygenShaderBindingTable.size + pipeline.m_MissShaderBindingTable.size;
-	// Hit
-	for (uint32_t i = 0; i < hitCount; i++)
-	{
-		if (!pipeline.m_ShaderBindingTable.SetBufferData(handleData, offset, handleSize)) return false;
-		handleData += handleSize;
-		offset += pipeline.m_HitShaderBindingTable.stride;
-	}
-
-	const VkDeviceAddress sbtAddress = pipeline.m_ShaderBindingTable.GetDeviceAddress(pipeline.m_Device);
-	if (sbtAddress == 0) return false;
-
-	// 射线生成区域
-	pipeline.m_RaygenShaderBindingTable.deviceAddress = sbtAddress;
-
-	// 未命中区域
-	pipeline.m_MissShaderBindingTable.deviceAddress = sbtAddress +
-		pipeline.m_RaygenShaderBindingTable.size;
-
-	// 命中区域
-	pipeline.m_HitShaderBindingTable.deviceAddress =
-		pipeline.m_MissShaderBindingTable.deviceAddress + 
-		pipeline.m_MissShaderBindingTable.size;
 	return true;
 }
 
@@ -1510,33 +1413,21 @@ std::shared_ptr<VansGraphics::VansVKRayTracingPipeline> VansGraphics::VansRayTra
 		hitGroup.intersectionShader = intersectionIt->second;
 	shaderGroupCreateInfo.push_back(hitGroup);
 
-	int pushConstRangeCount = 0;
-	VkPushConstantRange* pushConstRangePtr = nullptr;
-	VkPushConstantRange pushConstantRange = {};
-	if (m_PushConstantSize > 0)
-	{
-		pushConstantRange.stageFlags = VK_SHADER_STAGE_RAYGEN_BIT_KHR | VK_SHADER_STAGE_ANY_HIT_BIT_KHR |
-			VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR | VK_SHADER_STAGE_MISS_BIT_KHR;
-		pushConstantRange.offset = 0;
-		pushConstantRange.size = m_PushConstantSize;
-		pushConstRangePtr = &pushConstantRange;
-		pushConstRangeCount = 1;
-	}
-
 	m_PipelineProgramDesc.kind = VansPipelineProgramKind::RayTracing;
 	m_PipelineProgramDesc.pushConstantSize = m_PushConstantSize;
 
 	const VansPipelineRuntimeDesc runtimeDesc = VansPipelineDescriptorBuilder::BuildRuntimeDesc(
 		descriptorset_layouts,
 		m_PushConstantSize > 0 ? static_cast<uint32_t>(m_PushConstantSize) : 0);
-	const VansPipelineDescriptorKey key = VansPipelineDescriptorBuilder::BuildPipelineKey(m_PipelineProgramDesc, runtimeDesc);
+	auto key = VansPipelineDescriptorBuilder::BuildPipelineKey(m_PipelineProgramDesc, runtimeDesc);
 	if (std::shared_ptr<VansVKRayTracingPipeline> cachedPipeline = VansPipelineRegistry::Get().FindRayTracingPipeline(key))
 	{
 		return cachedPipeline;
 	}
 
 	std::shared_ptr<VansVKRayTracingPipeline> pipeline = std::make_shared<VansVKRayTracingPipeline>();
-	const bool result = pipeline->CreateRayTracingPipeline(logic_device, shaderGroupCreateInfo, rayTracingStages, descriptorset_layouts, pushConstRangeCount, pushConstRangePtr, &m_PipelineProgramDesc);
+	const bool result = pipeline->CreateRayTracingPipeline(logic_device, std::move(key), shaderGroupCreateInfo,
+		rayTracingStages, descriptorset_layouts, runtimeDesc.pushConstantSize);
 	if (!result)
 	{
 		return {};

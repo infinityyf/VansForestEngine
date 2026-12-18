@@ -604,6 +604,10 @@ void CalculateDirectLight_Skin(BRDFData brdfData, float curvature,
     for (TileLightIterator ptk = GetTilePointLights(tileLightHdr); AdvanceTileLight(ptk);)
     {
         uint i = ptk.lightIndex;
+#else
+    for (uint i = 0u; i < uPointLightCount; ++i)
+    {
+#endif
         PointLightData pointLight = GetPointLight(int(i));
         vec3 lightDirection = pointLight.position.xyz - brdfData.positionWS;
         float distance = length(lightDirection);
@@ -615,6 +619,7 @@ void CalculateDirectLight_Skin(BRDFData brdfData, float curvature,
         attenuation *= attenuation;
 
         float pShadow = SamplePointShadowMapBRDF(brdfData.positionWS, brdfData.normal, lightDirection, punctualShadowMap, int(i));
+#ifdef TILE_LIGHT
         if (IsPointShadowFallbackSelected(tileLightHdr, i))
         {
             pShadow = BlendPunctualShadowFallback(
@@ -622,6 +627,7 @@ void CalculateDirectLight_Skin(BRDFData brdfData, float curvature,
                 SamplePunctualScreenSpaceShadow(brdfData.positionWS, brdfData.normal, lightDirection, distance),
                 0u, int(i));
         }
+#endif
 
 #ifdef IES_PROFILE_ENABLED
         int iesIdx = int(pointLight.iesProfileIndex);
@@ -638,13 +644,27 @@ void CalculateDirectLight_Skin(BRDFData brdfData, float curvature,
         vec3 tR = vec3(0.0);
         DirectBRDF_Skin(brdfData, lightDirection, curvature, skin, dR, sR, tR);
         vec3 pointEnergy = pointLight.color.rgb * pointLight.intensity;
+#ifdef TILE_LIGHT
         lightResult.directDiffuse  += (dR * litAttenuation + tR * transmissionAttenuation) * pointEnergy;
         lightResult.directSpecular += sR * litAttenuation * pointEnergy;
+#else
+        dR *= pointEnergy * litAttenuation;
+        sR *= pointEnergy * litAttenuation;
+        tR *= pointEnergy * transmissionAttenuation;
+
+        lightResult.directDiffuse  += dR + tR;
+        lightResult.directSpecular += sR;
+#endif
     }
 
+#ifdef TILE_LIGHT
     for (TileLightIterator spk = GetTileSpotLights(tileLightHdr); AdvanceTileLight(spk);)
     {
         uint i = spk.lightIndex;
+#else
+    for (uint i = 0u; i < uSpotLightCount; ++i)
+    {
+#endif
         SpotLightData spotLight = GetSpotLight(int(i));
         vec3 lightDirection = spotLight.position.xyz - brdfData.positionWS;
         float distance = length(lightDirection);
@@ -663,6 +683,7 @@ void CalculateDirectLight_Skin(BRDFData brdfData, float curvature,
         float coneAttenuation = clamp((coneAngle - outerConeAngle) / max(innerConeAngle - outerConeAngle, 1e-4), 0.0, 1.0);
 
         float sShadow = SampleSpotShadowMapBRDF(brdfData.positionWS, brdfData.normal, lightDirection, punctualShadowMap, int(i));
+#ifdef TILE_LIGHT
         if (IsSpotShadowFallbackSelected(tileLightHdr, i))
         {
             sShadow = BlendPunctualShadowFallback(
@@ -670,6 +691,7 @@ void CalculateDirectLight_Skin(BRDFData brdfData, float curvature,
                 SamplePunctualScreenSpaceShadow(brdfData.positionWS, brdfData.normal, lightDirection, distance),
                 1u, int(i));
         }
+#endif
 
 #ifdef IES_PROFILE_ENABLED
         int iesIdx = int(spotLight.iesProfileIndex);
@@ -688,15 +710,31 @@ void CalculateDirectLight_Skin(BRDFData brdfData, float curvature,
         vec3 tR = vec3(0.0);
         DirectBRDF_Skin(brdfData, lightDirection, curvature, skin, dR, sR, tR);
         vec3 spotEnergy = spotLight.color.rgb * spotLight.intensity;
+#ifdef TILE_LIGHT
         lightResult.directDiffuse  += (dR * litAttenuation + tR * transmissionAttenuation) * spotEnergy;
         lightResult.directSpecular += sR * litAttenuation * spotEnergy;
+#else
+        dR *= spotEnergy * litAttenuation;
+        sR *= spotEnergy * litAttenuation;
+        tR *= spotEnergy * transmissionAttenuation;
+
+        lightResult.directDiffuse  += dR + tR;
+        lightResult.directSpecular += sR;
+#endif
     }
 
+#ifdef TILE_LIGHT
     for (TileLightIterator rck = GetTileRectLights(tileLightHdr); AdvanceTileLight(rck);)
     {
         uint i = rck.lightIndex;
+#else
+    for (uint i = 0u; i < min(GetRectLightCount(), uint(MAX_RECT_LIGHTS)); ++i)
+    {
+#endif
         RectLightData rectLight = GetRectLight(int(i));
+#ifdef TILE_LIGHT
         if (!RectLightAffectsPosition(rectLight, brdfData.positionWS)) continue;
+#endif
         rectLight.color_twoSided.rgb *= SampleSurfaceLightCookie(LIGHT_COOKIE_RECT_OFFSET + int(i), brdfData.positionWS);
         vec3 rectD = vec3(0.0);
         vec3 rectS = vec3(0.0);
@@ -707,6 +745,7 @@ void CalculateDirectLight_Skin(BRDFData brdfData, float curvature,
         {
             vec3 lightDirection = normalize(rectLight.position_halfW.xyz - brdfData.positionWS);
             float rectShadow = SampleRectShadowMapBRDF(brdfData.positionWS, brdfData.geometricNormal, lightDirection, punctualShadowMap, int(i));
+#ifdef TILE_LIGHT
             if (IsRectShadowFallbackSelected(tileLightHdr, i))
             {
                 float distance = length(rectLight.position_halfW.xyz - brdfData.positionWS);
@@ -715,6 +754,7 @@ void CalculateDirectLight_Skin(BRDFData brdfData, float curvature,
                     SampleRectScreenSpaceContactShadow(brdfData.positionWS, brdfData.normal, lightDirection, distance),
                     2u, int(i));
             }
+#endif
             rectD *= rectShadow;
             rectS *= rectShadow;
         }
@@ -722,111 +762,6 @@ void CalculateDirectLight_Skin(BRDFData brdfData, float curvature,
         lightResult.directDiffuse  += rectD;
         lightResult.directSpecular += rectS;
     }
-#else
-    for (uint i = 0; i < uPointLightCount; ++i)
-    {
-        PointLightData pointLight = GetPointLight(int(i));
-        pointLight.color.rgb *= SampleSurfaceLightCookie(1 + int(i), brdfData.positionWS);
-        vec3  lightDirection = pointLight.position.xyz - brdfData.positionWS;
-        float distance = length(lightDirection);
-        if (distance > pointLight.radius) continue;
-
-        lightDirection /= max(distance, 1e-5);
-        float attenuation = 1.0 - (distance / max(pointLight.radius, 1e-5));
-        attenuation *= attenuation;
-
-        float pShadow = SamplePointShadowMapBRDF(brdfData.positionWS, brdfData.normal, lightDirection, punctualShadowMap, int(i));
-
-#ifdef IES_PROFILE_ENABLED
-        int iesIdx = int(pointLight.iesProfileIndex);
-        if (iesIdx >= 0)
-            attenuation *= SampleIESProfile(iesIdx, lightDirection, vec3(0.0, -1.0, 0.0));
-#endif
-
-        float litAttenuation = attenuation * pShadow;
-        float transmissionAttenuation = attenuation *
-            SkinTransmissionShadow(pShadow, dot(brdfData.normal, lightDirection), curvature, skin);
-
-        vec3 dR = vec3(0);
-        vec3 sR = vec3(0);
-        vec3 tR = vec3(0);
-        DirectBRDF_Skin(brdfData, lightDirection, curvature, skin, dR, sR, tR);
-        vec3 pointEnergy = pointLight.color.rgb * pointLight.intensity;
-        dR *= pointEnergy * litAttenuation;
-        sR *= pointEnergy * litAttenuation;
-        tR *= pointEnergy * transmissionAttenuation;
-
-        lightResult.directDiffuse  += dR + tR;
-        lightResult.directSpecular += sR;
-    }
-
-    for (uint i = 0; i < uSpotLightCount; ++i)
-    {
-        SpotLightData spotLight = GetSpotLight(int(i));
-        spotLight.color.rgb *= SampleSurfaceLightCookie(LIGHT_COOKIE_SPOT_OFFSET + int(i), brdfData.positionWS);
-        vec3  lightDirection = spotLight.position.xyz - brdfData.positionWS;
-        float distance = length(lightDirection);
-        if (distance > spotLight.radius) continue;
-
-        lightDirection /= max(distance, 1e-5);
-        float attenuation = 1.0 - (distance / max(spotLight.radius, 1e-5));
-        attenuation *= attenuation;
-
-        float coneAngle = dot(normalize(spotLight.direction.xyz), lightDirection);
-        if (coneAngle < cos(spotLight.outerConeAngle)) continue;
-
-        float innerConeAngle = cos(spotLight.innerConeAngle);
-        float outerConeAngle = cos(spotLight.outerConeAngle);
-        float coneAttenuation = clamp((coneAngle - outerConeAngle) / max(innerConeAngle - outerConeAngle, 1e-4), 0.0, 1.0);
-        float sShadow = SampleSpotShadowMapBRDF(brdfData.positionWS, brdfData.normal, lightDirection, punctualShadowMap, int(i));
-
-#ifdef IES_PROFILE_ENABLED
-        int iesIdx = int(spotLight.iesProfileIndex);
-        if (iesIdx >= 0)
-            attenuation *= SampleIESProfile(iesIdx, lightDirection, spotLight.direction.xyz) *
-                           spotLight.iesIntensityScale;
-#endif
-
-        float litAttenuation = attenuation * sShadow * coneAttenuation;
-        float transmissionAttenuation = attenuation *
-            SkinTransmissionShadow(sShadow, dot(brdfData.normal, lightDirection), curvature, skin) *
-            coneAttenuation;
-
-        vec3 dR = vec3(0);
-        vec3 sR = vec3(0);
-        vec3 tR = vec3(0);
-        DirectBRDF_Skin(brdfData, lightDirection, curvature, skin, dR, sR, tR);
-        vec3 spotEnergy = spotLight.color.rgb * spotLight.intensity;
-        dR *= spotEnergy * litAttenuation;
-        sR *= spotEnergy * litAttenuation;
-        tR *= spotEnergy * transmissionAttenuation;
-
-        lightResult.directDiffuse  += dR + tR;
-        lightResult.directSpecular += sR;
-    }
-
-    uint rectCount = GetRectLightCount();
-    for (uint i = 0u; i < rectCount && i < uint(MAX_RECT_LIGHTS); ++i)
-    {
-        RectLightData rectLight = GetRectLight(int(i));
-        rectLight.color_twoSided.rgb *= SampleSurfaceLightCookie(LIGHT_COOKIE_RECT_OFFSET + int(i), brdfData.positionWS);
-        vec3 rectD = vec3(0.0);
-        vec3 rectS = vec3(0.0);
-        EvaluateRectLight_Skin(rectLight, brdfData, curvature, skin, rectD, rectS);
-
-        uint shadowMetaIndex = rectLight.shadowMetaIndex;
-        if (shadowMetaIndex != INVALID_SHADOW_INDEX)
-        {
-            vec3 lightDirection = normalize(rectLight.position_halfW.xyz - brdfData.positionWS);
-            float rectShadow = SampleRectShadowMapBRDF(brdfData.positionWS, brdfData.geometricNormal, lightDirection, punctualShadowMap, int(i));
-            rectD *= rectShadow;
-            rectS *= rectShadow;
-        }
-
-        lightResult.directDiffuse  += rectD;
-        lightResult.directSpecular += rectS;
-    }
-#endif
 }
 
 #endif // BRDF_SKIN_INCLUDED

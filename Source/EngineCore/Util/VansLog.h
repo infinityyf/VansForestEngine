@@ -7,12 +7,13 @@
 //   VANS_LOG_ERROR("shader compile failed: " << err);
 //
 // * Thread-safe
-// * 日志写入当前工作目录下的 LOG/ForestEngine.log，首次初始化时覆盖旧文件。
+// * File output is local to the user and product. Console and events survive file errors.
 // * Broadcasts entries to registered sinks such as the editor console.
 // -----------------------------------------------------------------------
 
 #include <string>
 #include <fstream>
+#include <filesystem>
 #include <mutex>
 #include <sstream>
 
@@ -38,8 +39,8 @@ public:
         return instance;
     }
 
-    /// Call once at startup (optional – lazy-inits on first log otherwise).
-    void Init();
+    void SetUserKey(std::string key);
+    std::filesystem::path DiagnosticsDirectory();
 
     /// Core logging function.
     void Log(VansLogLevel level, const std::string& msg);
@@ -47,9 +48,10 @@ public:
 
 private:
     VansLog() = default;
-    ~VansLog();
+    std::string m_UserKey = "Tools";
 
-    void EnsureInitialized();
+    void OpenLog();
+    size_t m_Bytes = 0;
 
     std::mutex  m_Mutex;
     std::ofstream m_File;
@@ -59,30 +61,14 @@ private:
 // -----------------------------------------------------------------------
 // Convenience macros  – support << streaming syntax
 // -----------------------------------------------------------------------
-#define VANS_LOG(msg)                                           \
+#define VANS_LOG_TO(channel, level, ...)                         \
     do {                                                        \
         std::ostringstream _vans_oss;                           \
-        _vans_oss << msg;                                       \
-        VansLog::Get().Log(VansLogLevel::Info, _vans_oss.str());\
+        _vans_oss << __VA_ARGS__;                               \
+        VansLog::Get().Log(channel, level, _vans_oss.str());    \
     } while (0)
 
-#define VANS_LOG_WARN(msg)                                          \
-    do {                                                            \
-        std::ostringstream _vans_oss;                               \
-        _vans_oss << msg;                                           \
-        VansLog::Get().Log(VansLogLevel::Warning, _vans_oss.str()); \
-    } while (0)
-
-#define VANS_LOG_ERROR(msg)                                         \
-    do {                                                            \
-        std::ostringstream _vans_oss;                               \
-        _vans_oss << msg;                                           \
-        VansLog::Get().Log(VansLogLevel::Error, _vans_oss.str());   \
-    } while (0)
-
-#define VANS_LOG_SCRIPT(msg)                                                       \
-    do {                                                                           \
-        std::ostringstream _vans_oss;                                              \
-        _vans_oss << msg;                                                          \
-        VansLog::Get().Log(VansLogChannel::Script, VansLogLevel::Info, _vans_oss.str()); \
-    } while (0)
+#define VANS_LOG(msg) VANS_LOG_TO(VansLogChannel::Engine, VansLogLevel::Info, msg)
+#define VANS_LOG_WARN(msg) VANS_LOG_TO(VansLogChannel::Engine, VansLogLevel::Warning, msg)
+#define VANS_LOG_ERROR(msg) VANS_LOG_TO(VansLogChannel::Engine, VansLogLevel::Error, msg)
+#define VANS_LOG_SCRIPT(msg) VANS_LOG_TO(VansLogChannel::Script, VansLogLevel::Info, msg)

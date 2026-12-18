@@ -227,35 +227,17 @@ namespace VansEngine
 			return failInitialization();
 		}
 
-		// Create PVD (PhysX Visual Debugger)
+#ifndef FOREST_SHIPPING
 		m_Native->pvd = PxCreatePvd(*m_Native->foundation);
 		if (m_Native->pvd)
-		{
-			// Create PVD transport (network connection to PVD application)
 			m_Native->pvdTransport = PxDefaultPvdSocketTransportCreate("127.0.0.1", 5425, 10);
-			if (m_Native->pvdTransport)
-			{
-				// Connect to PVD with full instrumentation
-				bool pvdConnected = m_Native->pvd->connect(*m_Native->pvdTransport, PxPvdInstrumentationFlag::eALL);
-				if (pvdConnected)
-				{
-					VANS_LOG("[PhysX PVD] Connected to PhysX Visual Debugger at 127.0.0.1:5425");
-					VANS_LOG("[PhysX PVD] Open PhysX Visual Debugger application to see real-time physics data");
-				}
-				else
-				{
-					VANS_LOG_WARN("[PhysX PVD] Failed to connect to PhysX Visual Debugger (is PVD application running?)");
-				}
-			}
-			else
-			{
-				VANS_LOG_ERROR("[PhysX PVD] Failed to create PVD transport");
-			}
-		}
+		if (!m_Native->pvdTransport)
+			VANS_LOG_ERROR("[PhysX PVD] Failed to create debugger or transport");
+		else if (m_Native->pvd->connect(*m_Native->pvdTransport, PxPvdInstrumentationFlag::eALL))
+			VANS_LOG("[PhysX PVD] Connected to PhysX Visual Debugger at 127.0.0.1:5425");
 		else
-		{
-				VANS_LOG_ERROR("[PhysX PVD] Failed to create PVD instance");
-		}
+			VANS_LOG_WARN("[PhysX PVD] Debugger unavailable");
+#endif
 
 		// Create Physics
 		m_Native->physics = PxCreatePhysics(PX_PHYSICS_VERSION, *m_Native->foundation, PxTolerancesScale(), true, m_Native->pvd);
@@ -301,7 +283,6 @@ namespace VansEngine
 			return failInitialization();
 		}
 
-		// Setup PVD client for the scene (if PVD is connected)
 		if (m_Native->pvd && m_Native->pvd->isConnected())
 		{
 			PxPvdSceneClient* pvdClient = m_Native->scene->getScenePvdClient();

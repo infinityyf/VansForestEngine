@@ -885,6 +885,12 @@ void VansGraphics::VansEditorWindow::OpenTimelineInstance(
 void VansGraphics::VansEditorWindow::OpenAssetForAuthoring(const std::string& sourcePath)
 {
 	const Vans::VansAssetType assetType = Vans::VansAssetDatabase::Classify(sourcePath);
+	if (assetType == Vans::VansAssetType::UIScreen || assetType == Vans::VansAssetType::UIComponent ||
+		assetType == Vans::VansAssetType::UIXaml)
+	{
+		OpenUIAssetPreview(std::filesystem::u8path(sourcePath));
+		return;
+	}
     if (assetType == Vans::VansAssetType::Prefab) { QueuePrefabOpen(sourcePath); return; }
 
 	if (assetType == Vans::VansAssetType::AnimatorController)
@@ -1734,6 +1740,8 @@ VansGraphics::VansEditorWindow::DrawEditorWindows(VansGraphicsDevice& device, Va
     if (VansEditorWidgets::CanReceiveViewportCommands(inputRegion.interaction))
         inputMode = sceneInteractive && playModeAPI.GetPlayState() == Vans::EditorAPI::EnginePlayState::Play
             ? VansGUIViewportInputMode::Gameplay : VansGUIViewportInputMode::SceneCommands;
+    if (inputMode == VansGUIViewportInputMode::Gameplay && VansRuntime::VansUISystem::Get().WantsTextInput())
+        inputMode = VansGUIViewportInputMode::GameplayText;
     m_GUIBackEnd->SetInputViewport(inputRegion.viewportId, inputMode);
     VansRuntime::VansUISystem::Get().SetSceneViewport(inputRegion.origin.x, inputRegion.origin.y,
         inputRegion.size.x, inputRegion.size.y);
@@ -1747,7 +1755,7 @@ VansGraphics::VansEditorWindow::DrawEditorWindows(VansGraphicsDevice& device, Va
     return m_GUIBackEnd->CaptureDrawData(ImGui::GetDrawData());
 }
 
-void VansGraphics::VansEditorWindow::StartEditorLoop(
+bool VansGraphics::VansEditorWindow::StartEditorLoop(
     Vans::VansRuntimeWindow& window,
     VansGraphics::VansCamera& camera,
     VansGraphics::VansRenderSystem& renderSystem)
@@ -1780,7 +1788,7 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
 		VANS_LOG_ERROR("[Editor] Render-thread GUI backend initialization failed.");
 		m_GUIBackEnd->ShutdownBackEnd();
 		m_Cameras.clear();
-		return;
+		return false;
 	}
 
     // Initialize GPU profiler
@@ -1798,6 +1806,13 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
 	scriptLifecycleAPI.InitializeRuntimeScripts();
 	Vans::VansEditorShaderHotReloadController shaderHotReloadController;
 	shaderHotReloadController.Initialize(startupEditorAPI);
+    bool succeeded = true;
+    const auto failAndClose = [&](std::string_view message)
+    {
+        succeeded = false;
+        VANS_LOG_ERROR(message);
+        window.RequestClose();
+    };
 	const auto automationStartedAt = std::chrono::steady_clock::now();
 	double automationCloseSeconds = 0.0;
 	if (const char* value = std::getenv("FORESTENGINE_AUTOCLOSE_SECONDS"))
@@ -1843,8 +1858,7 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
         if (text.empty() || parsed.ec != std::errc{} || parsed.ptr != text.data() + text.size() ||
             count > maximum || automationPlayObservationSeconds <= 0.0)
         {
-            VANS_LOG_ERROR("[Editor] Invalid explicit Play automation option: " << name);
-            window.RequestClose();
+            failAndClose(std::string("[Editor] Invalid explicit Play automation option: ") + name);
             return false;
         }
         result = count;
@@ -1853,9 +1867,8 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
     if (!readAutomationCount("FORESTENGINE_AUTOPLAY_PREVIEW_FRAMES", 1000000u, automationPreviewFramesRequired) ||
         !readAutomationCount("FORESTENGINE_AUTOPLAY_CYCLES", 64u, automationPlayCycles) || !automationPlayCycles)
     {
-        VANS_LOG_ERROR("[Editor] Play automation requires valid frame counts and at least one cycle");
+        failAndClose("[Editor] Play automation requires valid frame counts and at least one cycle");
         automationPlayObservationSeconds = 0.0;
-        window.RequestClose();
     }
 	std::optional<std::array<float,6>> automationCameraPose;
 	std::optional<std::array<float,6>> automationPlayCameraPose;
@@ -1874,8 +1887,7 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
 		if(valid && input.eof())output=pose;
 		else
 		{
-			VANS_LOG_ERROR("[Editor] "<<name<<" requires six finite values: position XYZ, rotation XYZ in degrees");
-			window.RequestClose();
+			failAndClose(std::string("[Editor] ") + name + " requires six finite values: position XYZ, rotation XYZ in degrees");
 		}
 	};
 	readAutomationCameraPose("FORESTENGINE_EDITOR_PREVIEW_CAMERA_POSE",automationCameraPose);
@@ -1902,16 +1914,14 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
             }
             catch(const std::exception& error)
             {
-                VANS_LOG_ERROR("[Editor] Invalid automation camera route: "<<error.what());
-                window.RequestClose();
+                failAndClose(std::string("[Editor] Invalid automation camera route: ") + error.what());
             }
         }
 
 #if !VANS_PROFILER_ENABLED
     if(const char* plan=std::getenv("FORESTENGINE_AUTOMATION_GI_EVENT_PLAN");plan&&*plan)
     {
-        VANS_LOG_ERROR("[GIEvents] Native event observation requires profiler support in this build");
-        window.RequestClose();
+        failAndClose("[GIEvents] Native event observation requires profiler support in this build");
     }
 #endif
 #if VANS_PROFILER_ENABLED
@@ -1919,8 +1929,7 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
     try { automationGIEvents=VansEditorAutomationGIEvents::FromEnvironment(startupEditorAPI); }
     catch(const std::exception& error)
     {
-        VANS_LOG_ERROR("[GIEvents] Invalid native event plan: "<<error.what());
-        window.RequestClose();
+        failAndClose(std::string("[GIEvents] Invalid native event plan: ") + error.what());
     }
     auto profileOptions = VansRenderProfileCaptureOptions::FromEnvironment();
     const char* rebuildSky = std::getenv("FORESTENGINE_EDITOR_REBUILD_SKY_LIGHTING");
@@ -1938,8 +1947,7 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
             automationReflectionDebugView = view;
         else
         {
-            VANS_LOG_ERROR("[Editor] Reflection probe capture view must be 1 or 8–11");
-            window.RequestClose();
+            failAndClose("[Editor] Reflection probe capture view must be 1 or 8–11");
         }
     }
     Vans::VansProfileInputWindow automationInputWindow;
@@ -1954,8 +1962,7 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
             profileOptions.outputDirectory.empty() || automationGIEvents ||
             end > automationPlayCameraRoute->Duration() + 1.0)
         {
-            VANS_LOG_ERROR("[Profiler] Invalid optional route-window diagnostic");
-            window.RequestClose();
+            failAndClose("[Profiler] Invalid optional route-window diagnostic");
         }
         else automationInputWindow = {true, begin, end};
     }
@@ -1964,8 +1971,7 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
     {
         if(!profileOptions.outputDirectory.empty())
         {
-            VANS_LOG_ERROR("[GIEvents] Event QA cannot share a detailed stable-profile capture");
-            window.RequestClose();
+            failAndClose("[GIEvents] Event QA cannot share a detailed stable-profile capture");
         }
         *VansEditorWindow::WindowOpenState(VansEditorWindowId::Profiler)=false;
     }
@@ -2004,8 +2010,7 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
         const char* intervals=std::getenv("FORESTENGINE_PRESENT_TIMING_JSONL");
         if(!automationPlayCameraRoute || !profileOptions.outputDirectory.empty() || !intervals || !*intervals)
         {
-            VANS_LOG_ERROR("[Editor] Route cadence requires a route, present timing output and no detailed profile capture");
-            window.RequestClose();
+            failAndClose("[Editor] Route cadence requires a route, present timing output and no detailed profile capture");
         }
         else
         {
@@ -2294,8 +2299,7 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
 		}
 		if (renderSystem.GetState() == VansRenderSystemState::Fatal)
 		{
-			VANS_LOG_ERROR("[Editor] Render system entered a fatal state; closing the editor loop.");
-			window.RequestClose();
+			failAndClose("[Editor] Render system entered a fatal state; closing the editor loop.");
 			continue;
 		}
         VANS_SET_FRAME_PHASE(VansFramePhase::GameLogic);
@@ -2447,8 +2451,7 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
 		if (pendingStructuralMaintenance &&
 			!renderSystem.WaitForIdle())
 		{
-			VANS_LOG_ERROR("[Editor] Failed to drain render work before structural scene maintenance.");
-			window.RequestClose();
+			failAndClose("[Editor] Failed to drain render work before structural scene maintenance.");
 			continue;
 		}
 
@@ -2639,8 +2642,7 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
         // Script → CCT → Camera 的领域顺序及后续 RenderFrame 发布保持不变。
         Vans::VansEventBus::Get().Flush(Vans::VansEventLane::Input);
 		runtimeFrameAPI.RunRuntimeGameplayFrame(VansGraphics::VansTimer::GetDeltaTime());
-		// Noesis IView is Main-affine. Update publishes an immutable render-tree
-		// snapshot that the RT consumes later in this frame.
+		// 游戏逻辑完成后在主线程更新界面，提交不可变绘制数据。
 		VansRuntime::VansUISystem::Get().Update(
 			static_cast<float>(VansGraphics::VansTimer::GetDeltaTime()));
         Vans::VansEventBus::Get().Flush(Vans::VansEventLane::Diagnostics);
@@ -2821,7 +2823,7 @@ void VansGraphics::VansEditorWindow::StartEditorLoop(
 #endif
     m_Workspaces.Save(m_WindowCatalog);
     m_Cameras.clear();
-
+    return succeeded;
 }
 
 void VansGraphics::VansEditorWindow::ShutdownEditorShell()

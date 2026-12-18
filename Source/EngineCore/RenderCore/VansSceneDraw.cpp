@@ -367,6 +367,17 @@ void VansGraphics::VansScene::DrawVegetationNode(VansVKCommandBuffer& cmd, Globa
     m_VegetationRenderNode->Draw(cmd, globalStateData);
 }
 
+void VansGraphics::VansScene::PrewarmTransparentShading(VkDevice& device, GlobalStateData state, VansPipelineBuild& build)
+{
+    // Only the regular forward path uses the primary layouts without overflow filtering.
+    for (auto* node : m_TransParentRenderNodes)
+    {
+        if (!IsRenderNodeEnabledForCurrentFrame(node) || !ShouldDrawMainCameraNode(node)) continue;
+        node->PrewarmDrawPipeline(device, state, &build, VansPass::FORWARD_TRANSPARENT);
+        break;
+    }
+}
+
 void VansGraphics::VansScene::DrawTransParentNodes()
 {
     VansVKDevice* vkDevice = dynamic_cast<VansVKDevice*>(m_GraphicsDevice);
@@ -847,17 +858,20 @@ bool VansGraphics::VansScene::BuildDecalDrawSubmission(
     return FinalizeDrawSubmission(VansDrawSortPolicy::PreserveOrder, submission);
 }
 
-void VansGraphics::VansScene::DeferredShading()
+void VansGraphics::VansScene::PrewarmDeferredShading(VkDevice& device, GlobalStateData state, VansPipelineBuild (&build)[2])
 {
-    if (m_DeferredNode == nullptr)
-    {
-        return;
-    }
-    VansVKDevice* vkDevice = dynamic_cast<VansVKDevice*>(m_GraphicsDevice);
-    VansVKCommandBuffer& cmd = vkDevice->GetCommandBuffer();
-    GlobalStateData globalStateData = vkDevice->GetGlobalRenderStateData();
+    if (!m_DeferredNode) return;
+    m_DeferredNode->PrewarmDrawPipeline(device, state, &build[0], VansPass::DEFERRED);
+    m_DeferredNode->PrewarmDrawPipeline(device, state, &build[1], VansPass::THIN);
+    // 较短的程序在渲染线程取得本地强引用，与后台主光照编译重叠。
+    if (m_RuntimeResourceDevice && m_RuntimeResourceDevice->SupportsRayTracing())
+        m_DeferredNode->PrewarmDrawPipeline(device, state, nullptr, VansPass::PROBE_VIEW);
+}
 
-    m_DeferredNode->Draw(cmd, globalStateData);
+void VansGraphics::VansScene::DeferredShading(VansVKCommandBuffer& cmd, GlobalStateData state)
+{
+    if (m_DeferredNode)
+        m_DeferredNode->Draw(cmd, state);
 }
 
 std::vector<VansGraphics::VansRenderNode*> VansGraphics::VansScene::CollectReflectionBakeMeshes(

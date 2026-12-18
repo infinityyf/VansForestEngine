@@ -5,6 +5,8 @@
 #include "../AudioCore/VansAudioBusSnapshotAsset.h"
 #include "../AudioCore/VansAudioDuckingRulesAsset.h"
 #include "../AudioCore/VansAudioManager.h"
+#include "../AudioCore/VansAudioSystem.h"
+#include <type_traits>
 #include "../ProjectSystem/VansProjectManager.h"
 #include "../RenderCore/VansScene.h"
 #include "../Util/VansLog.h"
@@ -115,12 +117,43 @@ bool ReadLuaAudioSnapshotEntry(
 	return true;
 }
 
-int LuaAudioSetBusGain(lua_State* L)
+using Mixer = VansEngine::VansAudioManager;
+
+template<typename T, void (Mixer::*Set)(const std::string&, T)>
+int SetBus(lua_State* L)
 {
 	auto* manager = AudioManager();
 	if (manager)
-		manager->SetBusGain(luaL_checkstring(L, 1), static_cast<float>(luaL_checknumber(L, 2)));
+	{
+		const char* name = luaL_checkstring(L, 1);
+		if constexpr (std::is_same_v<T, bool>)
+			(manager->*Set)(name, lua_toboolean(L, 2) != 0);
+		else
+			(manager->*Set)(name, static_cast<float>(luaL_checknumber(L, 2)));
+	}
 	lua_pushboolean(L, manager != nullptr);
+	return 1;
+}
+
+int LuaAudioOutputs(lua_State* L)
+{
+	auto& audio = VansEngine::VansAudioSystem::GetInstance();
+	lua_newtable(L);
+	int index = 0;
+	for (const auto& name : audio.ListOutputs())
+	{
+		lua_pushlstring(L, name.data(), name.size());
+		lua_rawseti(L, -2, ++index);
+	}
+	lua_pushstring(L, audio.GetActiveDeviceName().c_str());
+	return 2;
+}
+
+int LuaAudioSelectOutput(lua_State* L)
+{
+	size_t length;
+	const auto* name = luaL_checklstring(L, 1, &length);
+	lua_pushboolean(L, AudioManager() && VansEngine::VansAudioSystem::GetInstance().SelectOutput({name, length}));
 	return 1;
 }
 
@@ -159,17 +192,6 @@ int LuaAudioPlayOneShotAt(lua_State* L)
 	return 1;
 }
 
-int LuaAudioSetBusLowpassHighFrequencyGain(lua_State* L)
-{
-	auto* manager = AudioManager();
-	if (manager)
-		manager->SetBusLowpassHighFrequencyGain(
-			luaL_checkstring(L, 1),
-			static_cast<float>(luaL_checknumber(L, 2)));
-	lua_pushboolean(L, manager != nullptr);
-	return 1;
-}
-
 int LuaAudioFadeBusGain(lua_State* L)
 {
 	auto* manager = AudioManager();
@@ -180,24 +202,6 @@ int LuaAudioFadeBusGain(lua_State* L)
 			static_cast<float>(luaL_checknumber(L, 2)),
 			static_cast<float>(luaL_optnumber(L, 3, 0.25)));
 	}
-	lua_pushboolean(L, manager != nullptr);
-	return 1;
-}
-
-int LuaAudioSetBusMuted(lua_State* L)
-{
-	auto* manager = AudioManager();
-	if (manager)
-		manager->SetBusMuted(luaL_checkstring(L, 1), lua_toboolean(L, 2) != 0);
-	lua_pushboolean(L, manager != nullptr);
-	return 1;
-}
-
-int LuaAudioSetBusSoloed(lua_State* L)
-{
-	auto* manager = AudioManager();
-	if (manager)
-		manager->SetBusSoloed(luaL_checkstring(L, 1), lua_toboolean(L, 2) != 0);
 	lua_pushboolean(L, manager != nullptr);
 	return 1;
 }
@@ -410,11 +414,13 @@ void VansScriptContext::RegisterLuaAudioBindings()
 
 	const luaL_Reg audioBindings[] = {
 		{ "play_one_shot_at", LuaAudioPlayOneShotAt },
-		{ "set_bus_gain", LuaAudioSetBusGain },
-		{ "set_bus_lowpass_high_frequency_gain", LuaAudioSetBusLowpassHighFrequencyGain },
+		{ "get_output_devices", LuaAudioOutputs },
+		{ "set_output_device", LuaAudioSelectOutput },
+		{ "set_bus_gain", SetBus<float, &Mixer::SetBusGain> },
+		{ "set_bus_lowpass_high_frequency_gain", SetBus<float, &Mixer::SetBusLowpassHighFrequencyGain> },
 		{ "fade_bus_gain", LuaAudioFadeBusGain },
-		{ "set_bus_muted", LuaAudioSetBusMuted },
-		{ "set_bus_soloed", LuaAudioSetBusSoloed },
+		{ "set_bus_muted", SetBus<bool, &Mixer::SetBusMuted> },
+		{ "set_bus_soloed", SetBus<bool, &Mixer::SetBusSoloed> },
 		{ "get_bus_state", LuaAudioGetBusState },
 		{ "apply_snapshot", LuaAudioApplySnapshot },
 		{ "apply_named_snapshot", LuaAudioApplyNamedSnapshot },

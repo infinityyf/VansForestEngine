@@ -137,6 +137,8 @@ namespace VansGraphics
         { return GIProbeQueueSerialExhausted(m_State->m_QueueSerial) || (m_State->world && m_State->world->SourcesDirty()); }
         GIWorldSourceUpdateStats GetWorldSourceUpdateStats() const { return m_State->world?m_State->world->SourceUpdateStats():GIWorldSourceUpdateStats{}; }
         void PrepareWorldUpdates();
+        // Synchronous publication also feeds offscreen previews without a probe shading queue.
+        void RecordGIProbeInputs(VansVKDevice* device, VansVKCommandBuffer* commandBuffer);
         bool HasPendingWorldUpdates() const { return m_State->world && m_State->world->HasPendingUpdates(); }
         void InvalidateWorldGeometry(const GIWorldDirtyRegions& changed);
         void InvalidateSceneGeometry(const GIWorldDirtyRegions& changed);
@@ -150,6 +152,7 @@ namespace VansGraphics
 		VansGIWorld* GetGIWorld() const { return m_State->world.get(); }
 
 		void RequestGIRTPreviews(uint32_t zSlice, uint32_t rayIndex, float exposure, float positionScale);
+		void DispatchGIRTPreview(VansVKCommandBuffer* commandBuffer, VansMaterialManager* materialManager);
 		VansTexture* GetGIRTPreviewTexture(uint32_t mode) const
 		{
 			return m_State->m_GIRTPreviewTextures[std::min(mode, GIRTPreviewModeCount - 1u)];
@@ -439,8 +442,6 @@ namespace VansGraphics
 		void BindGIProbeStateData(uint32_t regionIndex);
 
 		void BindGIRTPreviewData(VansMaterialManager* materialManager);
-
-		void DispatchGIRTPreview(VansVKCommandBuffer* commandBuffer, VansMaterialManager* materialManager);
 
 		void InvalidateLocalLighting(const VansGILightingBounds& bounds, float changeAmount, bool worldOnly);
 

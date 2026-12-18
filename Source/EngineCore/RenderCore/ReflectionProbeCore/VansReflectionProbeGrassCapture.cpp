@@ -66,8 +66,7 @@ namespace VansGraphics
         : m_Device(device), m_Vegetation(vegetation),
           m_Bounds(vegetation ? vegetation->BuildReflectionGrassIndex() : VansRenderBoundsIndex{})
     {
-        VkPhysicalDeviceProperties properties{};
-        vkGetPhysicalDeviceProperties(m_Device.GetPhysicalDevice(), &properties);
+        const auto& properties = m_Device.GetDeviceProperties();
         m_BufferLimit = std::min(GrassBufferLimit, VkDeviceSize(properties.limits.maxStorageBufferRange));
     }
 

@@ -4,6 +4,7 @@
 
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <string>
 #include <unordered_map>
 
@@ -16,7 +17,12 @@ namespace VansRuntime
         using CommandWithParamHandler = std::function<void(const std::string&)>;
         using PropertyChangedHandler = std::function<void(const std::string&)>;
 
+        // 订阅和生命周期标记与模型实例一一对应。
+        VansUIViewModel() = default;
+        VansUIViewModel(const VansUIViewModel&) = delete;
+        VansUIViewModel& operator=(const VansUIViewModel&) = delete;
         virtual ~VansUIViewModel() = default;
+        std::weak_ptr<const bool> Lifetime() const { return m_Lifetime; }
 
         void SetBool(const std::string& name, bool value);
         void SetInt(const std::string& name, std::int64_t value);
@@ -51,5 +57,6 @@ namespace VansRuntime
         std::unordered_map<std::string, bool> m_CommandCanExecute;
         std::unordered_map<std::uint64_t, PropertyChangedHandler> m_PropertyChangedHandlers;
         std::uint64_t m_NextPropertyChangedToken = 1;
+        std::shared_ptr<const bool> m_Lifetime = std::make_shared<const bool>(true);
     };
 }

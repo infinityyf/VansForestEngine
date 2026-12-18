@@ -1,13 +1,16 @@
 ﻿#include "../EngineCore/Util/VansInputManager.h"
 #include "../EngineCore/Util/VansInputEvents.h"
 #include "../EngineCore/EventCore/VansEventBus.h"
-#include "../EngineCore/RuntimeUI/Private/Noesis/VansNoesisInputAdapter.h"
+#include "../EngineCore/RuntimeUI/Public/VansUIViewport.h"
 #include "../EditorBackend/VansEditorInputMethod.h"
 #include "../EngineCore/ScriptCore/VansScriptContext.h"
 #include "../EngineCore/ScriptCore/VansLuaFileReader.h"
 #include "../EngineCore/ProjectSystem/VansProjectConfig.h"
 #include "../EngineCore/ScriptCore/VansLuaScriptInspectorService.h"
 #include "../EngineCore/RuntimeCore/VansThreadContract.h"
+#include "../EngineCore/RuntimeCore/VansRuntimeWindow.h"
+#include "../EngineCore/VansTimer.h"
+#include <thread>
 #include "GLFW/glfw3.h"
 #ifdef _WIN32
 #define GLFW_EXPOSE_NATIVE_WIN32
@@ -65,7 +68,11 @@ bool RunCursorContractTests()
     scripts.SetActiveProjectRoot(std::filesystem::current_path().string());
     scripts.VansScriptSetup();
     if (!RunLua(scripts.GetLuaState(), R"lua(
+        assert(not vans.request_exit() and not vans.input.is_focused())
+        assert(type(vans.audio.get_output_devices()) == "table" and not vans.audio.set_output_device(""))
         local i = vans.input
+        assert(not i.is_key_pressed("W") and not i.is_mouse_button_released("LEFT"))
+        assert(not i.is_gamepad_button_down("A", -1) and not pcall(i.is_gamepad_button_down, "INVALID"))
         assert(i.set_mouse_capture == nil and i.is_mouse_captured == nil)
         for _, mode in ipairs({'visible','hidden','captured'}) do
             i.set_cursor_mode(mode)
@@ -78,6 +85,29 @@ bool RunCursorContractTests()
         end
         assert(not pcall(i.set_cursor_mode))
     )lua")) return false;
+
+    {
+        VansLuaScriptComponent script;
+        auto* state = scripts.GetLuaState();
+        lua_newtable(state);
+        script.m_InstanceRef = luaL_ref(state, LUA_REGISTRYINDEX);
+        if (!RunLua(state, "return function(self, e) contact = e end")) return false;
+        script.m_CollisionEnterRef = luaL_ref(state, LUA_REGISTRYINDEX);
+        script.m_IsValid = true;
+        script.m_State = VansLuaScriptState::Active;
+        VansEngine::VansPhysicsContactEvent event;
+        event.nameA = "A";
+        event.nameB = "B";
+        event.transformID_A = 7;
+        event.contactNormal.y = 1;
+        script.CallOnContact(event, false);
+        if (!RunLua(state, "assert(contact.other_name == 'B' and contact.contact_normal.y == 1)")) return false;
+        script.CallOnContact(event, true);
+        if (!RunLua(state, "assert(contact.other_transform_id == 7 and contact.contact_normal.y == -1)")) return false;
+        script.Teardown();
+        script.CallOnContact(event, false);
+        if (!RunLua(state, "assert(contact.other_name == 'A')")) return false;
+    }
 
     // Inspector 执行顶层脚本时只能检查字段，不能改变运行时的请求。
     const auto fixture = std::filesystem::temp_directory_path() /
@@ -139,6 +169,48 @@ bool RunInputWindowContractTests(bool editorOnly)
 {
     using namespace Vans;
     VANS_INIT_MAIN_THREAD();
+    if (!editorOnly)
+    {
+        VansRuntimeWindow native;
+        std::string error;
+        if (!Check(native.Create(400, 240, "Forest display contract", error, true) &&
+            !native.SetDisplay("fullscreen", 999, 0, 0, 0) && !native.SetDisplay("windowed", 0, 400, 0, 0) &&
+            native.SetDisplay("borderless", 0, 0, 0, 0), "Mode selection failed")) return false;
+        auto callback = glfwSetMonitorCallback(nullptr);
+        auto* primary = glfwGetPrimaryMonitor();
+        if (!Check(callback && primary, "Missing monitor callback")) return false;
+        callback(primary, GLFW_DISCONNECTED);
+        native.PollEvents();
+        int x, y, left, top, width, height;
+        glfwGetMonitorWorkarea(primary, &left, &top, &width, &height);
+        glfwGetWindowPos(native.GetGLFWWindow(), &x, &y);
+        if (!Check(glfwGetWindowAttrib(native.GetGLFWWindow(), GLFW_DECORATED) &&
+            x >= left && x < left + width && y >= top && y < top + height,
+            "Disconnect callback must restore a visible decorated window")) return false;
+        VansScriptContext player([&] { native.RequestClose(); });
+        player.VansScriptSetup();
+        using VansGraphics::VansTimer;
+        VansTimer::Reset();
+        VansTimer::SetTimePaused(false);
+        VansTimer::Update(2.0);
+        glfwIconifyWindow(native.GetGLFWWindow());
+        native.PollEvents(0, 30);
+        VansTimer::Update(2.0);
+        if (!Check(native.GetFramebufferSize().width == 0 && VansTimer::GetDeltaTime() > 0 &&
+            RunLua(player.GetLuaState(), "assert(vans.time_seconds() > 0)"), "Minimized script clock stopped")) return false;
+        glfwRestoreWindow(native.GetGLFWWindow());
+        native.PollEvents(0, 30);
+        if (!Check(native.GetFramebufferSize().width > 0, "Window failed to restore")) return false;
+        const auto previous = VansTimer::GetFrameTime();
+        std::this_thread::sleep_for(std::chrono::milliseconds(12));
+        VansTimer::Update(0.01);
+        if (!Check(VansTimer::GetDeltaTime() == 0 && VansTimer::GetFrameTime() == previous,
+            "A discontinuity advanced game time")) return false;
+        VansTimer::SetTimePaused(true);
+        if (!RunLua(player.GetLuaState(), "assert(vans.request_exit() and vans.request_exit())") ||
+            !Check(native.ShouldClose(), "Lua close request did not reach the player")) return false;
+        std::cout << "PLAYER_LIFECYCLE_PASS minimized_clock=1 restore=1 gap=0 repeated_close=1\n";
+    }
     if (!Check(glfwInit() == GLFW_TRUE, "GLFW initialization failed")) return false;
     glfwWindowHint(GLFW_CLIENT_API, GLFW_NO_API);
     glfwWindowHint(GLFW_VISIBLE, GLFW_FALSE);
@@ -174,6 +246,23 @@ bool RunInputWindowContractTests(bool editorOnly)
     glfwPollEvents();
     input.RefreshPolledState();
     if (!Check(glfwGetWindowAttrib(window, GLFW_FOCUSED) == GLFW_TRUE, "Test window must receive focus")) return false;
+    const auto moveCursor = [&](GLFWwindow* target, double x, double y)
+    {
+        glfwSetCursorPos(target, x, y);
+        for (int attempt = 0; attempt < 50; ++attempt)
+        {
+            glfwPollEvents();
+            double actualX, actualY;
+            glfwGetCursorPos(target, &actualX, &actualY);
+            if (std::abs(actualX-x) < .01 && std::abs(actualY-y) < .01)
+            {
+                input.RefreshPolledState();
+                return true;
+            }
+            glfwWaitEventsTimeout(.01);
+        }
+        return Check(false, "Native cursor did not reach the requested client position");
+    };
     if (editorOnly)
     {
         // 与 Editor 平台后端一致：所有窗口通过同一 ImGui 回调链转发，输入来源单独选择。
@@ -198,16 +287,12 @@ bool RunInputWindowContractTests(bool editorOnly)
         if (!Check(glfwGetInputMode(other,GLFW_CURSOR)==GLFW_CURSOR_NORMAL &&
             input.GetEffectiveCursorMode()==VansCursorMode::Visible,"Detached Editor must retain Viewport capture policy")) return false;
         input.SetCursorMode(VansCursorMode::Visible);
-        glfwSetCursorPos(other,50,40);
-        double mouseX=0,mouseY=0,viewX=0,viewY=0;
-        for (int attempt=0;attempt<50;++attempt)
-        {
-            glfwPollEvents();input.RefreshPolledState();input.GetMousePosition(mouseX,mouseY);
-            if (std::abs(mouseX-50)<.01 && std::abs(mouseY-40)<.01) break;
-            glfwWaitEventsTimeout(.01);
-        }
-        VansRuntime::VansNoesisInputAdapter uiInput;
-        uiInput.SetSceneViewport(10,20,160,80,800,400);
+        if (!moveCursor(other, 50, 40)) return false;
+        double mouseX, mouseY, viewX, viewY;
+        input.GetMousePosition(mouseX, mouseY);
+        VansRuntime::VansUIViewport uiInput;
+        uiInput.SetOutputSize(800,400);
+        uiInput.SetSceneViewport(10,20,160,80);
         uiInput.TransformMouseToView(mouseX,mouseY,viewX,viewY);
         if (!Check(std::abs(viewX-200)<.01 && std::abs(viewY-100)<.01,
             "Detached client mouse must map into the actual runtime UI viewport"))
@@ -253,20 +338,20 @@ bool RunInputWindowContractTests(bool editorOnly)
             }
             ~ReleaseKey() { Release(); }
         } releaseKey{nativeKey};
-        for (int attempt = 0; attempt < 50 && !input.IsKeyPressed(GLFW_KEY_K); ++attempt)
+        for (int attempt = 0; attempt < 50 && !input.Key(GLFW_KEY_K).Pressed(); ++attempt)
         {
             glfwWaitEventsTimeout(.01);
             input.RefreshPolledState();
         }
-        if (!Check(input.IsKeyPressed(GLFW_KEY_K), "Gameplay key must reach GLFW without changing the keyboard layout")) return false;
+        if (!Check(input.Key(GLFW_KEY_K).Pressed(), "Gameplay key must reach GLFW without changing the keyboard layout")) return false;
         input.Update();
         releaseKey.Release();
-        for (int attempt = 0; attempt < 50 && !input.IsKeyReleased(GLFW_KEY_K); ++attempt)
+        for (int attempt = 0; attempt < 50 && !input.Key(GLFW_KEY_K).Released(); ++attempt)
         {
             glfwWaitEventsTimeout(.01);
             input.RefreshPolledState();
         }
-        if (!Check(input.IsKeyReleased(GLFW_KEY_K), "Native gameplay key release was lost")) return false;
+        if (!Check(input.Key(GLFW_KEY_K).Released(), "Native gameplay key release was lost")) return false;
         inputMethod.SetNonTextWindow(window);
         if (!Check(readImeContext(other) == otherIme && !readImeContext(window),
             "Rebinding must restore the exact previous IME context")) return false;
@@ -295,12 +380,12 @@ bool RunInputWindowContractTests(bool editorOnly)
         input.RefreshPolledState();
         double scrollX=0,scrollY=0,nextDx=0,nextDy=0;
         input.GetScrollDelta(scrollX,scrollY);
-        if (!Check(input.IsKeyPressed(GLFW_KEY_W) && !input.IsKeyDown(GLFW_KEY_A) &&
-            input.IsMouseButtonPressed(MouseButton::Left) && scrollY==1 && keyDown==1 && foreignKey==0,
+        if (!Check(input.Key(GLFW_KEY_W).Pressed() && !input.Key(GLFW_KEY_A).Down() &&
+            input.Mouse(MouseButton::Left).Pressed() && scrollY==1 && keyDown==1 && foreignKey==0,
             "Detached key/button/scroll events or source filtering failed")) return false;
         input.Update();input.SetInputWindow(window);
         input.GetMouseDelta(nextDx,nextDy);input.GetScrollDelta(scrollX,scrollY);
-        if (!Check(input.IsKeyReleased(GLFW_KEY_W) && input.IsMouseButtonReleased(MouseButton::Left) &&
+        if (!Check(input.Key(GLFW_KEY_W).Released() && input.Mouse(MouseButton::Left).Released() &&
             keyRelease==1 && mouseRelease==1 && nextDx==0 && nextDy==0 && scrollY==0,
             "Rebinding must release previous states/events and clear deltas")) return false;
         SendMessageW(glfwGetWin32Window(other),WM_KEYUP,'W',keyParam('W')|LPARAM(0xC0000000));
@@ -309,12 +394,12 @@ bool RunInputWindowContractTests(bool editorOnly)
         input.Update();glfwFocusWindow(window);glfwPollEvents();
         SendMessageW(glfwGetWin32Window(window),WM_KEYDOWN,'D',keyParam('D'));
         input.RefreshPolledState();
-        if (!Check(input.IsKeyPressed(GLFW_KEY_D),"Main callback chain was lost after rebinding")) return false;
+        if (!Check(input.Key(GLFW_KEY_D).Pressed(),"Main callback chain was lost after rebinding")) return false;
         input.Update();
         input.SetInputWindow(nullptr);
-        if (!Check(input.IsKeyReleased(GLFW_KEY_D),"Removing the input source must release its held key")) return false;
+        if (!Check(input.Key(GLFW_KEY_D).Released(),"Removing the input source must release its held key")) return false;
         input.Update();
-        if (!Check(!input.IsKeyReleased(GLFW_KEY_D),"An absent source must still advance release edges each frame")) return false;
+        if (!Check(!input.Key(GLFW_KEY_D).Released(),"An absent source must still advance release edges each frame")) return false;
         SendMessageW(glfwGetWin32Window(window),WM_KEYUP,'D',keyParam('D')|LPARAM(0xC0000000));
     #endif
         input.SetInputWindow(other);input.SetInputWindow(nullptr);
@@ -328,6 +413,16 @@ bool RunInputWindowContractTests(bool editorOnly)
     input.SetCursorContext(VansCursorContext::Standalone);
     glfwSetCursorPos(window, 100, 100);
     glfwPollEvents();
+#ifdef _WIN32
+    // Wait for the restored test window to retire before checking system cursor visibility.
+    const auto hwnd = glfwGetWin32Window(window);
+    POINT target{100,100};
+    ClientToScreen(hwnd, &target);
+    for (int attempt = 0; attempt < 60 && WindowFromPoint(target) != hwnd; ++attempt)
+        glfwWaitEventsTimeout(.01);
+    if (!Check(WindowFromPoint(target) == hwnd, "Cursor target is covered")) return false;
+    glfwSetCursorPos(window, 100, 100);
+#endif
     VansScriptContext scripts;
     scripts.SetActiveProjectRoot(std::filesystem::current_path().string());
     scripts.VansScriptSetup();
@@ -343,12 +438,13 @@ bool RunInputWindowContractTests(bool editorOnly)
             if (!Check(glfwGetInputMode(window, GLFW_CURSOR) == nativeModes[to], "Lua must set real GLFW mode")) return false;
 #ifdef _WIN32
             glfwPollEvents();
-            CURSORINFO cursorInfo{ sizeof(CURSORINFO) };
+            CURSORINFO cursorInfo{};
             bool cursorRead = false;
             DWORD cursorError = 0;
             // Windows 系统光标由合成器异步发布，等待可见状态收敛。
             for (int attempt = 0; attempt < 25; ++attempt)
             {
+                cursorInfo.cbSize = sizeof(cursorInfo);
                 SetLastError(ERROR_SUCCESS);
                 cursorRead = GetCursorInfo(&cursorInfo) != FALSE;
                 cursorError = cursorRead ? ERROR_SUCCESS : GetLastError();
@@ -374,15 +470,10 @@ bool RunInputWindowContractTests(bool editorOnly)
         }
 
     input.SetCursorMode(VansCursorMode::Visible);
-    glfwSetCursorPos(window, 100, 100);
-    glfwPollEvents();
-    input.RefreshPolledState();
-    glfwSetCursorPos(window, 110, 105);
-    glfwPollEvents();
-    input.RefreshPolledState();
+    if (!moveCursor(window, 100, 100) || !moveCursor(window, 110, 105)) return false;
     double dx, dy, nextDx, nextDy;
     input.GetMouseDelta(dx, dy);
-    if (!Check(dx != 0 || dy != 0, "Mouse delta fixture must contain movement")) return false;
+    if (!Check(std::abs(dx - 10) < .01 && std::abs(dy - 5) < .01, "Cursor movement must preserve the full client delta")) return false;
     input.SetCursorMode(VansCursorMode::Hidden);
     input.SetCursorMode(VansCursorMode::Hidden);
     input.GetMouseDelta(nextDx, nextDy);
@@ -394,21 +485,32 @@ bool RunInputWindowContractTests(bool editorOnly)
     input.RefreshPolledState();
     double scrollX, scrollY;
     input.GetScrollDelta(scrollX, scrollY);
-    if (!Check(input.IsMouseButtonPressed(MouseButton::Left) && scrollY == 1.0,
+    if (!Check(input.Mouse(MouseButton::Left).Pressed() && scrollY == 1.0,
         "Hidden cursor must preserve button and scroll input")) return false;
     input.Update();
     SendMessageW(glfwGetWin32Window(window), WM_LBUTTONUP, 0, MAKELPARAM(110, 105));
     input.RefreshPolledState();
-    if (!Check(input.IsMouseButtonReleased(MouseButton::Left), "Hidden cursor must preserve button release")) return false;
+    if (!Check(input.Mouse(MouseButton::Left).Released(), "Hidden cursor must preserve button release")) return false;
 #endif
     input.SetCursorMode(VansCursorMode::Captured);
     input.GetMouseDelta(nextDx, nextDy);
     if (!Check(nextDx == 0 && nextDy == 0, "Capture transition must clear virtual-position jump")) return false;
 
+#ifdef _WIN32
+    SendMessageW(glfwGetWin32Window(window), WM_KEYDOWN, 'K', 1 | (0x25 << 16));
+    input.Update();
+    if (!Check(input.Key(GLFW_KEY_K).Down(), "Focus test needs a held key")) return false;
+    SendMessageW(glfwGetWin32Window(window), WM_MOUSEWHEEL, MAKEWPARAM(0, WHEEL_DELTA), 0);
+#endif
     // ImGui 安装的回调链必须保留输入管理器的焦点处理。
     glfwShowWindow(other);
     glfwFocusWindow(other);
     glfwPollEvents();
+#ifdef _WIN32
+    input.RefreshPolledState();
+    input.GetScrollDelta(scrollX, scrollY);
+    if (!Check(input.Key(GLFW_KEY_K).Released() && scrollY == 0, "Stale input after focus loss")) return false;
+#endif
     if (!Check(input.GetCursorMode() == VansCursorMode::Captured &&
         input.GetEffectiveCursorMode() == VansCursorMode::Visible &&
         glfwGetInputMode(window, GLFW_CURSOR) == GLFW_CURSOR_NORMAL, "Focus loss must release without losing request")) return false;

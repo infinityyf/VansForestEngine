@@ -7,6 +7,16 @@
 
 namespace Vans
 {
+	// Standalone requests, independent of project documents and resolved device values.
+	struct VansUserSettings
+	{
+		std::string mode = "windowed";
+		int width = 0, height = 0, refresh = 0;
+		std::string upscaler, quality, present;
+		int outputWidth = -1, outputHeight = -1;
+		int fps = 0, backgroundFps = 30;
+	};
+
 	struct VansProjectRenderSettingsData
 	{
 		VansProjectUpscalerSettings upscalerSettings;

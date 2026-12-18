@@ -14,6 +14,8 @@ namespace VansGraphics
         inline constexpr const char* HAIR_QUERY_CAPTURE = "hairQueryCapture";
         inline constexpr const char* HAIR_QUERY_CAPTURE_SKY = "hairQueryCaptureSky";
         inline constexpr const char* DEFERRED = "deferred";
+        inline constexpr const char* THIN = "deferredThin";
+        inline constexpr const char* PROBE_VIEW = "deferredProbe";
         inline constexpr const char* POST_PROCESS = "postProcess";
         inline constexpr const char* HAIR_VISIBILITY = "hairVisibility";
         inline constexpr const char* HAIR_LIGHTING = "hairLighting";

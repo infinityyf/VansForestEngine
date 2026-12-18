@@ -119,7 +119,8 @@ namespace VansGraphics
 	class VansComputeShader : public VansShader
 	{
 	public:
-		VansVKComputePipeline* GetComputePipeline(VkDevice& logic_device, const std::vector<VkDescriptorSetLayout>& descriptorset_layouts);
+		VansVKComputePipeline* GetComputePipeline(VkDevice& logic_device,
+			const std::vector<VkDescriptorSetLayout>& descriptorset_layouts, VansPipelineBuild* prewarm = nullptr);
 
 		VansVKComputePipeline* GetComputePipeline() const { return m_ComputePipeline.get(); };
 
@@ -130,13 +131,6 @@ namespace VansGraphics
 			m_ComputePipelineVariants.clear();
 		}
 
-		VansComputeShader()
-		{
-
-		}
-
-		~VansComputeShader() = default;
-
 	private:
 		struct ComputePipelineVariantEntry
 		{
@@ -144,13 +138,9 @@ namespace VansGraphics
 			std::shared_ptr<VansVKComputePipeline> pipeline;
 		};
 
-		VkPipelineShaderStageCreateInfo m_ComputeShaderStageCreateInfo;
-
 		std::shared_ptr<VansVKComputePipeline> m_ComputePipeline;
 		std::unordered_multimap<uint64_t, ComputePipelineVariantEntry> m_ComputePipelineVariants;
 		const ComputePipelineVariantEntry* m_LastComputePipelineVariant = nullptr;
-
-		bool CreateComputePipeline(VkDevice& logic_device, const std::vector<VkDescriptorSetLayout>& descriptorset_layouts);
 
 	};
 
@@ -183,7 +173,8 @@ namespace VansGraphics
 	class VansGraphicsShader : public VansShader
 	{
 	public :
-		VansVKGraphicsPipeline* GetGraphicsPipeline(VkDevice& logic_device, GlobalStateData& global_state_data, const std::vector<VkDescriptorSetLayout>& descriptorset_layouts);
+		VansVKGraphicsPipeline* GetGraphicsPipeline(VkDevice& logic_device, GlobalStateData& global_state_data, const std::vector<VkDescriptorSetLayout>& descriptorset_layouts,
+			VansPipelineBuild* prewarm = nullptr);
 
 		VansVKGraphicsPipeline* GetGraphicsPipeline() const { return m_GraphicsPipeline.get(); };
 		bool CanReplaceMaterialPass(const VansGraphicsShader& current, std::string& error) const;
@@ -265,22 +256,13 @@ namespace VansGraphics
 			std::shared_ptr<VansVKGraphicsPipeline> pipeline;
 		};
 
-		//之后graphics shader才有效
-		GraphicsPipeCreateInfo m_GraphicsPipelineCreateInfo;
-
 		std::shared_ptr<VansVKGraphicsPipeline> m_GraphicsPipeline;
 		std::unordered_multimap<uint64_t, GraphicsPipelineVariantEntry> m_GraphicsPipelineVariants;
 		const GraphicsPipelineVariantEntry* m_LastGraphicsPipelineVariant = nullptr;
 		mutable std::mutex m_GraphicsPipelineMutex;
 
-		VkGraphicsPipelineCreateInfo m_VkGraphicsPipelineCreateInfo;
-
-	private:
-		void InitGraphicsPipelinInfo(GlobalStateData& global_state_data);
+		void InitGraphicsPipelineInfo(GraphicsPipeCreateInfo& info, const GlobalStateData& state);
 		void SyncPipelineGraphicsStateDesc();
-
-		bool CreateGraphicsPipeline(VkDevice& logic_device, GlobalStateData& global_state_data);
-
 	};
 
 	class VansRayTracingShader : public VansShader

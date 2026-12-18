@@ -78,6 +78,24 @@ namespace VansGraphics
 		return true;
 	}
 
+	VansExtent2D VansUpscaleResolutionPolicy::FitRuntimeOutput(VansExtent2D requested,
+		std::uint32_t deviceLimit, std::uint64_t budget, std::uint64_t usage,
+		std::uint64_t reserved, VansExtent2D resident)
+	{
+		if (!requested.IsValid() || !deviceLimit) return {};
+		// Allow for native fallback, two frame slots, histories and scene headroom.
+		// Count only the resident internal pixels once when replacing a live target.
+		const auto free = budget - std::min(budget, usage);
+		const auto held = std::uint64_t(resident.width) * resident.height;
+		const auto capacity = budget ? held + (free - std::min(free, reserved)) / 512
+			: std::max<std::uint64_t>(held, 1280u * 720u);
+		const auto limit = std::min(deviceLimit, MaximumOutputDimension);
+		const double scale = std::min({ 1.0, double(limit) / std::max(requested.width, requested.height),
+			std::sqrt(double(capacity) / (double(requested.width) * requested.height)) });
+		const VansExtent2D fit{ std::uint32_t(requested.width * scale), std::uint32_t(requested.height * scale) };
+		return fit.width >= MinimumOutputWidth && fit.height >= MinimumOutputHeight ? fit : VansExtent2D{};
+	}
+
 	float VansUpscaleResolutionPolicy::GetFSRScale(VansUpscaleQualityMode quality)
 	{
 		switch (quality)
@@ -120,25 +138,15 @@ namespace VansGraphics
 			result.error = "output extent is invalid";
 			return result;
 		}
-
+		if (!ValidateConfig(config, result.error)) return result;
 		switch (config.backend)
 		{
 		case VansUpscalerBackend::Off:
-			if (config.quality != VansUpscaleQualityMode::NativeAA)
-			{
-				result.error = "Off backend requires NativeAA quality";
-				return result;
-			}
 			result.renderExtent = outputExtent;
 			break;
 		case VansUpscalerBackend::FSR:
 		{
 			const float scale = GetFSRScale(config.quality);
-			if (scale <= 0.0f)
-			{
-				result.error = "unsupported FSR quality";
-				return result;
-			}
 			result.renderExtent = {
 				AlignDownEven(static_cast<std::uint32_t>(
 					std::floor(static_cast<double>(outputExtent.width) / scale))),
@@ -161,9 +169,6 @@ namespace VansGraphics
 			}
 			result.renderExtent = backendRecommendedRenderExtent;
 			break;
-		default:
-			result.error = "unknown upscaler backend";
-			return result;
 		}
 
 		result.mipBias = ComputeMipBias(result.renderExtent, result.outputExtent);

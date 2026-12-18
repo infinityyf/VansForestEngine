@@ -1,17 +1,24 @@
 #pragma once
 
+#include <filesystem>
 #include <string>
 #include <vector>
 
 namespace Vans
 {
-struct VansFileReadSnapshot;
+	struct VansFileReadSnapshot;
+	struct VansUserSettings;
 	struct VansProjectPhysicsSettingsData;
 	struct VansProjectRenderSettingsData;
 
 	class VansProjectSettingsStorage
 	{
 	public:
+		static bool LoadUserSettings(const std::filesystem::path& file, VansUserSettings& requests,
+			VansFileReadSnapshot& snapshot, std::string& error);
+		static bool SaveUserSettings(const std::filesystem::path& file, const VansUserSettings& requests,
+			VansFileReadSnapshot& snapshot, std::string& error);
+
 		static bool LoadRenderSettings(
 			const std::string& filePath,
 			VansProjectRenderSettingsData& settings,

@@ -1,11 +1,12 @@
 #pragma once
 
+#include <filesystem>
 #include <string>
 #include <vector>
 
 namespace Vans
 {
-struct VansFileReadSnapshot;
+	struct VansFileReadSnapshot;
 	struct RecentProjectEntry;
 	struct VansProjectConfig;
 
@@ -23,15 +24,10 @@ struct VansFileReadSnapshot;
 			const VansProjectConfig& config,
 			std::string& error);
 
-		static bool LoadRecentProjects(
-			const std::string& filePath,
+		static bool RefreshRecentProjects(
+			const std::filesystem::path& file,
 			std::vector<RecentProjectEntry>& entries,
-			std::string& error);
-
-		static bool SaveRecentProjects(
-			const std::string& filePath,
-			const std::vector<RecentProjectEntry>& entries,
-			int maxRecentCount,
-			std::string& error);
+			std::string& error,
+			const RecentProjectEntry* opened = nullptr);
 	};
 }

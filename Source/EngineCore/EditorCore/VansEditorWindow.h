@@ -89,7 +89,7 @@ namespace VansGraphics
 		static void AttachEditorAPIHost(Vans::IVansEditorAPIHost& host);
 		static void DetachEditorAPIHost(Vans::IVansEditorAPIHost& host);
 
-		static void StartEditorLoop(
+		static bool StartEditorLoop(
 			Vans::VansRuntimeWindow& window,
 			VansGraphics::VansCamera& camera,
 			VansGraphics::VansRenderSystem& renderSystem);

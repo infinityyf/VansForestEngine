@@ -1,5 +1,6 @@
 #include "ProfilerExportContractTests.h"
 #include "../EngineCore/Util/VansProfiler.h"
+#include "../EngineCore/Util/VansLog.h"
 
 #include <nlohmann/json.hpp>
 #include <chrono>
@@ -155,8 +156,14 @@ bool RunProfilerExportContractTests()
         // 入口先于其余 Profiler 契约运行；空快照让默认路径与格式对照可重复。
         Check(profiler.GetTimeline().frameIndex == 0 && profiler.GetTimeline().eventCount == 0,
             "fresh profiler snapshot");
+        const auto user = _wgetenv(L"LOCALAPPDATA");
+        const std::wstring originalUser = user ? user : L"";
+        _wputenv_s(L"LOCALAPPDATA", directory.root.c_str());
+        const auto diagnostics = VansLog::Get().DiagnosticsDirectory();
         profiler.DumpFrameJson(nullptr);
-        const auto empty = ReadJson("LOG/profiler_frame_000000.json");
+        _wputenv_s(L"LOCALAPPDATA", originalUser.c_str());
+        Check(diagnostics == directory.root / "ForestEngine/Tools/Diagnostics", "default diagnostics escaped local user data");
+        const auto empty = ReadJson(diagnostics / "profiler_frame_000000.json");
         Check(empty.at("events").empty() && empty.at("tracks").empty(), "empty frame export");
         Check(empty.at("gpuDurationUs").is_null() && empty.at("mainWorkUs").is_null(), "Unavailable timing must not be exported as a measured zero");
         Check(empty.at("cpuTimelineOrigin") == "HostMonotonicAbsolute" &&

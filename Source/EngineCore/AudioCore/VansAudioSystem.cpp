@@ -5,35 +5,13 @@
 // OpenAL-Soft 头文件仅在此 .cpp 中引入，不暴露到其他模块
 #include <AL/al.h>
 #include <AL/alc.h>
+#include <AL/alext.h>
 #include <AL/efx.h>
 
 #include <algorithm>
 #include <cmath>
-
-#ifndef ALC_HRTF_SOFT
-#define ALC_HRTF_SOFT 0x1992
-#endif
-#ifndef ALC_HRTF_STATUS_SOFT
-#define ALC_HRTF_STATUS_SOFT 0x1993
-#endif
-#ifndef ALC_HRTF_DISABLED_SOFT
-#define ALC_HRTF_DISABLED_SOFT 0x0000
-#endif
-#ifndef ALC_HRTF_ENABLED_SOFT
-#define ALC_HRTF_ENABLED_SOFT 0x0001
-#endif
-#ifndef ALC_HRTF_DENIED_SOFT
-#define ALC_HRTF_DENIED_SOFT 0x0002
-#endif
-#ifndef ALC_HRTF_REQUIRED_SOFT
-#define ALC_HRTF_REQUIRED_SOFT 0x0003
-#endif
-#ifndef ALC_HRTF_HEADPHONES_DETECTED_SOFT
-#define ALC_HRTF_HEADPHONES_DETECTED_SOFT 0x0004
-#endif
-#ifndef ALC_HRTF_UNSUPPORTED_FORMAT_SOFT
-#define ALC_HRTF_UNSUPPORTED_FORMAT_SOFT 0x0005
-#endif
+#include <cstring>
+#include <utility>
 
 namespace VansEngine
 {
@@ -76,6 +54,26 @@ void ClearAlErrors()
     while (alGetError() != AL_NO_ERROR) {}
 }
 
+bool ConfigureLowpass(std::uint32_t& id, float gain, float highFrequencyGain)
+{
+    ALuint filter = id;
+    if (!filter)
+    {
+        ClearAlErrors();
+        g_EfxApi.GenFilters(1, &filter);
+        if (alGetError() != AL_NO_ERROR || !filter)
+        {
+            VANS_LOG_WARN("[VansAudioSystem] Failed to create EFX lowpass filter");
+            return false;
+        }
+        id = filter;
+    }
+    g_EfxApi.Filteri(filter, AL_FILTER_TYPE, AL_FILTER_LOWPASS);
+    g_EfxApi.Filterf(filter, AL_LOWPASS_GAIN, gain);
+    g_EfxApi.Filterf(filter, AL_LOWPASS_GAINHF, highFrequencyGain);
+    return true;
+}
+
 void ResetSourceDefaults(ALuint source)
 {
     const VansAudioProperties properties;
@@ -115,10 +113,30 @@ bool IsHrtfActive(ALCint status)
         status == ALC_HRTF_HEADPHONES_DETECTED_SOFT;
 }
 
-bool UsesSameContext(const VansAudioDeviceConfig& first, const VansAudioDeviceConfig& second)
+ALCenum OutputSpecifier()
 {
-    return first.m_HrtfMode == second.m_HrtfMode &&
-        first.m_OutputDevice == second.m_OutputDevice;
+    return alcIsExtensionPresent(nullptr, "ALC_ENUMERATE_ALL_EXT")
+        ? ALC_ALL_DEVICES_SPECIFIER : ALC_DEVICE_SPECIFIER;
+}
+
+const ALCint* HrtfAttributes(ALCdevice* device, VansAudioHrtfMode mode)
+{
+    if (!alcIsExtensionPresent(device, "ALC_SOFT_HRTF")) return nullptr;
+    static constexpr ALCint on[] = { ALC_HRTF_SOFT, ALC_TRUE, 0 };
+    static constexpr ALCint off[] = { ALC_HRTF_SOFT, ALC_FALSE, 0 };
+    return mode == VansAudioHrtfMode::Disabled ? off : on;
+}
+
+bool ReadOutput(ALCdevice* device, VansAudioHrtfMode policy, std::string& name, std::string& status)
+{
+    const bool supported = alcIsExtensionPresent(device, "ALC_SOFT_HRTF");
+    ALCint hrtf = ALC_HRTF_DISABLED_SOFT;
+    if (supported) alcGetIntegerv(device, ALC_HRTF_STATUS_SOFT, 1, &hrtf);
+    const auto actual = alcGetString(device, OutputSpecifier());
+    name = actual ? actual : "";
+    status = supported ? HrtfStatusName(hrtf) : "unsupported";
+    return policy == VansAudioHrtfMode::Enabled ||
+        IsHrtfActive(hrtf) == (policy == VansAudioHrtfMode::Required);
 }
 }
 
@@ -158,84 +176,41 @@ bool VansAudioSystem::Initialize(const VansAudioDeviceConfig& config)
     }
 
     const VansAudioDeviceConfig candidate = NormalizeAudioDeviceConfig(config);
-    const char* requestedDevice = candidate.m_OutputDevice.empty()
-        ? nullptr
-        : candidate.m_OutputDevice.c_str();
-    ALCdevice* device = alcOpenDevice(requestedDevice);
+    const auto mode = candidate.m_HrtfMode;
+    auto* device = alcOpenDevice(candidate.m_OutputDevice.empty() ? nullptr : candidate.m_OutputDevice.c_str());
     if (!device)
     {
-        VANS_LOG_ERROR("[VansAudioSystem] Cannot open audio device: "
-            << (requestedDevice ? requestedDevice : "(system default)"));
+        VANS_LOG_ERROR("[VansAudioSystem] Cannot open requested audio output");
         return false;
     }
-
-    const bool hrtfSupported = alcIsExtensionPresent(device, "ALC_SOFT_HRTF") == ALC_TRUE;
     ALCcontext* ctx = nullptr;
-    if (candidate.m_HrtfMode == VansAudioHrtfMode::Required && !hrtfSupported)
+    const auto fail = [&](const char* reason)
     {
-        VANS_LOG_ERROR("[VansAudioSystem] Required HRTF is not supported by the selected device");
-        alcCloseDevice(device);
-        return false;
-    }
-    if (hrtfSupported)
-    {
-        const ALCint hrtfEnabled = candidate.m_HrtfMode == VansAudioHrtfMode::Disabled
-            ? ALC_FALSE
-            : ALC_TRUE;
-        ALCint hrtfAttributes[] = { ALC_HRTF_SOFT, hrtfEnabled, 0 };
-        ctx = alcCreateContext(device, hrtfAttributes);
-        if (!ctx)
+        VANS_LOG_ERROR("[VansAudioSystem] " << reason);
+        if (ctx)
         {
-            if (candidate.m_HrtfMode != VansAudioHrtfMode::Enabled)
-            {
-                VANS_LOG_ERROR("[VansAudioSystem] Requested HRTF policy could not create a context");
-                alcCloseDevice(device);
-                return false;
-            }
-            VANS_LOG_WARN("[VansAudioSystem] OpenAL HRTF request failed; falling back to default context");
+            if (alcGetCurrentContext() == ctx) alcMakeContextCurrent(nullptr);
+            alcDestroyContext(ctx);
         }
-    }
-    else if (candidate.m_HrtfMode == VansAudioHrtfMode::Enabled)
+        alcCloseDevice(device);
+        return false;
+    };
+    const auto* attributes = HrtfAttributes(device, mode);
+    if (!attributes && mode == VansAudioHrtfMode::Required)
+        return fail("Required HRTF is not supported");
+    ctx = alcCreateContext(device, attributes);
+    if (attributes && !ctx && mode == VansAudioHrtfMode::Enabled)
     {
-        VANS_LOG_WARN("[VansAudioSystem] OpenAL Soft HRTF extension is not available");
-    }
-
-    if (!ctx)
+        VANS_LOG_WARN("[VansAudioSystem] Retrying default context on the requested output");
         ctx = alcCreateContext(device, nullptr);
-    if (!ctx)
-    {
-        VANS_LOG_ERROR("[VansAudioSystem] alcCreateContext 失败");
-        alcCloseDevice(device);
-        return false;
     }
-
-    if (!alcMakeContextCurrent(ctx))
+    if (!ctx || !alcMakeContextCurrent(ctx))
+        return fail("Could not activate the audio context");
+    if (!ReadOutput(device, mode, m_ActiveDeviceName, m_HrtfStatus))
     {
-        VANS_LOG_ERROR("[VansAudioSystem] alcMakeContextCurrent 失败");
-        alcDestroyContext(ctx);
-        alcCloseDevice(device);
-        return false;
-    }
-
-    ALCint hrtfStatus = ALC_HRTF_DISABLED_SOFT;
-    if (hrtfSupported)
-        alcGetIntegerv(device, ALC_HRTF_STATUS_SOFT, 1, &hrtfStatus);
-    if (candidate.m_HrtfMode == VansAudioHrtfMode::Required && !IsHrtfActive(hrtfStatus))
-    {
-        VANS_LOG_ERROR("[VansAudioSystem] Required HRTF was not activated; status="
-            << HrtfStatusName(hrtfStatus));
-        alcMakeContextCurrent(nullptr);
-        alcDestroyContext(ctx);
-        alcCloseDevice(device);
-        return false;
-    }
-    if (candidate.m_HrtfMode == VansAudioHrtfMode::Disabled && IsHrtfActive(hrtfStatus))
-    {
-        VANS_LOG_ERROR("[VansAudioSystem] HRTF remained active after it was disabled");
-        alcMakeContextCurrent(nullptr);
-        alcDestroyContext(ctx);
-        alcCloseDevice(device);
-        return false;
+        m_ActiveDeviceName.clear();
+        m_HrtfStatus = "unavailable";
+        return fail("Device did not honor the requested HRTF policy");
     }
 
     m_Device = static_cast<void*>(device);
@@ -254,9 +229,11 @@ bool VansAudioSystem::Initialize(const VansAudioDeviceConfig& config)
     alListenerfv(AL_ORIENTATION, orientation);
     alListenerf(AL_GAIN, m_DeviceConfig.m_MasterGain);
 
-    const ALCchar* devName = alcGetString(device, ALC_DEVICE_SPECIFIER);
-    m_ActiveDeviceName = devName ? devName : "";
-    m_HrtfStatus = hrtfSupported ? HrtfStatusName(hrtfStatus) : "unsupported";
+    m_PollDisconnect = alcIsExtensionPresent(device, "ALC_EXT_disconnect") &&
+        alcIsExtensionPresent(device, "ALC_SOFT_reopen_device");
+    if (m_PollDisconnect && alIsExtensionPresent("AL_SOFTX_hold_on_disconnect"))
+        alDisable(alGetEnumValue("AL_STOP_SOURCES_ON_DISCONNECT_SOFT"));
+    m_NextProbe = {};
     VANS_LOG("[VansAudioSystem] Initialized device="
         << (m_ActiveDeviceName.empty() ? "(unknown)" : m_ActiveDeviceName)
         << ", hrtfPolicy=" << VansAudioHrtfModeName(m_DeviceConfig.m_HrtfMode)
@@ -284,8 +261,13 @@ bool VansAudioSystem::ApplyDeviceConfig(const VansAudioDeviceConfig& config, std
         return false;
     }
 
-    if (UsesSameContext(m_DeviceConfig, candidate))
+    if (candidate.m_HrtfMode == m_DeviceConfig.m_HrtfMode)
     {
+        if (candidate.m_OutputDevice != m_DeviceConfig.m_OutputDevice && !SelectOutput(candidate.m_OutputDevice))
+        {
+            error = "Audio output change failed";
+            return false;
+        }
         SetMasterVolume(candidate.m_MasterGain);
         SetSourceLimit(candidate.m_SourceLimit);
         error.clear();
@@ -310,6 +292,40 @@ bool VansAudioSystem::ApplyDeviceConfig(const VansAudioDeviceConfig& config, std
         ? "Audio device configuration failed; the previous configuration was restored"
         : "Audio device configuration and rollback both failed";
     return false;
+}
+
+std::vector<std::string> VansAudioSystem::ListOutputs()
+{
+    std::vector<std::string> names;
+    const auto attr = OutputSpecifier();
+    if (attr == ALC_DEVICE_SPECIFIER && !alcIsExtensionPresent(nullptr, "ALC_ENUMERATION_EXT"))
+        return names;
+    for (auto p = alcGetString(nullptr, attr); p && *p; p += std::strlen(p) + 1)
+        names.emplace_back(p);
+    return names;
+}
+
+bool VansAudioSystem::SelectOutput(const std::string& name)
+{
+    auto* device = static_cast<ALCdevice*>(m_Device);
+    if (!device || name.find('\0') != std::string::npos || !alcIsExtensionPresent(device, "ALC_SOFT_reopen_device"))
+        return false;
+    const auto reopen = reinterpret_cast<LPALCREOPENDEVICESOFT>(alcGetProcAddress(device, "alcReopenDeviceSOFT"));
+    // Move the existing context. Rebuilding it would invalidate every leased source and buffer.
+    const auto mode = m_DeviceConfig.m_HrtfMode;
+    const auto* attributes = HrtfAttributes(device, mode);
+    const auto moveTo = [&](const std::string& target) {
+        return reopen(device, target.empty() ? nullptr : target.c_str(), attributes);
+    };
+    if (!reopen || !moveTo(name)) return false;
+    if (!ReadOutput(device, mode, m_ActiveDeviceName, m_HrtfStatus))
+    {
+        if (!moveTo(m_DeviceConfig.m_OutputDevice) || !ReadOutput(device, mode, m_ActiveDeviceName, m_HrtfStatus))
+            VANS_LOG_ERROR("[VansAudioSystem] Could not restore output after HRTF rejection");
+        return false;
+    }
+    m_DeviceConfig.m_OutputDevice = name;
+    return true;
 }
 
 VansAudioSourceAcquireStatus VansAudioSystem::TryAcquireSource(std::uint32_t& sourceId)
@@ -352,32 +368,19 @@ VansAudioSourceAcquireStatus VansAudioSystem::TryAcquireSource(std::uint32_t& so
 
 void VansAudioSystem::ReleaseSource(std::uint32_t& sourceId)
 {
-    if (sourceId == 0)
-        return;
-
-    if (!m_Initialized)
+    ALuint source = std::exchange(sourceId, 0u);
+    if (!source || !m_Initialized) return;
+    if (!m_ActiveSources.erase(source))
     {
-        sourceId = 0;
+        VANS_LOG_WARN("[VansAudioSystem] Ignored release of unknown source " << source);
         return;
     }
-
-    const auto active = m_ActiveSources.find(sourceId);
-    if (active == m_ActiveSources.end())
-    {
-        VANS_LOG_WARN("[VansAudioSystem] Ignored release of unknown source " << sourceId);
-        sourceId = 0;
-        return;
-    }
-
-    ALuint source = static_cast<ALuint>(sourceId);
     ResetSourceDefaults(source);
     ClearAlErrors();
-    m_ActiveSources.erase(active);
     if (m_ActiveSources.size() + m_PooledSources.size() >= m_DeviceConfig.m_SourceLimit)
         alDeleteSources(1, &source);
     else
-        m_PooledSources.push_back(sourceId);
-    sourceId = 0;
+        m_PooledSources.push_back(source);
 }
 
 void VansAudioSystem::SetSourceLimit(std::size_t sourceLimit)
@@ -537,29 +540,14 @@ bool VansAudioSystem::ApplyDefaultReverbSend(
         return clampedSend <= 0.0001f;
     }
 
-    if (sourceSendFilter == 0)
-    {
-        ALuint filter = 0;
-        ClearAlErrors();
-        g_EfxApi.GenFilters(1, &filter);
-        if (alGetError() != AL_NO_ERROR || filter == 0)
-        {
-            VANS_LOG_WARN("[VansAudioSystem] Failed to create EFX reverb send filter");
-            return false;
-        }
-        sourceSendFilter = filter;
-    }
-
-    const ALuint filter = static_cast<ALuint>(sourceSendFilter);
-    g_EfxApi.Filteri(filter, AL_FILTER_TYPE, AL_FILTER_LOWPASS);
-    g_EfxApi.Filterf(filter, AL_LOWPASS_GAIN, clampedSend);
-    g_EfxApi.Filterf(filter, AL_LOWPASS_GAINHF, 1.0f);
+    if (!ConfigureLowpass(sourceSendFilter, clampedSend, 1.0f))
+        return false;
     alSource3i(
         static_cast<ALuint>(sourceId),
         AL_AUXILIARY_SEND_FILTER,
         static_cast<ALint>(m_DefaultReverbSlot),
         0,
-        static_cast<ALint>(filter));
+        static_cast<ALint>(sourceSendFilter));
 
     const ALenum error = alGetError();
     if (error != AL_NO_ERROR)
@@ -586,24 +574,9 @@ bool VansAudioSystem::ApplySourceDirectLowpass(
         return clampedHighFrequencyGain >= 0.999f;
     }
 
-    if (sourceFilter == 0)
-    {
-        ALuint filter = 0;
-        ClearAlErrors();
-        g_EfxApi.GenFilters(1, &filter);
-        if (alGetError() != AL_NO_ERROR || filter == 0)
-        {
-            VANS_LOG_WARN("[VansAudioSystem] Failed to create EFX direct lowpass filter");
-            return false;
-        }
-        sourceFilter = filter;
-    }
-
-    const ALuint filter = static_cast<ALuint>(sourceFilter);
-    g_EfxApi.Filteri(filter, AL_FILTER_TYPE, AL_FILTER_LOWPASS);
-    g_EfxApi.Filterf(filter, AL_LOWPASS_GAIN, 1.0f);
-    g_EfxApi.Filterf(filter, AL_LOWPASS_GAINHF, clampedHighFrequencyGain);
-    alSourcei(static_cast<ALuint>(sourceId), AL_DIRECT_FILTER, static_cast<ALint>(filter));
+    if (!ConfigureLowpass(sourceFilter, 1.0f, clampedHighFrequencyGain))
+        return false;
+    alSourcei(static_cast<ALuint>(sourceId), AL_DIRECT_FILTER, static_cast<ALint>(sourceFilter));
 
     const ALenum error = alGetError();
     if (error != AL_NO_ERROR)
@@ -679,30 +652,16 @@ void VansAudioSystem::Shutdown()
         VANS_LOG_WARN("[VansAudioSystem] Shutdown reclaiming "
             << m_ActiveSources.size() << " active source lease(s)");
     }
-    for (std::uint32_t pooledSource : m_PooledSources)
-    {
-        ALuint source = static_cast<ALuint>(pooledSource);
-        alDeleteSources(1, &source);
-    }
+    if (!m_PooledSources.empty())
+        alDeleteSources(static_cast<ALsizei>(m_PooledSources.size()), m_PooledSources.data());
     m_PooledSources.clear();
-    for (std::uint32_t activeSource : m_ActiveSources)
-    {
-        ALuint source = static_cast<ALuint>(activeSource);
+    for (ALuint source : m_ActiveSources)
         alDeleteSources(1, &source);
-    }
     m_ActiveSources.clear();
     alcMakeContextCurrent(nullptr);
 
-    if (m_Context)
-    {
-        alcDestroyContext(static_cast<ALCcontext*>(m_Context));
-        m_Context = nullptr;
-    }
-    if (m_Device)
-    {
-        alcCloseDevice(static_cast<ALCdevice*>(m_Device));
-        m_Device = nullptr;
-    }
+    alcDestroyContext(static_cast<ALCcontext*>(std::exchange(m_Context, nullptr)));
+    alcCloseDevice(static_cast<ALCdevice*>(std::exchange(m_Device, nullptr)));
 
     m_Initialized = false;
     m_ActiveDeviceName.clear();
@@ -716,9 +675,17 @@ void VansAudioSystem::Shutdown()
 void VansAudioSystem::UpdateListener(float px, float py, float pz,
                                       float fx, float fy, float fz,
                                       float ux, float uy, float uz,
-                                      float vx, float vy, float vz) const
+                                      float vx, float vy, float vz)
 {
     if (!m_Initialized) return;
+    const auto now = std::chrono::steady_clock::now();
+    if (m_PollDisconnect && now >= m_NextProbe)
+    {
+        m_NextProbe = now + std::chrono::seconds(1);
+        ALCint connected = ALC_TRUE;
+        alcGetIntegerv(static_cast<ALCdevice*>(m_Device), ALC_CONNECTED, 1, &connected);
+        if (!connected && !SelectOutput(m_DeviceConfig.m_OutputDevice)) return;
+    }
 
     alListener3f(AL_POSITION, px, py, pz);
     alListener3f(AL_VELOCITY, vx, vy, vz);

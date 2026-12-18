@@ -1,4 +1,5 @@
 #include "VansRuntimeServices.h"
+#include "VansRuntimePhaseGuard.h"
 
 #include "../AudioCore/VansAudioSystem.h"
 #include "../PhysicsCore/VansPhysics.h"
@@ -24,11 +25,12 @@ namespace Vans
 			return false;
 		}
 
+		VansRuntimePhaseGuard rollback([this] { Shutdown(); });
 		m_State = VansRuntimeServiceState::Starting;
-		VansJobSystem::Get().Initialize();
-		m_JobSystemStarted = true;
 		try
 		{
+			m_JobSystemStarted = true;
+			VansJobSystem::Get().Initialize();
 			VansAsyncIOLimits limits;
 			limits.requests = 12;
 			limits.requestsPerChannel = 8;
@@ -41,7 +43,6 @@ namespace Vans
 		catch (const std::exception& e)
 		{
 			error = e.what();
-			ShutdownJobs();
 			return false;
 		}
 
@@ -50,9 +51,6 @@ namespace Vans
 		if (!m_PhysicsInitialized)
 		{
 			error = "Physics system initialization failed";
-			ShutdownServices();
-			ShutdownJobs();
-			m_State = VansRuntimeServiceState::Stopped;
 			return false;
 		}
 
@@ -61,11 +59,9 @@ namespace Vans
 		if (!m_AudioAvailable && audioConfig.m_HrtfMode == VansEngine::VansAudioHrtfMode::Required)
 		{
 			error = "Required HRTF audio configuration could not be initialized";
-			ShutdownServices();
-			ShutdownJobs();
-			m_State = VansRuntimeServiceState::Stopped;
 			return false;
 		}
+		rollback.Commit();
 		m_State = VansRuntimeServiceState::Ready;
 		error.clear();
 		return true;
@@ -112,10 +108,7 @@ namespace Vans
 			m_AudioAvailable = false;
 		}
 
-		if (m_JobSystemStarted)
-			m_State = VansRuntimeServiceState::ServicesStopped;
-		else
-			m_State = VansRuntimeServiceState::Stopped;
+		m_State = m_JobSystemStarted ? VansRuntimeServiceState::ServicesStopped : VansRuntimeServiceState::Stopped;
 	}
 
 	void VansRuntimeServices::ShutdownJobs()
@@ -132,10 +125,9 @@ namespace Vans
 
 	void VansRuntimeServices::Shutdown()
 	{
-		PauseSimulation();
+		if (m_State == VansRuntimeServiceState::Simulating) PauseSimulation();
 		ShutdownServices();
 		ShutdownJobs();
-		m_State = VansRuntimeServiceState::Stopped;
 	}
 
 	bool VansRuntimeServices::IsStarted() const

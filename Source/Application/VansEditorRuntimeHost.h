@@ -61,10 +61,9 @@ class VansEditorRuntimeHost final :
   private:
 	bool StartCoreSystems();
 	bool StartGraphicsSystem();
-	bool RunEditorLoop();
+	bool InitializeEditorLoop();
 	bool HasAcquiredResources() const;
 	void ReleaseAcquiredResources(Vans::VansRuntimeLifecycleState finalState);
-	void ResetRenderExecutionAfterFailure();
 
 	Vans::VansRuntimeLifecycleState m_State = Vans::VansRuntimeLifecycleState::Stopped;
 	Vans::VansRuntimeServices m_Services;

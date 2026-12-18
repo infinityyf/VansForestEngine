@@ -1,4 +1,14 @@
 #include "VansProfiler.h"
+#include <fstream>
+
+bool Vans::VansProfileCapture::WriteArtifact(const std::filesystem::path& path, std::string_view bytes, bool newline)
+{
+    std::ofstream output(path, std::ios::binary);
+    output.write(bytes.data(), static_cast<std::streamsize>(bytes.size()));
+    if (newline) output.put('\n');
+    output.close();
+    return !output.fail();
+}
 
 #if VANS_PROFILER_ENABLED
 
@@ -8,8 +18,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <filesystem>
-#include <fstream>
 #include <iomanip>
 #include <sstream>
 
@@ -399,9 +407,8 @@ bool Vans::VansProfileCapture::DumpInputWindow(const char* outputDir) const
             for (uint32_t n = 0; n < frame.trackCount; ++n) frozen["tracks"].push_back(TrackJson(frame.tracks[n]));
             for (uint32_t n = 0; n < frame.eventCount; ++n) frozen["events"].push_back(EventJson(frame.events[n]));
             const std::string name = "profile_window_frame_" + std::to_string(index) + ".json";
-            std::ofstream output(std::filesystem::path(outputDir) / name, std::ios::binary);
-            output << frozen.dump(2) << '\n'; output.close();
-            if (output.fail()) issue("representative file write failed");
+            if (!WriteArtifact(std::filesystem::path(outputDir) / name, frozen.dump(2)))
+                issue("representative file write failed");
             representatives.push_back({{"file", name}, {"sampleIndex", sampleIndex}, {"profilerFrameIndex", frame.frameIndex}});
         }
         const json report{{"configured", true}, {"valid", issues.empty()}, {"issues", issues},
@@ -418,9 +425,7 @@ bool Vans::VansProfileCapture::DumpInputWindow(const char* outputDir) const
             {"scopeAccounting", "Existing full-capture vectors indexed by original sampleIndex. CPU I/self/calls use physical Main intersections; wait is scope-wide OR annotation. GPU same track/name instances sum; zero means zero recorded contribution in a valid sample, not proof of no execution. Parents and concurrent tracks overlap."},
             {"representatives", representatives},
             {"acceptanceScope", "Optional diagnostic only; original whole-route summary and capture decisions unchanged. Not no-profiler60FPS, physical scanout or full image-quality acceptance."}};
-        std::ofstream output(std::filesystem::path(outputDir) / "profile_input_window.json", std::ios::binary);
-        output << report.dump(2) << '\n'; output.close();
-        return !output.fail();
+        return WriteArtifact(std::filesystem::path(outputDir) / "profile_input_window.json", report.dump(2));
     }
     catch (const std::exception& error)
     { VANS_LOG_ERROR("[Profiler] Input-window diagnostic export failed: " << error.what()); return false; }
@@ -467,26 +472,22 @@ void Vans::VansProfiler::DumpFrameJson(const char* outputDir, uint64_t frameInde
     for (uint32_t index = 0; index < frame.trackCount; ++index) jsonFrame["tracks"].push_back(TrackJson(frame.tracks[index]));
     jsonFrame["events"] = json::array();
     for (uint32_t index = 0; index < frame.eventCount; ++index) jsonFrame["events"].push_back(EventJson(frame.events[index]));
-    const char* destinationDirectory = outputDir != nullptr ? outputDir : "LOG";
-    try
-    {
-        std::filesystem::create_directories(destinationDirectory);
-    }
-    catch (...)
-    {
-    }
-
+    const auto directory = outputDir ? std::filesystem::u8path(outputDir) : VansLog::Get().DiagnosticsDirectory();
+    if (directory.empty()) return;
+    std::error_code ec;
+    std::filesystem::create_directories(directory, ec);
+    if (ec) return;
     std::ostringstream filename;
-    filename << destinationDirectory << "/profiler_frame_"
-        << std::setfill('0') << std::setw(6) << frame.frameIndex << ".json";
-    std::ofstream output(filename.str());
+    filename << "profiler_frame_" << std::setfill('0') << std::setw(6) << frame.frameIndex << ".json";
+    std::ofstream output(directory / filename.str());
     if (output.is_open())
         output << jsonFrame.dump(2);
 }
 
 void Vans::VansProfiler::DumpTraceJson(const char* outputDir) const
 {
-    const auto destination = std::filesystem::u8path(outputDir ? outputDir : "LOG");
+    const auto destination = outputDir ? std::filesystem::u8path(outputDir) : VansLog::Get().DiagnosticsDirectory();
+    if (destination.empty()) return;
     try
     {
         std::filesystem::create_directories(destination);

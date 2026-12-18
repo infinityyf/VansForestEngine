@@ -14,7 +14,7 @@ try:
  assert result.result==rd.ResultCode.Succeeded,str(result.result)
  target=rd.CreateTargetControl('',result.ident,'AnamorphicLampFlare',True);assert target and target.Connected()
  report.update(state='WARMUP',pid=int(target.GetPID()));save();handle=kernel.OpenProcess(0x100000|0x1000,False,report['pid']);assert handle
- ready=None;trigger=False;log=root/'LOG/ForestEngine.log'
+ ready=None;trigger=False;log=Path(os.environ['LOCALAPPDATA']) / 'ForestEngine/Tools/Logs/ForestEngine.log'
  while time.monotonic()-start<200:
   if kernel.WaitForSingleObject(handle,0)==0:break
   if ready is None and log.exists() and log.stat().st_mtime>=wall and 'Preview camera pose' in log.read_text('utf8',errors='replace'):ready=time.monotonic()

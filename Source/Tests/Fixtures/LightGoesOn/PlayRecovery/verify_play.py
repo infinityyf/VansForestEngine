@@ -30,9 +30,7 @@ with (out/'stdout.log').open('w', encoding='utf-8') as stdout, (out/'stderr.log'
     print('NATIVE_PLAY_STARTED', proc.pid, flush=True)
     code = proc.wait(timeout=210)
 log = (out/'stdout.log').read_text('utf-8', errors='replace')
-logger = exe.parent/'LOG/ForestEngine.log'
-if logger.exists():
-    (out/'ForestEngine.log').write_bytes(logger.read_bytes())
+(out/'ForestEngine.log').write_bytes((out/'stdout.log').read_bytes())
 confirmed = [line for line in log.splitlines() if '[Editor] Automation Play confirmed:' in line]
 completed = [line for line in log.splitlines() if '[Editor] Automation Play first completed Editor frame:' in line]
 stopped = [line for line in log.splitlines() if '[Editor] Automation Stop requested;' in line]

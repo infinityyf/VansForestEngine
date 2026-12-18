@@ -157,6 +157,14 @@ bool RunJobGroupContractTests()
         system.Initialize(1); // 单 worker 固定错误到达次序，避免把调度时序当作合同。
         CheckCallable(system, false);
         CheckErrors(system);
+        std::atomic<int> finished{0};
+        auto pending = system.QueueJobGroup(std::vector<Job>(128, [&] { ++finished; }));
+        system.QueueMainThreadJob([&] { ++finished; });
+        system.Shutdown();
+        system.Shutdown();
+        system.Initialize(1);
+        system.ProcessMainThreadJobs();
+        Require(pending->IsComplete() && finished == 128, "Shutdown lost work or replayed an old completion");
         system.Shutdown();
         CheckParallelWaiters();
         CheckFailedPublication();

@@ -1,29 +1,46 @@
 #include "VansUpscalerTypes.h"
+#include <iterator>
 
 namespace VansGraphics
 {
+	namespace
+	{
+		constexpr const char* Backends[] = { "Off", "FSR", "DLSS" };
+		constexpr const char* Qualities[] = { "NativeAA", "Quality", "Balanced", "Performance", "UltraPerformance" };
+
+		template<typename T, size_t N>
+		bool Parse(std::string_view value, T& result, const char* const (&names)[N])
+		{
+			for (size_t i = 0; i < N; ++i)
+			{
+				if (value != names[i]) continue;
+				result = static_cast<T>(i);
+				return true;
+			}
+			return false;
+		}
+	}
+
 	const char* ToString(VansUpscalerBackend backend)
 	{
-		switch (backend)
-		{
-		case VansUpscalerBackend::Off: return "Off";
-		case VansUpscalerBackend::FSR: return "FSR";
-		case VansUpscalerBackend::DLSS: return "DLSS";
-		default: return "Unknown";
-		}
+		const auto index = static_cast<size_t>(backend);
+		return index < std::size(Backends) ? Backends[index] : "Unknown";
 	}
 
 	const char* ToString(VansUpscaleQualityMode quality)
 	{
-		switch (quality)
-		{
-		case VansUpscaleQualityMode::NativeAA: return "NativeAA";
-		case VansUpscaleQualityMode::Quality: return "Quality";
-		case VansUpscaleQualityMode::Balanced: return "Balanced";
-		case VansUpscaleQualityMode::Performance: return "Performance";
-		case VansUpscaleQualityMode::UltraPerformance: return "UltraPerformance";
-		default: return "Unknown";
-		}
+		const auto index = static_cast<size_t>(quality);
+		return index < std::size(Qualities) ? Qualities[index] : "Unknown";
+	}
+
+	bool ParseUpscalerBackend(std::string_view value, VansUpscalerBackend& backend)
+	{
+		return Parse(value, backend, Backends);
+	}
+
+	bool ParseUpscaleQuality(std::string_view value, VansUpscaleQualityMode& quality)
+	{
+		return Parse(value, quality, Qualities);
 	}
 
 	const char* ToString(VansUpscalerFallbackReason reason)

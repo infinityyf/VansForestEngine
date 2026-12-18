@@ -163,7 +163,7 @@ def main():
         'phase_seconds': args.phase_seconds,
         'route_input_timing': '384 frames per phase; W/S reverses every96 frames' if args.phase_seconds is None
             else 'idle_before/walk/jog use fixed game seconds since capture trigger; W/S reverses every2 phase-local game seconds; then idle_after'}
-    logpath = engine / 'LOG/ForestEngine.log'
+    logpath = out / 'stdout.log'
     process = None
     def save():
         (out / 'run_report.json').write_text(json.dumps(report, indent=2), encoding='utf-8')
@@ -195,7 +195,7 @@ def main():
         observed_resets = 0
         warmup_finished = False
         fixture_ready = False
-        with (out / 'stdout.log').open('wb') as stdout, (out / 'stderr.log').open('wb') as stderr:
+        with logpath.open('wb') as stdout, (out / 'stderr.log').open('wb') as stderr:
             process = subprocess.Popen([str(editor)], cwd=engine, env=env, stdout=stdout, stderr=stderr,
                 creationflags=subprocess.CREATE_NO_WINDOW)
             report.update(pid=process.pid, phase='running')

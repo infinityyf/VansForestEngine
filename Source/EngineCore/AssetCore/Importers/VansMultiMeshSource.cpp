@@ -1,6 +1,7 @@
 #include "VansMultiMeshSource.h"
 
 #include "VansAssimpFileReader.h"
+#include "VansAssimpMeshTransform.h"
 #include "VansVegetationWindReader.h"
 #include "../Storage/VansFileStorage.h"
 #include "../../AnimationCore/VansSkinnedMeshLoader.h"
@@ -13,7 +14,6 @@
 #include <nlohmann/json.hpp>
 
 #include <algorithm>
-#include <cctype>
 #include <cmath>
 #include <cstring>
 #include <limits>
@@ -182,10 +182,7 @@ static float RoughnessFromShininess(float shininess)
 
 static bool ContainsToken(std::string text, const char* token)
 {
-	std::transform(text.begin(), text.end(), text.begin(), [](unsigned char value) {
-		return static_cast<char>(std::tolower(value));
-	});
-	return text.find(token) != std::string::npos;
+	return Vans::AssimpMesh::ToLowerAscii(std::move(text)).find(token) != std::string::npos;
 }
 
 // ---------------------------------------------------------------------------
@@ -291,16 +288,6 @@ static aiVector3D TransformDirection(const aiMatrix4x4& transform, const aiVecto
 	return transformed;
 }
 
-static aiMatrix4x4 MakeIdentityAiMatrix()
-{
-	aiMatrix4x4 transform;
-	transform.a1 = 1.0f; transform.a2 = 0.0f; transform.a3 = 0.0f; transform.a4 = 0.0f;
-	transform.b1 = 0.0f; transform.b2 = 1.0f; transform.b3 = 0.0f; transform.b4 = 0.0f;
-	transform.c1 = 0.0f; transform.c2 = 0.0f; transform.c3 = 1.0f; transform.c4 = 0.0f;
-	transform.d1 = 0.0f; transform.d2 = 0.0f; transform.d3 = 0.0f; transform.d4 = 1.0f;
-	return transform;
-}
-
 static glm::mat4 ConvertAiMatrixToGlmScaled(const aiMatrix4x4& transform, float scaleFactor)
 {
 	glm::mat4 result(
@@ -315,63 +302,22 @@ static glm::mat4 ConvertAiMatrixToGlmScaled(const aiMatrix4x4& transform, float 
 	return result;
 }
 
-static bool IsNearlyIdentityMatrix(const aiMatrix4x4& transform, float epsilon = 1.0e-4f)
-{
-	const float values[16] = {
-		transform.a1, transform.a2, transform.a3, transform.a4,
-		transform.b1, transform.b2, transform.b3, transform.b4,
-		transform.c1, transform.c2, transform.c3, transform.c4,
-		transform.d1, transform.d2, transform.d3, transform.d4
-	};
-	for (int i = 0; i < 16; ++i)
-	{
-		const float expected = (i == 0 || i == 5 || i == 10 || i == 15) ? 1.0f : 0.0f;
-		if (std::abs(values[i] - expected) > epsilon)
-			return false;
-	}
-	return true;
-}
-
-static std::string ToLowerAscii(std::string value)
-{
-	std::transform(value.begin(), value.end(), value.begin(), [](unsigned char c) {
-		return static_cast<char>(std::tolower(c));
-	});
-	return value;
-}
-
-static bool ShouldBakeSkinnedMeshNodeTransform(const Vans::VansSkeletalMeshImportSettings& skeletalImport)
-{
-	const std::string policy = ToLowerAscii(skeletalImport.meshNodeTransformPolicy);
-	return policy == "bakeskinned" ||
-		policy == "bakeskinnedmeshes" ||
-		policy == "bakeall" ||
-		policy == "bakenodetransform";
-}
-
-static bool IsAutoMeshNodeTransformPolicy(const Vans::VansSkeletalMeshImportSettings& skeletalImport)
-{
-	const std::string policy = ToLowerAscii(skeletalImport.meshNodeTransformPolicy);
-	return policy.empty() ||
-		policy == "auto" ||
-		policy == "automatic";
-}
-
 static bool ShouldBakeSkinnedMeshNodeTransform(
 	const Vans::VansSkeletalMeshImportSettings& skeletalImport,
 	const std::vector<CollectedAiMesh>& meshes)
 {
-	if (ShouldBakeSkinnedMeshNodeTransform(skeletalImport))
+	const auto policy = Vans::AssimpMesh::ParseNodePolicy(skeletalImport.meshNodeTransformPolicy);
+	if (policy == Vans::AssimpMesh::NodePolicy::Bake)
 		return true;
 
-	if (!IsAutoMeshNodeTransformPolicy(skeletalImport))
+	if (policy != Vans::AssimpMesh::NodePolicy::Automatic)
 		return false;
 
 	for (const CollectedAiMesh& collectedMesh : meshes)
 	{
 		if (collectedMesh.mesh &&
 			collectedMesh.mesh->mNumBones > 0 &&
-			!IsNearlyIdentityMatrix(collectedMesh.transform))
+			!Vans::AssimpMesh::IsNearlyIdentity(collectedMesh.transform))
 		{
 			return true;
 		}
@@ -500,7 +446,7 @@ bool Vans::VansMultiMeshSource::Open(const std::filesystem::path& path,
 	// Derive base directory for resolving relative texture paths
 	candidate->baseDir = path.parent_path().string();
 
-	aiMatrix4x4 identityTransform = MakeIdentityAiMatrix();
+	aiMatrix4x4 identityTransform = aiMatrix4x4{};
 	auto& allMeshes = candidate->sections;
 	CollectAiMeshes(scene->mRootNode, scene, identityTransform, "", allMeshes);
 	if (allMeshes.empty())
@@ -636,7 +582,7 @@ bool Vans::VansMultiMeshSource::ReadSection(std::size_t index, VansModelSourceSe
 			<< " vertices=" << collectedMesh.mesh->mNumVertices
 			<< " bones=" << collectedMesh.mesh->mNumBones
 			<< " nodeTransform="
-			<< (IsNearlyIdentityMatrix(collectedMesh.transform) ? "identity" : "nonIdentity")
+			<< (Vans::AssimpMesh::IsNearlyIdentity(collectedMesh.transform) ? "identity" : "nonIdentity")
 			<< " bakedNodeTransform=" << (xform != nullptr ? "true" : "false"));
 	}
 
@@ -668,7 +614,7 @@ bool Vans::VansMultiMeshSource::ReadSection(std::size_t index, VansModelSourceSe
             candidate.boneWeights.assign(weights.begin() + start, weights.begin() + end);
     }
     const auto* meshTransform = xform;
-	aiMatrix4x4 transform = MakeIdentityAiMatrix();
+	aiMatrix4x4 transform = aiMatrix4x4{};
 	if (meshTransform)
 	{
 		transform = *meshTransform;
@@ -776,7 +722,7 @@ std::uint32_t Vans::ProbeModelSourceSectionCount(const std::filesystem::path& pa
 	if (!scene || scene->mFlags & AI_SCENE_FLAGS_INCOMPLETE || !scene->mRootNode)
 		return 0;
 
-	aiMatrix4x4 identityTransform = MakeIdentityAiMatrix();
+	aiMatrix4x4 identityTransform = aiMatrix4x4{};
 	std::vector<CollectedAiMesh> allMeshes;
 	CollectAiMeshes(scene->mRootNode, scene, identityTransform, "", allMeshes);
 	return static_cast<uint32_t>(allMeshes.size());
