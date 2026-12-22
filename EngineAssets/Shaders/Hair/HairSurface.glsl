@@ -63,7 +63,7 @@ vec3 EvaluateHairSurfaceRadiance(vec2 fragUV, vec3 normalWS, vec3 tangentWS,
     // 共享列表只做保守屏幕投影裁剪，不依赖不透明深度；三类位集都覆盖完整灯光容量。
     TileLightHeader tile=GetFragTileLightHeader();
     // 保留点光、聚光、矩形灯的顺序，共用同一阴影/散射调用点。
-    for (int lightType=0;lightType<3;++lightType)
+    for (int lightType=0;lightType<int(LOCAL_LIGHT_TYPE_COUNT);++lightType)
     {
         TileLightIterator item=lightType==0?GetTilePointLights(tile):
             (lightType==1?GetTileSpotLights(tile):GetTileRectLights(tile));

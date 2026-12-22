@@ -33,12 +33,12 @@ namespace VansGraphics
             float planetBottomRadiusMeters = 0.0f;
         };
         bool Initialize(VansVKDevice& device, VansVKCommandBuffer& commandBuffer,
-            VansAtmosphereSystem& atmosphere, VansVolumetricCloudSystem& clouds,
+            VansAtmosphereSystem& atmosphere, VansVolumetricCloudSystem* clouds,
             const Vans::VansSceneSkyLightingSettingsConfig& settings,
             const VansAtmosphereLightingFrame& lighting);
         enum class RebuildResult { Unchanged, Submitted, Failed };
         RebuildResult BeginRebuild(VansVKDevice& device, VansAtmosphereSystem& atmosphere,
-            VansVolumetricCloudSystem& clouds, const Vans::VansSceneSkyLightingSettingsConfig& settings,
+            VansVolumetricCloudSystem* clouds, const Vans::VansSceneSkyLightingSettingsConfig& settings,
             VansQueueTimelines& timelines, VansCrossFrameResourceLedger* ledger,
             const VansQueueTimelinePoint& inputsReady, bool force,
             const VansAtmosphereLightingFrame& lighting);
@@ -72,7 +72,7 @@ namespace VansGraphics
             ~Resources();
         };
         bool PrepareCaptureInputs(VansVKDevice& device,
-            VansAtmosphereSystem& atmosphere, VansVolumetricCloudSystem& clouds,
+            VansAtmosphereSystem& atmosphere, VansVolumetricCloudSystem* clouds,
             const Vans::VansSceneSkyLightingSettingsConfig& settings,
             const VansAtmosphereLightingFrame& lighting, CaptureInputs& inputs) const;
         bool RecordCapture(VansVKCommandBuffer& command, const CaptureInputs& inputs,

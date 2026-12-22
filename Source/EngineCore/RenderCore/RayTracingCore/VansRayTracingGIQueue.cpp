@@ -13,7 +13,7 @@
 #include "../../Util/VansProfiler.h"
 #include "../../Util/VansLog.h"
 #include <cstring>
-#include <cstdlib>
+#include "../VansRenderDiagnostics.h"
 #include <iterator>
 #include <stdexcept>
 #include <utility>
@@ -109,11 +109,14 @@ namespace VansGraphics
         if(fixedWorld)
         {
             m_State->m_WorldDemandShader=VansShaderManager::Get().FindComputeShader("GIWorldProbeDemand");
-            m_State->m_UniformProbeSurfaceShader=VansShaderManager::Get().FindComputeShader("SSGIUniformProbeSurface");
-            m_State->m_WorldDemandCollectShader=VansShaderManager::Get().FindComputeShader("GIWorldProbeDemandCollect");
-            m_State->m_WorldDemandIndirectShader=VansShaderManager::Get().FindComputeShader("GIWorldProbeDemandIndirect");
-            m_State->m_WorldDemandSparseShader=VansShaderManager::Get().FindComputeShader("GIWorldProbeDemandSparse");
-            const char* splitSetting=std::getenv("FORESTENGINE_GI_PARALLEL_RESIDENCY_AVAILABILITY");
+            if (device.GetShaderTarget().features.ssgi)
+            {
+                m_State->m_UniformProbeSurfaceShader=VansShaderManager::Get().FindComputeShader("SSGIUniformProbeSurface");
+                m_State->m_WorldDemandCollectShader=VansShaderManager::Get().FindComputeShader("GIWorldProbeDemandCollect");
+                m_State->m_WorldDemandIndirectShader=VansShaderManager::Get().FindComputeShader("GIWorldProbeDemandIndirect");
+                m_State->m_WorldDemandSparseShader=VansShaderManager::Get().FindComputeShader("GIWorldProbeDemandSparse");
+            }
+            const char* splitSetting=VansGraphics::RenderDiagnosticOption("FORESTENGINE_GI_PARALLEL_RESIDENCY_AVAILABILITY");
             const bool splitAvailability=splitSetting && std::strcmp(splitSetting,"1")==0;
             m_State->m_WorldAllocateShader=VansShaderManager::Get().FindComputeShader(
                 splitAvailability?"GIWorldProbeAllocatePrepared":"GIWorldProbeAllocate");
@@ -123,9 +126,9 @@ namespace VansGraphics
                 if(!m_State->m_WorldAllocatePrepareShader)
                     throw std::runtime_error("Missing fixed-world GI allocation availability shader");
             }
-            if(!m_State->m_WorldDemandShader || !m_State->m_UniformProbeSurfaceShader ||
-                !m_State->m_WorldDemandCollectShader || !m_State->m_WorldDemandIndirectShader ||
-                !m_State->m_WorldDemandSparseShader || !m_State->m_WorldAllocateShader)
+            if (!m_State->m_WorldDemandShader || !m_State->m_WorldAllocateShader ||
+                (device.GetShaderTarget().features.ssgi && (!m_State->m_UniformProbeSurfaceShader ||
+                 !m_State->m_WorldDemandCollectShader || !m_State->m_WorldDemandIndirectShader || !m_State->m_WorldDemandSparseShader)))
                 throw std::runtime_error("Missing fixed-world GI demand/allocation shaders");
         }
         const std::array<const char*,5> names{"GIProbeQueueInit","GIProbeQueueClassify","GIProbeQueuePrefix","GIProbeQueueScatter","GIProbeQueueSelect"};
@@ -178,7 +181,7 @@ namespace VansGraphics
         const bool gpuManaged=m_State->m_AtlasResidency.IsGpuManaged();
         static const bool firstSupport=[]()
         {
-            const char* value=std::getenv("FORESTENGINE_GI_FIRST_SUPPORT");
+            const char* value=VansGraphics::RenderDiagnosticOption("FORESTENGINE_GI_FIRST_SUPPORT");
             return !value || std::strcmp(value,"1")==0;
         }();
         for(size_t index=0;index<frame.frame.z;++index)

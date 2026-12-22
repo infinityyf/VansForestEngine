@@ -203,6 +203,7 @@ uint CalculateDirectDiffuse(vec3 positionWS, vec3 normalWS, float footprintMeter
         diffuseResult += noL * spotLight.color.rgb * spotLight.intensity * attenuation * coneAttenuation * albedo * INV_PI;
     }
 
+#ifndef VANS_NO_RECT_LIGHT
     // GI 命中与 raster 共用归一化 diffuse 矩形积分和窗口；材质反射率单独应用。
 #ifdef VANS_GI_WORLD_LIGHT_INDEX
     GILocalLightCursor rectangles=GI_LocalLightCursor(query,0u+uint(LIGHT_MAX_POINT_COUNT / 32)+uint(LIGHT_MAX_SPOT_COUNT / 32),uint(LIGHT_MAX_RECT_COUNT / 32));
@@ -246,6 +247,7 @@ uint CalculateDirectDiffuse(vec3 positionWS, vec3 normalWS, float footprintMeter
         diffuseResult += emissionTint * rectLight.color_twoSided.rgb *
             rectLight.up_intensity.w * geometry * rangeFade * shadow * albedo;
     }
+#endif
     return 0u;
 }
 #endif

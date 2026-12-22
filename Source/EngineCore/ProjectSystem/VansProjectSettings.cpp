@@ -185,6 +185,7 @@ namespace Vans
 			return false;
 		candidate.m_Render.atmosphere = renderSettings.atmosphereQualitySettings;
 		candidate.m_Render.nearMedia = renderSettings.nearMediaQualitySettings;
+		candidate.m_Render.startupResources = renderSettings.startupResources;
 		candidate.m_Render.cloudShadow = renderSettings.cloudShadowQualitySettings;
 		if (!candidate.SetTransparencySettings(renderSettings.transparencySettings, error)) return false;
 		candidate.SetMainCameraHiZCullSettings(renderSettings.mainCameraHiZCullSettings);
@@ -218,6 +219,7 @@ namespace Vans
 		settings.textureStreaming = m_TextureStreaming;
 		settings.atmosphereQualitySettings = m_Render.atmosphere;
 		settings.nearMediaQualitySettings = m_Render.nearMedia;
+		settings.startupResources = m_Render.startupResources;
 		settings.cloudShadowQualitySettings = m_Render.cloudShadow;
 		settings.transparencySettings = m_Render.transparency;
 		settings.mainCameraHiZCullSettings = m_MainCameraHiZCullSettings;

@@ -124,6 +124,7 @@ void main()
         }
         barrier();
         if(reuseGeometry!=1u)return;
+        if(lane==0u)giProbeWork.entries[activeIndex].emitters=geometryIdentities.values[physical].emitters;
         rays=directionCount;
         for(uint ray=lane;ray<rays;ray+=64u)
         {
@@ -168,6 +169,7 @@ void main()
     memoryBarrierBuffer();barrier();
     if(lane==0u)
     {
+        geometryIdentities.values[physical].emitters=giProbeWork.entries[activeIndex].emitters;
         geometryIdentities.values[physical].basePosition=vec4(basePosition,0);
         geometryIdentities.values[physical].traceOffset=vec4(state.relocationAndConfidence.xyz,0);
         geometryIdentities.values[physical].identity=uvec4(work.x,rays,

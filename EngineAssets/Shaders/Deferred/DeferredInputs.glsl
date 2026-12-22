@@ -27,16 +27,22 @@ layout(set = 0, binding = 50) uniform sampler2D globalPBRTextures[];
 void ApplySurfaceDecals(vec2 uv, int materialID, inout vec3 albedo, inout vec3 normal,
     inout float roughness, inout float ao)
 {
+#if !defined(VANS_NO_DECALS)
     vec4 roughnessModifier=texture(decalRoughnessInput, uv);
     ApplyDecalModifiers(materialID, texture(decalColorInput, uv), texture(decalNormalInput, uv),
         roughnessModifier, albedo, normal, roughness);
     // G 已按 A 预乘；B 是 AO 覆盖率，未使用 AO 的贴花保持原值。
     ao=clamp(ao*(1.0-roughnessModifier.b)+roughnessModifier.g,0.0,1.0);
+#endif
 }
 
 layout(set = 1, binding = 5, rg16f ) uniform readonly image2D gtao;
+#ifndef VANS_NO_SSGI
 layout(set = 1, binding = 6) uniform sampler2D ssgi;
-layout(set = 1, binding = 7, rgba32f ) uniform image2D ssr;
+#endif
+#ifndef VANS_NO_SSR
+layout(set = 1, binding = 7, rgba32f) readonly uniform image2D ssr;
+#endif
 layout(set = 1, binding = 9) uniform sampler2DShadow punctualShadowMap[PUNCTUAL_SHADOW_ATLAS_COUNT];
 layout( set = 1, binding = 14 ) uniform sampler2D screenSpaceShadow;
 #include "../GI/GIConsumerParameters.glsl"
@@ -67,7 +73,9 @@ GIProbeState LoadDeferredGIProbeState(uint regionIndex, uint address)
 #include "../GI/GIProbeCommon.glsl"
 
 layout(location = 0) out vec4 outColor;
+#ifndef VANS_NO_SSGI
 layout(location = 1) out vec4 outDiffuseExitantRadiance;
+#endif
 
 vec4 SampleDeferredProbeIrradianceForRegion(uint regionIndex, vec3 worldPos, GIReceiverNormals normal, float normalBiasScale)
 {

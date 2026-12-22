@@ -13,7 +13,7 @@
 #include "../../Util/VansProfiler.h"
 #include "../../Util/VansLog.h"
 #include <algorithm>
-#include <cstdlib>
+#include "../VansRenderDiagnostics.h"
 #include <stdexcept>
 
 namespace VansGraphics
@@ -79,7 +79,7 @@ void VansVKDevice::RecordTransparencyWindow(VansRenderPassManager* passes, VansV
     const auto& region = *m_TransparencyCaptureRegion;
     auto& capture = m_TransparencyCapture;
     static const bool profileGroups = [] {
-        const char* value = std::getenv("FORESTENGINE_PROFILE_RAW_CAPTURE_RUNS");
+        const char* value = VansGraphics::RenderDiagnosticOption("FORESTENGINE_PROFILE_RAW_CAPTURE_RUNS");
         return value && value[0] == '1' && value[1] == '\0';
     }();
     const bool timing = raw && Vans::VansGpuProfiler::Get().IsFrameCaptureActive();
@@ -141,6 +141,8 @@ bool VansVKDevice::ValidateTransparencyConfig(const VansTransparencyConfig& conf
     error.clear();
     if (config.captureBudgetMiB == 0u)
     { error = "Transparency capture budget must be positive"; return false; }
+    if (config.enabled && !m_StartupResources.features.capture)
+    { error = "Transparency capture is not available in this target"; return false; }
     if (config.enabled && (!IsInitialized() || GetDeviceFeatures().fragmentStoresAndAtomics != VK_TRUE ||
         GetDeviceFeatures().geometryShader != VK_TRUE))
     { error = "Transparency capture requires fragment stores/atomics and primitive identities"; return false; }
@@ -192,26 +194,23 @@ bool VansVKDevice::QueryTransparencySceneInput(std::uint32_t width,std::uint32_t
     return m_Scene->QueryTransparencyCaptureInput(width, height, workload, error);
 }
 
-bool VansVKDevice::TransparencyResolveResources::Ensure(std::string& error)
+void VansVKDevice::TransparencyResolveResources::Ensure(bool capture)
 {
-    if (layout) return true;
-    auto* descriptors = VansVKDescriptorManager::GetInstance();
-    VkDescriptorSetLayout candidateLayout = VK_NULL_HANDLE;
-    std::vector<VkDescriptorSet> candidateSets;
-    if (!VansDescriptorSetLayoutFactory::CreateAndAllocate_SceneMediaResolve(candidateLayout,candidateSets,
-        2u*VansCommandRecordingConfig::MaximumFramesInFlight))
+    auto& target = capture ? layout : backgroundLayout;
+    auto& descriptors = capture ? sets : backgroundSets;
+    if (target) return;
+    if (!VansDescriptorSetLayoutFactory::CreateAndAllocate_SceneMediaResolve(target, descriptors,
+        VansCommandRecordingConfig::MaximumFramesInFlight, capture))
     {
-        if (!candidateSets.empty()) descriptors->DestroyDescriptorSet(candidateSets);
-        if (candidateLayout) descriptors->ReleaseDescriptorSetLayout(candidateLayout);
-        error = "Cannot create transparency resolve descriptors";
-        return false;
+        Destroy();
+        throw std::runtime_error("Cannot create scene media descriptors");
     }
-    layout = candidateLayout;
-    const auto half = candidateSets.begin()+VansCommandRecordingConfig::MaximumFramesInFlight;
-    sets.assign(candidateSets.begin(),half);
-    backgroundSets.assign(half,candidateSets.end());
     auto& shaders = VansShaderManager::Get();
-    sceneMediaBackground = shaders.FindComputeShader("SceneMediaBackgroundResolve");
+    if (!capture)
+    {
+        sceneMediaBackground = shaders.FindComputeShader("SceneMediaBackgroundResolve");
+        return;
+    }
     surface = shaders.FindComputeShader("TransparencySurfaceResolve");
     cloudSurfacePrefix = shaders.FindComputeShader("CloudSurfacePrefix");
     cloudHairLightingPrefix = shaders.FindComputeShader("CloudHairLightingPrefix");
@@ -223,7 +222,6 @@ bool VansVKDevice::TransparencyResolveResources::Ensure(std::string& error)
     rainPrefix = shaders.FindComputeShader("TransparencyRainPrefix");
     composite = shaders.FindGraphicsShader("TransparencyComposite");
     compositeAlpha = shaders.FindGraphicsShader("TransparencyCompositeAlpha");
-    return true;
 }
 
 void VansVKDevice::TransparencyResolveResources::Destroy()
@@ -231,6 +229,7 @@ void VansVKDevice::TransparencyResolveResources::Destroy()
     auto* descriptors = VansVKDescriptorManager::GetInstance();
     if (!sets.empty()) descriptors->DestroyDescriptorSet(sets);
     if (!backgroundSets.empty()) descriptors->DestroyDescriptorSet(backgroundSets);
+    if (backgroundLayout) descriptors->ReleaseDescriptorSetLayout(backgroundLayout);
     if (layout) descriptors->ReleaseDescriptorSetLayout(layout);
     *this = {};
 }
@@ -240,8 +239,7 @@ void VansVKDevice::PrepareSceneMediaBackgroundResources(VansRenderPassManager* p
     if (!m_Scene || !passes) return;
     auto* atmosphere = m_Scene->GetAtmosphereSystem();
     if (!atmosphere || !atmosphere->IsInitialized()) return;
-    std::string error;
-    if (!m_TransparencyResolve.Ensure(error)) throw std::runtime_error(error);
+    m_TransparencyResolve.Ensure(false);
     const auto slot = GetFrameResourceSlot();
     const auto targets = passes->GetRawOpaqueSceneColorTargetCount();
     if (!targets) throw std::runtime_error("Scene media resolve requires its raw background target");
@@ -252,7 +250,7 @@ void VansVKDevice::PrepareSceneMediaBackgroundResources(VansRenderPassManager* p
     auto& waterPosition = passes->GetWaterGBufLinearDepth();
     const auto clear = atmosphere->GetClearAerialScatteringDescriptor();
     const std::array<VkDescriptorImageInfo,6> images{{
-        {raw.GetSampler(),raw.GetImageView(),VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
+        {raw.GetSampler(),raw.GetImageMipView(0),VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
         {depth.GetSampler(),depth.GetImageView(),VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL},
         {color.GetSampler(),color.GetImageView(),VK_IMAGE_LAYOUT_GENERAL},
         {waterNormal.GetSampler(),waterNormal.GetImageView(),VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
@@ -263,11 +261,8 @@ void VansVKDevice::PrepareSceneMediaBackgroundResources(VansRenderPassManager* p
     auto* descriptors = VansVKDescriptorManager::GetInstance();
     descriptors->BeginDescriptorUpdate();
     for (std::size_t i=0;i<images.size();++i)
-        descriptors->WriteImageDescriptor(m_TransparencyResolve.backgroundSets.at(slot),bindings[i],
+        if (images[i].imageView) descriptors->WriteImageDescriptor(m_TransparencyResolve.backgroundSets.at(slot),bindings[i],
             i == 2u ? VK_DESCRIPTOR_TYPE_STORAGE_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,{images[i]});
-    auto& background=passes->GetViewBackground(std::min(slot,passes->GetSceneColorSnapshotTargetCount()-1u));
-    descriptors->WriteImageDescriptor(m_TransparencyResolve.sets.at(slot),SCENE_MEDIA_BINDING_VIEW_BACKGROUND,
-        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,{{background.GetSampler(),background.GetImageView(),VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}});
     descriptors->CommitDescriptorUpdates();
     m_TransparencyResolve.backgroundImages = {{raw.GetImage(),depth.GetImage(),color.GetImage(),waterNormal.GetImage(),
         waterPosition.GetImage(),atmosphere->GetResourceImages().aerialClearScattering}};
@@ -291,7 +286,7 @@ void VansVKDevice::RecordSceneMediaBackground(VansRenderPassManager* passes,Vans
     barrier.image = color.GetImage(); barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
     command.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,{},{},{barrier});
     color.SetTrackedImageLayout(VK_IMAGE_LAYOUT_GENERAL);
-    command.EnsureComputeShader(*shader,{m_Scene->GetGlobalDescriptorSetLayout(),m_TransparencyResolve.layout});
+    command.EnsureComputeShader(*shader,{m_Scene->GetGlobalDescriptorSetLayout(),m_TransparencyResolve.backgroundLayout});
     command.DispatchCompute(*shader,(m_RenderWidth+7u)/8u,(m_RenderHeight+7u)/8u,1u,
         {m_Scene->GetGlobalDescriptorSet(),m_TransparencyResolve.backgroundSets.at(GetFrameResourceSlot())});
     barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -417,29 +412,26 @@ void VansVKDevice::BindTransparencyWorkspace()
 
 void VansVKDevice::BindTransparencyResolveInputs(VansRenderPassManager* passes, const VansTransparencyCaptureWorkload& workload)
 {
-    std::string error;
     m_TransparencyHairInput = VK_NULL_HANDLE;
     const auto slot = GetFrameResourceSlot();
     auto* descriptors = VansVKDescriptorManager::GetInstance();
 
-    if (!m_TransparencyResolve.Ensure(error)) throw std::runtime_error(error);
+    m_TransparencyResolve.Ensure(true);
     const auto view = passes->GetColor().GetImageView();
     const bool hair = m_CurrentRenderSceneSnapshot.features.hasHair;
     if (hair && slot >= passes->GetHairFrameTargetCount())
         throw std::runtime_error("Hair capture requires the current frame's lighting statistics");
     auto& hairLighting = hair ? passes->GetHairColor(slot) : passes->GetColor();
-    const auto hairView = hairLighting.GetImageView();
     if (hair) m_TransparencyHairInput = hairLighting.GetImage();
-    if (m_TransparencyResolve.views[slot] != view || m_TransparencyResolve.hairViews[slot] != hairView)
-    {
-        descriptors->WriteImageDescriptor(m_TransparencyResolve.sets[slot], 0u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-            {{VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_GENERAL}});
-        descriptors->WriteImageDescriptor(m_TransparencyResolve.sets[slot], 1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            {{hairLighting.GetSampler(), hairView, hair ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL}});
-        descriptors->CommitDescriptorUpdates();
-        m_TransparencyResolve.views[slot] = view;
-        m_TransparencyResolve.hairViews[slot] = hairView;
-    }
+    descriptors->BeginDescriptorUpdate();
+    auto& background = passes->GetViewBackground(slot);
+    descriptors->WriteImageDescriptor(m_TransparencyResolve.sets[slot], SCENE_MEDIA_BINDING_VIEW_BACKGROUND,
+        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, {{background.GetSampler(), background.GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}});
+    descriptors->WriteImageDescriptor(m_TransparencyResolve.sets[slot], 0u, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+        {{VK_NULL_HANDLE, view, VK_IMAGE_LAYOUT_GENERAL}});
+    descriptors->WriteImageDescriptor(m_TransparencyResolve.sets[slot], 1u, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        {{hairLighting.GetSampler(), hairLighting.GetImageView(), hair ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL}});
+    descriptors->CommitDescriptorUpdates();
 }
 
 bool VansVKDevice::ConfigureBoundedTransparencyResources(VansRenderPassManager* passes,
@@ -683,31 +675,13 @@ void VansVKDevice::MeasureTransparencyFrame(VansRenderPassManager* passes, VansV
     VANS_GPU_SCOPE(command.GetVKCommandBuffer(), "Transparency Fragment Measurement");
     const auto slot = GetFrameResourceSlot();
     if (m_TransparencyCaptureWorkload.RequiresRadianceQueries())
-        m_SceneColorSnapshots.Record(VansSceneColorSnapshotStage::RawSurfaceRadiance,
-            passes->GetRawOpaqueSceneColor(slot), passes->GetRawSurfaceRadianceSnapshot(slot), command);
+        m_SceneColorSnapshots.RecordRaw(passes->GetRawOpaqueSceneColor(slot), command);
     if (!m_TransparencyCapture.RecordMeasurementBegin(
         slot, GetFrameRecordingSerial(), m_TransparencyCaptureWorkload.PrimitiveCount(), command))
         throw std::runtime_error("Cannot begin current transparency measurement");
     const auto measurementFrame = m_TransparencyCapture.GetMeasurementParameters();
     if (!measurementFrame || measurementFrame->width != m_RenderWidth || measurementFrame->height != m_RenderHeight)
         throw std::runtime_error("Transparency measurement lost its frozen extent");
-    // Count 不求值背景颜色，但生产 Shader 仍静态引用同一采样 descriptor。
-    // 为新建帧槽的全部 mip 记录真实首次布局转换；实际查询的背景内容仍由原复制流程生产。
-    if (const auto targets = passes->GetSceneColorSnapshotTargetCount())
-    {
-        auto& background = passes->GetRawSurfaceRadianceSnapshot(std::min(slot, targets - 1u));
-        if (background.GetImageLayout() == VK_IMAGE_LAYOUT_UNDEFINED)
-        {
-            VkImageMemoryBarrier readable{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-            readable.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-            readable.oldLayout = VK_IMAGE_LAYOUT_UNDEFINED;
-            readable.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
-            readable.srcQueueFamilyIndex = readable.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
-            readable.image = background.GetImage();
-            readable.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT, 0u, background.GetImageCreateInfo().mipLevels, 0u, 1u};
-            command.PipelineBarrier(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, {}, {}, {readable});
-        }
-    }
     auto frozen = std::make_shared<VansTransparencyFrozenFrame>();
     const auto target = static_cast<int>(GetCurrentGBufferTargetSlot());
     passes->BeginRenderPass(passes->m_TransparencyCapturePass, command, m_globalRenderStateData, target);
@@ -911,6 +885,7 @@ void VansVKDevice::AppendTransparencyFrameResources(VansFrameSubmitNode& node)
             "WaterGBufferPositionDepth","AtmosphereAerialClearScattering"};
         for (std::size_t i=0;i<m_TransparencyResolve.backgroundImages.size();++i)
         {
+            if (!m_TransparencyResolve.backgroundImages[i]) continue;
             const bool output = i == 2u;
             const auto layout = i == 1u ? VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL :
                 i == 5u ? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -1003,7 +978,6 @@ void VansVKDevice::ReleaseTransparencyCaptureResources()
     m_TransparencyBoundGlobalSets.fill(VK_NULL_HANDLE);
     m_TransparencyBoundMetadata.fill(VK_NULL_HANDLE);
     m_TransparencyBoundMeasurement.fill(VK_NULL_HANDLE);
-    m_TransparencyResolve.views.fill(VK_NULL_HANDLE);
     m_TransparencyParticleUpload = VK_NULL_HANDLE;
     m_TransparencyHairInput = VK_NULL_HANDLE;
     m_TransparencyCloudInputsReady = false;

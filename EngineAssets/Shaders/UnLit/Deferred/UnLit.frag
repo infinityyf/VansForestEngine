@@ -7,6 +7,7 @@ layout(early_fragment_tests) in;
 #include "../../Common/CameraData.glsl"
 #include "../../Common/VansDrawSubmission.glsl"
 #include "../../Common/MotionVector.glsl"
+#include "../../Common/RefractionMask.glsl"
 #include "../../BRDF/BRDFData.glsl"
 #include "../../Weather/SurfaceWeather.glsl"
 
@@ -72,7 +73,8 @@ void main()
 
     vec3 fresnel0 = vec3(0.04);
     
-    outNormal = vec4(normal, puddleAmount);
+    // -8 是非积水 PBR 的局部折射标记；贴花接收组与材质索引保持原值。
+    outNormal = vec4(normal, EncodeRefractionMask(drawData.passUser0, puddleAmount));
     outGBuffer0 = vec4(albedo, roughness);
     // PBR 的 w 未参与材质计算；负整数携带弹坑接收组，0 表示未绑定。
     outGBuffer1 = vec4(metallic, ao, VansEncodePbrSpecularId(specular),

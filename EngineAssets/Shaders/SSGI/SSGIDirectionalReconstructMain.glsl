@@ -105,7 +105,12 @@ shared vec4 cachePositions[4],cacheSurfaces[4];
 #ifndef SSGI_SPLIT_SCREEN
 shared vec4 directionMeasure[64];
 #endif
+#ifdef VANS_SHIPPING
+#define SSGI_PIXEL_COUNTS(value)
+#else
+#define SSGI_PIXEL_COUNTS(value) pixelCounts[lane]=value
 shared uvec4 pixelCounts[SSGI_RECONSTRUCT_GROUP_SIZE_X*SSGI_RECONSTRUCT_GROUP_SIZE_Y];
+#endif
 
 #ifdef SSGI_HEMISPHERE_MOMENTS
 #include "SSGIPartitionHemisphereMoments.glsl"
@@ -200,11 +205,11 @@ void main()
 #ifdef SSGI_HEMISPHERE_MOMENTS
     if (lane == 31u)
         hemisphereUniformSignal = uniformSignal;
-    pixelCounts[lane] = uvec4(0);
+    SSGI_PIXEL_COUNTS(uvec4(0));
     if (lane == 0u)
         hemisphereMixedDirections = 0u;
 #else
-    pixelCounts[lane]=uvec4(0);barrier();
+    SSGI_PIXEL_COUNTS(uvec4(0));barrier();
 #endif
     bool inside=all(greaterThanEqual(pixel,ivec2(0))) && all(lessThan(pixel,size));
 #ifdef SSGI_SPLIT_WORLD
@@ -269,7 +274,7 @@ void main()
         if(fallback)
         {
             // 第一阶段先计有效/回退像素；unknown 与 E/pi 只由第二阶段累加。
-            pixelCounts[lane]=uvec4(1u,0u,1u,0u);
+            SSGI_PIXEL_COUNTS(uvec4(1u,0u,1u,0u));
         }
         else
         {
@@ -445,7 +450,7 @@ void main()
         if(missingScreenLight)
         {
 #ifdef SSGI_SPLIT_SCREEN
-            pixelCounts[lane]=uvec4(1u,0u,1u,0u);
+            SSGI_PIXEL_COUNTS(uvec4(1u,0u,1u,0u));
 #else
             irradianceFallback=true;
 #endif
@@ -453,7 +458,7 @@ void main()
         else
         {
             imageStore(resultR,pixel,vec4(max(value,vec3(0)),SSGI_EncodeReconstructionSignal(confidence,response,availability)));
-            pixelCounts[lane]=uvec4(1u,availability<0.999?1u:0u,fallback?1u:0u,0u);
+            SSGI_PIXEL_COUNTS(uvec4(1u,availability<0.999?1u:0u,fallback?1u:0u,0u));
         }
         }
 #ifndef SSGI_SPLIT_SCREEN
@@ -466,13 +471,14 @@ void main()
             if(!SSGI_IsFinite(vec4(value.rgb,response)) || isnan(value.a) || isinf(value.a))
             {value=vec4(0);response=0.0;}
             imageStore(resultR,pixel,vec4(value.rgb,SSGI_EncodeReconstructionSignal(0.0,response,value.a)));
-            pixelCounts[lane]=uvec4(1u,value.a<0.999?1u:0u,1u,1u);
+            SSGI_PIXEL_COUNTS(uvec4(1u,value.a<0.999?1u:0u,1u,1u));
         }
 #endif
     }
 #ifndef SSGI_SPLIT_WORLD
     else if(inside)imageStore(resultR,pixel,vec4(0));
 #endif
+#ifndef VANS_SHIPPING
     barrier();
     if(lane==0u)
     {
@@ -502,4 +508,5 @@ void main()
 #endif
         atomicAdd(directionalStatistics.identity.w,counts.w);
     }
+#endif
 }

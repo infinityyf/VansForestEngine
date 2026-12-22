@@ -87,11 +87,13 @@ void main()
     if (pureEmissive)
     {
         prd.emissiveRadiance = vec4(
-            texture(PBRTextures[nonuniformEXT(textureIndex)], uv).rgb * instanceGIEmissionData.emissionScale[instanceID].rgb, 1.0);
+            texture(PBRTextures[nonuniformEXT(textureIndex)], uv).rgb * instanceGIEmissionData.emissionScale[instanceID].rgb,
+            instanceGIEmissionData.emissionScale[instanceID].w);
     }
     else if (pbrEmissive)
     {
         prd.emissiveRadiance = vec4(
-            texture(PBRTextures[nonuniformEXT(textureIndex + AO_INDEX)], uv).rgb * instanceGIEmissionData.emissionScale[instanceID].rgb, 1.0);
+            texture(PBRTextures[nonuniformEXT(textureIndex + AO_INDEX)], uv).rgb * instanceGIEmissionData.emissionScale[instanceID].rgb,
+            instanceGIEmissionData.emissionScale[instanceID].w);
     }
 }

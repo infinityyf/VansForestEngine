@@ -17,9 +17,10 @@ namespace VansGraphics
     {
         glm::vec4 basePosition, traceOffset;
         glm::uvec4 identity; // logical probe, direction count, origin sample seed, completed geometry frame (0 invalid)
+        glm::uvec4 emitters[2]{};
     };
     static_assert(sizeof(GIProbeCachedRay) == 48 && offsetof(GIProbeCachedRay, scattering) == 32);
-    static_assert(sizeof(GIProbeGeometryIdentity) == 48);
+    static_assert(sizeof(GIProbeGeometryIdentity) == 80);
     inline constexpr uint64_t GIProbeGeometryCacheBytesPerProbe =
         GI_PROBE_REFRESH_RAYS * sizeof(GIProbeCachedRay) + sizeof(GIProbeGeometryIdentity);
 }

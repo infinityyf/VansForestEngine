@@ -425,12 +425,11 @@ namespace
             ~Resources() { ssgi.Destroy(device); }
         } resources{device.GetLogicDevice()};
         auto& ssgi = resources.ssgi;
-        const std::array<VansVKSSGI::Image, 10> images{VansVKSSGI::Image::Result,
+        const std::array<VansVKSSGI::Image, 9> images{VansVKSSGI::Image::Result,
             VansVKSSGI::Image::ClipmapBaseline,VansVKSSGI::Image::ProbeCacheSurface,
             VansVKSSGI::Image::TemporalA,VansVKSSGI::Image::TemporalB,
             VansVKSSGI::Image::SurfaceHistoryA,VansVKSSGI::Image::SurfaceHistoryB,
-            VansVKSSGI::Image::ClipmapDirectionA,VansVKSSGI::Image::ClipmapDirectionB,
-            VansVKSSGI::Image::ClipmapFilteredDirections};
+            VansVKSSGI::Image::ClipmapDirectionA,VansVKSSGI::Image::ClipmapDirectionB};
         VansGISettings settings;
         settings.regions.resize(2);
         for (uint32_t index = 0; index < 2; ++index)
@@ -456,9 +455,8 @@ namespace
                 const auto imageKind = images[index];
                 const bool directionState = imageKind == VansVKSSGI::Image::ClipmapDirectionA ||
                     imageKind == VansVKSSGI::Image::ClipmapDirectionB;
-                const bool filteredDirections=imageKind==VansVKSSGI::Image::ClipmapFilteredDirections;
                 const bool cache = imageKind == VansVKSSGI::Image::ClipmapBaseline ||
-                    imageKind == VansVKSSGI::Image::ProbeCacheSurface || directionState || filteredDirections;
+                    imageKind == VansVKSSGI::Image::ProbeCacheSurface || directionState;
                 const bool surfaceHistory = imageKind == VansVKSSGI::Image::SurfaceHistoryA ||
                     imageKind == VansVKSSGI::Image::SurfaceHistoryB;
                 const glm::uvec2 expected = imageKind == VansVKSSGI::Image::Result ?
@@ -467,7 +465,7 @@ namespace
                         VansSSGIParameters::ProbeCacheTileSize : extent;
                 const VkFormat format = surfaceHistory ? VK_FORMAT_R32G32B32A32_SFLOAT : VK_FORMAT_R16G16B16A16_SFLOAT;
                 Check(image.imageType == VK_IMAGE_TYPE_2D && image.format == format && image.mipLevels == 1 &&
-                    image.arrayLayers == (directionState?SSGI_CLIPMAP_STATE_LAYERS:filteredDirections?SSGI_CLIPMAP_DIRECTION_COUNT:1u) && image.extent.width == expected.x && image.extent.height == expected.y &&
+                    image.arrayLayers == (directionState?SSGI_CLIPMAP_STATE_LAYERS:1u) && image.extent.width == expected.x && image.extent.height == expected.y &&
                     image.extent.depth == 1 && texture->GetImageLayout() == VK_IMAGE_LAYOUT_GENERAL,
                     "SSGI texture extent/format/layout changed");
             }
@@ -2765,6 +2763,8 @@ namespace
                 if(rays==capacity)states[1].metadata={1,1,1,0};
                 auto work=MakeProbeWorkData();work[0]={1,rays,0,0};work[1].z=16777217u;
                 work[kGIWorkHeaderWords]={1,0,1,GIWorkResetGeometry};
+                constexpr size_t sampleWord=kGIWorkHeaderWords+offsetof(GIProbeWorkEntry,emitters)/sizeof(glm::uvec4);
+                work[sampleWord]={1,2,3,4};work[sampleWord+1]={5,6,7,8};
                 std::array<glm::uvec4,12> layout{};layout[0]={0,1,5,0};
                 write(5,states.data(),sizeof(states));write(6,work.data(),sizeof(work));write(7,layout.data(),sizeof(layout));
                 VansGIProbeDispatchParameters params{};params.gridParams={1,1,1,0};params.dispatchParams={2,1,1,rays};
@@ -2830,7 +2830,7 @@ namespace
                     Check(std::all_of(saved[i].begin(),saved[i].begin()+sizes[8+i]/slots,[](uint8_t v){return v==0x5a;}),
                         "Geometry cache overwrote another physical probe");
                 }
-                GIProbeGeometryIdentity identity;std::memcpy(&identity,saved[0].data()+48,sizeof(identity));
+                GIProbeGeometryIdentity identity;std::memcpy(&identity,saved[0].data()+sizeof(identity),sizeof(identity));
                 const glm::uvec3 originBits=glm::floatBitsToUint(glm::vec3(1.5f,.5f,.5f)+glm::vec3(states[1].target));
                 uint32_t originSeed=originBits.x^(originBits.y*0x9e3779b9u)^(originBits.z*0x85ebca6bu);
                 originSeed=(originSeed^(originSeed>>16u))*0x7feb352du;
@@ -2838,10 +2838,17 @@ namespace
                 Check(identity.identity==glm::uvec4(1,rays,originSeed,16777217u)&&glm::vec3(identity.basePosition)==glm::vec3(1.5f,.5f,.5f)&&
                     identity.traceOffset==glm::vec4(glm::vec3(states[1].target),0),"Geometry cache published the wrong world origin or geometry seed");
                 states[1].metadata={1,1,1,0};write(5,states.data(),sizeof(states));
+                Check(identity.emitters[0]==work[sampleWord] && identity.emitters[1]==work[sampleWord+1],
+                    "Targeted emission missing from completed geometry");
                 work[kGIWorkHeaderWords]={1,0,2,0};write(6,work.data(),sizeof(work));
+                const glm::uvec4 blank[2]{};
+                Check(buffers[6].SetBufferData(blank,sampleWord*sizeof(glm::uvec4),sizeof(blank)),
+                    "Failed to clear transient emitter samples");
                 for(size_t i:{size_t(0),size_t(1),size_t(2),size_t(3),size_t(4),size_t(12)})
                 {const std::vector<uint8_t> poison(sizes[i],0);write(i,poison.data(),poison.size());}
                 expectReuse(true);
+                Check(std::memcmp(read(6).data()+sampleWord*sizeof(glm::uvec4),identity.emitters,sizeof(identity.emitters))==0,
+                    "Relighting did not restore both emitter samples");
                 for(size_t i:{size_t(0),size_t(1),size_t(3),size_t(4)})
                 {const auto data=read(i);Check(std::memcmp(data.data(),initial[i],rays*(i==0?4:8))==0,"Cached hit/material/emission changed during restore");}
                 {const auto data=read(2);for(uint32_t ray=0;ray<rays;++ray)
@@ -2910,7 +2917,7 @@ namespace
                     {const auto data=read(6);glm::uvec4 entry;std::memcpy(&entry,data.data()+sizeof(GIProbeWorkHeader),sizeof(entry));
                         Check((entry.w&8u)!=0u && (entry.w&4u)==0u,"Cold probe did not admit a complete 100-direction sphere");}
                     dispatch(true);
-                    {const auto data=read(8);std::memcpy(&identity,data.data()+48,sizeof(identity));
+                    {const auto data=read(8);std::memcpy(&identity,data.data()+sizeof(identity),sizeof(identity));
                         Check(identity.identity.y==GI_PROBE_STARTUP_RAYS,"Cold cache declared untraced 400 directions valid");}
                     {const auto data=read(9);const size_t tail=(capacity+GI_PROBE_STARTUP_RAYS)*16;
                         Check(std::equal(data.begin()+tail,data.end(),prior.begin()+tail),"100-direction startup wrote the untraced cache tail");}
@@ -2920,7 +2927,7 @@ namespace
                     {const auto data=read(6);glm::uvec4 entry;std::memcpy(&entry,data.data()+sizeof(GIProbeWorkHeader),sizeof(entry));
                         Check(entry.w==GIWorkResetGeometry,"100-to-400 upgrade reused directions or retained the old angular integral");}
                     dispatch(true);
-                    {const auto data=read(8);std::memcpy(&identity,data.data()+48,sizeof(identity));
+                    {const auto data=read(8);std::memcpy(&identity,data.data()+sizeof(identity),sizeof(identity));
                         Check(identity.identity.y==capacity,"Upgrade failed to commit all 400 directions");}
                 }
             }
@@ -3247,8 +3254,16 @@ namespace
         for(size_t i=0;i<scatter.size();++i)scatter[i].w=-1;
         Check(VansLightManager::BuildRenderLightBufferPayload(lights,{},{},lightData.data(), lightData.size()),"Hit provenance light payload failed");
         Check(buffers[16].SetBufferData(lightData.data(),0,sizes[16]),"Hit provenance light upload failed");
-        for(bool useWorld:{false,true})for(float facing:{1.0f,-1.0f,2.0f,-2.0f,3.0f,-3.0f,0.0f})
+        struct EmissionCase { float facing; uint32_t code; float remaining; };
+        constexpr EmissionCase casesBySource[]={
+            {1,0,1},{-1,0,0},{2,0,1},{-2,0,0},{3,0,1},{-3,0,1},{0,0,1},
+            {1,1u*32+31,0},{1,2u*32+31,1},{1,1u*32+12,19.f/31.f},{1,0,1}};
+        for(bool useWorld:{false,true})for(const auto& item:casesBySource)
         {
+            const float facing=item.facing;
+            // Ordinary hits carry source 1. The second slot must only remove its own fraction.
+            work[kGIWorkHeaderWords+3].w=glm::packHalf2x16(glm::vec2(0.f,float(item.code)));
+            Check(buffers[14].SetBufferData(work.data(),0,sizeof(work)),"Emitter sample upload failed");
             normals.fill(half({0,0,1,facing}));radiance.fill(half({0,0,0,1}));
             for(size_t i:{size_t(7),size_t(8),size_t(9),size_t(10),size_t(11),size_t(12),size_t(18)})
                 Check(buffers[i].SetBufferData(initial[i],0,sizes[i]),"Hit provenance input upload failed");
@@ -3256,12 +3271,12 @@ namespace
             dispatchLighting(useWorld?shader:hardware);
             buffers[10].InvalidateMappedRange(0,sizes[10]);
             const auto* result=static_cast<const glm::uvec2*>(buffers[10].GetMappedPtr());
-            const glm::vec3 expected=facing==-1.0f || facing==-2.0f?glm::vec3(0):glm::vec3(2,1,.5f);
+            const glm::vec3 expected=glm::vec3(2,1,.5f)*item.remaining;
             for(uint32_t ray=0;ray<rays;++ray)
             {
                 const auto xy=glm::unpackHalf2x16(result[ray].x),zw=glm::unpackHalf2x16(result[ray].y);
                 Check(zw.y==1 && glm::all(glm::lessThan(glm::abs(glm::vec3(xy,zw.x)-expected),glm::vec3(.001f))),
-                    "Closed backface emitted radiance, or thin/unknown hit lost its established lighting");
+                    "Backface or explicit emitter partition changed ordinary hit radiance");
             }
         }
         std::cout<<"[GIHitLightingGPU] PASS: hardware/world closed backfaces dark, front faces and thin/unknown hits retain emission\n";

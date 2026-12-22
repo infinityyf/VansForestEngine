@@ -1,4 +1,5 @@
 #include "../../../Graphics/Vulkan/VansVKFunctions.h"
+#include "../VansRenderDiagnostics.h"
 #include "VansVKDevice.h"
 #include "VansRenderPass.h"
 #include "VansVKSSGI.h"
@@ -91,6 +92,7 @@ std::vector<uint8_t> ReadDiagnosticBuffer(VansVKDevice& device,const VansVKBuffe
 }
 bool VansVKDevice::CaptureFinalDisplay(VansDisplayCapture& capture,std::string& error)
 {
+    if (!kRenderDiagnostics) return false;
     capture={};error.clear();
     try
     {
@@ -120,6 +122,7 @@ bool VansVKDevice::CaptureFinalDisplay(VansDisplayCapture& capture,std::string& 
 
 bool VansVKDevice::CaptureSkyLighting(const std::string& directory, std::string& error)
 {
+    if (!kRenderDiagnostics) return false;
     error.clear();
     try
     {
@@ -182,6 +185,7 @@ bool VansVKDevice::CaptureSkyLighting(const std::string& directory, std::string&
 
 bool VansVKDevice::CaptureGIViews(const std::string& directory,std::string& error)
 {
+    if (!kRenderDiagnostics) return false;
     error.clear();
     try
     {
@@ -412,60 +416,75 @@ bool VansVKDevice::CaptureGIViews(const std::string& directory,std::string& erro
             default:throw std::runtime_error("Unsupported GI capture format for "+name);
             }
             const auto bytes=VkDeviceSize(info.extent.width)*info.extent.height*info.arrayLayers*components*componentBytes;
-            write(name,ReadDiagnosticImage(*this,source,bytes));
+            auto data=ReadDiagnosticImage(*this,source,bytes);
+            if(name=="ssrDeferred")
+                for(size_t offset=0;offset<data.size();offset+=sizeof(glm::vec4))
+                {
+                    glm::vec4 h;
+                    std::memcpy(&h,data.data()+offset,sizeof(h));
+                    const glm::vec3 c(h);
+                    const float l=glm::dot(c,glm::vec3(0.2126f,0.7152f,0.0722f));
+                    h=glm::vec4(h.a>1e-4f ? c/std::max(1.0f-l,1e-4f)/h.a : glm::vec3(0),h.a);
+                    std::memcpy(data.data()+offset,&h,sizeof(h));
+                }
+            write(name,data);
             metadata["images"][name]={{"width",info.extent.width},{"height",info.extent.height},{"layers",info.arrayLayers},
                 {"components",components},{"dtype",dtype},{"bytes",bytes}};
         };
-        const auto texture=[&](const char* name, VansVKSSGI::Image target)
+        if (m_StartupResources.features.ssgi)
         {
-            auto* value=ssgi.GetImage(target);
-            if(!value)throw std::runtime_error(std::string("GI capture texture is unavailable: ")+VansVKSSGI::ImageName(target));
-            image(name,*value);
-        };
-        // 成功提交后 owner 已翻转下一写入目标；异或得到最后完成帧。
-        const auto current=captureHistoryIndex;metadata["ssgiHistoryReadIndex"]=current;
-        texture("raw",VansVKSSGI::Image::Result);
-        auto* lighting=ssgi.PublishedLightingImage();
-        if(!lighting)throw std::runtime_error("GI capture has no accepted SSGI output");
-        image("filtered",*lighting);
-        metadata["images"]["raw"]["source"]=sourceIdentity;
-        if(acceptedQueueInputProven && accepted.queueInput.visibleDemandRecorded && accepted.queueInput.visibleDemandPush.z>0.5f)
-        {
-            const auto& list=ssgi.worldDemandLists.at(sourceSlot);
-            const auto headerBytes=VansVKSSGI::WorldDemandHeaderBytes;
-            if(list.GetBufferSize()<headerBytes)
-                throw std::runtime_error("Compact world demand capture has no matching list resource");
-            const auto bytes=ReadDiagnosticBufferRange(*this,list,0u,headerBytes);
-            std::array<uint32_t,4> header{};
-            std::memcpy(header.data(),bytes.data(),sizeof(header));
-            const VkDeviceSize pixelsBytes=VkDeviceSize(header[0])*sizeof(uint32_t);
-            if(pixelsBytes>list.GetBufferSize()-headerBytes)
-                throw std::runtime_error("Compact world demand capture exceeds the list resource");
-            if(pixelsBytes)
-                write("worldDemandPixels",ReadDiagnosticBufferRange(*this,list,headerBytes,pixelsBytes));
-            metadata["buffers"]["worldDemandPixels"]={{"bytes",pixelsBytes},{"stride",sizeof(uint32_t)},
-                {"count",header[0]},{"indirectGroups",{header[1],header[2],header[3]}},{"frameSlot",sourceSlot},
-                {"source",sourceIdentity}};
-        }
-        if(ssgi.splitReconstruction)
-        {
-            write("splitFallbackMask",ReadDiagnosticBuffer(*this,ssgi.splitFallbackMasks[sourceSlot]));
-            metadata["buffers"]["splitFallbackMask"]={{"bytes",ssgi.splitReconstructMaskBytes},{"stride",16},
-                {"groups",{ssgi.splitReconstructGroups.x,ssgi.splitReconstructGroups.y}},{"frameSlot",sourceSlot},{"source",sourceIdentity}};
-        }
-        if(ssgi.splitValidationEnabled)
-        {
-            texture("splitReferenceRaw",VansVKSSGI::Image::SplitReferenceRaw);
-            metadata["images"]["splitReferenceRaw"]["source"]=sourceIdentity;
-        }
-        texture("temporal",current?VansVKSSGI::Image::TemporalB:VansVKSSGI::Image::TemporalA);
-        texture(ssgi.partitioned?"guideLuminance":ssgi.directional?"cacheRadiance":"cacheBaseline",ssgi.ProbeHistoryImage(current));
-        texture("cacheSurface",VansVKSSGI::Image::ProbeCacheSurface);
-        if(!ssgi.directional)
-        {
-            texture("clipmapDirections",VansVKSSGI::ClipmapDirectionImage(current));
-            texture("previousClipmapDirections",VansVKSSGI::ClipmapDirectionImage(current^1u));
-            texture("clipmapFilteredDirections",VansVKSSGI::Image::ClipmapFilteredDirections);
+            const auto texture=[&](const char* name, VansVKSSGI::Image target)
+            {
+                auto* value=ssgi.GetImage(target);
+                if(!value)throw std::runtime_error(std::string("GI capture texture is unavailable: ")+VansVKSSGI::ImageName(target));
+                image(name,*value);
+            };
+            // 成功提交后 owner 已翻转下一写入目标；异或得到最后完成帧。
+            const auto current=captureHistoryIndex;metadata["ssgiHistoryReadIndex"]=current;
+            texture("raw",VansVKSSGI::Image::Result);
+            auto* lighting=ssgi.PublishedLightingImage();
+            if(!lighting)throw std::runtime_error("GI capture has no accepted SSGI output");
+            image("filtered",*lighting);
+            metadata["images"]["raw"]["source"]=sourceIdentity;
+            if(acceptedQueueInputProven && accepted.queueInput.visibleDemandRecorded && accepted.queueInput.visibleDemandPush.z>0.5f)
+            {
+                const auto& list=ssgi.worldDemandLists.at(sourceSlot);
+                const auto headerBytes=VansVKSSGI::WorldDemandHeaderBytes;
+                if(list.GetBufferSize()<headerBytes)
+                    throw std::runtime_error("Compact world demand capture has no matching list resource");
+                const auto bytes=ReadDiagnosticBufferRange(*this,list,0u,headerBytes);
+                std::array<uint32_t,4> header{};
+                std::memcpy(header.data(),bytes.data(),sizeof(header));
+                const VkDeviceSize pixelsBytes=VkDeviceSize(header[0])*sizeof(uint32_t);
+                if(pixelsBytes>list.GetBufferSize()-headerBytes)
+                    throw std::runtime_error("Compact world demand capture exceeds the list resource");
+                if(pixelsBytes)
+                    write("worldDemandPixels",ReadDiagnosticBufferRange(*this,list,headerBytes,pixelsBytes));
+                metadata["buffers"]["worldDemandPixels"]={{"bytes",pixelsBytes},{"stride",sizeof(uint32_t)},
+                    {"count",header[0]},{"indirectGroups",{header[1],header[2],header[3]}},{"frameSlot",sourceSlot},
+                    {"source",sourceIdentity}};
+            }
+            if(ssgi.splitReconstruction)
+            {
+                write("splitFallbackMask",ReadDiagnosticBuffer(*this,ssgi.splitFallbackMasks[sourceSlot]));
+                metadata["buffers"]["splitFallbackMask"]={{"bytes",ssgi.splitReconstructMaskBytes},{"stride",16},
+                    {"groups",{ssgi.splitReconstructGroups.x,ssgi.splitReconstructGroups.y}},{"frameSlot",sourceSlot},{"source",sourceIdentity}};
+            }
+            if(ssgi.splitValidationEnabled)
+            {
+                texture("splitReferenceRaw",VansVKSSGI::Image::SplitReferenceRaw);
+                metadata["images"]["splitReferenceRaw"]["source"]=sourceIdentity;
+            }
+            texture("temporal",current?VansVKSSGI::Image::TemporalB:VansVKSSGI::Image::TemporalA);
+            texture(ssgi.partitioned?"guideLuminance":ssgi.directional?"cacheRadiance":"cacheBaseline",ssgi.ProbeHistoryImage(current));
+            texture("cacheSurface",VansVKSSGI::Image::ProbeCacheSurface);
+            if(!ssgi.directional)
+            {
+                texture("clipmapDirections",VansVKSSGI::ClipmapDirectionImage(current));
+                texture("clipmapFilteredDirections",VansVKSSGI::ClipmapDirectionImage(current^1u));
+            }
+            if(ssgi.partitioned)
+            {texture("partitionRadiance",VansVKSSGI::Image::PartitionRadiance);texture("partitionLeaves",VansVKSSGI::Image::PartitionLeaves);}
         }
         auto* gtao = m_GTAO.GetImages().result;
         if (!gtao)
@@ -475,8 +494,6 @@ bool VansVKDevice::CaptureGIViews(const std::string& directory,std::string& erro
         if (!exposureEV)
             throw std::runtime_error("GI capture exposure EV is unavailable");
         image("exposureEV", *exposureEV);
-        if(ssgi.partitioned)
-        {texture("partitionRadiance",VansVKSSGI::Image::PartitionRadiance);texture("partitionLeaves",VansVKSSGI::Image::PartitionLeaves);}
         const auto slot=captureGBufferSlot;
         image("position",passes->GetGbuffer2(slot));image("normal",passes->GetNormal(slot));image("material",passes->GetGbuffer1(slot));
         image("albedo",passes->GetGbuffer0(slot));
@@ -484,7 +501,7 @@ bool VansVKDevice::CaptureGIViews(const std::string& directory,std::string& erro
             metadata["images"][name]["captureIdentity"]={{"producerIdentityAvailable",acceptedSelection},
                 {"gbufferTargetSlot",slot},{"source",acceptedIdentity},
                 {"scope",acceptedSelection?"Accepted GBuffer selection after submitted work drained":"Live diagnostic fallback; producer unavailable"}};
-        image("diffuseExitant",passes->GetDiffuseExitantRadianceHistory());
+        if (m_StartupResources.features.ssgi) image("diffuseExitant",passes->GetDiffuseExitantRadianceHistory());
         if(acceptedSelection && sourceSlot<passes->GetRawOpaqueSceneColorTargetCount())
             image("rawOpaqueHDR",passes->GetRawOpaqueSceneColor(sourceSlot));
         const auto optionalSSRImage = [&](const char* name, VansVKSSR::Target target)
@@ -494,7 +511,7 @@ bool VansVKDevice::CaptureGIViews(const std::string& directory,std::string& erro
         };
         optionalSSRImage("ssrTraceRadiance", VansVKSSR::Target::Radiance);
         optionalSSRImage("ssrTraceDistance", VansVKSSR::Target::HitDistance);
-        optionalSSRImage("ssrDeferred", VansVKSSR::Target::Result);
+        if(auto* history=GetSSRHistory()) image("ssrDeferred",*history);
         image("finalDisplayLinear",GetFinalDisplayImage());
         metadata["finalDisplayPNGEncoding"]="sRGB transfer from linear LDR, matching Editor swapchain";
         {

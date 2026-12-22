@@ -535,7 +535,18 @@ namespace Vans
 			snapshot.m_Dependencies.diagnostics.push_back(std::move(error));
 			return snapshot;
 		}
-		const auto options = std::wstring(SpirvArgument) + L" " + std::wstring(TargetArguments);
+		auto& options = snapshot.m_Options;
+		options = std::wstring(SpirvArgument) + L" " + std::wstring(TargetArguments);
+		for (const auto& define : request.featureDefines)
+		{
+			if (define.empty() || std::isdigit(static_cast<unsigned char>(define.front())) ||
+				!std::all_of(define.begin(), define.end(), [](unsigned char c) { return std::isalnum(c) || c == '_'; }))
+			{
+				snapshot.m_Dependencies.diagnostics.push_back("Invalid shader feature identifier");
+				return snapshot;
+			}
+			options += L" -D" + std::wstring(define.begin(), define.end());
+		}
 		snapshot.m_CompilerFingerprint = snapshot.m_Executable->fingerprint + "|" +
 			std::string(options.begin(), options.end());
 		std::uint64_t hash = VANS_FNV1A64_OFFSET_BASIS;
@@ -615,8 +626,7 @@ namespace Vans
 			const auto outputPath = directory / (std::to_string(index) + ".spv");
 			const auto logPath = directory / (std::to_string(index) + ".log");
 			std::wstring command = QuoteArgument(snapshot.m_Executable->path) + L" " +
-				std::wstring(SpirvArgument) + L" " + std::wstring(TargetArguments) +
-				L" -S " + std::wstring(stage.name.begin(), stage.name.end()) + L" -o " +
+				snapshot.m_Options + L" -S " + std::wstring(stage.name.begin(), stage.name.end()) + L" -o " +
 				QuoteArgument(outputPath) + L" " + QuoteArgument(directory / SnapshotFileName(stage.fileIndex));
 			if (stage.entryPoint != "main")
 			{

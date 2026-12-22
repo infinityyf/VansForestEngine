@@ -56,6 +56,7 @@ void VansVKDevice::RefreshRuntimeRenderTextureCatalog(bool publishBrowserMetadat
             sources.push_back({"terrain.rvt.feedback", "Terrain RVT Screen Mip and Tile ID", "terrain",
                 "Terrain RVT", std::move(feedback), Slots::FrameContext});
     }
+#ifndef FOREST_SHIPPING
     using Group = VansRenderTextureDiagnosticGroup;
     if (diagnosticGroups)
     {
@@ -93,7 +94,7 @@ void VansVKDevice::RefreshRuntimeRenderTextureCatalog(bool publishBrowserMetadat
             gbuffer(Group::GBuffer, "gbuffer", "gbuffer.worldPositionDepth", "GBuffer 2 (WorldPos + LinearDepth)", &VansRenderPassManager::GetGbuffer2);
             gbuffer(Group::GBuffer, "gbuffer", "gbuffer.normal", "Normal", &VansRenderPassManager::GetNormal, true);
         }
-        if (requested(Group::WaterGBuffer) && passes)
+        if (requested(Group::WaterGBuffer) && passes && passes->GetWaterGBufNormal().GetImage())
         {
             add(Group::WaterGBuffer, "water_gbuffer", "Water GBuffer", "water.gbuffer.normal",
                 "WaterGBuf Normal", {&passes->GetWaterGBufNormal()}, Slots::Single);
@@ -176,9 +177,13 @@ void VansVKDevice::RefreshRuntimeRenderTextureCatalog(bool publishBrowserMetadat
             if (gtao.result)
                 add(Group::RenderDebug, "render_debug", "Scene Render", "render.gtaoDenoised", "GTAO Denoised (Deferred Input)",
                     {gtao.result}, Slots::Single);
-            if (auto* ssr = GetSSRResult())
+            if (auto* ssr = GetSSRHistory())
+            {
                 add(Group::RenderDebug, "render_debug", "Scene Render", "render.ssr", "SSR Filtered (Deferred Input)",
-                    {ssr}, Slots::Single);
+                    {m_SSR.History(0), m_SSR.History(1)}, Slots::FrameContext);
+                sources.back().weightedKaris = true;
+                sources.back().currentSlot = ssr == sources.back().images[0] ? 0u : 1u;
+            }
             if (auto* image = m_SSGI.GetImage(VansVKSSGI::Image::Result))
                 add(Group::RenderDebug, "render_debug", "Scene Render", "render.ssgiRaw", "SSGI Reconstruct (Raw)",
                     {image}, Slots::Single, true);
@@ -220,6 +225,7 @@ void VansVKDevice::RefreshRuntimeRenderTextureCatalog(bool publishBrowserMetadat
             }
         }
     }
+#endif
     m_RenderTextureCatalog.Publish(std::move(sources), m_CurrentRenderSceneSnapshot.sceneEpoch,
         publishBrowserMetadata);
 }

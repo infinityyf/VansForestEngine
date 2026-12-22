@@ -140,7 +140,7 @@ namespace VansGraphics
     }
 
     bool VansSkyLighting::Initialize(VansVKDevice& device, VansVKCommandBuffer& command,
-        VansAtmosphereSystem& atmosphere, VansVolumetricCloudSystem& clouds,
+        VansAtmosphereSystem& atmosphere, VansVolumetricCloudSystem* clouds,
         const Vans::VansSceneSkyLightingSettingsConfig& settings,
         const VansAtmosphereLightingFrame& lighting)
     {
@@ -166,7 +166,7 @@ namespace VansGraphics
     }
 
     bool VansSkyLighting::PrepareCaptureInputs(VansVKDevice& device,
-        VansAtmosphereSystem& atmosphere, VansVolumetricCloudSystem& clouds,
+        VansAtmosphereSystem& atmosphere, VansVolumetricCloudSystem* clouds,
         const Vans::VansSceneSkyLightingSettingsConfig& settings,
         const VansAtmosphereLightingFrame& lighting, CaptureInputs& inputs) const
     {
@@ -178,8 +178,16 @@ namespace VansGraphics
         inputs.diffuseShader = shaders.FindComputeShader("PreConDiffuseEnvironment");
         inputs.specularShader = shaders.FindComputeShader("PreConSpecularEnvironment");
         const auto& position = settings.capture.referencePosition;
-        inputs.cloud = clouds.BuildRuntimeParameters();
-        inputs.noise = clouds.GetSamplingResources(device.GetFrameResourceSlot());
+        if (clouds)
+        {
+            inputs.cloud = clouds->BuildRuntimeParameters();
+            inputs.noise = clouds->GetSamplingResources(device.GetFrameResourceSlot());
+        }
+        else
+        {
+            inputs.cloud.medium.density = 0;
+            inputs.noise.mainNoise = inputs.noise.detailNoise = atmosphere.GetNeutralLocalMediaDescriptor();
+        }
         if (!inputs.captureShader || !inputs.diffuseShader || !inputs.specularShader ||
             !atmosphere.GetSkyCaptureInputs({position[0], position[1], position[2]}, lighting, inputs.atmosphere) ||
             !inputs.noise.mainNoise.imageView || !inputs.noise.detailNoise.imageView) return false;
@@ -230,9 +238,10 @@ namespace VansGraphics
         next->specular = std::make_unique<VansTexture>();
         next->sourceHash = inputs.sourceHash;
         const std::array<float, 27> zeroSH{};
-        if (!AllocateCube(logicalDevice, *next->radiance, config.resolution, 1) ||
-            !AllocateCube(logicalDevice, *next->diffuse, config.diffuseResolution, 1) ||
-            !AllocateCube(logicalDevice, *next->specular, config.resolution, config.mipCount) ||
+        const uint32_t size = settings.enabled ? config.resolution : 1u;
+        if (!AllocateCube(logicalDevice, *next->radiance, size, 1) ||
+            !AllocateCube(logicalDevice, *next->diffuse, settings.enabled ? config.diffuseResolution : 1u, 1) ||
+            !AllocateCube(logicalDevice, *next->specular, size, settings.enabled ? config.mipCount : 1u) ||
             !next->sh.CreatVulkanBuffer(logicalDevice, sizeof(zeroSH), VK_FORMAT_R32_SFLOAT,
                 VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) ||
             !next->sh.SetBufferData(zeroSH.data(), 0, sizeof(zeroSH))) return false;
@@ -374,7 +383,7 @@ namespace VansGraphics
     }
 
     VansSkyLighting::RebuildResult VansSkyLighting::BeginRebuild(VansVKDevice& device, VansAtmosphereSystem& atmosphere,
-        VansVolumetricCloudSystem& clouds, const Vans::VansSceneSkyLightingSettingsConfig& settings,
+        VansVolumetricCloudSystem* clouds, const Vans::VansSceneSkyLightingSettingsConfig& settings,
         VansQueueTimelines& timelines, VansCrossFrameResourceLedger* ledger,
         const VansQueueTimelinePoint& inputsReady, bool force,
         const VansAtmosphereLightingFrame& lighting)
@@ -404,9 +413,9 @@ namespace VansGraphics
         capture.name = "SkyLighting.Rebuild";
         capture.commandBuffers = {next->command.GetVKCommandBuffer()};
         capture.fence = next->command.m_CommandBufferFinishSubmitFence;
-        if (settings.enabled)
+        const auto images = atmosphere.GetResourceImages();
+        if (settings.enabled && images.transmittance)
         {
-            const auto images = atmosphere.GetResourceImages();
             capture.resources = {
                 {"AtmosphereTransmittance", VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
                     VK_IMAGE_LAYOUT_GENERAL, true, false, true, false, VansPhysicalResourceIdentity::ForImage(images.transmittance)},

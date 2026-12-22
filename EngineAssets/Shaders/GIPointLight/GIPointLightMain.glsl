@@ -9,6 +9,7 @@
 #define GI_WORK_SET 1
 #define GI_WORK_BINDING 14
 #include "../GI/GIProbeWorkData.glsl"
+#include "../GI/GIEmitterSample.glsl"
 #define PUNCTUAL_SHADOW_CONSUMER_GI 1
 #ifdef GI_WORLD_ENABLED
 #include "../GIWorld/GIWorldQuery.glsl"
@@ -134,7 +135,16 @@ void main()
         {
             vec3 hitNormal = normalize(vec3(hitNormalInfoBuffer.hitNormal[resultIndex]));
             vec4 albedoRoughness = vec4(pbrInfo.albedoRoughness[resultIndex]);
-			vec3 emittedRadiance = max(vec3(hitEmission.emission[resultIndex]), vec3(0.0));
+			vec4 emitted = vec4(hitEmission.emission[resultIndex]);
+            vec3 emittedRadiance = max(emitted.rgb, vec3(0.0));
+            // Only the selected source's own emission moves to the analytical integral.
+            // Occlusion, diffuse response, bounces and non-selected emitters stay on the grid.
+            if(emitted.w>0.0)
+                for(uint i=0u;i<2u;++i)
+                {
+                    uint code=GI_EmitterCode(giProbeWork.entries[activeLinear].emitters[i]);
+                    if((code>>5u)==uint(emitted.w))emittedRadiance*=1.0-GI_EmitterFraction(code);
+                }
             vec3 directDiffuse = vec3(0.0);
             // Hit geometry is transient: direct lighting must be evaluated for
             // this ray, not recovered from a prior frame's unrelated surface.

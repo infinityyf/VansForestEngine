@@ -106,14 +106,11 @@ namespace VansGraphics
 		VkExtent2D m_RawOpaqueSceneColorExtent{};
 		std::uint32_t m_RawOpaqueSceneColorTargetCount = 0;
 
-		// Previous frame's diffuse exitant radiance.  This deliberately excludes
-		// specular, fog and all later composition so SSGI never feeds the final
-		// scene color back into the indirect-light estimate.
+		// 仅 SSGI 读取的上帧漫反射出射辐射。
+		std::vector<VkImageView> RawOpaqueViews(std::uint32_t slot);
 		VansVKImage m_DiffuseExitantRadianceHistoryImage;
 
-		// Raw surface radiance used by the existing reflection and temporal inputs.
         // Camera-space query backgrounds are a distinct immutable snapshot.
-		std::array<VansVKImage, VansCommandRecordingConfig::MaximumFramesInFlight> m_RawSurfaceRadianceImages;
         std::array<VansVKImage, VansCommandRecordingConfig::MaximumFramesInFlight> m_ViewBackgroundImages;
 		VkExtent2D m_SceneColorSnapshotExtent{};
 		std::uint32_t m_SceneColorSnapshotMipCount = 0;
@@ -133,9 +130,10 @@ namespace VansGraphics
             VansVKImage opaqueTemporalHints,opaqueTemporalReactive;
 			VansVKImage motionVector;
             VansVKImage treeLocalVisibility;
-            VansVKImage terrainShadowHeightOffset;
 		};
 		std::array<GBufferFrameTargets, VansCommandRecordingConfig::MaximumFramesInFlight> m_GBufferFrameTargets;
+		VansSceneFeatures m_Features{};
+		std::vector<VkImageView> GBufferViews(std::uint32_t slot);
 		VkExtent2D m_GBufferExtent{};
 		std::uint32_t m_GBufferFrameTargetCount = 0;
 		std::uint64_t m_GBufferFrameTargetGeneration = 0;
@@ -202,6 +200,7 @@ namespace VansGraphics
         std::array<VkImageView, LIGHT_CASCADE_COUNT> m_StaticCascadeShadowViews{};
         std::uint64_t m_CascadeShadowReuseGeneration=0;
         bool m_CascadeShadowReuseInitialized=false,m_CascadeShadowReuseAllocationFailed=false;
+        uint32_t m_WorldShadowResolution = VansWorldShadowCache::Resolution;
         VansWorldShadowData m_WorldShadowBuildData;
         VansVKImage m_WorldShadowImage;
         VansVKRenderPass m_WorldShadowPass;
@@ -260,7 +259,7 @@ namespace VansGraphics
 
 		//延迟渲染资源初始化：拆分为 GBuffer pass + Deferred/PostProcess pass
 		void SetupVansDeferredRenderPass(VkDevice& logic_device, VansVKCommandBuffer& command_buffer, VkQueue& queue,
-			const VkExtent2D& renderResolution, std::uint32_t frameTargetCount);
+			const VkExtent2D& renderResolution, std::uint32_t frameTargetCount, VansSceneFeatures features = {});
 		bool SetGBufferFrameTargetCount(std::uint32_t frameTargetCount,
 			VansVKCommandBuffer& commandBuffer, VkQueue& queue);
 		struct FrameTargetCounts
@@ -287,10 +286,11 @@ namespace VansGraphics
 		std::uint32_t GetRawOpaqueSceneColorTargetCount() const { return m_RawOpaqueSceneColorTargetCount; }
 
 		//阴影渲染
-		void SetupVansShadowRenderPass(VkDevice& logic_device, VansVKCommandBuffer& command_buffer, VkQueue& queue);
+		void SetupVansShadowRenderPass(VkDevice& logic_device, VansVKCommandBuffer& command_buffer, VkQueue& queue,
+			uint32_t cascadeSize, uint32_t worldSize);
 
 		//精确阴影渲染
-		void SetupVansPunctualShadowRenderPass(VkDevice& logic_device, VansVKCommandBuffer& command_buffer, VkQueue& queue);
+		void SetupVansPunctualShadowRenderPass(VkDevice& logic_device, VansVKCommandBuffer& command_buffer, VkQueue& queue, uint32_t size);
 
 		// Sky overlay fills motion only where GBuffer depth remains at the far plane.
 		void SetupVansSkyMotionVectorRenderPass(VkDevice& logicDevice, const VkExtent2D& renderResolution);
@@ -325,13 +325,10 @@ namespace VansGraphics
 		// 须在 SetupVansDeferredRenderPass 之后调用（依赖已创建的主深度图像）
 		void SetupVansWaterGBufferPass(VkDevice& logic_device, VansVKCommandBuffer& commandBuffer,
             VkQueue& queue, const VkExtent2D& renderResolution);
-		void SetupVansHairVisibilityPass(VkDevice& logic_device, VkPhysicalDevice physicalDevice,
-			const VkExtent2D& renderResolution);
+		void SetupHairPasses(VkDevice& logic_device, VkPhysicalDevice physicalDevice,
+			const VkExtent2D& renderResolution, std::uint32_t frameTargetCount);
 		bool SetHairFrameTargetCount(std::uint32_t frameTargetCount);
 		std::uint32_t GetHairFrameTargetCount() const { return m_HairFrameTargetCount; }
-		void SetupVansHairDepthResolvePass(VkDevice& logic_device, const VkExtent2D& renderResolution);
-		void SetupVansHairLightingPass(VkDevice& logic_device, const VkExtent2D& renderResolution,
-			std::uint32_t frameTargetCount);
 
 		// 水面 GBuffer 纹理访问器（供 VansWaterSystem / 描述符写入使用）
 		VansVKImage& GetWaterGBufNormal()      { return m_WaterGBufNormalImage; }
@@ -418,7 +415,6 @@ namespace VansGraphics
 
 		VansVKImage& GetDiffuseExitantRadianceHistory() { return m_DiffuseExitantRadianceHistoryImage; }
 
-		VansVKImage& GetRawSurfaceRadianceSnapshot(std::uint32_t slot) { return m_RawSurfaceRadianceImages.at(slot); }
         VansVKImage& GetViewBackground(std::uint32_t slot) { return m_ViewBackgroundImages.at(slot); }
 		VansVKImage& GetWaterBackgroundPyramid() { return m_WaterBackgroundPyramidImage; }
 
@@ -426,7 +422,6 @@ namespace VansGraphics
 
 		VansVKImage& GetMotionVector(std::uint32_t slot) { return m_GBufferFrameTargets.at(slot).motionVector; }
         VansVKImage& GetTreeLocalVisibility(std::uint32_t slot) { return m_GBufferFrameTargets.at(slot).treeLocalVisibility; }
-        VansVKImage& GetTerrainShadowHeightOffset(std::uint32_t slot) { return m_GBufferFrameTargets.at(slot).terrainShadowHeightOffset; }
 
 
 		VansVKImage& GetFinalDisplayColor() { return m_FinalDisplayColorImage; }

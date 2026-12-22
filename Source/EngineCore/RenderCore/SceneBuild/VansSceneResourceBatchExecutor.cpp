@@ -1,4 +1,5 @@
 ﻿#include "VansSceneResourceBatchExecutor.h"
+#include "VansSceneLoadProfile.h"
 
 #include "../VansScene.h"
 #include "VansSceneProjectResourceBuilder.h"
@@ -22,25 +23,13 @@ namespace VansGraphics
 {
 namespace
 {
-	using SceneLoadClock = std::chrono::steady_clock;
-
-	double SceneLoadMsSince(SceneLoadClock::time_point start)
-	{
-		return std::chrono::duration<double, std::milli>(SceneLoadClock::now() - start).count();
-	}
-
-	void LogSceneLoadPhase(const char* phase, SceneLoadClock::time_point start)
-	{
-		VANS_LOG("[SceneLoadProfile] " << phase << "=" << SceneLoadMsSince(start) << "ms");
-	}
-
     void PrewarmEditorBatch(Vans::VansProjectManager& project, const Vans::VansSceneResourceBuildPlan& resources)
     {
         auto* database = project.GetAssetDatabase();
         auto* builtIn = project.GetBuiltInAssetDatabase();
         if (!database || !builtIn || (resources.meshes.empty() && resources.textures.empty()))
             return;
-        const auto start = SceneLoadClock::now();
+        const auto start = SceneLoadStart();
         const auto prewarm = VansSceneResourceArtifactPrewarmer::Prewarm(project.GetProjectRootPath(),
             *database, *builtIn, resources);
         LogSceneLoadPhase("resource.artifactPrewarm", start);
@@ -90,7 +79,7 @@ bool VansSceneResourceBatchExecutor::ExecuteBatch(VansScene& scene,
 	const EditorBatch* editor)
 {
 	VANS_PROFILE_SCOPE("SceneLoad.ResourceBatch", Vans::ProfileCategory::IO);
-	const auto totalStart = SceneLoadClock::now();
+	const auto totalStart = SceneLoadStart();
 
 	auto& shaderRegistry = VansShaderManager::Get();
 	std::vector<VansShaderEntry> shaders;
@@ -113,7 +102,7 @@ bool VansSceneResourceBatchExecutor::ExecuteBatch(VansScene& scene,
 	}
 	VkDevice nativeDevice = vkDevice->GetLogicDevice();
 
-	auto phaseStart = SceneLoadClock::now();
+	auto phaseStart = SceneLoadStart();
 	if (!VansSceneProjectResourceBuilder::LoadMeshes(scene, resourcePlan.meshes, loadContext, nativeDevice, vkDevice))
 	{
 		VANS_LOG_ERROR("[SceneResource] Required mesh batch failed; resource finalization aborted.");
@@ -163,7 +152,7 @@ bool VansSceneResourceBatchExecutor::ExecuteBatch(VansScene& scene,
 		return true;
 	if (resourcePlan.includeDefaultTextureSet || !textures->empty())
 	{
-		phaseStart = SceneLoadClock::now();
+		phaseStart = SceneLoadStart();
 		if (!VansSceneProjectResourceBuilder::LoadTextures(
 			scene,
 			*textures,
@@ -174,7 +163,7 @@ bool VansSceneResourceBatchExecutor::ExecuteBatch(VansScene& scene,
 		LogSceneLoadPhase("resource.textures", phaseStart);
 	}
 
-	phaseStart = SceneLoadClock::now();
+	phaseStart = SceneLoadStart();
 	std::vector<Vans::VansSceneAudioResourceRequest> resolvedAudios = resourcePlan.audios;
 	for (auto& audio : resolvedAudios)
 	{
@@ -192,7 +181,7 @@ bool VansSceneResourceBatchExecutor::ExecuteBatch(VansScene& scene,
 		return false;
 	LogSceneLoadPhase("resource.audio", phaseStart);
 
-	phaseStart = SceneLoadClock::now();
+	phaseStart = SceneLoadStart();
 	std::vector<Vans::VansSceneVideoResourceRequest> resolvedVideos = resourcePlan.videos;
 	for (auto& video : resolvedVideos)
 	{
@@ -212,7 +201,7 @@ bool VansSceneResourceBatchExecutor::ExecuteBatch(VansScene& scene,
 
 	if (!shaders.empty())
 	{
-		phaseStart = SceneLoadClock::now();
+		phaseStart = SceneLoadStart();
 		// Live materials keep their current Shader until the scene has been unloaded.
 		if (!shaderChanges.empty())
 		{
@@ -237,7 +226,7 @@ bool VansSceneResourceBatchExecutor::ExecuteBatch(VansScene& scene,
 		LogSceneLoadPhase("resource.shaders", phaseStart);
 	}
 
-	phaseStart = SceneLoadClock::now();
+	phaseStart = SceneLoadStart();
 	FinalizeResourceBatch(scene);
 	LogSceneLoadPhase("resource.finalize", phaseStart);
 	LogSceneLoadPhase("resource.total", totalStart);

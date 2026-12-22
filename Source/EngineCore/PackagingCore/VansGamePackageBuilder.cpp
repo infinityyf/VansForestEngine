@@ -22,6 +22,7 @@
 #include "../ProjectSystem/VansProjectConfigValidator.h"
 #include "../ProjectSystem/Storage/VansProjectConfigStorage.h"
 #include "../AssetCore/Storage/VansJsonFileStorage.h"
+#include "../AssetCore/VansMaterialAuthoringAsset.h"
 #include "../ProjectSystem/Storage/VansProjectSettingsStorage.h"
 #include "../AssetCore/Storage/VansFileStorage.h"
 #include "../RuntimeUI/Format/VansUIAsset.h"
@@ -162,6 +163,7 @@ namespace
 	bool CookRuntimeShaders(
 		const fs::path& engineRoot,
 		const fs::path& authoringArtifactRoot,
+		const VansGraphics::VansRenderStartupResources& resources,
 		const std::vector<VansGraphics::VansShaderEntry>& projectShaders,
 		const fs::path& packageArtifactRoot,
 		std::uint64_t& copiedFiles,
@@ -169,7 +171,8 @@ namespace
 	{
 		std::vector<Vans::VansShaderArtifactSelection> programs;
 		if (!VansGraphics::PrepareBuiltInShaderArtifacts(engineRoot, authoringArtifactRoot,
-			VansGraphics::VansWindowsShaderTarget, programs, error))
+			{resources.rayTracing, resources.rayTracing, resources.depthOfField, resources.debugPreviews, resources.features, resources.lightingFeatures},
+			programs, error))
 			return false;
 
 		const auto includeRoot = engineRoot / "EngineAssets" / "Shaders";
@@ -236,7 +239,7 @@ namespace
 		};
 
 		std::map<std::string, fs::path> inputs;
-		std::map<std::string, std::string> uiArtifacts;
+		std::map<std::string, std::string> generatedArtifacts;
 		VansGraphics::VansSceneResourceArtifactPrewarmResult prewarmResult;
 		Vans::VansPackagedResourcePlan packagePlan;
 		std::vector<VansGraphics::VansShaderEntry> projectShaders;
@@ -401,7 +404,7 @@ namespace
 			builtInDatabase,
 			engineRoot,
 			Vans::VansAssetOperationPolicy::ReadOnly(),
-			builtInErrors))
+			builtInErrors, renderSettings.startupResources.features.water, renderSettings.startupResources.lightingFeatures.skin, renderSettings.startupResources.features.weather))
 		{
 			for (const std::string& builtInError : builtInErrors)
 				VANS_LOG_ERROR("[PackageResourcePlan] " << builtInError);
@@ -426,6 +429,56 @@ namespace
 			return false;
 		}
 
+		// Filter only the package copy, before dependency discovery and cooking. Never edit the authoring scene.
+		const auto& features = renderSettings.startupResources.features;
+		const auto& lighting = renderSettings.startupResources.lightingFeatures;
+		// Specialize only the private cook repository. The dependency walk and the
+		// frozen material must agree, including textures omitted by the PBR variant.
+		std::unordered_map<std::string, std::string> pbrMaterials;
+		if (!lighting.skin || !lighting.cloth || !lighting.subsurface)
+			for (const auto& entry : database.All())
+			{
+				if (entry.type != Vans::VansAssetType::Material) continue;
+				using Material = Vans::VansMaterialAuthoringAsset;
+				const auto asset = objectRepository.ResolveLatest<Material>(entry.guid);
+				if (!asset || !((!lighting.skin && asset->materialType == "skin") ||
+					(!lighting.cloth && asset->materialType == "cloth") ||
+					(!lighting.subsurface && asset->materialType == "subsurface"))) continue;
+				auto variant = std::make_shared<Material>(Vans::MakeOpaquePbrVariant(*asset));
+				auto& bytes = pbrMaterials[entry.guid.ToString()];
+				bytes = Vans::EncodeSerializedValueJson<nlohmann::ordered_json>(Vans::WriteMaterialAuthoringAssetRoot(*variant)).dump();
+				if (!objectRepository.Publish<Material>(entry.guid, entry.type, Vans::ComputeMemoryFnv1a64(bytes.data(), bytes.size()),
+					variant, {}, error).IsValid()) return false;
+			}
+		if (!features.terrain || !features.vegetation || !features.pcg || !features.water || !lighting.rectLight || !lighting.localReflectionProbe)
+		{
+			nlohmann::ordered_json staged;
+			if (!Vans::VansJsonFileStorage::Read(stagedScenePath, staged, error)) return false;
+			bool changed = false;
+			auto settings = staged.find("settings");
+			if (settings != staged.end() && settings->is_object())
+			{
+				const auto before = settings->size();
+				if (!features.terrain) settings->erase("terrain");
+				if (!features.vegetation || !features.pcg) settings->erase("vegetation");
+				if (!features.pcg || !features.terrain) settings->erase("pcgSplines");
+				if (!features.water) settings->erase("water");
+				if (!lighting.localReflectionProbe) settings->erase("reflectionProbes");
+				changed = before != settings->size();
+			}
+			if (!lighting.rectLight && staged.contains("entities"))
+				for (auto& entity : staged.at("entities"))
+					if (entity.contains("components") && entity.at("components").is_array())
+					{
+						auto& components = entity.at("components");
+						const auto first = std::remove_if(components.begin(), components.end(),
+							[](const auto& c) { return c.is_object() && c.value("type", "") == "RectLight"; });
+						changed |= first != components.end();
+						components.erase(first, components.end());
+					}
+			if (changed && !Vans::VansJsonFileStorage::WriteAtomic(stagedScenePath, staged, error)) return false;
+		}
+
 		Vans::SceneDocumentLoadResult sceneDocumentLoad =
 			Vans::VansSceneDocumentLoader::Load(stagedScenePath, Vans::VansPrefabResolver::FromRepository(objectRepository));
 		if (!sceneDocumentLoad)
@@ -447,7 +500,8 @@ namespace
 				scenePath,
 				projectConfig.runtimeAssetBindings,
 				objectRepository,
-				&builtInDatabase, renderSettings.projectRenderPasses, renderSettings.textureStreaming);
+				&builtInDatabase, renderSettings.projectRenderPasses, renderSettings.textureStreaming,
+				nullptr, nullptr, features.water, lighting.skin, features.weather);
 		VANS_LOG("[PackageResourcePlan] dependencyPlanMilliseconds=" << elapsedMs(phaseStart));
 		if (!dependencyResult.success)
 		{
@@ -525,6 +579,12 @@ namespace
 			dependencyResult.requiredAssets.insert(guid);
 
 		cookedPlan.packagePlan.resourcePlan = dependencyResult.resourcePlan;
+		// Lower the authored mip ceiling before initial residency and stream registration diverge.
+		const auto bias = renderSettings.startupResources.textureMipBias;
+		if (bias)
+			for (auto& texture : cookedPlan.packagePlan.resourcePlan.textures)
+				if (texture.needMip && texture.maxResidentDimension && !texture.retainRgba8Pixels)
+					texture.maxResidentDimension = (std::max)(1u, texture.maxResidentDimension >> bias);
 		cookedPlan.packagePlan.runtimeAssetBindings.clear();
 		for (const auto& [alias, guid] : projectConfig.runtimeAssetBindings)
 			cookedPlan.packagePlan.runtimeAssetBindings.emplace(alias, guid);
@@ -647,13 +707,21 @@ namespace
 				});
 				continue;
 			}
+			if (auto it = pbrMaterials.find(sourceAsset.guid.ToString()); it != pbrMaterials.end())
+			{
+				record->authoringPath = record->artifactPath = Vans::VansDerivedArtifactLayout::PackagedSourceCache(
+					sourceAsset.guid, sourceAsset.sourcePath.filename(), false).path.generic_u8string();
+				record->artifactFormat = "source";
+				cookedPlan.generatedArtifacts.emplace(record->artifactPath, std::move(it->second));
+				continue;
+			}
 			if (type == Type::UIXaml)
 			{
 				const auto asset = objectRepository.ResolveLatest<VansRuntime::VansUIXamlAsset>(sourceAsset.guid);
 				record->artifactPath = Vans::VansDerivedArtifactLayout::PackagedSourceCache(
 					sourceAsset.guid, "document.fuib", false).path.generic_u8string();
 				record->artifactFormat = "ui-cooked";
-				if (!asset || !asset->Encode(cookedPlan.uiArtifacts[record->artifactPath], error))
+				if (!asset || !asset->Encode(cookedPlan.generatedArtifacts[record->artifactPath], error))
 				{
 					error = "Cannot cook UI asset " + sourceAsset.guid.ToString() + " " + error;
 					return false;
@@ -1085,7 +1153,7 @@ namespace Vans
 			Vans::VansDerivedArtifactLayout::PackagedShaderArtifacts().path;
 		const Vans::VansDerivedArtifactLocation projectShaderCache =
 			Vans::VansDerivedArtifactLayout::ProjectShaderCache(projectRoot / projectConfig.importedArtifactRoot);
-		if (!CookRuntimeShaders(engineRoot, projectShaderCache.path, cookedPlan.projectShaders,
+		if (!CookRuntimeShaders(engineRoot, projectShaderCache.path, renderSettings.startupResources, cookedPlan.projectShaders,
 			packagedShaderArtifacts, copiedFiles, error))
 			return result;
 
@@ -1165,12 +1233,12 @@ namespace Vans
                     throw std::runtime_error("Invalid frozen content path: " + name);
                 return contentRoot / entry;
             };
-            for (const auto& [name, bytes] : cookedPlan.uiArtifacts)
+            for (const auto& [name, bytes] : cookedPlan.generatedArtifacts)
             {
                 const auto target = frozenDestination(name);
                 if (cookedPlan.inputs.count(name) || !VansFileStorage::WriteAtomicBytes(target, bytes, error))
                 {
-                    result.message = "Cannot publish cooked UI " + name + " " + error;
+                    result.message = "Cannot publish cooked asset " + name + " " + error;
                     return result;
                 }
                 ++copiedFiles;

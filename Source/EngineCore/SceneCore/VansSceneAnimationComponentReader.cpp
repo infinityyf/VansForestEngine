@@ -59,7 +59,9 @@ VansSceneAnimationRetargetConfig DecodeRetarget(const VansSerializedValue& retar
 	config.profileGuid = ReadAssetReferenceField(retargetJson, "profile", "");
 	config.sourceModelGuid = ReadAssetReferenceField(retargetJson, "source_model", "");
 	config.sourceAnimatorGuid = ReadAssetReferenceField(retargetJson, "source_animator", "");
+	#ifndef FOREST_SHIPPING
 	config.debugDraw = ReadBoolField(retargetJson, "debug_draw", false);
+#endif
 	return config;
 }
 

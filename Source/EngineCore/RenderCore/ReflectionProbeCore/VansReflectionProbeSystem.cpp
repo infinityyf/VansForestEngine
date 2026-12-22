@@ -11,6 +11,7 @@
 #endif
 
 #include "../../../Graphics/Vulkan/VansVKFunctions.h"
+#include "../VansRenderDiagnostics.h"
 #include "VansReflectionProbeSystem.h"
 #include "../VansScene.h"
 #include "../VansShaderManager.h"
@@ -405,7 +406,7 @@ namespace VansGraphics
         config.m_Probes = std::move(next);
         config.m_PlacementSettings = placement;
         config.m_LightingSettings = lighting;
-        config.m_EditorState = editor;
+        config.m_EditorState = kRenderDiagnostics ? editor : ReflectionProbeEditorState{};
         if (!Vans::VansSceneReflectionProbeConfigReader::Validate(BuildAuthoringConfig(), m_State->m_PlacementError))
             return false;
 
@@ -884,7 +885,8 @@ namespace VansGraphics
         auto* rectEmission = rectLights.EmissiveArray();
         auto* ltcMatrix = rectLights.LtcMatrix();
         auto* ltcAmplitude = rectLights.LtcAmplitude();
-        if (!ies->IsGPUResourcesCreated() || !rectEmission || !ltcMatrix || !ltcAmplitude) return fail();
+        if (!ies->IsGPUResourcesCreated() || (device.GetShaderTarget().lightingFeatures.rectLight &&
+            (!rectEmission || !ltcMatrix || !ltcAmplitude))) return fail();
 
 		const std::vector<VkDescriptorSetLayoutBinding> bindings = {
 			{ 0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, nullptr },
@@ -928,6 +930,7 @@ namespace VansGraphics
         for (const auto& binding : {std::pair<uint32_t, VansTexture*>{11, rectEmission},
             {12, ltcMatrix}, {13, ltcAmplitude}})
         {
+            if (!binding.second) continue;
             auto& image = binding.second->GetImage();
             descriptors->WriteImageDescriptor(m_State->m_CaptureDescriptorSet, binding.first, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                 {{image.GetSampler(), image.GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}});
@@ -975,14 +978,24 @@ namespace VansGraphics
 
 		m_State->m_CaptureGeometryShader = VansShaderManager::Get().FindGraphicsShader("ReflectionProbeCapture");
 		m_State->m_CaptureSkyShader = VansShaderManager::Get().FindGraphicsShader("ReflectionProbeCaptureSky");
-		m_State->m_CaptureClothShader = VansShaderManager::Get().FindGraphicsShader("ClothProbeCapture");
-		m_State->m_CaptureTerrainShader = VansShaderManager::Get().FindGraphicsShader("TerrainProbeCapture");
-		m_State->m_CaptureTreeShader = VansShaderManager::Get().FindGraphicsShader("TreeProbeCapture");
-		m_State->m_CaptureTreeBillboardShader = VansShaderManager::Get().FindGraphicsShader("TreeBillboardProbeCapture");
-		m_State->m_CaptureGrassShader = VansShaderManager::Get().FindGraphicsShader("GrassProbeCapture");
-		if (!m_State->m_CaptureGeometryShader || !m_State->m_CaptureSkyShader || !m_State->m_CaptureClothShader ||
-			!m_State->m_CaptureTerrainShader || !m_State->m_CaptureTreeShader ||
-			!m_State->m_CaptureTreeBillboardShader || !m_State->m_CaptureGrassShader)
+		if (device.GetShaderTarget().lightingFeatures.cloth)
+			m_State->m_CaptureClothShader = VansShaderManager::Get().FindGraphicsShader("ClothProbeCapture");
+		const auto& features = device.GetShaderTarget().features;
+		if (features.terrain)
+		{
+			m_State->m_CaptureTerrainShader = VansShaderManager::Get().FindGraphicsShader("TerrainProbeCapture");
+			if (!m_State->m_CaptureTerrainShader) return fail();
+		}
+		if (features.vegetation)
+		{
+			m_State->m_CaptureTreeShader = VansShaderManager::Get().FindGraphicsShader("TreeProbeCapture");
+			m_State->m_CaptureTreeBillboardShader = VansShaderManager::Get().FindGraphicsShader("TreeBillboardProbeCapture");
+			m_State->m_CaptureGrassShader = VansShaderManager::Get().FindGraphicsShader("GrassProbeCapture");
+			if (!m_State->m_CaptureTreeShader || !m_State->m_CaptureTreeBillboardShader || !m_State->m_CaptureGrassShader)
+				return fail();
+		}
+		if (!m_State->m_CaptureGeometryShader || !m_State->m_CaptureSkyShader ||
+			(device.GetShaderTarget().lightingFeatures.cloth && !m_State->m_CaptureClothShader))
 			return fail();
 		return true;
 	}
@@ -1083,7 +1096,7 @@ namespace VansGraphics
 		cameraData.inverseViewProjection = glm::inverse(cameraData.viewProjection);
 		cameraData.position = glm::vec4(probe.capturePosition, 1.0f);
 		if (!m_State->m_CaptureCameraBuffer.SetBufferData(&cameraData, 0, sizeof(cameraData))) return false;
-		const bool captureVegetation = (probe.cullingMask & VEGETATION_NODE) != 0;
+		const bool captureVegetation = device.GetShaderTarget().features.vegetation && (probe.cullingMask & VEGETATION_NODE) != 0;
 		if (captureVegetation && !grass.PrepareFace(scene, cameraData.viewProjection, probe.capturePosition))
 			return false;
 
@@ -1302,12 +1315,12 @@ namespace VansGraphics
             reinterpret_cast<uint64_t>(m_State->m_CaptureTexture->GetImage().GetImage()), "ReflectionProbe.CaptureWorkspace");
 
         auto& ies = scene.GetIESProfileManager()->GetIESProfileTexture();
-        auto& rectEmission = scene.GetRectLightRenderResources().EmissiveArray()->GetImage();
+        auto* rect = scene.GetRectLightRenderResources().EmissiveArray();
         const VansGIOffscreenLightInputs giLights{lights.DepthDescriptor(), lights.PunctualDepthDescriptor(),
             {ies.GetSampler(), scene.GetIESProfileManager()->GetIESProfileArrayView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL},
             lights.LightDescriptor(), lights.PunctualLightDescriptor(),
-            {rectEmission.GetSampler(),
-             rectEmission.GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}};
+            rect ? VkDescriptorImageInfo{rect->GetImage().GetSampler(), rect->GetImage().GetImageView(),
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL} : VkDescriptorImageInfo{}};
         std::string error;
         bool committed = false;
         for (const auto& partition : config.m_Partitions)

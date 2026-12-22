@@ -23,6 +23,7 @@ namespace VansGraphics
 		VkFormat SelectSurfaceFormat(VkPhysicalDevice device) const;
 		bool GetVulkanSwapChainImages(VkDevice device, VkFormat format);
 	public:
+		bool minimumImages = false;
 		VkPresentModeKHR requestedPresentMode = VK_PRESENT_MODE_MAILBOX_KHR;
 		VkPresentModeKHR SelectPresentMode(const std::vector<VkPresentModeKHR>& modes) const;
 		bool CreateVulkanPresentSurface(VkInstance& instance, GLFWwindow* window);

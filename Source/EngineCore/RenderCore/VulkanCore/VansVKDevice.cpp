@@ -38,9 +38,12 @@
 namespace VansGraphics
 {
 	VansVKDevice::VansVKDevice(VkExtent2D resolution, INativeWindowProvider* nativeWindowProvider,
-		VansPresentationMode presentationMode, bool requirePresentCompletion, VkPresentModeKHR presentMode)
+		VansPresentationMode presentationMode, bool requirePresentCompletion, VkPresentModeKHR presentMode,
+		const VansRenderStartupResources& resources)
+		: m_StartupResources(resources)
 	{
 		m_VansVKSurface.requestedPresentMode = presentMode;
+		m_VansVKSurface.minimumImages = resources.minimumSwapchainImages;
 		m_PresentationMode = presentationMode;
 		m_RequirePresentCompletion = requirePresentCompletion;
 		m_RenderWidth = resolution.width;
@@ -130,7 +133,7 @@ namespace VansGraphics
 			return nullptr;
 		if (!m_TextureStreaming)
 			m_TextureStreaming = std::make_unique<VansVKTextureStreaming>(*this,
-				*m_TextureStreamingIO);
+				*m_TextureStreamingIO, VkDeviceSize(m_StartupResources.textureStreamingBudgetMiB) << 20);
 		return m_TextureStreaming.get();
 	}
 
@@ -680,6 +683,7 @@ namespace VansGraphics
         for (bool trace : {true, false})
         for (size_t index = 0; index < devices.size(); ++index)
         {
+            if (trace && !m_StartupResources.rayTracing) continue;
             const auto device = devices[index];
             auto& candidate = candidates[index];
             auto& properties = candidate.properties;
@@ -814,7 +818,9 @@ namespace VansGraphics
             m_VansVKPhysicalDevice = device;
             m_DeviceProperties = properties;
             m_EnabledFeatures = features.features;
-            m_ShaderTarget = {trace, query.rayQuery == VK_TRUE};
+            m_ShaderTarget = {trace, query.rayQuery == VK_TRUE,
+                m_StartupResources.depthOfField, m_StartupResources.debugPreviews, m_StartupResources.features,
+                m_StartupResources.lightingFeatures};
             m_IndirectRayTracing = trace && pipeline.rayTracingPipelineTraceRaysIndirect;
             m_HostQueryReset = v12.hostQueryReset;
             m_TimelineSemaphore = v12.timelineSemaphore;
@@ -834,7 +840,8 @@ namespace VansGraphics
                 m_RayTracingProperties.pNext = nullptr;
             }
             VANS_LOG("[VansVKDevice] Selected physical device: " << properties.deviceName << " driver=" << properties.driverVersion
-                << " GI=" << (trace ? "RT+SSGI" : "SSGI") << " Query=" << SupportsRayQuery() << " indirect=" << m_IndirectRayTracing
+                << " GI=" << (m_ShaderTarget.features.ssgi ? (trace ? "RT+SSGI" : "SSGI") : (trace ? "RT" : "Sky"))
+                << " SSR=" << m_ShaderTarget.features.ssr << " Query=" << SupportsRayQuery() << " indirect=" << m_IndirectRayTracing
                 << " queues=" << graphics << "/" << compute << " timeline=" << m_TimelineSemaphore << " budget=" << budget);
             return true;
         }
@@ -850,7 +857,11 @@ namespace VansGraphics
 		};
 		for (const auto& entry : commands.Entries())
 		{
-            if (entry.requiresRayTracing && !SupportsRayTracing()) continue;
+			using Requirement = VansAsyncFrameCommands::Requirement;
+			if (entry.requirement == Requirement::RayTracing && !SupportsRayTracing()) continue;
+			if (entry.requirement == Requirement::Vegetation && !m_StartupResources.features.vegetation) continue;
+			if (entry.requirement == Requirement::SSGI && !m_StartupResources.features.ssgi) continue;
+			if (entry.requirement == Requirement::SSR && !m_StartupResources.features.ssr) continue;
 			const uint32_t queueFamily = entry.queue == VansQueueRole::Graphics
 				? m_GraphicsQueueFamilyIndex : m_ComputeQueueFamilyIndex;
 			if (!entry.buffer.CreateVulkanCommandBuffer(*this, queueFamily, params) ||
@@ -927,7 +938,7 @@ namespace VansGraphics
 
 		VansVKMemoryManager::GetInstance()->BindDevice(*this);
 		// Bring up the VMA allocator before any buffer/image is created.
-		if (!VansVKMemoryAllocator::Get().Initialize(*this, VK_API_VERSION_1_2, m_MemoryBudgetEnabled))
+		if (!VansVKMemoryAllocator::Get().Initialize(*this, VK_API_VERSION_1_2, m_MemoryBudgetEnabled, m_StartupResources.heapBlockMiB))
 		{
 			VANS_LOG_ERROR("Failed to initialize VMA allocator.");
 			return false;
@@ -935,7 +946,7 @@ namespace VansGraphics
         VansVKDescriptorManager::GetInstance()->BindDevice(m_VansVKPhysicalDevice, m_VansVKLogicDevice);
 
         // 这里只做 CPU 写入和 transfer source，不创建未使用的 shader texel view；让 VMA 按真实访问选择上传内存。
-		if (!m_StageBuffer.CreatVulkanBuffer(m_VansVKLogicDevice, 1024 * 1024 * 512, VK_FORMAT_UNDEFINED, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) ||
+		if (!m_StageBuffer.CreatVulkanBuffer(m_VansVKLogicDevice, VkDeviceSize(m_StartupResources.uploadStagingMiB) << 20, VK_FORMAT_UNDEFINED, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) ||
 			!m_StageBuffer.PersistentMap())
 		{
 			VANS_LOG_ERROR("create persistently mapped frame stage buffer failed");
@@ -1210,7 +1221,7 @@ namespace VansGraphics
 		{
 			DrainDeferredDeletesAfterDeviceIdle();
 	        if (m_TransparencyCapture.GetLayout() || m_TransparencyCapture.GetMeasurementLayout() ||
-	            m_TransparencyResolve.layout || m_TemporalSurface.HasResources())
+	            m_TransparencyResolve.layout || m_TransparencyResolve.backgroundLayout || m_TemporalSurface.HasResources())
 	            DestroyTransparencyResources();
 			// Normal shutdown already released these on the render thread. Keep this
 			// idempotent fallback for construction failures before RenderThread startup.

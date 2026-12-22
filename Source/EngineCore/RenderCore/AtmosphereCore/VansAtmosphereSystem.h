@@ -51,9 +51,9 @@ namespace VansGraphics
 		bool SelectFrameGlobalDescriptorSet(VkDescriptorSet globalSet,
 			std::uint32_t frameSlot);
 
-		bool RecordStaticLutUpdates(
-			VansVKCommandBuffer& commandBuffer,
-			std::uint64_t frameIndex, const VansAtmosphereLightingFrame& lighting);
+		// Camera, celestial lights and height fog are shared even without physical sky LUTs.
+		void UploadEnvironmentParameters(std::uint64_t frameIndex, const VansAtmosphereLightingFrame& lighting);
+		bool RecordStaticLutUpdates(VansVKCommandBuffer& commandBuffer);
 		struct SkyCaptureInputs
 		{
 			VansAtmosphereStaticParamsGPU atmosphere;
@@ -66,14 +66,14 @@ namespace VansGraphics
 		void CommitStaticLutUpdate() { m_StaticLutsDirty = false; }
 		void DiscardRecordedFrame();
 		void RecordViewLutUpdates(VansVKCommandBuffer& commandBuffer);
-		bool IsViewMediaReady() const { return m_Initialized && m_AerialReady && m_GlobalSet != VK_NULL_HANDLE; }
+		bool IsViewMediaReady() const { return m_Initialized && (!m_PhysicalSky || m_AerialReady) && m_GlobalSet != VK_NULL_HANDLE; }
 		VkDescriptorImageInfo GetClearAerialScatteringDescriptor();
 
 		bool IsInitialized() const { return m_Initialized; }
 		bool HasCommittedSkyCaptureInputs(std::uint64_t environmentGeneration) const
 		{
 			return m_HasUploadedStaticParams && m_AppliedEnvironmentGeneration == environmentGeneration &&
-				m_TransmittanceReady && m_MultiScatteringReady && !m_StaticLutsDirty;
+				(!m_PhysicalSky || (m_TransmittanceReady && m_MultiScatteringReady && !m_StaticLutsDirty));
 		}
 		struct ResourceImages
 		{
@@ -86,7 +86,7 @@ namespace VansGraphics
 		};
 		ResourceImages GetResourceImages()
 		{
-			if (!m_Initialized)
+			if (!m_Initialized || !m_PhysicalSky)
 				return {};
 			return {
 				m_TransmittanceLut.GetImage(), m_MultiScatteringLut.GetImage(),
@@ -104,7 +104,6 @@ namespace VansGraphics
 		bool CreateDescriptorResources();
 		void DestroyViewResources();
 		void DestroyDescriptorResources();
-		void UploadEnvironmentParameters(std::uint64_t frameIndex, const VansAtmosphereLightingFrame& lighting);
 		VansAtmosphereFrameParamsGPU BuildFrameParameters(const glm::dvec3& cameraWorld, std::uint64_t frameIndex, const VansAtmosphereLightingFrame& lighting) const;
 		void TransitionForWrite(
 			VansVKCommandBuffer& commandBuffer,
@@ -121,6 +120,7 @@ namespace VansGraphics
 		VansVKDevice* m_Device = nullptr;
 		VansScene* m_Scene = nullptr;
 		VansAtmosphereQualityConfig m_Quality;
+		bool m_PhysicalSky = true;
 		std::uint32_t m_RenderWidth = 0;
 		std::uint32_t m_RenderHeight = 0;
 		std::uint32_t m_AerialWidth = 0;
@@ -140,9 +140,9 @@ namespace VansGraphics
 		VansVKImage m_AerialScattering;
 		VansVKImage m_AerialClearScattering;
 		VansVKImage m_AerialOpticalDepth;
-		VansVKImage m_NeutralCloudShadow;
-		VansVKImage m_NeutralCloudResult;
-		VansVKImage m_NeutralLocalMedia;
+		VansVKImage m_White2D;
+		VansVKImage m_Black2D;
+		VansVKImage m_Zero3D;
 
 		VkDescriptorSetLayout m_PassLayout = VK_NULL_HANDLE;
 		std::array<VkDescriptorSet, VansCommandRecordingConfig::MaximumFramesInFlight> m_PassSets{};

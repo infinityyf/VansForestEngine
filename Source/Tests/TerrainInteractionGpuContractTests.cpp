@@ -84,7 +84,7 @@ void VerifyTerrainInteractionGpu(VansGraphics::VansVKDevice& device)
     std::array<VkAttachmentDescription,VansGBufferColorAttachmentCount> attachments{};std::array<VkAttachmentReference,VansGBufferColorAttachmentCount> references{};std::array<VkImageView,VansGBufferColorAttachmentCount> views{};
     for (std::uint32_t i=0; i<VansGBufferColorAttachmentCount; ++i)
     {
-        const auto format=i==6?VK_FORMAT_R16_SFLOAT:VK_FORMAT_R32G32B32A32_SFLOAT;
+        const auto format=i==2?VK_FORMAT_R16G16B16A16_SFLOAT:VK_FORMAT_R32G32B32A32_SFLOAT;
         Check(targets.images[i].CreateVulkanImage(logic,{width,width,1},format,1,1,VK_IMAGE_TYPE_2D,
             VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_SAMPLED_BIT,
             VK_SAMPLE_COUNT_1_BIT,false,false,true),"Terrain GPU target allocation");
@@ -227,9 +227,9 @@ void VerifyTerrainInteractionGpu(VansGraphics::VansVKDevice& device)
         targets.readback.InvalidateMappedRange(0,imageBytes*VansGBufferColorAttachmentCount);const auto* bytes=static_cast<const float*>(targets.readback.GetMappedPtr());
         const auto pixel=(16*width+16)*4;const auto* normal=bytes+pixel;const auto* color=bytes+imageBytes/sizeof(float)+pixel;const auto* position=bytes+3*imageBytes/sizeof(float)+pixel;
         const bool active=test==2||test==5||test==6;
-        const float shadowHeightOffset=glm::unpackHalf1x16(
-            reinterpret_cast<const std::uint16_t*>(bytes+6*imageBytes/sizeof(float))[pixel/4]);
-        Check(std::isfinite(shadowHeightOffset) &&
+        const auto* material=reinterpret_cast<const std::uint16_t*>(bytes+2*imageBytes/sizeof(float))+pixel;
+        const float shadowHeightOffset=glm::unpackHalf1x16(material[0]);
+        Check(glm::unpackHalf1x16(material[3])==-1024.0f && std::isfinite(shadowHeightOffset) &&
             std::abs(position[1]-shadowHeightOffset-(active?-.075f:0))<.0005f+std::abs(shadowHeightOffset)*.0005f,
             "CSM receiver must retain the original triangle height while TES/material displacement remains visible");
         targets.shadowReadback.InvalidateMappedRange(0,imageBytes);
@@ -241,7 +241,7 @@ void VerifyTerrainInteractionGpu(VansGraphics::VansVKDevice& device)
             Check(std::abs(position[1])>.001f,"Terrain detail regression must exercise actual TES displacement");
             for (std::size_t target=0;target<5;++target) for (std::size_t component=0;component<4;++component)
             {
-                const auto value=bytes[target*imageBytes/sizeof(float)+pixel+component];
+                const auto value=target==2?glm::unpackHalf1x16(material[component]):bytes[target*imageBytes/sizeof(float)+pixel+component];
                 const auto index=target*4+component;
                 if (slots==1) detailReference[index]=value;
                 else Check(std::abs(value-detailReference[index])<.001f,"Another frame slot must preserve recorded TES parameters and GBuffer results");

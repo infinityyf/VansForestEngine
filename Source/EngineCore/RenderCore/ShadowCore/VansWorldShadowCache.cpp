@@ -10,11 +10,11 @@ namespace VansGraphics
         bool DirectionChanged(const VansWorldShadowData& data,glm::vec3 light)
         {
             // Coarse distant shadows tolerate up to one shadow texel of angular drift.
-            const float span=std::max(data.sampling.x*VansWorldShadowCache::Resolution,1.f);
+            const float span=std::max(data.sampling.x*data.state.z,1.f);
             const float angle=std::min(.002f,data.sampling.x/span);
             return glm::dot(glm::vec3(data.lightDirection),light)<std::cos(angle);
         }
-        VansWorldShadowData Build(const VansRenderAABB& bounds,glm::vec3 light,std::uint32_t layer)
+        VansWorldShadowData Build(const VansRenderAABB& bounds,glm::vec3 light,std::uint32_t layer,std::uint32_t resolution)
         {
             const auto center=(bounds.min+bounds.max)*.5f;
             const float radius=std::max(glm::length(bounds.max-bounds.min)*.5f,1.f);
@@ -27,8 +27,8 @@ namespace VansGraphics
                     (i&2)?bounds.max.y:bounds.min.y,(i&4)?bounds.max.z:bounds.min.z);
                 const auto v=glm::vec3(view*glm::vec4(corner,1));lo=glm::min(lo,v);hi=glm::max(hi,v);
             }
-            const float texel=std::max(std::max(hi.x-lo.x,hi.y-lo.y)/float(VansWorldShadowCache::Resolution-8),.001f);
-            const float half=texel*VansWorldShadowCache::Resolution*.5f;
+            const float texel=std::max(std::max(hi.x-lo.x,hi.y-lo.y)/float(resolution-8),.001f);
+            const float half=texel*resolution*.5f;
             const glm::vec2 mid=glm::round(glm::vec2(lo+hi)*.5f/texel)*texel;
             const float nearZ=std::max(-hi.z-8.f,.01f),farZ=std::max(-lo.z+8.f,nearZ+1.f);
             auto projection=glm::ortho(mid.x-half,mid.x+half,mid.y-half,mid.y+half,nearZ,farZ);
@@ -36,12 +36,12 @@ namespace VansGraphics
             glm::mat4 depth(1);depth[2][2]=.5f;depth[3][2]=.5f;
             VansWorldShadowData data;data.viewProjection=depth*projection*view;
             data.lightDirection=glm::vec4(light,0);data.sampling={texel,1.f/(farZ-nearZ),0,0};
-            data.state={1,layer,VansWorldShadowCache::Resolution,0};return data;
+            data.state={1,layer,resolution,0};return data;
         }
     }
     void VansWorldShadowCache::Reset() { *this=VansWorldShadowCache{}; }
     bool VansWorldShadowCache::Stage(const VansWorldShadowInput& input,glm::vec3 light,
-        std::uint64_t generation,std::uint64_t serial)
+        std::uint64_t generation,std::uint64_t serial,std::uint32_t resolution)
     {
         m_StagedSerial=0;
         if (generation!=m_ImageGeneration || input.sceneEpoch!=m_SceneEpoch)
@@ -55,7 +55,7 @@ namespace VansGraphics
         // Restarting on angular drift can starve the cache during continuous sun motion.
         if (!m_Building || input.content!=m_BuildContent)
         {
-            m_Build=Build(input.bounds,light,m_Active.state.x?1u-m_Active.state.y:0u);
+            m_Build=Build(input.bounds,light,m_Active.state.x?1u-m_Active.state.y:0u,resolution);
             m_BuildContent=input.content;m_NextTile=0;m_Building=true;
         }
         m_StagedSerial=serial;return true;

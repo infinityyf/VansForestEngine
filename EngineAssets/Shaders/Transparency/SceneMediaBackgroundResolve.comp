@@ -47,6 +47,7 @@ void main()
 			rayDirection = cameraToSurface / terminalDistance;
 		hasSurface = true;
     }
+#ifndef VANS_NO_WATER
 	if (uAtmosphereFrame.atmosphereSurfaceCompositionFlags.x != 0u)
 	{
 		vec4 waterNormal = texelFetch(atmosphereWaterNormal, pixel, 0);
@@ -64,7 +65,7 @@ void main()
 			}
 		}
 	}
-
+#endif
 	vec3 cloudScattering;
 	vec3 cloudOpticalDepth;
 	float cloudOnlyOpticalDepth;

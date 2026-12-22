@@ -52,9 +52,11 @@ namespace VansGraphics
 
     void VansVKBloom::Initialize(VkDevice& device, VansVKCommandBuffer& maintenance, VkExtent2D extent,
         VansComputeShader* prefilter, VansComputeShader* downsample, VansComputeShader* upsample,
-        VansComputeShader* shape, VansComputeShader* streak, const VansBloomParamsGPU& initialParams, const VansBloomShapeParamsGPU& initialShape)
+        VansComputeShader* shape, VansComputeShader* streak, const VansBloomParamsGPU& initialParams, const VansBloomShapeParamsGPU& initialShape,
+        bool preserveMipPreviews)
     {
-        for (std::size_t i = 0; i < m_Targets.size(); ++i)
+        const auto count = preserveMipPreviews ? TargetCount : static_cast<std::size_t>(Target::Result);
+        for (std::size_t i = 0; i < count; ++i)
         {
             auto texture = std::make_unique<VansTexture>();
             if (!texture->InitTextureWithoutData(maintenance,
@@ -135,6 +137,7 @@ namespace VansGraphics
 
     VansVKImage* VansVKBloom::Image(Target target) const
     {
+        if (target == Target::Result && !m_Targets[static_cast<std::size_t>(target)]) target = Target::Mip0;
         const auto& texture = m_Targets[static_cast<std::size_t>(target)];
         return texture ? &texture->GetImage() : nullptr;
     }
@@ -143,8 +146,16 @@ namespace VansGraphics
     {
         std::array<NamedImage, TargetCount> images{};
         for (std::size_t i = 0; i < images.size(); ++i)
-            images[i] = {Names[i], i == static_cast<std::size_t>(Target::Base) && !m_ShapeRecorded ? nullptr : Image(static_cast<Target>(i))};
+            images[i] = {Names[i], (i == static_cast<std::size_t>(Target::Base) && !m_ShapeRecorded) ||
+                (i == static_cast<std::size_t>(Target::Mip0) && Image(Target::Result) == Image(Target::Mip0)) ? nullptr : Image(static_cast<Target>(i))};
         return images;
+    }
+
+    VansVKBloom::Target VansVKBloom::StreakTarget(bool ping) const
+    {
+        // Both half-resolution mips have their last reader before the streak pass.
+        const auto separate = ping ? Target::StreakPing : Target::StreakPong;
+        return Image(separate) ? separate : (ping ? Target::UpsampleMip0 : Target::Prefilter);
     }
 
     void VansVKBloom::BindDownsample()
@@ -159,8 +170,9 @@ namespace VansGraphics
             descriptors.WriteImageDescriptor(set, BLOOM_DOWNSAMPLE_BINDING_DST, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
                 {ImageInfo(*Image(DownsampleOutputs[mip]))});
         }
-        constexpr std::array streakInputs{Target::Prefilter, Target::StreakPing, Target::StreakPong};
-        constexpr std::array streakOutputs{Target::StreakPing, Target::StreakPong, Target::StreakPing};
+        const auto ping = StreakTarget(true), pong = StreakTarget(false);
+        const std::array streakInputs{Target::Prefilter, ping, pong};
+        const std::array streakOutputs{ping, pong, ping};
         for (std::uint32_t i = 0; i < streakInputs.size(); ++i)
         {
             descriptors.WriteImageDescriptor(m_Streak.sets[i], BLOOM_DOWNSAMPLE_BINDING_SRC,
@@ -260,8 +272,7 @@ namespace VansGraphics
         }
 
         VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-        barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
-        barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        barrier.srcAccessMask = barrier.dstAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
         const auto dispatch = [&](const Stage& stage, VkDescriptorSet set, Target output)
         {
             const auto extent = Image(output)->GetImageDimension();
@@ -306,13 +317,9 @@ namespace VansGraphics
                     const auto set = m_Streak.sets[i == 0 ? 0 : (i % 2 ? 1 : 2)];
                     commands.DispatchCompute(*m_Streak.shader, (extent.width + 7u) / 8u, (extent.height + 7u) / 8u, 1,
                         {globalSet, set}, &step, sizeof(step));
-                    // 后一轮会覆盖上一轮的源；同时覆盖 RAW 与 WAR，不以读屏等待保序。
-                    auto streakBarrier = barrier;
-                    streakBarrier.srcAccessMask |= VK_ACCESS_SHADER_READ_BIT;
-                    streakBarrier.dstAccessMask |= VK_ACCESS_SHADER_WRITE_BIT;
-                    commands.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, {streakBarrier});
+                    commands.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, {barrier});
                 }
-                const auto target = steps % 2 ? Target::StreakPing : Target::StreakPong;
+                const auto target = StreakTarget(steps % 2 != 0);
                 if (frame.streakTarget != static_cast<int>(target))
                 {
                     auto& descriptors = *VansVKDescriptorManager::GetInstance();

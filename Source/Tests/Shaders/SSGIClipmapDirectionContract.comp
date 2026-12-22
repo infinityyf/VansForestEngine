@@ -1,13 +1,32 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
 #include "../../../EngineAssets/Shaders/SSGI/SSGIClipmapDirections.glsl"
+#include "../../../EngineAssets/Shaders/SSGI/SSGIClipmapObservation.glsl"
 #include "../../../EngineAssets/Shaders/SSGI/SSGIProbeImportanceSampling.glsl"
 layout(local_size_x=64) in;
 struct Result { vec4 lighting;uvec4 flags; };
 layout(set=1,binding=0,std430) writeonly buffer Results { Result values[]; } results;
 void main()
 {
-    uint test=gl_GlobalInvocationID.x;if(test>=20u)return;
+    uint test=gl_GlobalInvocationID.x;if(test>=27u)return;
+    if(test>=20u)
+    {
+        vec4 sampleValue=vec4(8,4,2,1);
+        vec3 previous=vec3(.02);
+        float alpha=1.0;
+        if(test==21u)sampleValue=vec4(.08,.12,.05,.75);
+        if(test==22u)sampleValue=vec4(0,0,0,1);
+        if(test==23u || test==24u)previous=sampleValue.rgb;
+        if(test==25u){previous=vec3(.21);alpha=.25;}
+        vec4 value=SSGI_LimitClipmapObservation(sampleValue,alpha,.02,previous,test==24u);
+        if(test==26u)for(int i=0;i<64;++i)
+        {
+            previous=(1.0-value.a)*vec3(.02)+value.rgb;
+            value=mix(value,SSGI_LimitClipmapObservation(sampleValue,.125,.02,previous,false),.125);
+        }
+        results.values[test].lighting=value;
+        return;
+    }
     if(test>=16u)
     {
         vec3 normal=vec3(0,0,1),geometry=normal;

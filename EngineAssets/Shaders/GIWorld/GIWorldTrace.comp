@@ -8,7 +8,9 @@
 #include "../GI/GIProbeStateData.glsl"
 #include "../GI/GIProbeGeometryTypes.glsl"
 #include "../GI/GIProbeUpdateCommon.glsl"
+#define GI_WORK_ACCESS
 #define GI_WORK_SET 1
+#include "../GI/GIEmitterSample.glsl"
 #define GI_WORK_BINDING 14
 #include "../GI/GIProbeWorkData.glsl"
 #ifdef GI_WORLD_ENABLED
@@ -61,6 +63,22 @@ void main()
     vec3 volumeMin=giDispatch.regionParams.xyz-volumeSize*0.5;
     vec3 origin=GI_LayoutProbePosition(giProbeWork.header.z,work.x,counts,volumeMin,giDispatch.gridParams.xyz)+
         traceOffset;
+    // Trace the same segment through the non-TLAS part of the world. An unresolved
+    // query returns ownership to the regular grid, never to an unoccluded area light.
+    if(localRay<2u && gwTable.w!=0u)
+    {
+        uvec4 data=giProbeWork.entries[activeIndex].emitters[localRay];
+        vec3 integral=GI_EmitterIntegral(data);
+        if(any(greaterThan(integral,vec3(0))))
+        {
+            vec3 omega=GI_EmitterDirection(data);
+            float end=unpackHalf2x16(data.y).y;
+            GIWorldHit blocker=GIWorldTrace(origin,omega,.0001,end,true,giDispatch.traceParams.y,-1.0);
+            float visibility=blocker.t<end?0.0:blocker.transmission;
+            giProbeWork.entries[activeIndex].emitters[localRay]=blocker.valid?
+                GI_PackEmitter(omega,end,integral*visibility,GI_EmitterCode(data)):uvec4(0);
+        }
+    }
     vec3 direction=GI_ProbeRayDirection(localRay,directionCount);
     float previous=gwTable.w!=0u?hitPositionInfoBuffer.hitDistance[rayLinear]:-1.0;
     if(gwTable.w==0u)

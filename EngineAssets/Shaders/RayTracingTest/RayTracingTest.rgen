@@ -4,6 +4,7 @@
 
 #include "../Common/Common.glsl"
 #include "../GI/GIProbeUpdateCommon.glsl"
+#define GI_WORK_ACCESS
 #define GI_WORK_SET 0
 #define GI_WORK_BINDING 12
 #define GI_LAYOUT_SET 0
@@ -24,6 +25,7 @@ layout(set = 0, binding = 9, std430) readonly buffer ProbeStateBuffer { GIProbeS
 
 #include "../GI/GIProbeDispatch.glsl"
 #include "../GI/GIProbeSkyTrace.glsl"
+#include "GITraceEmitters.glsl"
 
 void main()
 {
@@ -61,4 +63,5 @@ void main()
     if (localRay == 0u)
         imageStore(resultImage, GI_LayoutRegularCoordinate(stateAddress, probeCounts, ivec3(0)),
             vec4(hitResult.hitDistance < 0.0 ? 1.0 : 0.0, 1.0, 0.0, 1.0));
+    if (localRay < 2u) GI_TraceEmitter(activeProbeLinear,localRay,probeWorld);
 }

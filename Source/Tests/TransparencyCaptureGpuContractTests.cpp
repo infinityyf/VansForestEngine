@@ -71,12 +71,12 @@ void TestSharedSceneColorSnapshots(VansVKDevice& device)
 {
     struct Images
     {
-        VkDevice& device;std::array<VansVKImage,4> values;
+        VkDevice& device;std::array<VansVKImage,3> values;
         ~Images(){for(auto& image:values)image.DestroyVulkanImage(device);}
     } images{device.GetLogicDevice()};
     for(unsigned i=0;i<images.values.size();++i)
         Check(images.values[i].CreateVulkanImage(device.GetLogicDevice(),{5u,3u,1u},VK_FORMAT_R16G16B16A16_SFLOAT,
-            i==0u?1u:3u,1u,VK_IMAGE_TYPE_2D,VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+            3u,1u,VK_IMAGE_TYPE_2D,VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT,
             VK_SAMPLE_COUNT_1_BIT,false,false,true,VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE),"Snapshot test image allocation failed");
     constexpr VkDeviceSize bytesPerTarget=(15u+2u+1u)*8u;
     Readback readback(device.GetLogicDevice());
@@ -103,8 +103,8 @@ void TestSharedSceneColorSnapshots(VansVKDevice& device)
     snapshots.Record(VansSceneColorSnapshotStage::ViewBackground,source,images.values[1],command.value);
     fill({{7.0f,0.25f,4.0f,1.0f}});
     snapshots.Record(VansSceneColorSnapshotStage::ViewBackground,source,images.values[1],command.value);
-    snapshots.Record(VansSceneColorSnapshotStage::RawSurfaceRadiance,source,images.values[2],command.value);
-    snapshots.Record(VansSceneColorSnapshotStage::BeforeIndependentSurface,source,images.values[3],command.value);
+    snapshots.RecordRaw(source,command.value);
+    snapshots.Record(VansSceneColorSnapshotStage::BeforeIndependentSurface,source,images.values[2],command.value);
     bool rejected=false;
     try {snapshots.Record(VansSceneColorSnapshotStage::ViewBackground,source,images.values[2],command.value);}
     catch(const std::logic_error&){rejected=true;}
@@ -113,7 +113,7 @@ void TestSharedSceneColorSnapshots(VansVKDevice& device)
     snapshots.AppendRawSurfaceUse(access);
     snapshots.AppendViewBackgroundUse(access);
     Check(access.resources.size() == 2 &&
-        access.resources[0].physical.image == images.values[2].GetImage() &&
+        access.resources[0].physical.image == source.GetImage() &&
         access.resources[1].physical.image == images.values[1].GetImage(),
         "The frame graph did not receive the published snapshot identities");
     snapshots.BeginFrame();
@@ -123,7 +123,7 @@ void TestSharedSceneColorSnapshots(VansVKDevice& device)
     Check(access.resources.empty(), "A new frame reused the previous snapshot publication");
     for(unsigned target=1u;target<4u;++target)
     {
-        auto& image=images.values[target];VkImageMemoryBarrier copy{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+        auto& image=images.values[target%3u];VkImageMemoryBarrier copy{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
         copy.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT|VK_ACCESS_SHADER_READ_BIT;copy.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT;
         copy.oldLayout=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;copy.newLayout=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
         copy.srcQueueFamilyIndex=copy.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;copy.image=image.GetImage();

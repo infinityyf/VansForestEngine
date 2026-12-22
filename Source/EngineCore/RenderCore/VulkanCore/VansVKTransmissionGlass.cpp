@@ -19,15 +19,15 @@ namespace
     }
 }
 
-void VansVKTransmissionGlass::InitializeAtIdle(VansRenderPassManager& passes, VansVKImage* ssrReflection)
+void VansVKTransmissionGlass::InitializeAtIdle(VansRenderPassManager& passes)
 {
     ReleaseAtIdle();
     VansDescriptorSetLayoutFactory::CreateAndAllocate_TransmissionGlass(
         m_Layout, m_Sets, VansCommandRecordingConfig::MaximumFramesInFlight);
-    BindSharedTargetsAtIdle(passes, ssrReflection);
+    BindSharedTargetsAtIdle(passes);
 }
 
-void VansVKTransmissionGlass::BindSharedTargetsAtIdle(VansRenderPassManager& passes, VansVKImage* ssrReflection)
+void VansVKTransmissionGlass::BindSharedTargetsAtIdle(VansRenderPassManager& passes)
 {
     const auto targetCount = passes.GetSceneColorSnapshotTargetCount();
     if (m_Sets.empty() || targetCount == 0)
@@ -37,7 +37,6 @@ void VansVKTransmissionGlass::BindSharedTargetsAtIdle(VansRenderPassManager& pas
     const auto generation = passes.GetGBufferFrameTargetGeneration();
     const VkDescriptorImageInfo cascade{passes.GetCascadeShadowSampler(), passes.GetCascadeShadowArrayView(), DepthReadOnly};
     const auto punctual = passes.GetPunctualShadowDescriptorInfos();
-    const auto reflection = ssrReflection ? Sample(*ssrReflection, VK_IMAGE_LAYOUT_GENERAL) : VkDescriptorImageInfo{};
 
     auto& descriptors = *VansVKDescriptorManager::GetInstance();
     descriptors.BeginDescriptorUpdate();
@@ -46,12 +45,10 @@ void VansVKTransmissionGlass::BindSharedTargetsAtIdle(VansRenderPassManager& pas
         const auto target = std::min(slot, targetCount - 1u);
         auto& depth = passes.GetDepth(slot < depthCount ? slot : 0u);
         const auto background = Sample(passes.GetViewBackground(target), ColorReadOnly);
-        const auto opaque = Sample(passes.GetRawSurfaceRadianceSnapshot(target), ColorReadOnly);
+        const auto opaque = Sample(passes.GetRawOpaqueSceneColor(target), ColorReadOnly);
         const auto set = m_Sets[slot];
         descriptors.WriteImageDescriptor(set, SCENE_MEDIA_BINDING_VIEW_BACKGROUND, Sampled, {background});
         descriptors.WriteImageDescriptor(set, TRANSMISSION_GLASS_BINDING_OPAQUE_SCENE_COLOR, Sampled, {opaque});
-        descriptors.WriteImageDescriptor(set, TRANSMISSION_GLASS_BINDING_SSR_REFLECTION, Sampled,
-            {ssrReflection ? reflection : opaque});
         AppendOpaqueDepthBinding(descriptors, slot, Sample(depth, DepthReadOnly), generation);
         descriptors.WriteImageDescriptor(set, TRANSMISSION_GLASS_BINDING_CASCADE_SHADOW, Sampled, {cascade});
         descriptors.WriteImageDescriptor(set, TRANSMISSION_GLASS_BINDING_PUNCTUAL_SHADOW, Sampled, punctual);

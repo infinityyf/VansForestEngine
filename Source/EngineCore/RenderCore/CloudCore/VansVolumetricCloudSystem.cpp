@@ -1,4 +1,5 @@
 #include "VansVolumetricCloudSystem.h"
+#include "../VansRenderDiagnostics.h"
 
 #include "../AtmosphereCore/VansNearMediaSystem.h"
 #include "../VansScene.h"
@@ -252,7 +253,8 @@ VansVolumetricCloudRuntimeParamsGPU VansVolumetricCloudSystem::BuildRuntimeParam
 	VANS_COPY_CLOUD_FIELD(phiFwdCompress); VANS_COPY_CLOUD_FIELD(phiFwdMaxDistance);
 	VANS_COPY_CLOUD_FIELD(phiFwdConeRatio); VANS_COPY_CLOUD_FIELD(phiFwdMinStep);
 	VANS_COPY_CLOUD_FIELD(lightStepCount); VANS_COPY_CLOUD_FIELD(boundaryGradientStep);
-	VANS_COPY_CLOUD_FIELD(boundaryGradientStrength); VANS_COPY_CLOUD_FIELD(shadingDebugMode);
+	VANS_COPY_CLOUD_FIELD(boundaryGradientStrength);
+	if (VansGraphics::kRenderDiagnostics) { VANS_COPY_CLOUD_FIELD(shadingDebugMode); }
 #undef VANS_COPY_CLOUD_FIELD
 	if (!source.enabled)
 		p.density = 0.0f;

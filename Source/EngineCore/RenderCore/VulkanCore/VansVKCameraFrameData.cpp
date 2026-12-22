@@ -12,46 +12,8 @@
 #include "../../Util/VansLog.h"
 #include <chrono>
 
-bool VansGraphics::VansVKDevice::InitializeCameraFrameResources()
+bool VansGraphics::VansVKDevice::GrowFrameInputsAtIdle(uint32_t count)
 {
-	if (m_CameraFrameResourcesReady)
-		return true;
-
-	for (VansFrameContextRingSlot& slot : m_FrameContextRingSlots)
-	{
-		if (!slot.cameraDataBuffer.CreatVulkanBuffer(
-			m_VansVKLogicDevice,
-			sizeof(m_CameraData),
-			VK_FORMAT_R32_SFLOAT,
-			VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-				VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT |
-				VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT,
-			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
-		{
-			for (VansFrameContextRingSlot& allocated : m_FrameContextRingSlots)
-				if (allocated.cameraDataBuffer.GetNativeBuffer() != VK_NULL_HANDLE)
-					allocated.cameraDataBuffer.DestroyVulkanBuffer(m_VansVKLogicDevice);
-			return false;
-		}
-	}
-	m_CameraFrameResourcesReady = true;
-	return true;
-}
-
-void VansGraphics::VansVKDevice::DestroyCameraFrameResources()
-{
-	if (!m_CameraFrameResourcesReady)
-		return;
-
-	for (VansFrameContextRingSlot& slot : m_FrameContextRingSlots)
-		slot.cameraDataBuffer.DestroyVulkanBuffer(m_VansVKLogicDevice);
-	m_CameraFrameResourcesReady = false;
-}
-
-bool VansGraphics::VansVKDevice::InitializeLightFrameResources()
-{
-	if (m_LightFrameResourcesReady)
-		return true;
 	const auto& limits = GetDeviceProperties().limits;
 	const auto lightBytes = VansLightManager::GetLightBufferPayloadSize();
 	const auto cookieBytes = sizeof(VansLightCookieGPU) * VANS_LIGHT_COOKIE_COUNT;
@@ -64,58 +26,46 @@ bool VansGraphics::VansVKDevice::InitializeLightFrameResources()
 		return false;
 	}
 
-	for (VansFrameContextRingSlot& slot : m_FrameContextRingSlots)
-	{
-		const bool lightReady = slot.lightDataBuffer.CreatVulkanBuffer(
-			m_VansVKLogicDevice,
-			VansLightManager::GetLightBufferPayloadSize(),
-			VK_FORMAT_R32_SFLOAT,
-			VK_BUFFER_USAGE_TRANSFER_DST_BIT |
-				VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-				VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT,
-			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
-		const bool cookieReady = lightReady && slot.lightCookieDataBuffer.CreatVulkanBuffer(
-			m_VansVKLogicDevice, sizeof(VansLightCookieGPU) * VANS_LIGHT_COOKIE_COUNT,
-			VK_FORMAT_R32_SFLOAT, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
-		if (!cookieReady)
-		{
-			for (VansFrameContextRingSlot& allocated : m_FrameContextRingSlots)
-			{
-				if (allocated.lightCookieDataBuffer.GetNativeBuffer() != VK_NULL_HANDLE)
-					allocated.lightCookieDataBuffer.DestroyVulkanBuffer(m_VansVKLogicDevice);
-				if (allocated.lightDataBuffer.GetNativeBuffer() != VK_NULL_HANDLE)
-					allocated.lightDataBuffer.DestroyVulkanBuffer(m_VansVKLogicDevice);
-			}
-			return false;
-		}
-	}
-	m_LightFrameResourcesReady = true;
-	return true;
+    const auto create = [&](VansVKBuffer& buffer, VkDeviceSize bytes, VkBufferUsageFlags usage) {
+        return buffer.CreatVulkanBuffer(m_VansVKLogicDevice, bytes, VK_FORMAT_R32_SFLOAT,
+            VK_BUFFER_USAGE_TRANSFER_DST_BIT | usage, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
+    };
+    for (uint32_t i = 0; i < count; ++i)
+    {
+        auto& slot = m_FrameContextRingSlots[i];
+        if (slot.cameraDataBuffer.GetNativeBuffer()) continue;
+        if (!create(slot.cameraDataBuffer, sizeof(m_CameraData), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT) ||
+            !create(slot.lightDataBuffer, lightBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT) ||
+            !create(slot.lightCookieDataBuffer, cookieBytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT))
+        {
+            TrimFrameInputsAtIdle(i);
+            return false;
+        }
+    }
+    return true;
 }
 
-void VansGraphics::VansVKDevice::DestroyLightFrameResources()
+void VansGraphics::VansVKDevice::TrimFrameInputsAtIdle(uint32_t count)
 {
-    m_GILightingContentChanges = {};
-	if (!m_LightFrameResourcesReady)
-		return;
-
-    for (VansFrameContextRingSlot& slot : m_FrameContextRingSlots)
+    for (auto i = count; i < m_FrameContextRingSlots.size(); ++i)
     {
+        auto& slot = m_FrameContextRingSlots[i];
         slot.lightCookieDataBuffer.DestroyVulkanBuffer(m_VansVKLogicDevice);
         slot.lightDataBuffer.DestroyVulkanBuffer(m_VansVKLogicDevice);
+        slot.cameraDataBuffer.DestroyVulkanBuffer(m_VansVKLogicDevice);
     }
+    if (count) return;
+    m_GILightingContentChanges = {};
     m_LightCookieDescriptors.clear();
     m_InvalidLightCookies.clear();
     m_LightCookieDescriptorSets.clear();
-	m_LightFrameResourcesReady = false;
 }
 
 bool VansGraphics::VansVKDevice::UploadRenderLightFrameData(
 	const VansRenderLightFrameData& frameData)
 {
 	auto& buffer = CurrentFrameSlot().lightDataBuffer;
-	if (!m_LightFrameResourcesReady || !m_Scene || !buffer.PersistentMap() ||
+	if (!buffer.GetNativeBuffer() || !m_Scene || !buffer.PersistentMap() ||
 		!VansLightManager::BuildRenderLightBufferPayload(frameData,
 			m_PunctualShadowFrameState.GetGPUShadowData(), m_PunctualShadowFrameState.GetGPUShadowViews(),
 			buffer.GetMappedPtr(), static_cast<std::size_t>(buffer.GetBufferSize())))
@@ -206,7 +156,7 @@ VansGraphics::VansVKDevice::PrepareRenderSubmission(
     const auto changedMaterials=m_Scene && m_CurrentRenderSceneSnapshot.sceneReady
         ? m_Scene->GetMaterialManager()->ConsumeChangedMaterialContents() : std::vector<std::uint64_t>{};
     m_ShadowCasterStore.Publish(m_CurrentRenderSceneSnapshot);
-    m_PunctualShadowFrameState.PreparePublishedFrame(m_CurrentRenderSceneSnapshot,frame.FrameId().Value()+1u,m_ShadowCasterStore,changedMaterials);
+    if (m_StartupResources.features.punctualShadows) m_PunctualShadowFrameState.PreparePublishedFrame(m_CurrentRenderSceneSnapshot,frame.FrameId().Value()+1u,m_ShadowCasterStore,changedMaterials);
 	m_CurrentPunctualShadowDrawPlan.clear();
     m_CurrentCascadeShadowDrawPlan.Clear();
     if(m_Scene && m_CurrentRenderSceneSnapshot.sceneReady)
@@ -244,7 +194,7 @@ VansGraphics::VansVKDevice::PrepareRenderSubmission(
                 for(auto& sources:m_CurrentCascadeShadowDrawPlan.cascades)std::sort(sources.begin(),sources.end());
             }
         }
-        m_CurrentPunctualShadowDrawPlan=m_Scene->BuildPunctualShadowDrawPlan(m_CurrentRenderSceneSnapshot.punctualShadowJobs);
+        if (m_StartupResources.features.punctualShadows) m_CurrentPunctualShadowDrawPlan=m_Scene->BuildPunctualShadowDrawPlan(m_CurrentRenderSceneSnapshot.punctualShadowJobs);
     }
 
 	// Frame-local uploads precede swapchain acquire. Retire the owning slot
@@ -285,7 +235,7 @@ VansGraphics::VansVKDevice::PrepareRenderSubmission(
 		if (!m_CurrentRenderSceneSnapshot.sceneReady && m_ReflectionProbeUpload->StagingAllocationBytes())
 			m_ReflectionProbeUpload->ReleaseScratch();
 	}
-	if (m_Scene != nullptr && m_CurrentRenderSceneSnapshot.sceneReady)
+	if (m_StartupResources.lightingFeatures.localReflectionProbe && m_Scene && m_CurrentRenderSceneSnapshot.sceneReady)
 	{
 		if (!m_ReflectionProbeUpload) m_ReflectionProbeUpload = std::make_unique<VansReflectionProbePageUpload>(*this);
 		// 探针驱逐按真实时间推进，Editor 与暂停 Play 会冻结场景时钟。
@@ -319,7 +269,7 @@ VansGraphics::VansVKDevice::PrepareRenderSubmission(
 		};
 	}
 
-	if (!m_CameraFrameResourcesReady ||
+	if (!CurrentFrameSlot().cameraDataBuffer.GetNativeBuffer() ||
 		(m_CurrentRenderSceneSnapshot.sceneReady &&
 			!UploadRenderLightFrameData(m_CurrentRenderSceneSnapshot.light)))
 	{

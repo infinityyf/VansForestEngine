@@ -203,7 +203,7 @@ namespace VansGraphics
             descriptors->WriteImageDescriptor(set, 8, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, {lights.punctualDepth});
             descriptors->WriteBufferDescriptor(set, 9, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, {lights.punctual});
             descriptors->WriteImageDescriptor(set, 10, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, {lights.ies});
-            descriptors->WriteImageDescriptor(set, 11, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, {lights.rectEmission});
+            if (lights.rectEmission.imageView) descriptors->WriteImageDescriptor(set, 11, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, {lights.rectEmission});
             descriptors->CommitDescriptorUpdates();
 
             m_Lighting = VansShaderManager::Get().LoadBuiltInComputeInstance(

@@ -9,6 +9,39 @@ x64
 # EngineAssets 中的内建资产源文件与元数据必须一起纳入版本管理。
 /openspec
 
+# 本机编辑器状态、运行日志、抓帧与资源缓存。
+/imgui.ini
+/LOG/
+/Captures/
+/Library/Artifacts/
+/Tools/**/__pycache__/
+/Tools/**/*.py[co]
+/Tools/Rendering/TransparencyCapture/*.spv
+
+# 工作区项目放在引擎仓库之外。仅拦截根目录下误复制的项目，保留引擎测试夹具。
+/Projects/
+/*Project/
+
+# CMake 直接链接 GLFW 和 Assimp 的预编译库，保留这些输入及运行时 DLL。
+/External/GUI/glfw-3.3.9/build/*
+!/External/GUI/glfw-3.3.9/build/src/
+/External/GUI/glfw-3.3.9/build/src/*
+!/External/GUI/glfw-3.3.9/build/src/Debug/
+!/External/GUI/glfw-3.3.9/build/src/Release/
+/External/GUI/glfw-3.3.9/build/src/*/*
+!/External/GUI/glfw-3.3.9/build/src/Debug/glfw3.lib
+!/External/GUI/glfw-3.3.9/build/src/Release/glfw3.lib
+/External/assimp/build/*
+!/External/assimp/build/bin/
+!/External/assimp/build/lib/
+/External/assimp/build/*/*
+!/External/assimp/build/bin/Release/
+!/External/assimp/build/lib/Release/
+/External/assimp/build/*/Release/*
+!/External/assimp/build/bin/Release/assimp-vc143-mt.dll
+!/External/assimp/build/lib/Release/assimp-vc143-mt.lib
+/External/NvCloth/lib/*.exp
+
 # Test interpreter output and workstation-only rehearsal data.
 /Source/Tests/**/__pycache__/
 /Source/Tests/**/*.py[co]

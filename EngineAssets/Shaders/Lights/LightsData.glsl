@@ -259,10 +259,13 @@ SpotLightData GetSpotLight(int index)
 
 // RectLight 计数从 softShadowParams.z 读取（CPU 端在 UpdateLightCPUData 中写入）。
 // 之所以不复用 m_LightCounts[3]：该槽位为 punctual shadow atlas tilesPerRow，shader 已大量依赖。
-uint GetRectLightCount()
-{
-    return uint(softShadowParams.z);
-}
+#ifdef VANS_NO_RECT_LIGHT
+const uint LOCAL_LIGHT_TYPE_COUNT = 2u;
+uint GetRectLightCount() { return 0u; }
+#else
+const uint LOCAL_LIGHT_TYPE_COUNT = 3u;
+uint GetRectLightCount() { return uint(softShadowParams.z); }
+#endif
 
 RectLightData GetRectLight(int index)
 {
@@ -285,6 +288,9 @@ float GetRectSphereRadius(RectLightData rl)
 
 uint GetPunctualShadowMetaIndex(uint lightType, int lightIndex)
 {
+#ifdef VANS_NO_PUNCTUAL_SHADOWS
+    return INVALID_SHADOW_INDEX;
+#else
     if (lightIndex < 0)
         return INVALID_SHADOW_INDEX;
     if (lightType == 0u)
@@ -292,6 +298,7 @@ uint GetPunctualShadowMetaIndex(uint lightType, int lightIndex)
     if (lightType == 1u)
         return uint(lightIndex) < uSpotLightCount ? uSpotLights[lightIndex].shadowMetaIndex : INVALID_SHADOW_INDEX;
     return uint(lightIndex) < GetRectLightCount() ? uRectLights[lightIndex].shadowMetaIndex : INVALID_SHADOW_INDEX;
+#endif
 }
 
 bool IsPunctualShadowOwner(PunctualShadowData shadow, uint lightType, int lightIndex)
@@ -992,6 +999,7 @@ void CalculateDirectLight(BRDFData brdfData, float directionalShadow,
         lightResult.directSpecular += specularResult;
     }
 
+#ifndef VANS_NO_RECT_LIGHT
 #ifdef TILE_LIGHT
     if (_tileLightHdr.rectCount > 0u)
 #else
@@ -1043,4 +1051,5 @@ void CalculateDirectLight(BRDFData brdfData, float directionalShadow,
             lightResult.directSpecular += rectS;
         }
     }
+#endif
 }

@@ -15,7 +15,7 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdlib>
+#include "VansRenderDiagnostics.h"
 #include <functional>
 #include <limits>
 #include <numeric>
@@ -227,7 +227,7 @@ bool VansGraphics::VansDrawSubmission::BuildGeometryPacket(VkDevice& device, Van
     VANS_ASSERT_FRAME_PHASE(VansFramePhase::GPURecord);
     static const bool profileSamples = []
     {
-        const char* value = std::getenv("FORESTENGINE_DRAW_PACKET_PROFILE");
+        const char* value = VansGraphics::RenderDiagnosticOption("FORESTENGINE_DRAW_PACKET_PROFILE");
         const bool enabled = value && value[0] == '1' && value[1] == '\0';
         if (enabled)
             VANS_LOG("[DrawPacketProfile] Sampling one geometry packet per 127 calls per thread; diagnostic timings only.");

@@ -343,7 +343,11 @@ namespace Vans
 		VansMountDirectory(prepared.artifactRoot, artifactMount);
 		const auto snapshot = m_Compiler.CaptureInputs(request);
 		const auto& artifactKey = snapshot.Fingerprint();
+#ifdef FOREST_SHIPPING
+		constexpr bool forceRecompile = false;
+#else
 		const bool forceRecompile = std::getenv("FORESTENGINE_SHADER_FORCE_RECOMPILE") != nullptr;
+#endif
 
 		if (!artifactKey.empty() && !forceRecompile &&
 			TryLoadArtifact(request, prepared.artifactRoot, artifactMount, artifactKey, prepared))

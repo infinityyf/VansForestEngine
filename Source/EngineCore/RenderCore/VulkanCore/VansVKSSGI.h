@@ -27,7 +27,7 @@ namespace VansGraphics
             Result, SplitReferenceRaw, ProbeCacheRadiance, DirectionalRadianceB, DirectionalIdentityA, DirectionalIdentityB,
             PartitionRadiance, PartitionLeaves, ProbeCacheSurface, FilterResult, TemporalA,
             TemporalB, SurfaceHistoryA, SurfaceHistoryB, AtrousA,
-            ClipmapDirectionA, ClipmapDirectionB, ClipmapFilteredDirections, ClipmapBaseline, Count
+            ClipmapDirectionA, ClipmapDirectionB, ClipmapBaseline, Count
         };
 
         VansVKSSGI();

@@ -58,17 +58,18 @@ namespace
 		{
 			const std::string_view arg = argv[i];
 #ifdef FOREST_SHIPPING
-			if (arg == "--no-window" || arg == "--max-frames")
+			if (arg == "--no-window" || arg == "--max-frames" || arg == "--crash-dump")
 			{
 				std::cerr << "[ForestGameLauncher] Automation disabled in Shipping: " << arg << std::endl;
 				return false;
 			}
-#endif
+#else
 			if (arg == "--no-window")
 				options.noWindow = true;
 			else if (arg == "--crash-dump")
 				options.dump = true;
-			else if (arg == "--save-settings")
+#endif
+			if (arg == "--save-settings")
 				options.save = true;
 			else if (arg == "--reset-settings")
 				options.reset = true;
@@ -159,6 +160,7 @@ namespace
 		static HMODULE library = nullptr;
 		if (dump)
 		{
+#ifndef FOREST_SHIPPING
 			library = LoadLibraryExW(L"dbghelp.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);
 			static auto write = library ? reinterpret_cast<decltype(&MiniDumpWriteDump)>(
 				GetProcAddress(library, "MiniDumpWriteDump")) : nullptr;
@@ -177,6 +179,7 @@ namespace
 				return 1;
 			}, nullptr, 0, nullptr);
 			if (!worker) std::cerr << "[ForestGameLauncher] Local minidumps unavailable\n";
+#endif
 		}
 		static const auto previous = SetUnhandledExceptionFilter([](EXCEPTION_POINTERS* info) -> LONG {
 			if (InterlockedCompareExchange(&writing, 1, 0)) return EXCEPTION_CONTINUE_SEARCH;

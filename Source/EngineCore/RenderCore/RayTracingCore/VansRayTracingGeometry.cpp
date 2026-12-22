@@ -1,4 +1,6 @@
 #include "VansRayTracingGeometry.h"
+#include "../VulkanCore/VansMesh.h"
+#include "../../../../EngineAssets/Shaders/GI/GIEmissivePolicy.h"
 #include "../VansMaterial.h"
 #include "../VulkanCore/VansVKDevice.h"
 #include "../VulkanCore/VansVKCommandBuffer.h"
@@ -7,6 +9,92 @@
 
 namespace VansGraphics
 {
+// Built once per TLAS topology. A convex surface projects to half the sum of
+// absolute triangle projections. A single sheet projects only once.
+void VansRayTracingGeometry::CollectEmitter(const VansMesh& mesh, const glm::mat4& transform, uint32_t instance)
+{
+    const float luminance = glm::dot(glm::vec3(emission.at(instance)), glm::vec3(.2126f, .7152f, .0722f));
+    if (!(luminance > 0.f) || !std::isfinite(luminance) || !mesh.HasLocalBounds()) return;
+    const glm::mat3 linear(transform);
+    const glm::vec3 extent = mesh.GetLocalBoundsMax() - mesh.GetLocalBoundsMin();
+    const float diameter = glm::length(glm::vec3(glm::length(linear[0]), glm::length(linear[1]),
+        glm::length(linear[2])) * extent);
+    if (!(diameter > 1.e-5f && diameter <= 4.f)) return;
+    std::shared_ptr<const Vans::VansTriangleMeshData> triangles;
+    std::string error;
+    if (!mesh.CaptureTriangleMeshData(512u * 1024u, triangles, error) || !triangles ||
+        triangles->Empty() || triangles->indices.size() > 3u * 4096u) return;
+    const auto vertex = [&](size_t i) {
+        const float* p = triangles->positions.data() + 3 * triangles->indices[i];
+        return linear * glm::vec3(p[0], p[1], p[2]);
+    };
+    std::vector<glm::vec3> areas;
+    glm::vec3 centroid(0.f), sum(0.f);
+    float surface = 0.f;
+    for (size_t i = 0; i + 2 < triangles->indices.size(); i += 3)
+    {
+        const auto a = vertex(i), b = vertex(i + 1), c = vertex(i + 2);
+        const auto area = .5f * glm::cross(b - a, c - a);
+        const float weight = glm::length(area);
+        if (weight <= 0.f) continue;
+        centroid += (a + b + c) * (weight / 3.f);
+        surface += weight;
+        sum += area;
+        areas.push_back(area);
+    }
+    if (!(surface > 1.e-9f) || !std::isfinite(surface)) return;
+    centroid /= surface;
+    const float closure = glm::length(sum) / surface;
+    const bool sheet = closure > .9999f;
+    if (!sheet && closure > .001f) return;
+    // Reject inward facets and separated shells. The stable central ray still
+    // has to intersect this exact instance for any radiance to be emitted.
+    if (!sheet)
+    {
+        for (size_t i = 0; i + 2 < triangles->indices.size(); i += 3)
+        {
+            const auto a = vertex(i), normal = glm::cross(vertex(i + 1) - a, vertex(i + 2) - a);
+            if (glm::dot(normal, a - centroid) < -diameter * 1.e-4f * glm::length(normal)) return;
+        }
+    }
+    const float power = surface * luminance;
+    size_t slot = emitterTable.size() / GI_EMITTER_WORDS;
+    if (slot == GI_EMITTER_LIMIT)
+    {
+        slot = size_t(std::min_element(emitterPowers.begin(), emitterPowers.end()) - emitterPowers.begin());
+        if (power <= emitterPowers[slot]) return;
+        emission[emitterInstances[slot]].w = 0.f;
+    }
+    else emitterTable.resize(emitterTable.size() + GI_EMITTER_WORDS, glm::vec4(0.f));
+    emitterPowers[slot] = power;
+    emitterInstances[slot] = instance;
+    emission[instance].w = float(slot + 1);
+    auto* record = emitterTable.data() + slot * GI_EMITTER_WORDS;
+    record[0] = glm::vec4(centroid + glm::vec3(transform[3]), luminance);
+    for (uint32_t k = 0; k < GI_EMITTER_SIDE * GI_EMITTER_SIDE; ++k)
+    {
+        const glm::vec2 uv = glm::vec2(k % GI_EMITTER_SIDE, k / GI_EMITTER_SIDE) * (2.f / (GI_EMITTER_SIDE - 1)) - 1.f;
+        glm::vec3 dir(uv, 1.f - std::abs(uv.x) - std::abs(uv.y));
+        if (dir.z < 0.f)
+        {
+            dir.x = std::copysign(1.f - std::abs(uv.y), uv.x);
+            dir.y = std::copysign(1.f - std::abs(uv.x), uv.y);
+        }
+        dir = glm::normalize(dir);
+        float projected = 0.f;
+        for (const auto& area : areas) projected += std::abs(glm::dot(area, dir));
+        record[1 + k / 4][k % 4] = projected * (sheet ? 1.f : .5f);
+    }
+}
+
+std::vector<glm::vec4> VansRayTracingGeometry::PackEmission() const
+{
+    auto data = emission;
+    data.insert(data.end(), emitterTable.begin(), emitterTable.end());
+    data.emplace_back(float(emission.size()), float(emitterTable.size() / GI_EMITTER_WORDS), 0.f, 0.f);
+    return data;
+}
+
 VansRayTracingTextureRange ResolvePbrRayTextureBindings(const VansPBRMaterial& material)
 {
     const auto first = static_cast<std::uint64_t>(material.m_MaterialIndex) * 5;

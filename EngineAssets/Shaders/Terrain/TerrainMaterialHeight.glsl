@@ -33,7 +33,11 @@ float TerrainSampleMaterialDisplacement(vec2 worldXZ, float baseHeight)
     if (fade <= 0.0)
         return 0.0;
 
+#ifdef VANS_NO_PCG
+    float detailCoverage = 1.0;
+#else
     float detailCoverage = 1.0 - clamp(PcgCoverage(worldXZ).a, 0.0, 1.0);
+#endif
     if (detailCoverage <= 0.0)
         return 0.0;
 

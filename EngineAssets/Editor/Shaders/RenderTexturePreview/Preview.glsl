@@ -16,6 +16,9 @@ void main() {
 #else
     value=vec4(texelFetch(previewSource,sourcePixel,0));
 #endif
+#ifdef PREVIEW_FLOAT
+    if (params.outputExtent.w!=0u) value=SSRReflection(value);
+#endif
     if (params.view.x>0u) value=vec4(vec3(value[int(params.view.x)-1]),1.0);
     value.rgb=(value.rgb-params.rangeAndMapping.x)/(params.rangeAndMapping.y-params.rangeAndMapping.x);
     value.rgb=pow(max(value.rgb*exp2(params.rangeAndMapping.z),vec3(0)),vec3(1.0/params.rangeAndMapping.w));

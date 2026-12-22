@@ -7,6 +7,40 @@
 namespace VansGraphics
 {
 
+// Project-level capability switches shared by cook, device setup and scene construction.
+struct VansSceneFeatures
+{
+    bool terrain = true;
+    bool vegetation = true;
+    bool pcg = true;
+    bool water = true;
+    bool hair = true;
+    bool decals = true;
+    bool clouds = true;
+    bool weather = true;
+    bool punctualShadows = true;
+    bool occlusion = true;
+    bool NeedsOcclusionDepth() const { return occlusion || vegetation; }
+    bool temporalUpscaling = true;
+    bool ssgi = true;
+    bool ssr = true;
+    bool capture = true; // Derived from transparency.enabled for cooked targets.
+    bool physicalSky = true;
+    bool HasSkyCaptureSource() const { return physicalSky || clouds; }
+};
+
+// Independent material and lighting capabilities for a cooked project.
+// Neither skeletal animation nor cloth simulation is a lighting capability.
+struct VansLightingFeatures
+{
+    bool skin = true;
+    bool cloth = true;
+    bool subsurface = true;
+    bool foliageTransmission = true;
+    bool rectLight = true;
+    bool localReflectionProbe = true;
+};
+
 // Process-wide immutable defaults required before project render settings are
 // available. Cascade count is shared with the directional light shader layout.
 struct VansRenderBootstrapSettings

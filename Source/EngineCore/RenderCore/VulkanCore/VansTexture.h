@@ -119,7 +119,7 @@ namespace VansGraphics
 		// TexturePrecision remains an import policy only and must never be used as
 		// a proxy for a shader storage-image format.
 		// 维度由使用者声明，单层 3D 纹理不能按 slice == 1 推断为 2D。
-		bool InitTextureWithoutData(VansVKCommandBuffer& command_buffer, int width, int height, int slice, VkFormat format, VkImageViewType viewType, bool generateMip, bool enableRandomWrite, VkSamplerAddressMode addressMode = VK_SAMPLER_ADDRESS_MODE_REPEAT, uint32_t mipLevelLimit = 0);
+		bool InitTextureWithoutData(VansVKCommandBuffer& command_buffer, int width, int height, int slice, VkFormat format, VkImageViewType viewType, bool generateMip, bool enableRandomWrite, VkSamplerAddressMode addressMode = VK_SAMPLER_ADDRESS_MODE_REPEAT, uint32_t mipLevelLimit = 0, const char* origin = __builtin_FUNCTION());
 
 		// 从按 Z 轴编号导出的 PNG 切片组装 3D 纹理。
 		// slicePathFormat 需要包含一个整数格式占位符，例如 "Slice_Z_%03d.png"。

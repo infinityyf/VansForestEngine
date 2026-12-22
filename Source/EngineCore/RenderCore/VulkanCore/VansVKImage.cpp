@@ -7,7 +7,7 @@
 #include "../../Util/VansLog.h"
 #include <iostream>
 #include <atomic>
-#include <cstdlib>
+#include "../VansRenderDiagnostics.h"
 
 namespace VansGraphics
 {
@@ -125,7 +125,7 @@ namespace VansGraphics
         }
     }
 
-    bool VansVKImage::CreateVulkanImage(VkDevice& logical_device, VkExtent3D size, VkFormat format, uint32_t mip_num, uint32_t layer_num, VkImageType type, VkImageUsageFlags usage, VkSampleCountFlagBits samples, bool isCube, bool need_raw_Data, bool combined_sampler, VkSamplerAddressMode addressMode, bool comparisonSampler, VkCompareOp comparisonOp, VkImageViewType explicitViewType, VansVKImageCreationOptions options)
+    bool VansVKImage::CreateVulkanImage(VkDevice& logical_device, VkExtent3D size, VkFormat format, uint32_t mip_num, uint32_t layer_num, VkImageType type, VkImageUsageFlags usage, VkSampleCountFlagBits samples, bool isCube, bool need_raw_Data, bool combined_sampler, VkSamplerAddressMode addressMode, bool comparisonSampler, VkCompareOp comparisonOp, VkImageViewType explicitViewType, VansVKImageCreationOptions options, const char* origin)
     {
         m_ImageDimention = size;
         //VK_IMAGE_TILING_OPTIMAL : 贴图在内存里的排布往往不是线性的，需要适配硬件快速采样，一般linear的tiling用于直接从COU上初始化或读取
@@ -186,10 +186,11 @@ namespace VansGraphics
                 VANS_LOG_ERROR("Could not create image / allocate memory (VMA).");
             return false;
         }
+        VansVKMemoryAllocator::Get().RecordAllocationOrigin(m_VansVKImageAllocation, origin);
         m_AllocationRevision = nextImageAllocationRevision.fetch_add(1, std::memory_order_relaxed);
         static const bool profileResourceIdentities = []
         {
-            const char* value = std::getenv("FORESTENGINE_RENDER_RESOURCE_PROFILE");
+            const char* value = VansGraphics::RenderDiagnosticOption("FORESTENGINE_RENDER_RESOURCE_PROFILE");
             return value && value[0] == '1' && value[1] == '\0';
         }();
         // 默认关闭；覆盖未注册到材质管理器的附件和内部图像，关联验证器的真实句柄。

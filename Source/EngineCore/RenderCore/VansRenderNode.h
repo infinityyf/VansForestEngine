@@ -63,6 +63,8 @@ namespace VansGraphics
         std::vector<VansMesh*> m_DrawLodMeshesValue;
         VansMaterial* m_MaterialValue = nullptr;
         bool m_RayTracingEnabledValue = true;
+        bool m_InstanceRefractionGlitch = false;
+        std::uint8_t m_InstanceGlitchStrength = 0;
         std::uint32_t m_GroundWeatherEffectsValue = VANS_GROUND_WEATHER_NONE;
         uint32_t m_DecalReceiverIdValue = 0;
         float m_DecalMinimumNormalDotValue = -1.0f;
@@ -123,6 +125,20 @@ namespace VansGraphics
             void SetMesh(VansMesh* mesh);
             void SetDrawLodMeshes(std::vector<VansMesh*> meshes);
             void SetGroundWeatherEffects(std::uint32_t effects);
+            bool HasInstanceRefractionGlitch() const { return m_InstanceRefractionGlitch; }
+            void SetInstanceRefractionGlitch(bool enabled)
+            {
+                if (m_InstanceRefractionGlitch == enabled) return;
+                m_InstanceRefractionGlitch = enabled;
+                NotifySourceChanged(VansRenderNodeChange::DrawState);
+            }
+            std::uint8_t InstanceGlitchStrength() const { return m_InstanceGlitchStrength; }
+            void SetInstanceGlitchStrength(std::uint8_t strength)
+            {
+                if (m_InstanceGlitchStrength == strength) return;
+                m_InstanceGlitchStrength = strength;
+                NotifySourceChanged(VansRenderNodeChange::DrawState);
+            }
             void SetRayTracingEnabled(bool enabled);
             void SetSkeletonBoneEnabled(bool enabled);
             void SetAnimationEnabled(bool enabled);
@@ -495,7 +511,7 @@ namespace VansGraphics
 	class VansPostProcessRenderNode : public VansRenderNode
 	{
 		std::array<bool, VansCommandRecordingConfig::MaximumFramesInFlight> m_FrameInputSetDirty{};
-	std::array<std::array<uint64_t,2>,VansCommandRecordingConfig::MaximumFramesInFlight> m_MotionAllocations{};
+	std::array<std::array<uint64_t,3>,VansCommandRecordingConfig::MaximumFramesInFlight> m_SurfaceAllocations{};
 	public:
 
 		VansPostProcessRenderNode(VkDevice& device, RenderNodeType type) : VansRenderNode(device, type) {}
@@ -514,7 +530,7 @@ namespace VansGraphics
 	{
 		std::array<bool, VansCommandRecordingConfig::MaximumFramesInFlight> m_FrameInputSetDirty{};
 		std::array<VkBuffer, VansCommandRecordingConfig::MaximumFramesInFlight> m_ReceiverVisibilityWriteBuffer{};
-        std::array<VkImageView,VansCommandRecordingConfig::MaximumFramesInFlight> m_SSGILightingView{};
+        std::array<std::array<VkImageView,2>,VansCommandRecordingConfig::MaximumFramesInFlight> m_LightingViews{};
 	public:
 
 		VansDeferredRenderNode(VkDevice& device, RenderNodeType type) : VansRenderNode(device, type) {}

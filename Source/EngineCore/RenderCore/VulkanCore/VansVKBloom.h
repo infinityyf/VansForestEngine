@@ -39,7 +39,7 @@ namespace VansGraphics
         void Initialize(VkDevice& device, VansVKCommandBuffer& maintenance, VkExtent2D extent,
             VansComputeShader* prefilter, VansComputeShader* downsample, VansComputeShader* upsample,
             VansComputeShader* shape, VansComputeShader* streak, const VansBloomParamsGPU& initialParams,
-            const VansBloomShapeParamsGPU& initialShape);
+            const VansBloomShapeParamsGPU& initialShape, bool preserveMipPreviews = true);
         void ReleaseAtIdle(VkDevice& device);
         void Record(VansVKCommandBuffer& commands, std::uint32_t slot, VansVKImage& source, VkImageLayout sourceLayout,
             VkDescriptorSetLayout globalLayout, VkDescriptorSet globalSet,
@@ -69,6 +69,7 @@ namespace VansGraphics
             int streakTarget = -1;
         };
 
+        Target StreakTarget(bool ping) const;
         void BindDownsample();
         void BindFrameSlot(std::uint32_t slot);
         void BindSource(std::uint32_t slot, VansVKImage& source, VkImageLayout layout);

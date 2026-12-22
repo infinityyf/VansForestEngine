@@ -21,7 +21,7 @@ namespace VansGraphics
     public:
         enum class Target : std::size_t
         {
-            HitDistance, Radiance, HistoryA, HistoryB, SurfaceA, SurfaceB, Result, Count
+            HitDistance, Radiance, HistoryA, HistoryB, SurfaceA, SurfaceB, Count
         };
 
         struct NamedImage
@@ -43,6 +43,7 @@ namespace VansGraphics
             VkDescriptorSetLayout globalLayout, VkDescriptorSet globalSet, const glm::vec2& jitterDelta);
 
         VansVKImage* Image(Target target) const;
+        VansVKImage* History(std::uint32_t frame) const { return Image(frame & 1u ? Target::HistoryA : Target::HistoryB); }
         std::array<NamedImage, TargetCount> Images() const;
 
     private:

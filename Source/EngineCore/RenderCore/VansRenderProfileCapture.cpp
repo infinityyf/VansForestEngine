@@ -8,7 +8,7 @@
 
 #include <algorithm>
 #include <cctype>
-#include <cstdlib>
+#include "VansRenderDiagnostics.h"
 #include <filesystem>
 #include <memory>
 #include <limits>
@@ -37,17 +37,17 @@ VansRenderProfileCaptureOptions VansRenderProfileCaptureOptions::FromEnvironment
 {
 	VansRenderProfileCaptureOptions options;
 #if VANS_PROFILER_ENABLED
-	if (const char* value = std::getenv("FORESTENGINE_GPU_PROFILE_DUMP_DIR"))
+	if (const char* value = VansGraphics::RenderDiagnosticOption("FORESTENGINE_GPU_PROFILE_DUMP_DIR"))
 		options.outputDirectory = value;
-	if (const char* value = std::getenv("FORESTENGINE_GPU_PROFILE_FIXED_WINDOW"))
+	if (const char* value = VansGraphics::RenderDiagnosticOption("FORESTENGINE_GPU_PROFILE_FIXED_WINDOW"))
 		options.captureFixedWindow = std::string(value) == "1";
-	if (const char* value = std::getenv("FORESTENGINE_GPU_PROFILE_WARMUP_FRAMES"))
+	if (const char* value = VansGraphics::RenderDiagnosticOption("FORESTENGINE_GPU_PROFILE_WARMUP_FRAMES"))
 	{
 		char* end = nullptr;
 		const unsigned long long parsed = std::strtoull(value, &end, 10);
 		if (end != value && *end == '\0' && value[0] != '-') options.warmupFrames = parsed;
 	}
-	if (const char* value = std::getenv("FORESTENGINE_GPU_PROFILE_EXIT_AFTER_DUMP"))
+	if (const char* value = VansGraphics::RenderDiagnosticOption("FORESTENGINE_GPU_PROFILE_EXIT_AFTER_DUMP"))
 	{
 		std::string normalized(value);
 		std::transform(normalized.begin(), normalized.end(), normalized.begin(),
@@ -55,7 +55,7 @@ VansRenderProfileCaptureOptions VansRenderProfileCaptureOptions::FromEnvironment
 		options.exitAfterDump = normalized.empty() ||
 			(normalized != "0" && normalized != "false" && normalized != "off" && normalized != "no");
 	}
-	if(const char* value=std::getenv("FORESTENGINE_GPU_PROFILE_MEASUREMENT_FRAMES"))
+	if(const char* value=VansGraphics::RenderDiagnosticOption("FORESTENGINE_GPU_PROFILE_MEASUREMENT_FRAMES"))
 	{
 		char* end=nullptr;
 		const auto parsed=std::strtoull(value,&end,10);
@@ -63,11 +63,11 @@ VansRenderProfileCaptureOptions VansRenderProfileCaptureOptions::FromEnvironment
 			parsed<=std::numeric_limits<std::uint32_t>::max())
 			options.measurementFrames=static_cast<std::uint32_t>(parsed);
 	}
-    if(const char* value=std::getenv("FORESTENGINE_GPU_PROFILE_CAPTURE_DISPLAY"))
+    if(const char* value=VansGraphics::RenderDiagnosticOption("FORESTENGINE_GPU_PROFILE_CAPTURE_DISPLAY"))
         options.captureDisplay=std::string(value)=="1";
-    if(const char* value=std::getenv("FORESTENGINE_GPU_PROFILE_CAPTURE_GI_VIEWS"))
+    if(const char* value=VansGraphics::RenderDiagnosticOption("FORESTENGINE_GPU_PROFILE_CAPTURE_GI_VIEWS"))
         options.captureGIViews=std::string(value)=="1";
-    if (const char* value = std::getenv("FORESTENGINE_GPU_PROFILE_CAPTURE_SKY_LIGHTING"))
+    if (const char* value = VansGraphics::RenderDiagnosticOption("FORESTENGINE_GPU_PROFILE_CAPTURE_SKY_LIGHTING"))
         options.captureSkyLighting = std::string(value) == "1";
 #endif
 	return options;

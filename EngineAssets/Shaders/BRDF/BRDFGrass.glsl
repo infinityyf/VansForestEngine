@@ -83,6 +83,7 @@ void CalculateDirectLight_Grass(BRDFData b,float transmission,vec4 energy,float 
         if(light.iesProfileIndex>=0.0) falloff*=SampleIESProfile(int(light.iesProfileIndex),L,light.direction.xyz)*light.iesIntensityScale;
         AddGrassLight(b,L,light.color.rgb*light.intensity*falloff*SampleSurfaceLightCookie(LIGHT_COOKIE_SPOT_OFFSET +int(i),b.positionWS),shadow,transmission,energy,result);
     }
+#ifndef VANS_NO_RECT_LIGHT
     for (TileLightIterator k = GetTileRectLights(tile); AdvanceTileLight(k);)
     {
         uint i = k.lightIndex;
@@ -103,6 +104,7 @@ void CalculateDirectLight_Grass(BRDFData b,float transmission,vec4 energy,float 
         result.directDiffuse+=(d+back)*shadow*GrassDiffuseEnergyScale(energy,transmission);
         result.directSpecular+=s*shadow;
     }
+#endif
 }
 void AmbientBRDF_Grass(BRDFData b,vec3 backIrradiance,float transmission,float backAO,
     vec4 energy,float indirectDiffuseStrength,inout LightResult result)

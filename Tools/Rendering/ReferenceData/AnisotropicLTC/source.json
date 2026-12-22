@@ -1,0 +1,16 @@
+{
+  "repository": "AakashKT/LTC-Anisotropic",
+  "commit": "aa4db7c54516bfd7a62a7773cd0964764c1e93c7",
+  "files": [
+    {
+      "path": "alpha_lambda_theta_phi.npy",
+      "url": "https://raw.githubusercontent.com/AakashKT/LTC-Anisotropic/aa4db7c54516bfd7a62a7773cd0964764c1e93c7/LUT/alpha_lambda_theta_phi.npy",
+      "sha256": "25abf28f2f95e7edf005f5d60268201b2ae592a3b8bd4cd2737341acd5074534"
+    },
+    {
+      "path": "LICENSE.txt",
+      "url": "https://raw.githubusercontent.com/AakashKT/LTC-Anisotropic/aa4db7c54516bfd7a62a7773cd0964764c1e93c7/LICENSE.txt",
+      "sha256": "28029cf681ff177b2ae693dd1df947d0f69dbd150123e90ec80aae9ea2d23295"
+    }
+  ]
+}

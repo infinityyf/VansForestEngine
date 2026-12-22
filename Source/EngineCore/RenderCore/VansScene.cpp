@@ -366,13 +366,14 @@ bool VansGraphics::VansScene::InitializeEnvironmentRendering(VansVKDevice& devic
 	ShutdownEnvironmentRendering();
 	m_AtmosphereSystem = std::make_unique<VansAtmosphereSystem>();
 	m_NearMediaSystem = std::make_unique<VansNearMediaSystem>();
-	m_VolumetricCloudSystem = std::make_unique<VansVolumetricCloudSystem>();
+	if (m_StartupResources.features.clouds) m_VolumetricCloudSystem = std::make_unique<VansVolumetricCloudSystem>();
 	const auto width = device.GetRenderWidth(), height = device.GetRenderHeight();
 	if (m_AtmosphereSystem->Initialize(device, *this, device.GetAtmosphereQualityConfig(), width, height) &&
 		m_NearMediaSystem->Initialize(device, *this, device.GetNearMediaQualityConfig(), width, height) &&
-		m_VolumetricCloudSystem->Initialize(device, *this, device.GetCloudShadowQualityConfig(), width, height) &&
+		(!m_VolumetricCloudSystem || m_VolumetricCloudSystem->Initialize(device, *this, device.GetCloudShadowQualityConfig(), width, height)) &&
 		BindEnvironmentDescriptors(device))
 	{
+		if (!m_StartupResources.features.weather) return true;
 		m_RainRenderSystem = std::make_unique<VansRainRenderSystem>();
 		if (m_RainRenderSystem->Initialize(*this)) return true;
 	}
@@ -407,14 +408,14 @@ void VansGraphics::VansScene::ShutdownEnvironmentRendering()
 bool VansGraphics::VansScene::ReinitializeEnvironmentRendering(VansVKDevice& device)
 {
 	if (!m_AtmosphereSystem && !m_NearMediaSystem && !m_VolumetricCloudSystem) return true;
-	if (!m_AtmosphereSystem || !m_NearMediaSystem || !m_VolumetricCloudSystem) return false;
+	if (!m_AtmosphereSystem || !m_NearMediaSystem) return false;
 	const auto width = device.GetRenderWidth(), height = device.GetRenderHeight();
 	const auto& sky = device.GetAtmosphereQualityConfig();
 	const auto& media = device.GetNearMediaQualityConfig();
 	const auto& cloud = device.GetCloudShadowQualityConfig();
 	const bool updateSky = !m_AtmosphereSystem->Matches(sky, width, height);
 	const bool updateMedia = !m_NearMediaSystem->Matches(media, width, height);
-	const bool updateCloud = !m_VolumetricCloudSystem->Matches(cloud, width, height);
+	const bool updateCloud = m_VolumetricCloudSystem && !m_VolumetricCloudSystem->Matches(cloud, width, height);
 	if (!updateSky && !updateMedia && !updateCloud) return true;
 	if (!device.WaitForDevice()) return false;
 	if ((updateCloud && !(m_VolumetricCloudSystem->IsInitialized()
@@ -436,12 +437,12 @@ bool VansGraphics::VansScene::BindEnvironmentDescriptors(VansVKDevice& device)
 		m_AtmosphereSystem->BindGlobalDescriptors(
 			globalSet,
 			slot,
-			m_VolumetricCloudSystem->GetShadowDescriptor(),
-			m_VolumetricCloudSystem->GetResultDescriptor(),
+			m_VolumetricCloudSystem ? m_VolumetricCloudSystem->GetShadowDescriptor() : m_AtmosphereSystem->GetNeutralCloudShadowDescriptor(),
+			m_VolumetricCloudSystem ? m_VolumetricCloudSystem->GetResultDescriptor() : m_AtmosphereSystem->GetNeutralCloudResultDescriptor(),
 			m_NearMediaSystem->GetScatteringDescriptor(),
 			m_NearMediaSystem->GetOpticalDepthDescriptor());
 		m_NearMediaSystem->BindGlobalDescriptor(globalSet, slot);
-		m_VolumetricCloudSystem->BindGlobalDescriptors(globalSet, slot);
+		if (m_VolumetricCloudSystem) m_VolumetricCloudSystem->BindGlobalDescriptors(globalSet, slot);
 	}
 	return m_AtmosphereSystem->SelectFrameGlobalDescriptorSet(m_GlobalDescriptorSet, device.GetFrameResourceSlot());
 }
@@ -647,8 +648,10 @@ bool VansGraphics::VansScene::PrepareWorldShadowShaders(std::string& error)
         error="WorldShadow requires descriptor-backed instance data and zero push constants";
         return false;
     }
-    auto* tree=resolve("TreeWorldShadow");if(!tree)return false;
-    auto* terrain=resolve("TerrainWorldShadow");if(!terrain)return false;
+    const auto& features = m_StartupResources.features;
+    auto* tree = features.vegetation ? resolve("TreeWorldShadow") : nullptr;
+    auto* terrain = features.terrain ? resolve("TerrainWorldShadow") : nullptr;
+    if ((features.vegetation && !tree) || (features.terrain && !terrain)) return false;
     m_WorldShadowShader=mesh;m_TreeWorldShadowShader=tree;m_TerrainWorldShadowShader=terrain;
     error.clear();
     return true;
@@ -807,22 +810,25 @@ void VansGraphics::VansScene::CreateGlobalDescriptorSet(VkDevice device)
     if (auto* backend = static_cast<VansVKDevice*>(m_GraphicsDevice))
         backend->ProjectRenderPassRuntime().ResetOutputBindings();
 
-	VansSurfaceWeatherFrameGPU neutralWeather;
-	for (VansVKBuffer& buffer : m_SurfaceWeatherFrameBuffers)
+	if (m_StartupResources.features.weather || m_StartupResources.features.terrain)
 	{
-		if (!buffer.CreatVulkanBuffer(
-			device,
-			sizeof(VansSurfaceWeatherFrameGPU),
-			VK_FORMAT_R32_SFLOAT,
-			VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
-			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) ||
-			!buffer.SetBufferData(&neutralWeather, 0, sizeof(neutralWeather)))
-		{
-			for (VansVKBuffer& allocated : m_SurfaceWeatherFrameBuffers)
-				if (allocated.GetNativeBuffer() != VK_NULL_HANDLE)
-					allocated.DestroyVulkanBuffer(device);
-			throw std::runtime_error("Failed to create the surface-weather frame uniform buffers");
-		}
+    	VansSurfaceWeatherFrameGPU neutralWeather;
+    	for (VansVKBuffer& buffer : m_SurfaceWeatherFrameBuffers)
+    	{
+    		if (!buffer.CreatVulkanBuffer(
+    			device,
+    			sizeof(VansSurfaceWeatherFrameGPU),
+    			VK_FORMAT_R32_SFLOAT,
+    			VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,
+    			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) ||
+    			!buffer.SetBufferData(&neutralWeather, 0, sizeof(neutralWeather)))
+    		{
+    			for (VansVKBuffer& allocated : m_SurfaceWeatherFrameBuffers)
+    				if (allocated.GetNativeBuffer() != VK_NULL_HANDLE)
+    					allocated.DestroyVulkanBuffer(device);
+    			throw std::runtime_error("Failed to create the surface-weather frame uniform buffers");
+    		}
+    	}
 	}
 
     // Create object layout + set (Set 2: scene transforms + draw-instance records)
@@ -835,19 +841,7 @@ void VansGraphics::VansScene::CreateGlobalDescriptorSet(VkDevice device)
         throw std::runtime_error("Failed to allocate per-slot object descriptor sets");
     m_ObjectDescriptorSet = m_ObjectDescriptorSets[0];
 
-    // Write Set 2: binding 0 (Transform SSBO)
-    descManager->BeginDescriptorUpdate();
-    for (std::uint32_t slot = 0; slot < m_ObjectDescriptorSets.size(); ++slot)
-        descManager->WriteBufferDescriptor(
-            m_ObjectDescriptorSets[slot],
-            OBJECT_BINDING_TRANSFORM_SSBO,
-            VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-            {{
-                m_InstanceTransformDataBuffers[slot].GetNativeBuffer(),
-                0,
-                m_InstanceTransformDataBuffers[slot].GetBufferSize()
-            }});
-    descManager->CommitDescriptorUpdates();
+    UpdateTransformDescriptorSet();
 
     // Create shared dummy vertex-deformation buffers and Set 3 for static nodes.
     // Skinned geometry allocates per-node Set 3 with real buffers.
@@ -918,10 +912,10 @@ void VansGraphics::VansScene::UpdateGlobalDescriptorSet()
         UpdateGlobalDescriptorSetFor(m_GlobalDescriptorSets[slot], slot);
 }
 
-void VansGraphics::VansScene::PrepareMaterialResources(VkDevice device, VansVKCommandBuffer& maintenance)
+void VansGraphics::VansScene::PrepareMaterialResources(VkDevice device, VansVKCommandBuffer& maintenance, uint32_t framesInFlight)
 {
     m_MaterialManager.PrepareSceneMaterials(m_AssetRegistry, CollectSSBOManagedRenderNodes().size(),
-        device, maintenance);
+        device, maintenance, framesInFlight);
 }
 
 void VansGraphics::VansScene::UpdateGlobalDescriptorSetFor(VkDescriptorSet globalSet, std::uint32_t slot)
@@ -936,28 +930,6 @@ void VansGraphics::VansScene::UpdateGlobalDescriptorSetFor(VkDescriptorSet globa
     auto descManager = VansVKDescriptorManager::GetInstance();
     descManager->BeginDescriptorUpdate();
 
-    // Binding 0: Camera UBO
-    descManager->WriteBufferDescriptor(
-        globalSet,
-        GLOBAL_BINDING_CAMERA_UBO,
-        VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-        {{
-			vkDevice->GetCameraDataBuffer(slot).GetNativeBuffer(),
-            0,
-			vkDevice->GetCameraDataBuffer(slot).GetBufferSize()
-        }});
-
-    // Binding 1: Lights SSBO
-    descManager->WriteBufferDescriptor(
-        globalSet,
-        GLOBAL_BINDING_LIGHTS_UBO,
-        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-		{{
-			vkDevice->GetLightDataBuffer(slot).GetNativeBuffer(),
-			0,
-			vkDevice->GetLightDataBuffer(slot).GetBufferSize()
-		}});
-
     auto* passes = VansRenderPassManager::GetInstance();
     auto& worldShadow = passes->GetWorldShadowImage();
     // 同一深度图的非比较读取；矩形 PCSS 搜索 blocker，不新增图像或绘制。
@@ -971,8 +943,6 @@ void VansGraphics::VansScene::UpdateGlobalDescriptorSetFor(VkDescriptorSet globa
         VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, {{passes->GetWorldShadowSampleBuffer(slot).GetNativeBuffer(),
             0, sizeof(VansWorldShadowData)}});
 
-    m_MaterialManager.WriteGlobalDescriptorBindings(*descManager, globalSet, slot);
-
     descManager->WriteBufferDescriptor(
         m_ObjectDescriptorSets.at(slot),
         OBJECT_BINDING_DRAW_INSTANCE_SSBO,
@@ -985,29 +955,31 @@ void VansGraphics::VansScene::UpdateGlobalDescriptorSetFor(VkDescriptorSet globa
 
     WriteSkyLightingDescriptors(globalSet, slot);
 
-    descManager->WriteBufferDescriptor(globalSet, GLOBAL_BINDING_LIGHT_COOKIE_DATA,
-        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, {{vkDevice->GetLightCookieDataBuffer(slot).GetNativeBuffer(),
-            0, vkDevice->GetLightCookieDataBuffer(slot).GetBufferSize()}});
-
-	descManager->WriteBufferDescriptor(
-		globalSet,
-		GLOBAL_BINDING_SURFACE_WEATHER_FRAME_UBO,
-		VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-		{{ m_SurfaceWeatherFrameBuffers.at(slot).GetNativeBuffer(), 0,
-			m_SurfaceWeatherFrameBuffers.at(slot).GetBufferSize() }});
-	VansTexture* rainRippleSeed = static_cast<VansTexture*>(GetTextureAsset("rainRippleSeed"));
-	VansVKImage* surfaceRipple = m_RainRenderSystem
-		? m_RainRenderSystem->GetSurfaceRippleImage() : nullptr;
-	if (surfaceRipple == nullptr && rainRippleSeed == nullptr)
-		throw std::runtime_error("Surface-weather ripple texture is unavailable");
-	VansVKImage& rippleImage = surfaceRipple != nullptr
-		? *surfaceRipple : rainRippleSeed->GetImage();
-	descManager->WriteImageDescriptor(
-		globalSet,
-		GLOBAL_BINDING_SURFACE_WEATHER_RIPPLE,
-		VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-		{{ rippleImage.GetSampler(), rippleImage.GetImageView(), surfaceRipple != nullptr
-			? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL }});
+	if (m_SurfaceWeatherFrameBuffers.at(slot).GetNativeBuffer())
+	{
+    	descManager->WriteBufferDescriptor(
+    		globalSet,
+    		GLOBAL_BINDING_SURFACE_WEATHER_FRAME_UBO,
+    		VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+    		{{ m_SurfaceWeatherFrameBuffers.at(slot).GetNativeBuffer(), 0,
+    			m_SurfaceWeatherFrameBuffers.at(slot).GetBufferSize() }});
+	}
+	if (m_StartupResources.features.weather)
+	{
+    	VansTexture* rainRippleSeed = static_cast<VansTexture*>(GetTextureAsset("rainRippleSeed"));
+    	VansVKImage* surfaceRipple = m_RainRenderSystem
+    		? m_RainRenderSystem->GetSurfaceRippleImage() : nullptr;
+    	if (surfaceRipple == nullptr && rainRippleSeed == nullptr)
+    		throw std::runtime_error("Surface-weather ripple texture is unavailable");
+    	VansVKImage& rippleImage = surfaceRipple != nullptr
+    		? *surfaceRipple : rainRippleSeed->GetImage();
+    	descManager->WriteImageDescriptor(
+    		globalSet,
+    		GLOBAL_BINDING_SURFACE_WEATHER_RIPPLE,
+    		VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+    		{{ rippleImage.GetSampler(), rippleImage.GetImageView(), surfaceRipple != nullptr
+    			? VK_IMAGE_LAYOUT_GENERAL : VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL }});
+	}
 
     // Binding 11/12: LTC LUTs (area-light BRDF, runtime-uploaded RGBA16F 64x64)
     auto* ltcMatrix = m_RectLightRenderResources.LtcMatrix();
@@ -1035,6 +1007,7 @@ void VansGraphics::VansScene::UpdateGlobalDescriptorSetFor(VkDescriptorSet globa
     }
 
     descManager->CommitDescriptorUpdates();
+    if (slot < vkDevice->GetConfiguredFramesInFlight()) WriteFrameInputs(slot);
     if (!m_MaterialManager.ApplyGlobalBindlessBindings(vkDevice->GetLogicDevice(), globalSet, slot))
         throw std::runtime_error("Global bindless texture initialization failed.");
     if (!BindProjectRenderPassOutputs(slot))
@@ -1068,12 +1041,28 @@ void VansGraphics::VansScene::ApplyScreenSpacePunctualShadowSettingsAtIdle(
 		device->UploadScreenSpaceShadowSettingsAtIdle(m_ScreenSpacePunctualShadowSettings);
 }
 
-void VansGraphics::VansScene::WriteGlobalTileLightDescriptors(std::uint32_t slot,
-	const VkDescriptorBufferInfo& header, const VkDescriptorBufferInfo& indices)
+void VansGraphics::VansScene::WriteFrameInputs(uint32_t slot)
 {
 	auto* descriptors = VansVKDescriptorManager::GetInstance();
 	const auto set = m_GlobalDescriptorSets[slot];
 	descriptors->BeginDescriptorUpdate();
+    auto& device = *static_cast<VansVKDevice*>(m_GraphicsDevice);
+    const auto bind = [&](uint32_t binding, const VansVKBuffer& buffer, VkDescriptorType type) {
+        descriptors->WriteBufferDescriptor(set, binding, type, {{buffer.GetNativeBuffer(), 0, buffer.GetBufferSize()}});
+    };
+    bind(GLOBAL_BINDING_CAMERA_UBO, device.GetCameraDataBuffer(slot), VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
+    bind(GLOBAL_BINDING_LIGHTS_UBO, device.GetLightDataBuffer(slot), VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+    bind(GLOBAL_BINDING_LIGHT_COOKIE_DATA, device.GetLightCookieDataBuffer(slot), VK_DESCRIPTOR_TYPE_STORAGE_BUFFER);
+    m_MaterialManager.WriteGlobalDescriptorBindings(*descriptors, set, slot);
+    descriptors->CommitDescriptorUpdates();
+}
+
+void VansGraphics::VansScene::WriteGlobalTileLightDescriptors(std::uint32_t slot,
+    const VkDescriptorBufferInfo& header, const VkDescriptorBufferInfo& indices)
+{
+    auto* descriptors = VansVKDescriptorManager::GetInstance();
+    const auto set = m_GlobalDescriptorSets[slot];
+    descriptors->BeginDescriptorUpdate();
 	descriptors->WriteBufferDescriptor(set, GLOBAL_BINDING_TILE_LIGHT_GRID, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
 		{header});
 	descriptors->WriteBufferDescriptor(set, GLOBAL_BINDING_TILE_LIGHT_INDICES, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
@@ -1145,16 +1134,18 @@ VansGraphics::VansAtmosphereLightingFrame VansGraphics::VansScene::BuildAtmosphe
 
 bool VansGraphics::VansScene::PrepareSkyLighting(VansVKDevice& device)
 {
-    if (!m_AtmosphereSystem || !m_VolumetricCloudSystem) return false;
+    if (!m_AtmosphereSystem) return false;
     auto& command = device.GetImmediateGraphicsCommandBuffer();
     SyncLightTransforms();
     const auto prepared = m_LightManager.PrepareDirectionalLighting();
     if (!prepared.valid) return false;
     const auto lighting = BuildAtmosphereLightingFrame(prepared);
-    if (m_EnvironmentSettings.skyLighting.enabled)
+    const auto settings = GetSkyLightingSettings();
+    if (settings.enabled)
     {
         if (!command.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT)) return false;
-        const bool wroteLuts = m_AtmosphereSystem->RecordStaticLutUpdates(command, 0, lighting);
+        m_AtmosphereSystem->UploadEnvironmentParameters(0, lighting);
+        const bool wroteLuts = m_AtmosphereSystem->RecordStaticLutUpdates(command);
         const bool submitted = command.EndCommandBufferRecord() && (!wroteLuts ||
             VansVKCommandBuffer::SubmitCommands(device.GetGraphicsQueue(), device.GetLogicDevice(),
                 {command.GetVKCommandBuffer()}, {}, {}, command.m_CommandBufferFinishSubmitFence));
@@ -1166,8 +1157,8 @@ bool VansGraphics::VansScene::PrepareSkyLighting(VansVKDevice& device)
         if (wroteLuts) m_AtmosphereSystem->CommitStaticLutUpdate();
     }
     auto& sky = m_SkyLighting;
-    if (!sky.Initialize(device, command, *m_AtmosphereSystem, *m_VolumetricCloudSystem,
-            m_EnvironmentSettings.skyLighting, lighting)) return false;
+    if (!sky.Initialize(device, command, *m_AtmosphereSystem, m_VolumetricCloudSystem.get(),
+            settings, lighting)) return false;
     PublishSkyLightingDescriptors();
     return true;
 }
@@ -1183,6 +1174,7 @@ void VansGraphics::VansScene::PublishSkyLightingDescriptors()
 
 bool VansGraphics::VansScene::PrepareReflectionProbeRuntime(VansVKDevice& device)
 {
+    if (!m_StartupResources.lightingFeatures.localReflectionProbe) return true;
     if (!m_ReflectionProbeSystem.CreateGPUResources(device, device.GetImmediateGraphicsCommandBuffer()))
         return false;
     m_ReflectionProbeSystem.UpdateGlobalDescriptors(m_GlobalDescriptorSets);
@@ -1450,6 +1442,7 @@ void VansGraphics::VansScene::UnloadScene(VansVKDevice* device)
 	}
 	m_MainRenderProxySources.clear();
 	m_MainRenderProxyBindings.clear();
+    m_RefractiveSources.clear();
 	m_MainRenderProxySourcesDirty = true;
 	if (m_AIWorld)
 		m_AIWorld->Shutdown();
@@ -1755,10 +1748,7 @@ void VansGraphics::VansScene::UnloadScene(VansVKDevice* device)
 	// ── 重置 Transform Slot Allocator（必须在 DestroyVulkanBuffer 之后、下次 Prepare 之前）──
 	m_TransformSlotAllocator.Reset();
 
-	// 释放 Transform Data descriptor set 和 layout
-	auto descMgr = VansVKDescriptorManager::GetInstance();
-	descMgr->DestroyDescriptorSet(m_GlobalTransformDataDescriptorSets);
-	descMgr->ReleaseDescriptorSetLayout(m_GlobalTransformDataSetLayout);
+    auto* descMgr = VansVKDescriptorManager::GetInstance();
 
 	// ── 16. 清理 Global / Object / Animation / Empty Descriptor Sets ─────
 	ResetTerrainRvtDecals();
@@ -1907,6 +1897,7 @@ bool VansGraphics::VansScene::InitializePcgPhysics(std::string& error)
 
 void VansGraphics::VansScene::QueueVegetationUpdate(std::shared_ptr<const Vans::VansPcgBatchUpdate> update)
 {
+	if (!m_StartupResources.features.vegetation || !m_StartupResources.features.pcg) return;
 	VANS_ASSERT_MAIN_THREAD();
 	if (update && update->replaceAll) m_PendingVegetationUpdates.clear();
 	if (update) m_PendingVegetationUpdates.push_back(std::move(update));
@@ -2545,15 +2536,60 @@ void VansGraphics::VansScene::UploadAnimationRenderData(
 	}
 }
 
+namespace
+{
+    bool CreateTransformStorage(VkDevice& device, VansGraphics::VansVKBuffer& buffer, VkDeviceSize size,
+        const VansGraphics::VansVKBuffer* source = nullptr)
+    {
+        if (buffer.CreatVulkanBuffer(device, size, VK_FORMAT_R32_SFLOAT,
+            VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) && buffer.PersistentMap() &&
+            (!source || buffer.SetBufferData(source->GetMappedPtr(), 0, source->GetBufferSize())))
+            return true;
+        buffer.DestroyVulkanBuffer(device);
+        return false;
+    }
+}
+
 bool VansGraphics::VansScene::GrowRenderFrameSlotsAtIdle(uint32_t framesInFlight)
 {
-    return GrowTerrainRvtFrameSlotsAtIdle(framesInFlight) &&
+    auto& backend = *static_cast<VansVKDevice*>(m_GraphicsDevice);
+    auto& device = backend.GetLogicDevice();
+    const auto& first = m_InstanceTransformDataBuffers.front();
+    if (first.GetNativeBuffer())
+    {
+        for (auto i = backend.GetConfiguredFramesInFlight(); i < framesInFlight; ++i)
+        {
+            if (!CreateTransformStorage(device, m_InstanceTransformDataBuffers[i], first.GetBufferSize(), &first)) return false;
+            m_UploadedTransformPages[i].clear();
+        }
+        UpdateTransformDescriptorSet();
+    }
+    if (!m_GlobalDescriptorSets.empty() && !m_MaterialManager.GrowFramesAtIdle(device, framesInFlight, m_AssetRegistry))
+        return false;
+    if (m_NearMediaSystem && !m_NearMediaSystem->GrowFramesAtIdle(framesInFlight)) return false;
+    for (auto i = backend.GetConfiguredFramesInFlight(); i < framesInFlight && i < m_GlobalDescriptorSets.size(); ++i)
+    {
+        WriteFrameInputs(i);
+        if (m_NearMediaSystem) m_NearMediaSystem->BindGlobalDescriptor(m_GlobalDescriptorSets[i], i);
+    }
+    return (!m_StartupResources.features.terrain || GrowTerrainRvtFrameSlotsAtIdle(framesInFlight)) &&
         (!m_CrowdDrawBatch || m_CrowdDrawBatch->GrowFramesAtIdle(framesInFlight));
 }
 
 void VansGraphics::VansScene::ShrinkRenderFrameSlotsAtIdle(uint32_t framesInFlight)
 {
-    ShrinkTerrainRvtFrameSlotsAtIdle(framesInFlight, GetRenderSceneEpoch());
+    auto& device = static_cast<VansVKDevice*>(m_GraphicsDevice)->GetLogicDevice();
+    if (m_NearMediaSystem) m_NearMediaSystem->TrimFramesAtIdle(framesInFlight);
+    m_MaterialManager.TrimFramesAtIdle(device, framesInFlight);
+    for (auto slot = framesInFlight; slot < m_InstanceTransformDataBuffers.size(); ++slot)
+    {
+        auto& buffer = m_InstanceTransformDataBuffers[slot];
+        if (buffer.GetNativeBuffer())
+            buffer.DestroyVulkanBuffer(device);
+        m_UploadedTransformPages[slot].clear();
+    }
+    if (m_StartupResources.features.terrain) ShrinkTerrainRvtFrameSlotsAtIdle(framesInFlight, GetRenderSceneEpoch());
     if (m_CrowdDrawBatch)
         m_CrowdDrawBatch->TrimFramesAtIdle(framesInFlight);
 }
@@ -2957,7 +2993,15 @@ std::unique_ptr<VansGraphics::VansRayTracingGeometry> VansGraphics::VansScene::P
 		}
 		instanceMaterial.packedTextureIndex = packedTextureIndex;
 		candidate->materials.push_back(instanceMaterial);
-		candidate->emission.push_back(emissionScale);
+		candidate->emission.emplace_back(glm::vec3(emissionScale), 0.0f);
+        if (material && (material->m_MaterialType == VAN_EMISSIVE || material->m_MaterialType == VAN_PBR_EMISSIVE))
+        {
+            auto* texture = static_cast<const VansEmissiveMaterial*>(material)->m_EmissiveTexture;
+            // A single visible texel cannot estimate a masked, video or textured emitter.
+            if (texture && (texture == GetTextureAsset("defaultAlbedo") ||
+                (texture->GetWidth() == 1 && texture->GetHeight() == 1)))
+                candidate->CollectEmitter(*node->m_Mesh, transformMatrix, uint32_t(instances.size() - 1));
+        }
 		++nodeIdx;
     }
 
@@ -2970,7 +3014,8 @@ std::unique_ptr<VansGraphics::VansRayTracingGeometry> VansGraphics::VansScene::P
 		<< ", skippedNoRayTracing=" << skippedNoRayTracing
 		<< ", skippedTransparentMaterial=" << skippedTransparentMaterial
 		<< ", alphaTestInstances=" << alphaTestInstances
-		<< ", opaqueInstances=" << countInstance - alphaTestInstances << ")");
+		<< ", opaqueInstances=" << countInstance - alphaTestInstances
+        << ", projectedEmitters=" << candidate->emitterTable.size() / GI_EMITTER_WORDS << ")");
 
     // No RT instances to build — skip TLAS entirely
     if (countInstance == 0)
@@ -3067,23 +3112,16 @@ uint32_t VansGraphics::VansScene::AllocateTransformSlot()
     return m_TransformSlotAllocator.AllocateSlot();
 }
 
-bool VansGraphics::VansScene::CreateInstanceTransformBuffer(
-    VkDevice& device,
-    VkDeviceSize size,
-    VkBufferUsageFlags usage,
-    VkMemoryPropertyFlags memoryProperties)
+bool VansGraphics::VansScene::CreateInstanceTransformBuffer(VkDevice& device, VkDeviceSize size, uint32_t framesInFlight)
 {
-    for(auto& published:m_UploadedTransformPages)published.clear();
     const auto slots = size / sizeof(ModelDataStruct);
-    if (slots == 0 || slots > UINT32_MAX || size % sizeof(ModelDataStruct) != 0)
-        return false;
-    for (VansVKBuffer& buffer : m_InstanceTransformDataBuffers)
+    if (!slots || slots > UINT32_MAX || size % sizeof(ModelDataStruct) ||
+        !VansCommandRecordingConfig::ValidFramesInFlight(framesInFlight)) return false;
+    for (uint32_t i = 0; i < framesInFlight; ++i)
     {
-        if (buffer.CreatVulkanBuffer(device, size, VK_FORMAT_R32_SFLOAT, usage, memoryProperties))
-            continue;
-        for (VansVKBuffer& allocated : m_InstanceTransformDataBuffers)
-            if (allocated.GetNativeBuffer() != VK_NULL_HANDLE)
-                allocated.DestroyVulkanBuffer(device);
+        m_UploadedTransformPages[i].clear();
+        if (CreateTransformStorage(device, m_InstanceTransformDataBuffers[i], size)) continue;
+        while (i) m_InstanceTransformDataBuffers[--i].DestroyVulkanBuffer(device);
         return false;
     }
     m_TransformSlotAllocator.SetMaxCapacity(static_cast<uint32_t>(slots));
@@ -3099,7 +3137,7 @@ bool VansGraphics::VansScene::SetInstanceTransformData(const ModelDataStruct& da
     }
     const VkDeviceSize offset = static_cast<VkDeviceSize>(slot) * sizeof(ModelDataStruct);
     for (VansVKBuffer& buffer : m_InstanceTransformDataBuffers)
-        if (!buffer.SetBufferData(&data, offset, sizeof(ModelDataStruct)))
+        if (buffer.GetNativeBuffer() && !buffer.SetBufferData(&data, offset, sizeof(ModelDataStruct)))
             return false;
     return true;
 }
@@ -3117,85 +3155,18 @@ void VansGraphics::VansScene::UpdateMappedInstanceTransformData(const ModelDataS
         &data, offset, sizeof(ModelDataStruct));
 }
 
-bool VansGraphics::VansScene::PersistentlyMapInstanceTransformBuffer()
-{
-    for (VansVKBuffer& buffer : m_InstanceTransformDataBuffers)
-        if (!buffer.PersistentMap())
-            return false;
-    return true;
-}
-
-void VansGraphics::VansScene::CreateGlobalTransformDescriptorSet(VkDescriptorSetLayoutBinding binding)
-{
-    if (!VansDescriptorSetLayoutFactory::CreateAndAllocate_Custom(
-        { binding },
-        m_GlobalTransformDataSetLayout,
-        m_GlobalTransformDataDescriptorSets,
-        VansCommandRecordingConfig::MaximumFramesInFlight) ||
-        m_GlobalTransformDataDescriptorSets.size() != VansCommandRecordingConfig::MaximumFramesInFlight)
-        throw std::runtime_error("Failed to allocate per-slot transform descriptor sets");
-    UpdateTransformDescriptorSet();
-}
-
 void VansGraphics::VansScene::UpdateTransformDescriptorSet()
 {
-    auto* descManager = VansVKDescriptorManager::GetInstance();
-    descManager->BeginDescriptorUpdate();
-	for (std::uint32_t slot = 0; slot < m_GlobalTransformDataDescriptorSets.size(); ++slot)
-	{
-		descManager->WriteBufferDescriptor(
-			m_GlobalTransformDataDescriptorSets[slot],
-			PassBinding::BUFFER_0,
-			VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-			{{
-				m_InstanceTransformDataBuffers.at(slot).GetNativeBuffer(),
-				0,
-				m_InstanceTransformDataBuffers.at(slot).GetBufferSize()
-			}});
-	}
-	for (std::uint32_t slot = 0; slot < m_ObjectDescriptorSets.size(); ++slot)
-	{
-		descManager->WriteBufferDescriptor(
-			m_ObjectDescriptorSets[slot],
-			OBJECT_BINDING_TRANSFORM_SSBO,
-			VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-			{{
-				m_InstanceTransformDataBuffers.at(slot).GetNativeBuffer(),
-				0,
-				m_InstanceTransformDataBuffers.at(slot).GetBufferSize()
-			}});
-	}
-    descManager->CommitDescriptorUpdates();
-}
-
-void VansGraphics::VansScene::UpdateObjectDescriptorSet()
-{
-	if (m_ObjectDescriptorSets.empty())
-		return;
-	auto* vkDevice = static_cast<VansVKDevice*>(m_GraphicsDevice);
-	if (vkDevice == nullptr || !vkDevice->GetDrawInstanceArena().IsReady())
-	{
-		VANS_LOG_ERROR("[VansScene] Cannot update object descriptors before backend draw-instance resources are ready.");
-		return;
-	}
-	const VansVKBuffer& drawInstanceBuffer = vkDevice->GetDrawInstanceArena().GetBuffer();
-	auto* descManager = VansVKDescriptorManager::GetInstance();
-	descManager->BeginDescriptorUpdate();
-	for (std::uint32_t slot = 0; slot < m_ObjectDescriptorSets.size(); ++slot)
-	{
-		descManager->WriteBufferDescriptor(
-			m_ObjectDescriptorSets[slot],
-			OBJECT_BINDING_TRANSFORM_SSBO,
-			VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-			{{m_InstanceTransformDataBuffers.at(slot).GetNativeBuffer(), 0,
-				m_InstanceTransformDataBuffers.at(slot).GetBufferSize()}});
-		descManager->WriteBufferDescriptor(
-			m_ObjectDescriptorSets[slot],
-			OBJECT_BINDING_DRAW_INSTANCE_SSBO,
-			VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-			{{drawInstanceBuffer.GetNativeBuffer(), 0, drawInstanceBuffer.GetBufferSize()}});
-	}
-	descManager->CommitDescriptorUpdates();
+    auto* descriptors = VansVKDescriptorManager::GetInstance();
+    descriptors->BeginDescriptorUpdate();
+    for (std::size_t slot = 0; slot < m_ObjectDescriptorSets.size(); ++slot)
+    {
+        const auto& buffer = m_InstanceTransformDataBuffers[slot];
+        if (buffer.GetNativeBuffer())
+            descriptors->WriteBufferDescriptor(m_ObjectDescriptorSets[slot], OBJECT_BINDING_TRANSFORM_SSBO,
+                VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, {{buffer.GetNativeBuffer(), 0, buffer.GetBufferSize()}});
+    }
+    descriptors->CommitDescriptorUpdates();
 }
 
 bool VansGraphics::VansScene::GrowTransformBuffer(VkDevice& device, uint32_t newCapacity)
@@ -3220,37 +3191,15 @@ bool VansGraphics::VansScene::GrowTransformBuffer(VkDevice& device, uint32_t new
     };
     for (std::uint32_t frameSlot = 0; frameSlot < newBuffers.size(); ++frameSlot)
     {
-        VansVKBuffer& newBuffer = newBuffers[frameSlot];
-        if (!newBuffer.CreatVulkanBuffer(device, newSize, VK_FORMAT_R32_SFLOAT,
-            VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT |
-                VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
-        {
-            releaseNewBuffers();
-            return false;
-        }
-        const uint8_t* oldMapped = static_cast<const uint8_t*>(
-            m_InstanceTransformDataBuffers[frameSlot].GetMappedPtr());
-        for (uint32_t transformSlot : m_TransformSlotAllocator.GetActiveSlots())
-        {
-            const VkDeviceSize offset = static_cast<VkDeviceSize>(transformSlot) * sizeof(ModelDataStruct);
-            ModelDataStruct data{};
-            if (oldMapped)
-                std::memcpy(&data, oldMapped + offset, sizeof(ModelDataStruct));
-            if (!newBuffer.SetBufferData(&data, offset, sizeof(ModelDataStruct)))
-            {
-                releaseNewBuffers();
-                return false;
-            }
-        }
-        if (!newBuffer.PersistentMap())
+        const auto& old = m_InstanceTransformDataBuffers[frameSlot];
+        if (old.GetNativeBuffer() && !CreateTransformStorage(device, newBuffers[frameSlot], newSize, &old))
         {
             releaseNewBuffers();
             return false;
         }
     }
 
-    // Both old slot buffers remain valid until all GPU readers have retired.
+    // Old slot buffers remain valid until all GPU readers have retired.
     auto* vkDevice = dynamic_cast<VansVKDevice*>(m_GraphicsDevice);
     if (vkDevice == nullptr || !vkDevice->WaitForDevice())
     {

@@ -7,6 +7,7 @@
 #include "../VulkanCore/VansRenderPass.h"
 #include "../VulkanCore/VansShader.h"
 #include "../VulkanCore/VansTexture.h"
+#include "../VulkanCore/VansVKDevice.h"
 #include "../VulkanCore/VansVKCommandBuffer.h"
 #include "../VulkanCore/VansVKDescriptorManager.h"
 #include "../../Util/VansLog.h"
@@ -30,13 +31,14 @@ bool VansRainRenderSystem::Initialize(VansScene& scene)
 	m_StreakSourceShader = programs.FindGraphicsShader("RainStreakSource");
 	m_SplashSourceShader = programs.FindGraphicsShader("RainSplashSource");
 	m_SurfaceRippleShader = programs.FindComputeShader("SurfaceWeatherRipple");
-	if (!m_StreakShader || !m_SplashShader || !m_StreakSourceShader || !m_SplashSourceShader || !m_SurfaceRippleShader)
+	auto* device = scene.GetRuntimeResourceDevice();
+	if (!m_StreakShader || !m_SplashShader || !m_SurfaceRippleShader ||
+		(device && device->GetShaderTarget().features.capture && (!m_StreakSourceShader || !m_SplashSourceShader)))
 	{
 		VANS_LOG_ERROR("[Rain] Precipitation shaders are unavailable");
 		Shutdown();
 		return false;
 	}
-	auto* device = scene.GetRuntimeResourceDevice();
 	if (device == nullptr || !m_SurfaceRippleImage.CreateVulkanImage(
 		device->GetLogicDevice(), { SurfaceRippleResolution, SurfaceRippleResolution, 1 },
 		VK_FORMAT_R16G16B16A16_SFLOAT, 1, 1, VK_IMAGE_TYPE_2D,

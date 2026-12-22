@@ -369,7 +369,7 @@ bool VansRuntimeHost::OpenWindow(int width, int height, const char* title)
 	const auto framebuffer = m_Window->GetFramebufferSize();
 	auto device = std::make_unique<VansGraphics::VansVKDevice>(
 		VkExtent2D{static_cast<uint32_t>(framebuffer.width), static_cast<uint32_t>(framebuffer.height)}, m_Window.get(),
-		VansGraphics::VansPresentationMode::Window, false, m_PresentMode);
+		VansGraphics::VansPresentationMode::Window, false, m_PresentMode, m_RenderSettings.startupResources);
 	if (!device->IsInitialized())
 		return Fail("Vulkan device initialization failed");
 	std::string settingsError;
@@ -390,6 +390,8 @@ bool VansRuntimeHost::OpenWindow(int width, int height, const char* title)
 	m_Device = std::move(device);
 	::m_GraphicsDevice = m_Device.get();
 	m_Scene = std::make_unique<VansGraphics::VansScene>();
+	// The registry resolves optional world shadow programs before the first render pass.
+	m_Scene->SetStartupResources(m_RenderSettings.startupResources);
 	m_Scene->GetReflectionProbeSystem()->SetContentIO(m_Services.ContentIO());
 	m_Device->SetTextureStreamingIO(m_Services.ContentIO());
 	::m_Scene = m_Scene.get();
@@ -528,8 +530,9 @@ void VansRuntimeHost::UpdateViewport()
 bool VansRuntimeHost::LoadCurrentScene()
 {
 	EndProfileFrame();
-	if (m_ProfileCapture)
-		m_ProfileCapture->PrepareFrame(false, std::chrono::steady_clock::now());
+#if VANS_PROFILER_ENABLED
+	if (m_ProfileCapture) m_ProfileCapture->PrepareFrame(false, std::chrono::steady_clock::now());
+#endif
 	if (!IsGraphicsReady() || !m_Scene || !m_Device)
 		return Fail("Runtime window/graphics are not initialized");
 	if (m_LoadedScene.empty())
@@ -754,14 +757,14 @@ void VansRuntimeHost::Shutdown()
 	if (!rollback && !IsProjectReady()) return;
 	m_State = VansRuntimeLifecycleState::Stopping;
 	EndProfileFrame();
+#if VANS_PROFILER_ENABLED
 	if (m_ProfileCapture)
 	{
 		if(m_RenderSystem)m_ProfileCapture->DumpIncomplete(*m_RenderSystem);
 		m_ProfileCapture.reset();
-#if VANS_PROFILER_ENABLED
 		Vans::VansProfiler::Get().SetCaptureEnabled(false);
-#endif
 	}
+#endif
 	if (m_Window) ReleaseGraphics(true);
 	m_Diagnostics.clear();
 	m_LoadedScene.clear();

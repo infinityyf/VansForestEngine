@@ -1,5 +1,6 @@
 #pragma once
 
+#include "VansRenderBootstrapSettings.h"
 #include <cstdint>
 #include <filesystem>
 #include <functional>
@@ -19,6 +20,10 @@ namespace VansGraphics
     {
         bool rayTracing = false;
         bool screenProbeRayQuery = false;
+        bool depthOfField = true;
+        bool debugPreviews = true;
+        VansSceneFeatures features{};
+        VansLightingFeatures lightingFeatures{};
     };
 
     // A Windows distribution serves both device paths. The running device
@@ -42,7 +47,7 @@ namespace VansGraphics
         const std::filesystem::path& sourceFolder, const std::vector<std::filesystem::path>& explicitFiles,
         const std::filesystem::path& includeRoot, const std::filesystem::path& artifactRoot,
         Vans::VansShaderArtifactSelection& selection, std::string& error,
-        std::vector<std::filesystem::path>* sourceInputs = nullptr);
+        std::vector<std::filesystem::path>* sourceInputs = nullptr, const std::vector<std::string>& featureDefines = {});
 
     bool PrepareBuiltInShaderArtifacts(const std::filesystem::path& engineRoot,
         const std::filesystem::path& artifactRoot, VansShaderTargetCapabilities target,

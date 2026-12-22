@@ -28,6 +28,21 @@ namespace
 		VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT |
 		VK_IMAGE_USAGE_TRANSFER_DST_BIT;
 
+	VkDescriptorImageInfo Sampled(VansVKImage& image)
+	{
+		return {image.GetSampler(), image.GetImageView(), VK_IMAGE_LAYOUT_GENERAL};
+	}
+
+	bool CreateLut(VkDevice device, VansVKImage& image, const char* name, VkExtent3D extent,
+		VkImageType type = VK_IMAGE_TYPE_2D)
+	{
+		if (!image.CreateVulkanImage(device, extent, VK_FORMAT_R16G16B16A16_SFLOAT, 1, 1, type,
+			AtmosphereImageUsage, VK_SAMPLE_COUNT_1_BIT, false, false, true, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE))
+			return false;
+		image.SetAllocationDiagnosticName(name);
+		return true;
+	}
+
 	glm::vec3 ToVec3(const std::array<float, 3>& value)
 	{
 		return { value[0], value[1], value[2] };
@@ -108,6 +123,7 @@ bool VansAtmosphereSystem::Initialize(
 	m_Device = &device;
 	m_Scene = &scene;
 	m_Quality = quality;
+	m_PhysicalSky = scene.IsPhysicalSkyEnabled();
 	m_RenderWidth = renderWidth;
 	m_RenderHeight = renderHeight;
 
@@ -119,16 +135,19 @@ bool VansAtmosphereSystem::Initialize(
 		return false;
 	}
 
-	m_TransmittanceShader = VansShaderManager::Get().FindComputeShader("AtmosphereTransmittance");
-	m_MultiScatteringShader = VansShaderManager::Get().FindComputeShader("AtmosphereMultiScattering");
-	m_SkyViewShader = VansShaderManager::Get().FindComputeShader("AtmosphereSkyView");
-	m_AerialPerspectiveShader = VansShaderManager::Get().FindComputeShader("AtmosphereAerialPerspective");
-	if (!m_TransmittanceShader || !m_MultiScatteringShader || !m_SkyViewShader ||
-		!m_AerialPerspectiveShader)
+	if (m_PhysicalSky)
 	{
-		VANS_LOG_ERROR("[Atmosphere] Required compute shaders are not registered");
-		Shutdown();
-		return false;
+		m_TransmittanceShader = VansShaderManager::Get().FindComputeShader("AtmosphereTransmittance");
+		m_MultiScatteringShader = VansShaderManager::Get().FindComputeShader("AtmosphereMultiScattering");
+		m_SkyViewShader = VansShaderManager::Get().FindComputeShader("AtmosphereSkyView");
+		m_AerialPerspectiveShader = VansShaderManager::Get().FindComputeShader("AtmosphereAerialPerspective");
+		if (!m_TransmittanceShader || !m_MultiScatteringShader || !m_SkyViewShader ||
+			!m_AerialPerspectiveShader)
+		{
+			VANS_LOG_ERROR("[Atmosphere] Required compute shaders are not registered");
+			Shutdown();
+			return false;
+		}
 	}
 
 	// 所有可选介质都使用有物理含义的中性资源，禁止空 descriptor。
@@ -172,9 +191,9 @@ bool VansAtmosphereSystem::Initialize(
 	transparentCloud.float32[3] = 1.0f;
 	VkClearColorValue white{};
 	white.float32[0] = white.float32[1] = white.float32[2] = white.float32[3] = 1.0f;
-	clearNeutral(m_NeutralCloudShadow, 1u, white);
-	clearNeutral(m_NeutralCloudResult, 1u, transparentCloud);
-	clearNeutral(m_NeutralLocalMedia, 1u, black);
+	clearNeutral(m_White2D, 1u, white);
+	clearNeutral(m_Black2D, 1u, transparentCloud);
+	clearNeutral(m_Zero3D, 1u, black);
 	if (!commandBuffer.EndCommandBufferRecord() ||
 		!VansVKCommandBuffer::SubmitCommands(
 			device.GetGraphicsQueue(),
@@ -211,57 +230,34 @@ bool VansAtmosphereSystem::CreateStaticResources()
 			return false;
 	}
 
-	if (!m_TransmittanceLut.CreateVulkanImage(
-		device,
-		{ m_Quality.transmittanceWidth, m_Quality.transmittanceHeight, 1 },
-		VK_FORMAT_R16G16B16A16_SFLOAT,
-		1, 1, VK_IMAGE_TYPE_2D, AtmosphereImageUsage,
-		VK_SAMPLE_COUNT_1_BIT, false, false, true,
-		VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE))
-		return false;
-	if (!m_MultiScatteringLut.CreateVulkanImage(
-		device,
-		{ m_Quality.multiScatteringWidth, m_Quality.multiScatteringHeight, 1 },
-		VK_FORMAT_R16G16B16A16_SFLOAT,
-		1, 1, VK_IMAGE_TYPE_2D, AtmosphereImageUsage,
-		VK_SAMPLE_COUNT_1_BIT, false, false, true,
-		VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE))
-		return false;
-	if (!m_NeutralCloudShadow.CreateVulkanImage(
-		device, { 1, 1, 1 }, VK_FORMAT_R16G16B16A16_SFLOAT,
-		1, 1, VK_IMAGE_TYPE_2D,
-		VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-		VK_SAMPLE_COUNT_1_BIT, false, false, true,
-		VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE))
-		return false;
-	if (!m_NeutralCloudResult.CreateVulkanImage(
-		device, { 1, 1, 1 }, VK_FORMAT_R16G16B16A16_SFLOAT,
-		1, 1, VK_IMAGE_TYPE_2D,
-		VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-		VK_SAMPLE_COUNT_1_BIT, false, false, true,
-		VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE))
-		return false;
-	return m_NeutralLocalMedia.CreateVulkanImage(
-		device, { 1, 1, 1 }, VK_FORMAT_R16G16B16A16_SFLOAT,
-		1, 1, VK_IMAGE_TYPE_3D,
-		VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
-		VK_SAMPLE_COUNT_1_BIT, false, false, true,
-		VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
+	const auto neutral = [&](VansVKImage& image, VkImageType type) {
+		return image.CreateVulkanImage(device, {1, 1, 1}, VK_FORMAT_R16G16B16A16_SFLOAT,
+			1, 1, type, VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT,
+			VK_SAMPLE_COUNT_1_BIT, false, false, true, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
+	};
+	if (!neutral(m_White2D, VK_IMAGE_TYPE_2D) || !neutral(m_Black2D, VK_IMAGE_TYPE_2D) ||
+		!neutral(m_Zero3D, VK_IMAGE_TYPE_3D)) return false;
+	if (!m_PhysicalSky) return true;
+	const auto& q = m_Quality;
+	return CreateLut(device, m_TransmittanceLut, "Atmosphere/PhysicalSky/Transmittance",
+		{q.transmittanceWidth, q.transmittanceHeight, 1}) &&
+		CreateLut(device, m_MultiScatteringLut, "Atmosphere/PhysicalSky/MultiScattering",
+			{q.multiScatteringWidth, q.multiScatteringHeight, 1});
 }
 
 VkDescriptorImageInfo VansAtmosphereSystem::GetNeutralCloudShadowDescriptor()
 {
-	return { m_NeutralCloudShadow.GetSampler(), m_NeutralCloudShadow.GetImageView(), VK_IMAGE_LAYOUT_GENERAL };
+	return Sampled(m_White2D);
 }
 
 VkDescriptorImageInfo VansAtmosphereSystem::GetNeutralCloudResultDescriptor()
 {
-	return { m_NeutralCloudResult.GetSampler(), m_NeutralCloudResult.GetImageView(), VK_IMAGE_LAYOUT_GENERAL };
+	return Sampled(m_Black2D);
 }
 
 VkDescriptorImageInfo VansAtmosphereSystem::GetNeutralLocalMediaDescriptor()
 {
-	return { m_NeutralLocalMedia.GetSampler(), m_NeutralLocalMedia.GetImageView(), VK_IMAGE_LAYOUT_GENERAL };
+	return Sampled(m_Zero3D);
 }
 
 bool VansAtmosphereSystem::CreateViewResources()
@@ -270,44 +266,21 @@ bool VansAtmosphereSystem::CreateViewResources()
 		return false;
 	m_AerialWidth = DivideRoundUp(m_RenderWidth, m_Quality.farAerialTileSize);
 	m_AerialHeight = DivideRoundUp(m_RenderHeight, m_Quality.farAerialTileSize);
-	VkDevice device = m_Device->GetLogicDevice();
-	if (!m_SkyViewLut.CreateVulkanImage(
-		device,
-		{ m_Quality.skyViewWidth, m_Quality.skyViewHeight, 1 },
-		VK_FORMAT_R16G16B16A16_SFLOAT,
-		1, 1, VK_IMAGE_TYPE_2D, AtmosphereImageUsage,
-		VK_SAMPLE_COUNT_1_BIT, false, false, true,
-		VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE))
-		return false;
-	if (!m_AerialScattering.CreateVulkanImage(
-		device,
-		{ m_AerialWidth, m_AerialHeight, m_Quality.farAerialSlices },
-		VK_FORMAT_R16G16B16A16_SFLOAT,
-		1, 1, VK_IMAGE_TYPE_3D, AtmosphereImageUsage,
-		VK_SAMPLE_COUNT_1_BIT, false, false, true,
-		VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE))
-		return false;
-	if (!m_AerialClearScattering.CreateVulkanImage(
-		device,
-		{ m_AerialWidth, m_AerialHeight, m_Quality.farAerialSlices },
-		VK_FORMAT_R16G16B16A16_SFLOAT,
-		1, 1, VK_IMAGE_TYPE_3D, AtmosphereImageUsage,
-		VK_SAMPLE_COUNT_1_BIT, false, false, true,
-		VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE))
-		return false;
-	return m_AerialOpticalDepth.CreateVulkanImage(
-		device,
-		{ m_AerialWidth, m_AerialHeight, m_Quality.farAerialSlices },
-		VK_FORMAT_R16G16B16A16_SFLOAT,
-		1, 1, VK_IMAGE_TYPE_3D, AtmosphereImageUsage,
-		VK_SAMPLE_COUNT_1_BIT, false, false, true,
-		VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
+	if (!m_PhysicalSky) return true;
+	const auto device = m_Device->GetLogicDevice();
+	const VkExtent3D volume{m_AerialWidth, m_AerialHeight, m_Quality.farAerialSlices};
+	return CreateLut(device, m_SkyViewLut, "Atmosphere/PhysicalSky/SkyView",
+		{m_Quality.skyViewWidth, m_Quality.skyViewHeight, 1}) &&
+		CreateLut(device, m_AerialScattering, "Atmosphere/PhysicalSky/AerialScattering", volume, VK_IMAGE_TYPE_3D) &&
+		CreateLut(device, m_AerialClearScattering, "Atmosphere/PhysicalSky/AerialClearScattering", volume, VK_IMAGE_TYPE_3D) &&
+		CreateLut(device, m_AerialOpticalDepth, "Atmosphere/PhysicalSky/AerialOpticalDepth", volume, VK_IMAGE_TYPE_3D);
 }
 
 bool VansAtmosphereSystem::CreateDescriptorResources()
 {
 	if (!m_Scene)
 		return false;
+		if (!m_PhysicalSky) return true;
 	auto* descriptors = VansVKDescriptorManager::GetInstance();
 	std::vector<VkDescriptorSet> sets;
 	if (!VansDescriptorSetLayoutFactory::CreateAndAllocate_Atmosphere(
@@ -347,7 +320,7 @@ bool VansAtmosphereSystem::SelectFrameGlobalDescriptorSet(
 
 VkDescriptorImageInfo VansAtmosphereSystem::GetClearAerialScatteringDescriptor()
 {
-    return { m_AerialClearScattering.GetSampler(), m_AerialClearScattering.GetImageView(), VK_IMAGE_LAYOUT_GENERAL };
+    return Sampled(m_PhysicalSky ? m_AerialClearScattering : m_Zero3D);
 }
 
 void VansAtmosphereSystem::BindGlobalDescriptors(
@@ -369,29 +342,19 @@ void VansAtmosphereSystem::BindGlobalDescriptors(
 	descriptors->WriteBufferDescriptor(globalSet, GLOBAL_BINDING_ATMOSPHERE_FRAME_UBO,
 		VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
 		{{ m_FrameParamsBuffers.at(slot).GetNativeBuffer(), 0, sizeof(VansAtmosphereFrameParamsGPU) }});
-	descriptors->WriteImageDescriptor(globalSet, GLOBAL_BINDING_TRANSMITTANCE_LUT,
-		VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-		{{ m_TransmittanceLut.GetSampler(), m_TransmittanceLut.GetImageView(), VK_IMAGE_LAYOUT_GENERAL }});
-	descriptors->WriteImageDescriptor(globalSet, GLOBAL_BINDING_MULTI_SCATTERING_LUT,
-		VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-		{{ m_MultiScatteringLut.GetSampler(), m_MultiScatteringLut.GetImageView(), VK_IMAGE_LAYOUT_GENERAL }});
-	descriptors->WriteImageDescriptor(globalSet, GLOBAL_BINDING_SKY_VIEW_LUT,
-		VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-		{{ m_SkyViewLut.GetSampler(), m_SkyViewLut.GetImageView(), VK_IMAGE_LAYOUT_GENERAL }});
-	descriptors->WriteImageDescriptor(globalSet, GLOBAL_BINDING_AERIAL_SCATTERING,
-		VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-		{{ m_AerialScattering.GetSampler(), m_AerialScattering.GetImageView(), VK_IMAGE_LAYOUT_GENERAL }});
-	descriptors->WriteImageDescriptor(globalSet, GLOBAL_BINDING_AERIAL_OPTICAL_DEPTH,
-		VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-		{{ m_AerialOpticalDepth.GetSampler(), m_AerialOpticalDepth.GetImageView(), VK_IMAGE_LAYOUT_GENERAL }});
-	descriptors->WriteImageDescriptor(globalSet, GLOBAL_BINDING_CLOUD_SHADOW,
-		VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, { cloudShadow });
-	descriptors->WriteImageDescriptor(globalSet, GLOBAL_BINDING_CLOUD_RESULT,
-		VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, { cloudResult });
-	descriptors->WriteImageDescriptor(globalSet, GLOBAL_BINDING_LOCAL_MEDIA_SCATTERING,
-		VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, { localScattering });
-	descriptors->WriteImageDescriptor(globalSet, GLOBAL_BINDING_LOCAL_MEDIA_OPTICAL_DEPTH,
-		VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, { localOpticalDepth });
+	const auto bind = [&](uint32_t binding, VkDescriptorImageInfo input) {
+		descriptors->WriteImageDescriptor(globalSet, binding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, {input});
+	};
+	// Disabled sky contributes zero radiance and optical depth, hence unit transmittance.
+	bind(GLOBAL_BINDING_TRANSMITTANCE_LUT, Sampled(m_PhysicalSky ? m_TransmittanceLut : m_White2D));
+	bind(GLOBAL_BINDING_MULTI_SCATTERING_LUT, Sampled(m_PhysicalSky ? m_MultiScatteringLut : m_Black2D));
+	bind(GLOBAL_BINDING_SKY_VIEW_LUT, Sampled(m_PhysicalSky ? m_SkyViewLut : m_Black2D));
+	bind(GLOBAL_BINDING_AERIAL_SCATTERING, Sampled(m_PhysicalSky ? m_AerialScattering : m_Zero3D));
+	bind(GLOBAL_BINDING_AERIAL_OPTICAL_DEPTH, Sampled(m_PhysicalSky ? m_AerialOpticalDepth : m_Zero3D));
+	bind(GLOBAL_BINDING_CLOUD_SHADOW, cloudShadow);
+	bind(GLOBAL_BINDING_CLOUD_RESULT, cloudResult);
+	bind(GLOBAL_BINDING_LOCAL_MEDIA_SCATTERING, localScattering);
+	bind(GLOBAL_BINDING_LOCAL_MEDIA_OPTICAL_DEPTH, localOpticalDepth);
 	descriptors->CommitDescriptorUpdates();
 }
 
@@ -451,7 +414,7 @@ void VansAtmosphereSystem::UploadEnvironmentParameters(std::uint64_t frameIndex,
 			fog.mainLightVolumetricScale,
 			fog.receiveCloudShadows ? 1.0f : 0.0f, 0.0f, 0.0f);
 		params.featureFlags = glm::uvec4(
-			physical.enabled ? 1u : 0u,
+			m_PhysicalSky && physical.enabled ? 1u : 0u,
 			fog.enabled ? 1u : 0u,
 			static_cast<std::uint32_t>((std::min)(
 				physical.celestialBodies.size(),
@@ -526,11 +489,11 @@ VansAtmosphereFrameParamsGPU VansAtmosphereSystem::BuildFrameParameters(
 bool VansAtmosphereSystem::GetSkyCaptureInputs(const glm::dvec3& referencePosition,
     const VansAtmosphereLightingFrame& lighting, SkyCaptureInputs& inputs)
 {
-	if (!m_HasUploadedStaticParams || !m_TransmittanceReady || !m_MultiScatteringReady) return false;
+	if (!m_HasUploadedStaticParams || (m_PhysicalSky && (!m_TransmittanceReady || !m_MultiScatteringReady))) return false;
 	inputs.atmosphere = m_LastUploadedStaticParams;
 	inputs.frame = BuildFrameParameters(referencePosition, 0, lighting);
-	inputs.transmittance = {m_TransmittanceLut.GetSampler(), m_TransmittanceLut.GetImageView(), VK_IMAGE_LAYOUT_GENERAL};
-	inputs.multiScattering = {m_MultiScatteringLut.GetSampler(), m_MultiScatteringLut.GetImageView(), VK_IMAGE_LAYOUT_GENERAL};
+	inputs.transmittance = Sampled(m_PhysicalSky ? m_TransmittanceLut : m_White2D);
+	inputs.multiScattering = Sampled(m_PhysicalSky ? m_MultiScatteringLut : m_Black2D);
 	return true;
 }
 
@@ -585,13 +548,9 @@ void VansAtmosphereSystem::BarrierForSampling(
 		{}, {}, { barrier });
 }
 
-bool VansAtmosphereSystem::RecordStaticLutUpdates(
-	VansVKCommandBuffer& commandBuffer,
-	std::uint64_t frameIndex, const VansAtmosphereLightingFrame& lighting)
+bool VansAtmosphereSystem::RecordStaticLutUpdates(VansVKCommandBuffer& commandBuffer)
 {
-	if (!m_Initialized || m_GlobalSet == VK_NULL_HANDLE)
-		return false;
-	UploadEnvironmentParameters(frameIndex, lighting);
+    if (!m_PhysicalSky || !m_Initialized || m_GlobalSet == VK_NULL_HANDLE) return false;
 	const std::vector<VkDescriptorSetLayout> layouts = {
 		m_Scene->GetGlobalDescriptorSetLayout(), m_PassLayout
 	};
@@ -740,9 +699,9 @@ void VansAtmosphereSystem::Shutdown()
 	DestroyViewResources();
 	m_TransmittanceLut.DestroyVulkanImage(device);
 	m_MultiScatteringLut.DestroyVulkanImage(device);
-	m_NeutralCloudShadow.DestroyVulkanImage(device);
-	m_NeutralCloudResult.DestroyVulkanImage(device);
-	m_NeutralLocalMedia.DestroyVulkanImage(device);
+	m_White2D.DestroyVulkanImage(device);
+	m_Black2D.DestroyVulkanImage(device);
+	m_Zero3D.DestroyVulkanImage(device);
 	for (std::size_t slot = 0; slot < m_FrameParamsBuffers.size(); ++slot)
 	{
 		if (m_StaticParamsBufferCreated[slot])

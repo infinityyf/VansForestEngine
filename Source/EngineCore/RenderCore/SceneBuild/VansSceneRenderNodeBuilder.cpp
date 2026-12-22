@@ -362,6 +362,8 @@ bool VansSceneRenderNodeBuilder::ApplyMaterialOverride(VansScene& scene,
             node->m_ParentEntityGuid = previous->m_ParentEntityGuid;
             node->m_RenderLayer = previous->m_RenderLayer;
             node->SetGroundWeatherEffects(previous->m_GroundWeatherEffects);
+            node->SetInstanceRefractionGlitch(previous->HasInstanceRefractionGlitch());
+            node->SetInstanceGlitchStrength(previous->InstanceGlitchStrength());
             node->SetDecalReceiverId(previous->m_DecalReceiverId);
             node->SetDecalMinimumNormalDot(previous->m_DecalMinimumNormalDot);
             node->SetRayTracingEnabled(after.rayTracingMode != "disabled" && !IsTransparentMaterial(*material));

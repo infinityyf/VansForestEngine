@@ -116,6 +116,7 @@ bool RunOfficeMaleLocalAnimatorProjectContract(const std::string&, const std::st
 #include "../EngineCore/RenderCore/UpscalingCore/VansUpscaleResolutionPolicy.h"
 #include "../EngineCore/RenderCore/UpscalingCore/VansTemporalJitterSequence.h"
 #include "../EngineCore/RenderCore/VansShaderManager.h"
+#include "../EngineCore/RenderCore/VansShaderPrograms.h"
 #include "../EngineCore/RenderCore/VansGraphicsDevice.h"
 #include "../EngineCore/RenderCore/VansCamera.h"
 #include "../EngineCore/RenderCore/VansMainCameraVisibility.h"
@@ -28435,20 +28436,13 @@ bool TestAtmosphereMathAndDataContract()
 	atmosphereFeatures.hasRainPrecipitation = true;
 	VansRenderPassCatalog::BuildCompatibilityFramePlan(
 		atmosphereFramePlan, atmosphereFeatures, 1u, false);
-	const VansRenderPassNodeDesc* localMedia =
-		atmosphereFramePlan.FindPass(VansRenderPassNames::LocalMedia);
-	const VansRenderPassNodeDesc* volumetricCloud =
-		atmosphereFramePlan.FindPass(VansRenderPassNames::VolumetricCloud);
-	const VansRenderPassNodeDesc* atmosphereViewLuts =
-		atmosphereFramePlan.FindPass(VansRenderPassNames::AtmosphereViewLuts);
-	const VansRenderPassNodeDesc* atmosphereComposite =
-		atmosphereFramePlan.FindPass(VansRenderPassNames::SceneMediaBackgroundResolve);
-	const VansRenderPassNodeDesc* waterComposite =
-		atmosphereFramePlan.FindPass(VansRenderPassNames::WaterCompositePreAtmosphere);
-	const VansRenderPassNodeDesc* rainPrecipitation =
-		atmosphereFramePlan.FindPass(VansRenderPassNames::RainPrecipitation);
-	const VansRenderPassNodeDesc* transparentPostProcess =
-		atmosphereFramePlan.FindPass(VansRenderPassNames::TransparentPostProcess);
+	const auto* localMedia = atmosphereFramePlan.FindPass(VansRenderPassNames::LocalMedia);
+	const auto* volumetricCloud = atmosphereFramePlan.FindPass(VansRenderPassNames::VolumetricCloud);
+	const auto* atmosphereViewLuts = atmosphereFramePlan.FindPass(VansRenderPassNames::AtmosphereViewLuts);
+	const auto* atmosphereComposite = atmosphereFramePlan.FindPass(VansRenderPassNames::SceneMediaBackgroundResolve);
+	const auto* waterComposite = atmosphereFramePlan.FindPass(VansRenderPassNames::WaterCompositePreAtmosphere);
+	const auto* rainPrecipitation = atmosphereFramePlan.FindPass(VansRenderPassNames::RainPrecipitation);
+	const auto* transparentPostProcess = atmosphereFramePlan.FindPass(VansRenderPassNames::TransparentPostProcess);
 	const auto hasAccess = [](const std::vector<VansRenderResourceAccess>& accesses,
 		const char* resourceName, VansRenderResourceUsage usage)
 	{
@@ -28458,6 +28452,22 @@ bool TestAtmosphereMathAndDataContract()
 				return access.name == resourceName && access.usage == usage;
 			});
 	};
+    for (bool async : {false, true})
+    {
+        auto flags = atmosphereFeatures;
+        flags.physicalSkyEnabled = false;
+        VansRenderFramePlan plan;
+        VansRenderPassCatalog::BuildCompatibilityFramePlan(plan, flags, 1u, async);
+        const auto* media = plan.FindPass(VansRenderPassNames::SceneMediaBackgroundResolve);
+        const auto* local = plan.FindPass(VansRenderPassNames::LocalMedia);
+        if (!Expect(!plan.FindPass(VansRenderPassNames::AtmosphereViewLuts) &&
+        	!plan.FindPass(VansRenderPassNames::AtmosphereStaticLuts) && local && media &&
+            !hasAccess(local->reads, "AtmosphereTransmittance", VansRenderResourceUsage::SampledRead) &&
+            !hasAccess(media->reads, "AtmosphereAerialScattering", VansRenderResourceUsage::SampledRead) &&
+            hasAccess(media->reads, "LocalMediaScattering", VansRenderResourceUsage::SampledRead) &&
+            hasAccess(media->writes, "SceneColor", VansRenderResourceUsage::StorageWrite),
+            "Disabling physical sky must preserve near media and scene composition")) return false;
+    }
 	if (!Expect(
 		atmosphereComposite != nullptr &&
 		atmosphereViewLuts != nullptr &&
@@ -29299,6 +29309,82 @@ bool TestAtmosphereMathAndDataContract()
 	}
 
 	Vans::VansProjectRenderSettingsData qualitySettings;
+	{
+		using namespace VansGraphics;
+		const auto& defaults = qualitySettings.startupResources.features;
+		if (!Expect(defaults.terrain && defaults.vegetation && defaults.pcg && defaults.water &&
+			qualitySettings.startupResources.automaticMipBias, "Legacy projects must retain the full render path")) return false;
+		for (unsigned mask = 0; mask < 64; ++mask)
+		{
+			VansShaderTargetCapabilities target{};
+			auto& l = target.lightingFeatures;
+			l = {bool(mask & 1), bool(mask & 2), bool(mask & 4), bool(mask & 8), bool(mask & 16), bool(mask & 32)};
+			for (auto set : {VansBuiltInShaderSet::Startup, VansBuiltInShaderSet::Package})
+			{
+				std::unordered_set<std::string> names;
+				VisitBuiltInShaderPrograms(target, set, [&](VansShaderEntry&& e) { names.insert(e.name); });
+				if (!Expect(names.count("Deferred") && names.count("DeferredThin") && names.count("TileLightBuild") &&
+					names.count("Cloth") == l.cloth && names.count("ClothShadow") == l.cloth && names.count("Skin") == l.skin &&
+					names.count("Subsurface") == l.subsurface && names.count("ReflectionProbeCapture") == l.localReflectionProbe &&
+					names.count("ClothProbeCapture") == (l.cloth && l.localReflectionProbe) &&
+					names.count("ReflectionProbePrefilter") == l.localReflectionProbe, "Lighting program selection")) return false;
+			}
+		}
+		for (unsigned mask = 0; mask < 64; ++mask)
+		{
+			VansShaderTargetCapabilities target{};
+			target.features = {bool(mask & 1), bool(mask & 2), bool(mask & 4), bool(mask & 8), bool(mask & 16), bool(mask & 32)};
+			const auto& enabled = target.features;
+			const auto& builtIns = Vans::VansBuiltInAssetCatalog::Entries(enabled.water);
+			const bool hasWaveNormal = std::any_of(builtIns.begin(), builtIns.end(), [](const auto& entry) {
+				return entry.runtimeAlias && std::string_view(entry.runtimeAlias) == "waterDetailWaveNormal";
+			});
+			if (!Expect(hasWaveNormal == enabled.water, "Built-in water texture selection is inconsistent")) return false;
+			for (const auto set : {VansBuiltInShaderSet::Startup, VansBuiltInShaderSet::Package})
+			{
+				std::unordered_set<std::string> programs;
+				VisitBuiltInShaderPrograms(target, set, [&](VansShaderEntry&& entry) { programs.insert(entry.name); });
+				if (!Expect(programs.count("WorldShadow") && programs.count("SceneMediaBackgroundResolve") &&
+					programs.count("TerrainWorldShadow") == enabled.terrain &&
+					programs.count("TerrainRvtFeedback") == enabled.terrain &&
+					programs.count("TerrainRvtDecalBake") == (enabled.terrain && enabled.pcg && enabled.decals) &&
+					programs.count("TerrainRvtDecalResolve") == (enabled.terrain && enabled.pcg && enabled.decals) &&
+					programs.count("TreeWorldShadow") == enabled.vegetation &&
+					programs.count("GrassCull") == enabled.vegetation &&
+					programs.count("SplineDecal") == (enabled.pcg && enabled.decals) &&
+                    programs.count("Decal") == enabled.decals && programs.count("HairVisibility") == enabled.hair &&
+                    programs.count("HairComposite") == enabled.hair && programs.count("CloudHairLightingPrefix") == enabled.hair &&
+					programs.count("WaterGBuffer") == enabled.water &&
+					programs.count("WaterWave") == enabled.water, "Optional shader group is inconsistent")) return false;
+			}
+			VansRenderFeatureFrameFlags flags{};
+			flags.hasWater = true;
+			flags.terrainEnabled = enabled.terrain;
+			flags.vegetationEnabled = enabled.vegetation;
+			flags.waterEnabled = enabled.water;
+			for (bool async : {false, true})
+			{
+				VansRenderFramePlan plan;
+				VansRenderPassCatalog::BuildCompatibilityFramePlan(plan, flags, 1u, async);
+				const auto active = [&](const char* name) {
+					const auto* pass = plan.FindPass(name);
+					return pass && pass->enabled;
+				};
+				if (!Expect(active(VansRenderPassNames::VegetationCompute) == enabled.vegetation &&
+					active(VansRenderPassNames::TerrainRvtFeedback) == enabled.terrain &&
+					active(VansRenderPassNames::WaterGBuffer) == enabled.water &&
+					active(VansRenderPassNames::SceneMediaBackgroundResolve), "Optional frame pass is inconsistent")) return false;
+			}
+		}
+	}
+	qualitySettings.startupResources.rayTracing = false;
+	qualitySettings.startupResources.lightingFeatures = {false, true, false, true, false, true};
+	qualitySettings.startupResources.depthOfField = false;
+	qualitySettings.startupResources.debugPreviews = false;
+	qualitySettings.startupResources.automaticMipBias = false;
+	qualitySettings.startupResources.features = {false, true, false, true, false, false};
+	qualitySettings.startupResources.cascadeResolution = 512;
+	qualitySettings.startupResources.textureStreamingBudgetMiB = 48;
 	qualitySettings.atmosphereQualitySettings.farAerialTileSize = 8u;
 	qualitySettings.nearMediaQualitySettings.farDistanceMeters = 2000.0f;
 	qualitySettings.nearMediaQualitySettings.historyWeight = 0.85f;
@@ -29329,6 +29415,17 @@ bool TestAtmosphereMathAndDataContract()
 	std::string qualityError;
 	if (!Expect(Vans::VansProjectSettingsJsonCodec::DecodeRenderSettings(
 		encodedQuality, decodedQuality, qualityWarnings, qualityError) &&
+		!decodedQuality.startupResources.rayTracing && !decodedQuality.startupResources.lightingFeatures.skin &&
+		decodedQuality.startupResources.lightingFeatures.cloth && !decodedQuality.startupResources.lightingFeatures.subsurface &&
+		decodedQuality.startupResources.lightingFeatures.foliageTransmission && !decodedQuality.startupResources.lightingFeatures.rectLight &&
+		decodedQuality.startupResources.lightingFeatures.localReflectionProbe &&
+		!decodedQuality.startupResources.depthOfField && !decodedQuality.startupResources.debugPreviews &&
+		!decodedQuality.startupResources.automaticMipBias &&
+		!decodedQuality.startupResources.features.terrain && decodedQuality.startupResources.features.vegetation &&
+		!decodedQuality.startupResources.features.pcg && decodedQuality.startupResources.features.water &&
+        !decodedQuality.startupResources.features.hair && !decodedQuality.startupResources.features.decals &&
+		decodedQuality.startupResources.cascadeResolution == 512 &&
+		decodedQuality.startupResources.textureStreamingBudgetMiB == 48 &&
 		decodedQuality.atmosphereQualitySettings.farAerialTileSize == 8u &&
 		std::abs(decodedQuality.nearMediaQualitySettings.historyWeight - 0.85f) <
 			1.0e-6f &&
@@ -29341,7 +29438,10 @@ bool TestAtmosphereMathAndDataContract()
 	{
 		return false;
 	}
-	return true;
+	auto invalid = encodedQuality;
+	invalid["startupResources"]["cascadeResolution"] = 513;
+	return Expect(!Vans::VansProjectSettingsJsonCodec::DecodeRenderSettings(
+		invalid, decodedQuality, qualityWarnings, qualityError), "Invalid shadow size accepted");
 }
 
 bool TestRecentProjectsPruningContract()

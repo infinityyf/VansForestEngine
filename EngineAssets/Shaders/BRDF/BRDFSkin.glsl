@@ -723,6 +723,7 @@ void CalculateDirectLight_Skin(BRDFData brdfData, float curvature,
 #endif
     }
 
+#ifndef VANS_NO_RECT_LIGHT
 #ifdef TILE_LIGHT
     for (TileLightIterator rck = GetTileRectLights(tileLightHdr); AdvanceTileLight(rck);)
     {
@@ -762,6 +763,7 @@ void CalculateDirectLight_Skin(BRDFData brdfData, float curvature,
         lightResult.directDiffuse  += rectD;
         lightResult.directSpecular += rectS;
     }
+#endif
 }
 
 #endif // BRDF_SKIN_INCLUDED

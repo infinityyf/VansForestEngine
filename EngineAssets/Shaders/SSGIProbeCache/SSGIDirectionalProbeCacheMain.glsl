@@ -254,9 +254,11 @@ void main()
 #else
             historySourceValid=historySurfaceValid && texelFetch(previousIdentity,previousCacheCoord,0).r==sourceIdentity;
 #endif
+#ifndef VANS_SHIPPING
             atomicAdd(directionalStatistics.anchors.x,1u);
             if(historySurfaceValid && !historySourceValid)atomicAdd(directionalStatistics.anchors.z,1u);
             if(!historySurfaceValid)atomicAdd(directionalStatistics.anchors.w,1u);
+#endif
         }
         else imageStore(outputIdentity,cache,uvec4(0));
     }
@@ -287,9 +289,11 @@ void main()
                 anchorPosition,anchorGeometry.xyz,shading,material,footprint,sourceIdentity);
         if(SSGI_LightingResponseAt(anchorPosition.xyz))historyTapMask=0u;
         historySourceValid=historyTapMask!=0u;
+#ifndef VANS_SHIPPING
         atomicAdd(directionalStatistics.anchors.x,1u);
         if(historySurfaceValid && !historySourceValid)atomicAdd(directionalStatistics.anchors.z,1u);
         if(!historySurfaceValid)atomicAdd(directionalStatistics.anchors.w,1u);
+#endif
     }
     else if(lane>=16u)receiverLobes[lane-16u]=GatherReceiverLobe(lane-16u,anchor,fullSize);
     barrier();
@@ -339,7 +343,7 @@ void main()
         imageStore(outputLeaves,ivec3(cache,31),uvec4(SSGI_PARTITION_INVALID));
     }
     uint leaf=partitionLeaves[min(lane,30u)];
-    uint packed=SSGI_PartitionPack(leaf,SSGI_PartitionJitter(directionalStatistics.identity.x,
+    uint packed=SSGI_PartitionPack(leaf,SSGI_PartitionJitter(SSGI_FRAME_SERIAL,
         uint(cache.y)*uint(imageSize(outputPartition).x)+uint(cache.x),leaf));
     vec3 direction=SSGI_PartitionDirectionMeasure(packed).xyz;
 #else
@@ -454,9 +458,11 @@ void main()
         bool uniformSignal = counts.w == 0u && (flags & 2u) == 0u;
         imageStore(outputPartition, ivec3(cache, 31), vec4(uniformSignal ? 1.0 : 0.0, 0.0, 0.0, 0.0));
 #endif
+#ifndef VANS_SHIPPING
         atomicAdd(directionalStatistics.directions.x,counts.x);atomicAdd(directionalStatistics.directions.y,counts.y);
         atomicAdd(directionalStatistics.directions.z,counts.z);atomicAdd(directionalStatistics.directions.w,counts.w);
         atomicAdd(directionalStatistics.anchors.y,rejects);
         if(worldStencil.sky)atomicAdd(directionalStatistics.reconstruction.w,counts.z);
+#endif
     }
 }

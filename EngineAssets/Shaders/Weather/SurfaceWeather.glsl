@@ -3,12 +3,15 @@
 
 #include "WeatherFrameData.glsl"
 
-layout(set = 0, binding = 42) uniform sampler2D surfaceWeatherRippleNormalSampler;
 
 const uint SurfaceWeatherWetFilmBit = 1u;
 const uint SurfaceWeatherPuddleBit = 2u;
 const uint SurfaceWeatherRippleBit = 4u;
 
+#ifdef VANS_NO_WEATHER
+vec3 SurfaceWeatherAddWaterRipple(vec3 worldNormal, vec2 worldXZ) { return worldNormal; }
+#else
+layout(set = 0, binding = 42) uniform sampler2D surfaceWeatherRippleNormalSampler;
 uint SurfaceWeatherHashCell(ivec2 cell, uint seed)
 {
     uvec2 bits = uvec2(cell);
@@ -80,6 +83,7 @@ vec3 SurfaceWeatherAddWaterRipple(vec3 worldNormal, vec2 worldXZ)
     perturbation -= baseNormal * dot(baseNormal, perturbation);
     return normalize(baseNormal + perturbation * rippleActive);
 }
+#endif
 
 void SurfaceWeatherApplyGround(
     inout vec3 albedo,
@@ -91,6 +95,9 @@ void SurfaceWeatherApplyGround(
     uint effects,
     out float puddleAmount)
 {
+#ifdef VANS_NO_WEATHER
+    puddleAmount = 0.0;
+#else
     float wetFilm = (effects & SurfaceWeatherWetFilmBit) != 0u
         ? clamp(surfaceWeatherFrame.state.z, 0.0, 1.0) : 0.0;
     puddleAmount = (effects & SurfaceWeatherPuddleBit) != 0u
@@ -115,6 +122,7 @@ void SurfaceWeatherApplyGround(
         waterNormal = normalize(mix(waterNormal, rippleNormal, rippleActive));
     }
     surfaceNormal = normalize(mix(originalNormal, waterNormal, puddleAmount));
+#endif
 }
 
 #endif

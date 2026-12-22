@@ -39,6 +39,7 @@ void ReconstructCloudInterval(
 	cloudOnlyOpticalDepth = 0.0;
 	cloudDistances = vec2(0.0);
 	reconstructionWeight = 0.0;
+#ifndef VANS_NO_CLOUDS
 	vec3 cloudTransmittance = vec3(0.0);
 	float cloudOnlyTransmittance = 0.0;
 	for (int y = 0; y < 2; ++y)
@@ -73,6 +74,7 @@ void ReconstructCloudInterval(
 	cloudOnlyOpticalDepth = -log(max(
 		cloudOnlyTransmittance * inverseWeight, 1.0e-6));
 	cloudDistances *= inverseWeight;
+#endif
 	reconstructionWeight = clamp(reconstructionWeight, 0.0, 1.0);
 }
 

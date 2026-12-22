@@ -10,7 +10,7 @@ namespace VansGraphics
     bool VansRenderPassManager::EnsureWorldShadowResources()
     {
         if (m_WorldShadowImage.GetImage()!=VK_NULL_HANDLE) return true;
-        constexpr auto size=VansWorldShadowCache::Resolution;
+        const auto size=m_WorldShadowResolution;
         if (!m_WorldShadowImage.CreateVulkanImage(m_LogicDevice,{size,size,1},VK_FORMAT_D32_SFLOAT,1,2,
             VK_IMAGE_TYPE_2D,VK_IMAGE_USAGE_DEPTH_STENCIL_ATTACHMENT_BIT|VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
             VK_SAMPLE_COUNT_1_BIT,false,false,true,VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE,true))
@@ -52,7 +52,9 @@ namespace VansGraphics
                 {{m_WorldShadowCastBuffers[slot].GetNativeBuffer(),0,sizeof(VansWorldShadowData)}});
         }
         descriptors->CommitDescriptorUpdates();++m_WorldShadowGeneration;
-        VANS_LOG("[WorldShadow] allocated 2048x2048 D32 layers=2 logicalBytes=33554432");return true;
+        m_WorldShadowImage.SetAllocationDiagnosticName("RenderTarget/Shadow/WorldCache");
+        VANS_LOG("[WorldShadow] allocated " << size << "x" << size << " D32 layers=2 logicalBytes=" << size*size*8ull);
+        return true;
     }
     void VansRenderPassManager::WriteWorldShadowData(uint32_t slot,const VansWorldShadowData& build,const VansWorldShadowData& sample)
     {
@@ -81,7 +83,7 @@ namespace VansGraphics
     void VansRenderPassManager::BeginWorldShadowTile(VansVKCommandBuffer& command,GlobalStateData& state,uint32_t layer,uint32_t tile)
     {
         BeginRenderPass(m_WorldShadowPass,command,state,layer);
-        constexpr auto tileSize=VansWorldShadowCache::Resolution/VansWorldShadowCache::TileSide;
+        const auto tileSize=m_WorldShadowResolution/VansWorldShadowCache::TileSide;
         VkRect2D rect{{int32_t(tile%VansWorldShadowCache::TileSide*tileSize),int32_t(tile/VansWorldShadowCache::TileSide*tileSize)},{tileSize,tileSize}};
         state.scissor=rect;command.SetScissor(0,{rect});
         VkClearAttachment clear{};clear.aspectMask=VK_IMAGE_ASPECT_DEPTH_BIT;clear.clearValue.depthStencil={1.f,0};

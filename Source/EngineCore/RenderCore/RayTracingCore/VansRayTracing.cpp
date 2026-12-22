@@ -1,4 +1,5 @@
 #include "VansRayTracing.h"
+#include "../VansRenderDiagnostics.h"
 #include "../VulkanCore/VansFrameSubmitOrchestrator.h"
 #include "../VulkanCore/VansGIFrameSubmission.h"
 #include "../../../../EngineAssets/Shaders/GI/GIProbeAtlasLayout.h"
@@ -514,7 +515,7 @@ void VansGraphics::VansRayTracing::InitializeSceneResources(VansVKDevice* device
     int blasMeshCount = geometry.vertexBindings.size();
     const auto& instanceData=geometry.instanceGeometry;
 	const auto& instanceMaterials=geometry.materials;
-	const auto& instanceGIEmission=geometry.emission;
+	const auto instanceGIEmission=geometry.PackEmission();
 
     m_State->hasHardwareGeometry = device->SupportsRayTracing() && blasMeshCount != 0 && !instanceData.empty();
     if (!device->SupportsRayTracing() || (!m_State->hasHardwareGeometry && !settings.world.enabled))
@@ -913,7 +914,7 @@ void VansGraphics::VansRayTracing::InitializeSceneResources(VansVKDevice* device
             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT), "Failed to allocate GI visibility origin history");
     }
 
-    if (!bakeScope)
+    if (kRenderDiagnostics && !bakeScope && device->GetShaderTarget().debugPreviews)
     {
         const auto* previewRegion = GetPreviewRegion(m_State->settings);
         auto previews = CreateGIPreviewTargets(*device, *commandBuffer,
@@ -983,7 +984,7 @@ void VansGraphics::VansRayTracing::InitializeSceneResources(VansVKDevice* device
         if (instanceMaterials[i].clothMaterialIndex != 0xffffffffu)
             m_State->m_ClothInstanceUpdates.push_back({i, instanceMaterials[i]});
 
-	if (instanceGIEmission.size() != instanceData.size())
+	if (geometry.emission.size() != instanceData.size())
 	{
 		throw std::runtime_error("[CreateRayTracingResource] TLAS GI emissive payload does not match TLAS instance count.");
 	}
@@ -1084,7 +1085,7 @@ void VansGraphics::VansRayTracing::InitializeSceneResources(VansVKDevice* device
     }
     CreateGIProbeStateDescriptorSets(device);
 
-    if (!bakeScope)
+    if (kRenderDiagnostics && !bakeScope && device->GetShaderTarget().debugPreviews)
     {
         m_State->m_GIRTPreviewShader = shaderManager.FindComputeShader("GIRTPreview");
         m_State->m_GIWorldPreviewShader = shaderManager.FindComputeShader("GIWorldPreview");
@@ -1150,7 +1151,8 @@ void VansGraphics::VansRayTracing::UpdateGISettings(VansVKDevice* device,
     const glm::uvec2 previewSize = previewRegion ? glm::uvec2(previewRegion->storageDimensions) : glm::uvec2(0);
     auto* oldPreview = m_State->m_GIRTPreviewTextures[0];
     const auto oldSize = oldPreview ? oldPreview->GetImage().GetImageCreateInfo().extent : VkExtent3D{};
-    const bool resizePreview = previewSize.x != oldSize.width || previewSize.y != oldSize.height;
+    const bool resizePreview = m_State->m_GIRTPreviewShader &&
+        (previewSize.x != oldSize.width || previewSize.y != oldSize.height);
     GIPreviewTargets newPreviews;
     std::shared_ptr<GIPreviewTargets> retiredPreviews;
     std::shared_ptr<uint64_t> retiredPreviewBytes;
@@ -2062,7 +2064,7 @@ void VansGraphics::VansRayTracing::BindGIPointLightData(uint32_t regionIndex)
     auto* rectEmission = m_Scene->GetRectLightRenderResources().EmissiveArray();
 	auto* sky = m_Scene->GetSkyLighting().Radiance();
 	if (region.visibilityAtlas == nullptr || region.irradianceAtlas == nullptr ||
-		rectEmission == nullptr || sky == nullptr)
+		(m_Scene->LightingFeatures().rectLight && !rectEmission) || sky == nullptr)
     {
         return;
     }
@@ -2118,10 +2120,13 @@ void VansGraphics::VansRayTracing::BindGIPointLightData(uint32_t regionIndex)
             m_State->m_ProbeScratch.hitAlbedoRoughnessResult.GetBufferSize()
         }});
 
-    auto& rectImage = rectEmission->GetImage();
-    descManager->WriteImageDescriptor(descriptorSet, GIPL_BINDING_RECT_EMISSIVE,
-        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-        {{rectImage.GetSampler(), rectImage.GetImageView(), rectImage.GetImageLayout()}});
+    if (rectEmission)
+    {
+        auto& rectImage = rectEmission->GetImage();
+        descManager->WriteImageDescriptor(descriptorSet, GIPL_BINDING_RECT_EMISSIVE,
+            VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+            {{rectImage.GetSampler(), rectImage.GetImageView(), rectImage.GetImageLayout()}});
+    }
 
 	auto& skyImage = sky->GetImage();
 	// Probe miss shading needs raw environment radiance.  The diffuse
@@ -2913,7 +2918,7 @@ void VansGraphics::VansRayTracing::CreateRayTraceDescriptorSets(VansVKDevice* de
 		10u,
 		VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
 		1,
-		VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR | queryStage,
+		VK_SHADER_STAGE_CLOSEST_HIT_BIT_KHR | VK_SHADER_STAGE_RAYGEN_BIT_KHR | queryStage,
 		nullptr
 	};
 

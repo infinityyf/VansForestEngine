@@ -160,7 +160,7 @@ struct VansVKRenderTexturePreview::Cache
         std::lock_guard<std::mutex> lock(mutex);
         status = { std::move(value), serial };
     }
-    bool Build(VansVKImage& source,const VansRenderTexturePreviewViewSpec& view,std::uint64_t generation,std::string& error)
+    bool Build(VansVKImage& source,const VansRenderTexturePreviewViewSpec& view,std::uint64_t generation,bool direct,std::string& error)
     {
         const auto& info=source.GetImageCreateInfo();
         const auto numericClass = ClassifyPreviewFormat(info.format);
@@ -170,7 +170,6 @@ struct VansVKRenderTexturePreview::Cache
         const auto scale=std::min(1.0,512.0/std::max(sw,sh));
         const auto width=std::max(1u,static_cast<std::uint32_t>(sw*scale)),height=std::max(1u,static_cast<std::uint32_t>(sh*scale));
         const bool copy=!(info.usage&VK_IMAGE_USAGE_SAMPLED_BIT);
-        const bool direct=DirectView(source,view);
         if(copy && !(info.usage&VK_IMAGE_USAGE_TRANSFER_SRC_BIT)) {error="Source usage disallows sampling and copying";return false;}
         const auto slots=device.GetEffectiveFramesInFlight();
         const std::uint64_t bytes=direct ? 0 : (std::uint64_t(width)*height*4+(copy ? std::uint64_t(sw)*sh*16*info.samples : 0))*slots;
@@ -236,7 +235,8 @@ public:
     {
         auto* device=dynamic_cast<VansVKDevice*>(&backend);
         if(!device || cache->retired.load(std::memory_order_acquire)) return nullptr;
-        auto* source=device->ResolveRuntimeRenderTexture(key,generation,view.previousFrame);
+        bool weightedKaris=false;
+        auto* source=device->ResolveRuntimeRenderTexture(key,generation,view.previousFrame,&weightedKaris);
         if(!source) {cache->SetStatus("missing, uninitialized, or generation changed");return nullptr;}
         const auto& sourceInfo=source->GetImageCreateInfo();
         if (view.layer>=sourceInfo.arrayLayers || view.mipLevel>=sourceInfo.mipLevels || view.mipLevel>=32)
@@ -259,9 +259,10 @@ public:
         {
             device->RetireAfterCurrentFrame([old=std::move(gpu)]{});
         }
+        const bool direct=!weightedKaris && DirectView(*source,view);
         if(!gpu || gpu->sourceWidth!=sw || gpu->sourceHeight!=sh || gpu->format!=create.format || gpu->samples!=create.samples ||
-            gpu->slots.size()!=device->GetEffectiveFramesInFlight() || gpu->copySource!=!(create.usage&VK_IMAGE_USAGE_SAMPLED_BIT) || gpu->direct!=DirectView(*source,view))
-        {std::string error;if(!cache->Build(*source,view,generation,error)){cache->SetStatus(error);return nullptr;}}
+            gpu->slots.size()!=device->GetEffectiveFramesInFlight() || gpu->copySource!=!(create.usage&VK_IMAGE_USAGE_SAMPLED_BIT) || gpu->direct!=direct)
+        {std::string error;if(!cache->Build(*source,view,generation,direct,error)){cache->SetStatus(error);return nullptr;}}
         auto& slot = gpu->slots.at(frameSlot);
         auto& logic=gpu->device;
         VansVKImage* sampled = gpu->copySource ? &slot.copy : source;
@@ -391,7 +392,7 @@ public:
         }
         const PreviewParameters parameters{
             {view.minimum,view.maximum,view.exposure,view.gamma},{static_cast<std::uint32_t>(view.channel==VansRenderTexturePreviewChannel::RGBA && (source->GetImageAspect()&VK_IMAGE_ASPECT_DEPTH_BIT) ? VansRenderTexturePreviewChannel::R : view.channel),view.opaque?1u:0u,sw,sh},
-            {gpu->width,gpu->height,static_cast<std::uint32_t>(create.samples),0}};
+            {gpu->width,gpu->height,static_cast<std::uint32_t>(create.samples),weightedKaris ? 1u : 0u}};
         command->DispatchCompute(*gpu->shader,(gpu->width+7)/8,(gpu->height+7)/8,1,{descriptorSet},&parameters,sizeof(parameters));
         Barrier(*device,slot.proxy,VK_IMAGE_LAYOUT_GENERAL,VK_IMAGE_LAYOUT_GENERAL,VK_ACCESS_SHADER_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT);
         if (!gpu->copySource && sampleLayout != VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL)

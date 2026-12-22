@@ -21,8 +21,8 @@ namespace VansGraphics
     class VansVKTransmissionGlass
     {
     public:
-        void InitializeAtIdle(VansRenderPassManager& passes, VansVKImage* ssrReflection);
-        void BindSharedTargetsAtIdle(VansRenderPassManager& passes, VansVKImage* ssrReflection);
+        void InitializeAtIdle(VansRenderPassManager& passes);
+        void BindSharedTargetsAtIdle(VansRenderPassManager& passes);
         void ReleaseAtIdle();
 
         VansTransmissionGlassBinding Binding(std::uint32_t slot) const;

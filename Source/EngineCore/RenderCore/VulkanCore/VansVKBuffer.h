@@ -63,7 +63,7 @@ namespace VansGraphics
 
 	public:
 
-		bool CreatVulkanBuffer(VkDevice& logical_device, VkDeviceSize size, VkFormat format, VkBufferUsageFlags usage, VkMemoryPropertyFlags memory_properties = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+		bool CreatVulkanBuffer(VkDevice& logical_device, VkDeviceSize size, VkFormat format, VkBufferUsageFlags usage, VkMemoryPropertyFlags memory_properties = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, const char* origin = __builtin_FUNCTION());
 
 		void DestroyVulkanBuffer(VkDevice& logical_device);
 		VansVKResourceLifetime::Lease RetainNativeResources() const

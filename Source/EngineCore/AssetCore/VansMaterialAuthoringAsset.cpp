@@ -242,6 +242,26 @@ bool ReadMaterialAuthoringAsset(
     return true;
 }
 
+VansMaterialAuthoringAsset MakeOpaquePbrVariant(const VansMaterialAuthoringAsset& source)
+{
+    VansMaterialAuthoringAsset result;
+    result.guid = source.guid;
+    result.textures = VansSerializedValue::Object({});
+    const auto copySlot = [&](const std::string& name, const VansSerializedValue& value) {
+        if (name == "basecolor" || name == "normal" || name == "roughness" || name == "ao")
+            SetSerializedObjectField(result.textures, name, value);
+    };
+    for (const auto& [name, value] : source.textures.objectFields) copySlot(name, value);
+    for (const auto& entry : source.textures.arrayItems)
+        if (const auto* ref = FindObjectField(entry, "texture")) copySlot(ReadSerializedStringField(entry, "slot"), *ref);
+    for (const auto& [name, value] : source.parameters.objectFields)
+        if (name == "albedo" || name == "roughness" || name == "ao" || name == "alphaCutoff")
+            SetSerializedObjectField(result.parameters, name, value);
+    if (ReadSerializedStringField(source.parameters, "alphaMode") == "mask")
+        SetSerializedObjectField(result.parameters, "alphaTest", VansSerializedValue::Bool(true));
+    return result;
+}
+
 VansSerializedValue WriteMaterialAuthoringAssetRoot(const VansMaterialAuthoringAsset& asset)
 {
     VansSerializedValue root = VansSerializedValue::Object({});

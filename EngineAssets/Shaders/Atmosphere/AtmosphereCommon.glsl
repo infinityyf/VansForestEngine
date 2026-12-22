@@ -55,10 +55,15 @@ layout(set = 0, binding = 28) uniform sampler2D atmosphereCloudResult;
 layout(set = 0, binding = 29) uniform sampler3D atmosphereLocalMediaScattering;
 layout(set = 0, binding = 30) uniform sampler3D atmosphereLocalMediaOpticalDepth;
 #include "NearMediaParams.glsl"
+#ifdef VANS_NO_CLOUDS
+#define CLOUD_PARAM(i) vec4(0.0)
+#else
 layout(set = 0, binding = 33, std140) uniform VolumetricCloudRuntimeParameters
 {
     vec4 cloudRuntimeParameters[16];
 } uVolumetricCloud;
+#define CLOUD_PARAM(i) uVolumetricCloud.cloudRuntimeParameters[i]
+#endif
 layout(set = 0, binding = 34) uniform sampler2D atmosphereCloudDepth;
 layout(set = 0, binding = 35) uniform sampler2D atmosphereCloudOpticalDepth;
 
@@ -414,12 +419,12 @@ bool AtmospherePreparedLightCelestialIrradiance(
 // 不再对已经积分的 optical depth 再次做指数缩放。
 float AtmosphereCloudShadowStrength()
 {
-    return clamp(uVolumetricCloud.cloudRuntimeParameters[1].z, 0.0, 1.0);
+    return clamp(CLOUD_PARAM(1).z, 0.0, 1.0);
 }
 
 float AtmosphereCloudAmbientOcclusionStrength()
 {
-    return clamp(uVolumetricCloud.cloudRuntimeParameters[15].z, 0.0, 1.0);
+    return clamp(CLOUD_PARAM(15).z, 0.0, 1.0);
 }
 
 vec3 AtmosphereCloudVisibility(
@@ -598,9 +603,9 @@ vec3 AtmospherePrimaryIrradiance()
 // map does not contain the depth needed for a partial cloud-column query.
 vec3 SampleAtmosphereCloudShadow(vec3 positionRelativeToCamera)
 {
-    float cloudDensity = uVolumetricCloud.cloudRuntimeParameters[0].w;
-    float cloudMinimumAltitude = uVolumetricCloud.cloudRuntimeParameters[0].y;
-    vec4 clipmap = uVolumetricCloud.cloudRuntimeParameters[14];
+    float cloudDensity = CLOUD_PARAM(0).w;
+    float cloudMinimumAltitude = CLOUD_PARAM(0).y;
+    vec4 clipmap = CLOUD_PARAM(14);
     if (cloudDensity <= 1.0e-7 || clipmap.w < 0.5 ||
         uAtmosphereFrame.atmosphereCelestialBodies[0].directionAndValidity.w <= 0.5)
         return vec3(1.0);
@@ -643,7 +648,7 @@ vec3 SampleAtmosphereCloudShadow(vec3 positionRelativeToCamera)
         float coverageMeters = mix(clipmap.x, clipmap.y, fraction);
         if (coverageMeters <= 0.0)
             continue;
-        float resolution = max(uVolumetricCloud.cloudRuntimeParameters[14].z, 1.0);
+        float resolution = max(CLOUD_PARAM(14).z, 1.0);
         float texelWorldMeters = 2.0 * coverageMeters / resolution;
         vec2 cameraTangentWorld = vec2(
             dot(cameraRadial, tangentX), dot(cameraRadial, tangentY));
@@ -666,7 +671,7 @@ vec3 SampleAtmosphereCloudShadow(vec3 positionRelativeToCamera)
     if (!levelValid[1])
         return levelVisibility[0];
     float crossFadeFraction = clamp(
-        uVolumetricCloud.cloudRuntimeParameters[15].y, 0.0, 0.5);
+        CLOUD_PARAM(15).y, 0.0, 0.5);
     float nearCoverage = clipmap.x;
     float blendStart = nearCoverage * (1.0 - crossFadeFraction);
     float blend = crossFadeFraction > 0.0

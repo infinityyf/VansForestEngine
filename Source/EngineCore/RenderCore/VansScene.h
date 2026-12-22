@@ -385,6 +385,7 @@ namespace VansGraphics
 
 
 	VansLightManager m_LightManager;
+	VansRenderStartupResources m_StartupResources;
 	VansRectLightRenderResources m_RectLightRenderResources;
 
 		VansMaterialManager m_MaterialManager;
@@ -646,6 +647,7 @@ namespace VansGraphics
 			VansRenderMutationBatch& mutations);
 		VansRenderProxyHandleAllocator m_RenderProxyHandleAllocator;
 		std::unordered_map<const VansRenderNode*, MainRenderProxyBinding> m_MainRenderProxyBindings;
+        std::unordered_set<const VansRenderNode*> m_RefractiveSources;
 		// 只在节点分桶、实体索引或 Render 组件结构变化时重建。RT 只读取帧快照。
 		std::vector<MainRenderProxySource> m_MainRenderProxySources;
 		std::uint64_t m_MainRenderProxyEntityRevision = 0;
@@ -979,28 +981,16 @@ namespace VansGraphics
 
 	public:
 
-		VkDescriptorSetLayout GetGlobalTransformDataSetLayout() const { return m_GlobalTransformDataSetLayout; }
-		const std::vector<VkDescriptorSet>& GetGlobalTransformDataDescriptorSets() const { return m_GlobalTransformDataDescriptorSets; }
 		VansVKBuffer& GetInstanceTransformDataBuffer(std::uint32_t slot) { return m_InstanceTransformDataBuffers.at(slot); }
 		const VansVKBuffer& GetInstanceTransformDataBuffer(std::uint32_t slot) const { return m_InstanceTransformDataBuffers.at(slot); }
 		uint32_t AllocateTransformSlot();
-		bool CreateInstanceTransformBuffer(
-			VkDevice& device,
-			VkDeviceSize size,
-			VkBufferUsageFlags usage,
-			VkMemoryPropertyFlags memoryProperties);
+		bool CreateInstanceTransformBuffer(VkDevice& device, VkDeviceSize size, uint32_t framesInFlight);
 		bool SetInstanceTransformData(const ModelDataStruct& data, uint32_t slot);
-		bool PersistentlyMapInstanceTransformBuffer();
-		void CreateGlobalTransformDescriptorSet(VkDescriptorSetLayoutBinding binding);
-
 	private:
 		void UpdateMappedInstanceTransformData(const ModelDataStruct& data, uint32_t slot);
 
 		std::array<VansVKBuffer, VansCommandRecordingConfig::MaximumFramesInFlight> m_InstanceTransformDataBuffers;
 
-		VkDescriptorSetLayout m_GlobalTransformDataSetLayout = VK_NULL_HANDLE;
-
-		std::vector<VkDescriptorSet> m_GlobalTransformDataDescriptorSets;
 
 
 	public:
@@ -1111,7 +1101,7 @@ namespace VansGraphics
 
 		// Creates the global Set 0 descriptor set and writes all global resources into it
 
-		void PrepareMaterialResources(VkDevice device, VansVKCommandBuffer& maintenance);
+		void PrepareMaterialResources(VkDevice device, VansVKCommandBuffer& maintenance, uint32_t framesInFlight);
 		void CreateGlobalDescriptorSet(VkDevice device);
 
 		bool InitializeEnvironmentRendering(VansVKDevice& device);
@@ -1331,7 +1321,7 @@ namespace VansGraphics
 
 
 		void UpdateTransformDescriptorSet();
-		void UpdateObjectDescriptorSet();
+        void WriteFrameInputs(uint32_t slot);
 
 
 
@@ -1532,6 +1522,13 @@ namespace VansGraphics
 		{
 			return m_RainRuntime.State();
 		}
+    // 项目能力只限制运行时采集，不回写场景的作者设置。
+    Vans::VansSceneSkyLightingSettingsConfig GetSkyLightingSettings() const
+    {
+        auto settings = m_EnvironmentSettings.skyLighting;
+        settings.enabled = settings.enabled && m_StartupResources.features.HasSkyCaptureSource();
+        return settings;
+    }
 		const Vans::VansSceneEnvironmentSettingsConfig& GetEnvironmentSettings() const
 		{
 			return m_EnvironmentSettings;
@@ -1799,6 +1796,9 @@ namespace VansGraphics
 
 		VansRectLightRenderResources& GetRectLightRenderResources() { return m_RectLightRenderResources; }
 		const VansRectLightRenderResources& GetRectLightRenderResources() const { return m_RectLightRenderResources; }
+		void SetStartupResources(const VansRenderStartupResources& resources) { m_StartupResources = resources; }
+		bool IsPhysicalSkyEnabled() const { return m_StartupResources.features.physicalSky; }
+		const VansLightingFeatures& LightingFeatures() const { return m_StartupResources.lightingFeatures; }
 		VansLightManager* GetLightManager() { return &m_LightManager; }
 		const VansLightManager* GetLightManager() const { return &m_LightManager; }
 

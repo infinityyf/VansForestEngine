@@ -143,7 +143,7 @@ void main()
     if (stage.projectLights != 0u)
     {
         uint i = gl_WorkGroupID.x * uint(TILE_LIGHT_PROJECTION_GROUP_SIZE) + gl_LocalInvocationIndex;
-        for (uint type = 0u; type < 3u; ++type)
+        for (uint type = 0u; type < LOCAL_LIGHT_TYPE_COUNT; ++type)
             if (i < counts[type])
                 projected.lights[bases[type] + i] = PrepareTileLight(type, int(i), packed, tileSize);
         return;
@@ -159,7 +159,7 @@ void main()
     uvec3 fallback = uvec3(INVALID_SHADOW_INDEX);
     uint secondPoint = INVALID_SHADOW_INDEX;
     float secondScore = -1.0;
-    for (uint type = 0u; type < 3u; ++type)
+    for (uint type = 0u; type < LOCAL_LIGHT_TYPE_COUNT; ++type)
     {
         float bestScore = -1.0;
         for (uint i = 0u; i < counts[type]; ++i)

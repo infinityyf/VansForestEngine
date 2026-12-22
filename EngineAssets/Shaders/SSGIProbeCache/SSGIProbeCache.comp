@@ -1,4 +1,5 @@
 #version 450
+#extension GL_EXT_control_flow_attributes : require
 #extension GL_GOOGLE_include_directive : require
 #extension GL_EXT_nonuniform_qualifier : require
 #include "../GI/GIRegionCapacity.h"
@@ -58,6 +59,7 @@ const int SSGI_TRACE_ITERATION_BUDGET = 80;
 // 按上一接受帧的方向照明划分互不重叠的完整余弦域。
 // Advance a progressive fixed-point sequence by the actual ray count.
 #include "SSGIClipmapHistory.glsl"
+#include "../SSGI/SSGIClipmapObservation.glsl"
 
 vec3 ComputeCacheGeometricNormal(
     ivec2 pixelCoord,
@@ -83,12 +85,17 @@ vec3 ComputeCacheGeometricNormal(
 }
 
 
+#ifndef VANS_SHIPPING
 layout(set=1,binding=SSGI_CLIPMAP_STATISTICS_BINDING,std430) buffer ClipmapSamplingStatistics
 {
     uvec4 identity;
     uint counters[12];
 } samplingStatistics;
 shared uint localStatistics[12];
+#define SSGI_COUNT(i,n) atomicAdd(localStatistics[i],n)
+#else
+#define SSGI_COUNT(i,n)
+#endif
 
 void SSGI_UpdateClipmapAnchor()
 {
@@ -99,7 +106,7 @@ void SSGI_UpdateClipmapAnchor()
     SSGIClipmapDirection states[SSGI_CLIPMAP_DIRECTION_COUNT];
     if(texelFetch(inputDepth,anchor,0).r>=.9999)
     {
-        atomicAdd(localStatistics[3],1u);
+        SSGI_COUNT(3,1u);
         for(uint bin=0u;bin<SSGI_CLIPMAP_DIRECTION_COUNT;++bin)states[bin]=SSGI_EmptyClipmapDirection();
         SSGI_StoreClipmapDirections(cache,states);
         imageStore(outputBaseline,cache,vec4(0));
@@ -116,7 +123,7 @@ void SSGI_UpdateClipmapAnchor()
     vec3 frameNormal=SSGI_ClipmapFrameNormal(geometry,shading),tangent,bitangent;
     BuildTBN(frameNormal,tangent,bitangent);mat3 basis=mat3(tangent,bitangent,frameNormal);
     uint knownHistory=SSGI_LoadClipmapDirections(anchor,fullSize,position,geometry,shading,material,footprint,basis,states);
-    atomicAdd(localStatistics[7],knownHistory);
+    SSGI_COUNT(7,knownHistory);
     bool lightingChanged=SSGI_LightingResponseAt(position.xyz);
     bool hardLighting=lightingChanged && lightingMinimum.w>=.5;
     uint schedule=uint(lightingMaximum.w),parity=uint(cache.x+cache.y)&1u;
@@ -138,14 +145,14 @@ void SSGI_UpdateClipmapAnchor()
             baseline.a=SSGI_EncodeLightingSignal(0.0,0.0,true);
             imageStore(outputBaseline,cache,baseline);
             imageStore(outputSurface,cache,vec4(geometry,position.w));
-            atomicAdd(localStatistics[2],1u);
-            atomicAdd(localStatistics[8],knownHistory);
+            SSGI_COUNT(2,1u);
+            SSGI_COUNT(8,knownHistory);
             SSGI_StoreClipmapDirections(cache,states);
             return;
         }
     }
-    atomicAdd(localStatistics[1],1u);
-    atomicAdd(localStatistics[0],SSGI_CLIPMAP_RAY_COUNT);
+    SSGI_COUNT(1,1u);
+    SSGI_COUNT(0,SSGI_CLIPMAP_RAY_COUNT);
     // 一次锚点查询，所有方向共用；保留薄叶正背面与完整DDGI回退。
     vec3 baseline=SSGI_EvaluateFallback(position.xyz,GIReceiverNormals(geometry,shading),translucency);
     float guide[SSGI_CLIPMAP_DIRECTION_COUNT],probabilities[SSGI_CLIPMAP_DIRECTION_COUNT];
@@ -182,7 +189,7 @@ void SSGI_UpdateClipmapAnchor()
     uvec2 scramble=SSGI_ProbeFrameScramble(seed,uint(FrameIndex));
     vec3 start=position.xyz+shading*GI_ReceiverScreenBias();
     float maximum=min(regionInfo.y,FarPlane);
-    for(uint ray=0u;ray<SSGI_CLIPMAP_RAY_COUNT;++ray)
+    [[dont_unroll]] for(uint ray=0u;ray<SSGI_CLIPMAP_RAY_COUNT;++ray)
     {
         // 硬照明变化两接受帧覆盖全部16个bin，保持既有8-ray预算。
         uint stratum=sweep?1u<<(ray+SSGI_CLIPMAP_RAY_COUNT*sweepPhase):strata[ray];
@@ -228,25 +235,28 @@ void SSGI_UpdateClipmapAnchor()
                 }
             }
         }
-        if(!trace.hit)atomicAdd(localStatistics[5],1u);
+        if(!trace.hit)SSGI_COUNT(5,1u);
         if(!observed)
         {
-            atomicAdd(localStatistics[6],1u);rejected|=1u<<bin;
+            SSGI_COUNT(6,1u);rejected|=1u<<bin;
             // 已追踪但没有可靠屏幕替换时v=0；这不同于从未观测的方向。
             screen=vec3(0);replacement=0.0;
         }
-        if(trace.hit && replacement>0.0)atomicAdd(localStatistics[4],1u);
+        if(trace.hit && replacement>0.0)SSGI_COUNT(4,1u);
+#ifndef VANS_SHIPPING
         float maximumSource=max(max(screen.r,screen.g),screen.b);
         if(maximumSource>0.0)
         {
             atomicMax(localStatistics[9],floatBitsToUint(maximumSource));
             if(replacement>0.0)atomicMax(localStatistics[10],floatBitsToUint(maximumSource*replacement/float(SSGI_CLIPMAP_DIRECTION_COUNT)));
         }
+#endif
         measured[bin]+=vec4(screen*replacement,replacement);
         weights[bin]+=vec2(1.0,float(bitCount(stratum)));
     }
-    atomicAdd(localStatistics[11],uint(bitCount(rejected)));
+    SSGI_COUNT(11,uint(bitCount(rejected)));
     float response=lightingChanged?lightingMinimum.w:0.0;
+    float baselineY=dot(baseline,SSGI_CLIPMAP_LUMA);
     vec3 integrated=vec3(0),motionCorrection=vec3(0);float integratedCoverage=0.0;uint knownOutput=0u;
     for(uint bin=0u;bin<SSGI_CLIPMAP_DIRECTION_COUNT;++bin)
     {
@@ -257,6 +267,7 @@ void SSGI_UpdateClipmapAnchor()
             vec4 next=measured[bin]/weights[bin].x;
             float oldCount=states[bin].observations;
             float alpha=SSGI_ClipmapObservationWeight(oldCount,weights[bin].y,max(response,sourceResponse));
+            next=SSGI_LimitClipmapObservation(next,alpha,baselineY,previousLighting,sourceResponse>0.0);
             states[bin].screen=mix(states[bin].screen,next.rgb,alpha);
             states[bin].coverage=mix(states[bin].coverage,next.a,alpha);
             states[bin].observations=min(oldCount+weights[bin].x,SSGI_CLIPMAP_MAX_OBSERVATIONS);states[bin].age=0.0;
@@ -267,7 +278,7 @@ void SSGI_UpdateClipmapAnchor()
         motionCorrection+=(lighting-previousLighting)*sourceResponse/float(SSGI_CLIPMAP_DIRECTION_COUNT);
         integratedCoverage+=states[bin].coverage/float(SSGI_CLIPMAP_DIRECTION_COUNT);
     }
-    atomicAdd(localStatistics[8],knownOutput);
+    SSGI_COUNT(8,knownOutput);
     float correction=SSGI_ContributionResponse(integrated,
         receiverLightingCorrection*(1.0-integratedCoverage)+motionCorrection);
     // RGB只保存本锚点世界基线，屏幕观测由方向状态独立保存。
@@ -278,6 +289,7 @@ void SSGI_UpdateClipmapAnchor()
 
 void main()
 {
+#ifndef VANS_SHIPPING
     uint lane=gl_LocalInvocationIndex;
     if(lane==0u && all(equal(gl_WorkGroupID,uvec3(0))))
     {
@@ -286,7 +298,9 @@ void main()
     }
     if(lane<12u)localStatistics[lane]=0u;
     barrier();
+#endif
     SSGI_UpdateClipmapAnchor();
+#ifndef VANS_SHIPPING
     barrier();
     // 按线程组归并，普通渲染只在原有帧槽退休后读取64字节。
     if(lane<12u)
@@ -294,4 +308,5 @@ void main()
         if(lane==9u || lane==10u)atomicMax(samplingStatistics.counters[lane],localStatistics[lane]);
         else atomicAdd(samplingStatistics.counters[lane],localStatistics[lane]);
     }
+#endif
 }

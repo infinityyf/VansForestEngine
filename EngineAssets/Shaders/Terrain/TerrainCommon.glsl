@@ -1,7 +1,9 @@
 #ifndef TERRAIN_COMMON_GLSL
 #define TERRAIN_COMMON_GLSL
 
+#ifndef VANS_NO_PCG
 #include "../Common/PcgSplineFields.glsl"
+#endif
 #include "TerrainParameters.glsl"
 
 layout(set = 1, binding = 0) uniform sampler2D heightMap;

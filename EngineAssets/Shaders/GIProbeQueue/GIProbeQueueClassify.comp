@@ -21,7 +21,7 @@ void main()
         bool fixedWorld=(info.shape.y&GI_QUEUE_FIXED_WORLD)!=0u;
         if(fixedWorld)probe=GI_ProbeLogicalAtSlot(probe);
         uint physical=GI_AtlasPhysicalProbe(region,probe);
-        GIQueueCandidate candidate=GIQueueCandidate(GIProbeWorkEntry(uvec4(0),uvec4(0)),uvec4(0));
+        GIQueueCandidate candidate=GIQueueCandidate(GIProbeSchedule(uvec4(0),uvec4(0)),uvec4(0));
         if(physical!=GI_INVALID_ADDRESS)
         {
             uint stateAddress=GI_ProbeStateAddressFromAtlas(probe,physical);
@@ -120,7 +120,7 @@ void main()
             uint demandFlags=(visible?GI_QUEUE_VISIBLE:0u)|(visible&&cold?GI_QUEUE_COLD:0u)|
                 (visible&&upgrade?GI_QUEUE_UPGRADE:0u)|(pendingLight?GI_QUEUE_RELIGHT:0u);
             uint firstDemand=cold?control.demand.x:upgrade?control.demand.y:control.demand.z;
-            candidate.work=GIProbeWorkEntry(uvec4(probe,rays,reuse?previous.identity.z:GI_ProbeOriginSeed(origin),flags),
+            candidate.work=GIProbeSchedule(uvec4(probe,rays,reuse?previous.identity.z:GI_ProbeOriginSeed(origin),flags),
                 uvec4(lightStamp,control.requests.w,firstDemand,bucket|demandFlags));
             bool hardware=(info.shape.y&GI_QUEUE_HARDWARE)!=0u,world=(info.shape.y&GI_QUEUE_WORLD)!=0u;
             candidate.cost=uvec4(!reuse&&hardware?rays:0u,!reuse&&world?rays:0u,world?rays:0u,world?rays:0u);
@@ -129,7 +129,7 @@ void main()
             if(pendingLight && (!fixedWorld || visible))atomicAdd(queueStats.regions[region].demand.z,1u);
             queueControls[nonuniformEXT(region)].values[stateAddress]=control;
             if(due)atomicAdd(histogram[bucket],1u);
-            else candidate=GIQueueCandidate(GIProbeWorkEntry(uvec4(0),uvec4(0)),uvec4(0));
+            else candidate=GIQueueCandidate(GIProbeSchedule(uvec4(0),uvec4(0)),uvec4(0));
         }
         GI_QueueStoreCandidate(index,candidate);
     }

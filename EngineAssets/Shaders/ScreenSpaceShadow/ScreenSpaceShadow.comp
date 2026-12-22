@@ -34,7 +34,6 @@ layout(set = 1, binding = 5) uniform sampler2DArray cascadeDepth;
 // 4x4 D32 block; every following mip conservatively reduces another 2x2.
 layout(set = 1, binding = 7) uniform sampler2D cascadeMinMax;
 layout(set=1,binding=10) uniform sampler2D receiverMaterialInput;
-layout(set=1,binding=11) uniform sampler2D terrainShadowHeightOffsetInput;
 
 #include "ShadowReceiverSurface.glsl"
 
@@ -71,7 +70,7 @@ vec2 QueryCascadeMinMax(vec2 uv, int cascadeIdx, float radiusTexels, ivec2 shado
 #include "DirectionalContactShadow.glsl"
 
 #include "../Decal/DecalResponse.glsl"
-#include "../Deferred/SurfaceClass.glsl"
+#include "../Common/SurfaceClass.glsl"
 layout(set=1,binding=12,std430) writeonly buffer SurfaceTiles { uint tiles[]; };
 shared uint surfaceBits[SURFACE_MASK_SIZE * SURFACE_MASK_SIZE];
 
@@ -114,7 +113,7 @@ void main()
     normalWS = normalize(normalWS);
     float receiverFootprint;
     vec3 geometricNormalWS = ShadowGeometricNormal(posData, normalWS, receiverFootprint);
-    bool terrainReceiver = receiverMaterial.w == -1024.0;
+    bool terrainReceiver = IsTerrainReceiver(receiverMaterial);
 
     // 普通不透明表面的几何背面不能接收太阳直射。
     // 法线贴图和朝光偏移不能越过墙体后暴露外侧光照。
@@ -127,9 +126,7 @@ void main()
     }
 
     vec3 cascadePositionWS = posData.xyz;
-    if (terrainReceiver)
-        cascadePositionWS.y -= texelFetch(terrainShadowHeightOffsetInput, pix, 0).r;
-
+    cascadePositionWS.y -= SurfaceShadowOffset(receiverMaterial);
     float lastSplit = uDirectionLight.cascadeSplits[CASCADE_COUNT - 1];
     if (receiverDepth >= lastSplit)
     {

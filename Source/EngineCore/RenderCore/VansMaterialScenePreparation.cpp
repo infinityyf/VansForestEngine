@@ -13,7 +13,7 @@
 
 namespace VansGraphics
 {
-    void VansMaterialManager::PrepareLightingLookupTextures(VansVKCommandBuffer& maintenance)
+    void VansMaterialManager::PrepareLightingLookupTextures(VansVKCommandBuffer& maintenance, const VansLightingFeatures& lighting, bool vegetation)
     {
         const std::string& projectRoot =
             Vans::VansProjectManager::Get().GetPathResolver().GetEngineRoot();
@@ -34,12 +34,27 @@ namespace VansGraphics
         };
         m_BRDFIntegralLUT = loadEngineTexture(projectRoot + "EngineAssets/Textures/BRDFIntegralLUT.png");
 
-        m_GrassEnergyLUT = std::make_unique<VansTexture>();
-        m_GrassEnergyLUT->LoadFromMemory(maintenance,
-            GrassEnergyLUT::Pixels, sizeof(GrassEnergyLUT::Pixels),
-            GrassEnergyLUT::Size, GrassEnergyLUT::Size, VK_FORMAT_R16G16B16A16_SFLOAT,
-            VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
+        m_LightingFeatures = lighting;
+        m_LeafPayloads = vegetation || lighting.foliageTransmission;
+        if (vegetation && lighting.foliageTransmission)
+        {
+            m_GrassEnergyLUT = std::make_unique<VansTexture>();
+            m_GrassEnergyLUT->LoadFromMemory(maintenance,
+                GrassEnergyLUT::Pixels, sizeof(GrassEnergyLUT::Pixels),
+                GrassEnergyLUT::Size, GrassEnergyLUT::Size, VK_FORMAT_R16G16B16A16_SFLOAT,
+                VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
+        }
+        if (lighting.cloth)
+        {
+            m_ClothBRDFLUT = loadEngineTexture(projectRoot + "EngineAssets/Textures/ClothBRDFLUT.png");
+            m_ClothLightingLUT = std::make_unique<VansTexture>();
+            m_ClothLightingLUT->LoadFromMemory(maintenance,
+                ClothLightingLUT::Pixels, sizeof(ClothLightingLUT::Pixels),
+                ClothLightingLUT::Width, ClothLightingLUT::Height, VK_FORMAT_R32G32B32A32_SFLOAT,
+                VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
+        }
 
+        if (!lighting.skin) return;
         const std::string skinLutPath = projectRoot + "EngineAssets/Textures/SkinBSDFLUT.png";
         m_SkinBSDFLUT = loadEngineTexture(skinLutPath);
 
@@ -77,16 +92,10 @@ namespace VansGraphics
             }
         }
 
-        m_ClothBRDFLUT = loadEngineTexture(projectRoot + "EngineAssets/Textures/ClothBRDFLUT.png");
-        m_ClothLightingLUT = std::make_unique<VansTexture>();
-        m_ClothLightingLUT->LoadFromMemory(maintenance,
-            ClothLightingLUT::Pixels, sizeof(ClothLightingLUT::Pixels),
-            ClothLightingLUT::Width, ClothLightingLUT::Height, VK_FORMAT_R32G32B32A32_SFLOAT,
-            VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
     }
 
     void VansMaterialManager::PrepareSceneMaterials(VansSceneAssetRegistry& assets,
-        std::size_t runtimeInstanceCapacity, VkDevice device, VansVKCommandBuffer& maintenance)
+        std::size_t runtimeInstanceCapacity, VkDevice device, VansVKCommandBuffer& maintenance, uint32_t framesInFlight)
     {
         const auto& materials = assets.GetMaterials();
         int materialCount = static_cast<int>(materials.size());
@@ -101,9 +110,13 @@ namespace VansGraphics
         std::vector<PendingCustomTexture> pendingCustomTextures;
         std::vector<VansTexture*> textureBindings;
         std::vector<std::pair<int, VansSkinMaterial*>> skinMaterialPayloads;
-        const VansClothGPUParam defaultClothPayload{};
-        const VansTreeLeafParamsGPU defaultTreeLeafPayload{};
-        const VansSkinGPUParam defaultSkinPayload{};
+        const auto appendMaterial = [&](const VansBasePBRParam& base, const VansTreeLeafParamsGPU& leaf = {},
+            const VansClothGPUParam& cloth = {}, const VansSkinGPUParam& skin = {}) {
+            m_GlobalPBRParamData.push_back(base);
+            if (m_LeafPayloads) m_GlobalTreeLeafParamData.push_back(leaf);
+            if (m_LightingFeatures.cloth) m_GlobalClothParamData.push_back(cloth);
+            if (m_LightingFeatures.skin) m_GlobalSkinParamData.push_back(skin);
+        };
         std::unordered_set<VansTexture*> sceneTextures;
         sceneTextures.reserve(assets.GetTextures().size());
         for (auto* textureAsset : assets.GetTextures())
@@ -189,10 +202,7 @@ namespace VansGraphics
                 VansPBRMaterial* pbr = static_cast<VansPBRMaterial*>(material);
                 int index = pbrMaterialIndex++;
                 pbr->m_MaterialIndex = index;
-                m_GlobalPBRParamData.push_back(pbr->m_BasePBRParam);
-                m_GlobalClothParamData.push_back(defaultClothPayload);
-                m_GlobalTreeLeafParamData.push_back(pbr->m_TreeLeafParams);
-                m_GlobalSkinParamData.push_back(defaultSkinPayload);
+                appendMaterial(pbr->m_BasePBRParam, pbr->m_TreeLeafParams);
                 appendTextureSlot(*material, "baseColor", pbr->m_BaseColorTexture, albedoFallback);
                 appendTextureSlot(*material, "normal", pbr->m_NormalTexture, normalFallback);
                 appendTextureSlot(*material, "metal", pbr->m_MetalTexture, metalFallback);
@@ -203,10 +213,7 @@ namespace VansGraphics
             {
                 VansEmissiveMaterial* emissive = static_cast<VansEmissiveMaterial*>(material);
                 emissive->m_MaterialIndex = pbrMaterialIndex++;
-                m_GlobalPBRParamData.push_back(emissive->m_BasePBRParam);
-                m_GlobalClothParamData.push_back(defaultClothPayload);
-                m_GlobalTreeLeafParamData.push_back(defaultTreeLeafPayload);
-                m_GlobalSkinParamData.push_back(defaultSkinPayload);
+                appendMaterial(emissive->m_BasePBRParam);
 
                 // Slots 1-4: not used by Emissive.frag but must be present to keep the 5-slot stride intact
                 appendTextureSlot(*material, "emissive", emissive->m_EmissiveTexture, albedoFallback, 5);
@@ -215,10 +222,7 @@ namespace VansGraphics
             {
                 VansEmissiveMaterial* emissive = static_cast<VansEmissiveMaterial*>(material);
                 emissive->m_MaterialIndex = pbrMaterialIndex++;
-                m_GlobalPBRParamData.push_back(emissive->m_BasePBRParam);
-                m_GlobalClothParamData.push_back(defaultClothPayload);
-                m_GlobalTreeLeafParamData.push_back(defaultTreeLeafPayload);
-                m_GlobalSkinParamData.push_back(defaultSkinPayload);
+                appendMaterial(emissive->m_BasePBRParam);
                 appendTextureSlot(*material, "baseColor", emissive->m_BaseColorTexture, albedoFallback);
                 appendTextureSlot(*material, "normal", emissive->m_NormalTexture, normalFallback);
                 appendTextureSlot(*material, "metal", emissive->m_MetalTexture, metalFallback);
@@ -239,10 +243,7 @@ namespace VansGraphics
                 sss->m_BasePBRParam.m_ao = sss->m_SubsurfaceAmount;
                 sss->m_BasePBRParam.padding = sss->m_IOR;
 
-                m_GlobalPBRParamData.push_back(sss->m_BasePBRParam);
-                m_GlobalClothParamData.push_back(defaultClothPayload);
-                m_GlobalTreeLeafParamData.push_back(defaultTreeLeafPayload);
-                m_GlobalSkinParamData.push_back(defaultSkinPayload);
+                appendMaterial(sss->m_BasePBRParam);
                 appendTextureSlot(*material, "baseColor", sss->m_BaseColorTexture, albedoFallback);
                 appendTextureSlot(*material, "normal", sss->m_NormalTexture, normalFallback);
                 appendTextureSlot(*material, "thickness", sss->m_ThicknessTexture, aoFallback);
@@ -258,10 +259,7 @@ namespace VansGraphics
                     throw std::runtime_error("Cloth material '" + cloth->m_AssetName +
                         "' exceeds the exact GBuffer R16F material index range [0, 2048]");
                 cloth->m_MaterialIndex = pbrMaterialIndex++;
-                m_GlobalPBRParamData.push_back(cloth->BuildBasePBRParam());
-                m_GlobalClothParamData.push_back(cloth->BuildGPUParam());
-                m_GlobalTreeLeafParamData.push_back(defaultTreeLeafPayload);
-                m_GlobalSkinParamData.push_back(defaultSkinPayload);
+                appendMaterial(cloth->BuildBasePBRParam(), {}, cloth->BuildGPUParam());
                 appendTextureSlot(*material, "baseColor", cloth->m_BaseColorTexture, albedoFallback);
                 appendTextureSlot(*material, "normal", cloth->m_NormalTexture, normalFallback);
                 appendTextureSlot(*material, "baseColor", cloth->m_BaseColorTexture, albedoFallback);
@@ -272,10 +270,7 @@ namespace VansGraphics
             {
                 VansSkinMaterial* skin = static_cast<VansSkinMaterial*>(material);
                 skin->m_MaterialIndex = pbrMaterialIndex++;
-                m_GlobalPBRParamData.push_back(skin->m_BasePBRParam);
-                m_GlobalClothParamData.push_back(defaultClothPayload);
-                m_GlobalTreeLeafParamData.push_back(defaultTreeLeafPayload);
-                m_GlobalSkinParamData.push_back(skin->BuildGPUParam());
+                appendMaterial(skin->m_BasePBRParam, {}, {}, skin->BuildGPUParam());
                 skinMaterialPayloads.push_back({ skin->m_MaterialIndex, skin });
 
                 // Skin samples its dedicated Set 4 textures, but still reserves the
@@ -336,24 +331,12 @@ namespace VansGraphics
                     m_GlobalCustomMaterialParamData[material->m_MaterialIndex].textureIndices;
             }
         }
-        if (m_GlobalClothParamData.size() != m_GlobalPBRParamData.size())
-        {
-            VANS_LOG_ERROR("[PreparePBRMaterialData] GlobalClothData index alignment is broken: clothPayloads="
-                << m_GlobalClothParamData.size() << ", pbrPayloads="
-                << m_GlobalPBRParamData.size());
-        }
-        if (m_GlobalTreeLeafParamData.size() != m_GlobalPBRParamData.size())
-        {
-            VANS_LOG_ERROR("[PreparePBRMaterialData] GlobalTreeLeafData index alignment is broken: leafPayloads="
-                << m_GlobalTreeLeafParamData.size() << ", pbrPayloads="
-                << m_GlobalPBRParamData.size());
-        }
-        if (m_GlobalSkinParamData.size() != m_GlobalPBRParamData.size())
-        {
-            VANS_LOG_ERROR("[PreparePBRMaterialData] GlobalSkinData index alignment is broken: skinPayloads="
-                << m_GlobalSkinParamData.size() << ", pbrPayloads="
-                << m_GlobalPBRParamData.size());
-        }
+        const auto aligned = [&](bool enabled, const auto& data) {
+            return data.size() == (enabled ? m_GlobalPBRParamData.size() : 0u);
+        };
+        if (!aligned(m_LightingFeatures.cloth, m_GlobalClothParamData) ||
+            !aligned(m_LeafPayloads, m_GlobalTreeLeafParamData) || !aligned(m_LightingFeatures.skin, m_GlobalSkinParamData))
+            throw std::runtime_error("Material extension table lost PBR index alignment");
         ResetSkinProfileLUTCache();
         if (m_SkinProfileLUTArray)
         {
@@ -376,39 +359,59 @@ namespace VansGraphics
             << ", bindlessTextures=" << textureBindings.size()
             << ", customPayloads=" << m_GlobalCustomMaterialParamData.size());
 
-        const VkBufferUsageFlags storage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-        const VkBufferUsageFlags extension = storage | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-        const VkBufferUsageFlags material = extension | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT;
-        const auto createAndSeed = [&device](VansVKBuffer& buffer, const auto& source, VkBufferUsageFlags usage)
-        {
-            const VkDeviceSize bytes = source.size() * sizeof(source.front());
-            return buffer.CreatVulkanBuffer(device, std::max<VkDeviceSize>(bytes, sizeof(source.front())),
-                VK_FORMAT_R32_SFLOAT, usage, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
-                buffer.PersistentMap() && (!bytes || buffer.SetBufferData(source.data(), 0, bytes));
-        };
-        for (auto& buffers : m_FrameMaterialBuffers)
-        {
-            buffers.uploaded = {};
-            if (createAndSeed(buffers.pbr, m_GlobalPBRParamData, material) &&
-                createAndSeed(buffers.cloth, m_GlobalClothParamData, extension) &&
-                createAndSeed(buffers.hair, m_GlobalHairParamData, storage) &&
-                createAndSeed(buffers.treeLeaf, m_GlobalTreeLeafParamData, extension) &&
-                createAndSeed(buffers.skin, m_GlobalSkinParamData, extension) &&
-                createAndSeed(buffers.custom, m_GlobalCustomMaterialParamData, material))
-                continue;
-            for (auto& allocated : m_FrameMaterialBuffers)
-            {
-                for (VansVKBuffer* buffer : { &allocated.pbr, &allocated.cloth, &allocated.hair,
-                    &allocated.treeLeaf, &allocated.skin, &allocated.custom })
-                    if (buffer->GetNativeBuffer() != VK_NULL_HANDLE)
-                        buffer->DestroyVulkanBuffer(device);
-            }
-            throw std::runtime_error("Failed to create per-slot material frame buffers");
-        }
-
         if (std::find(textureBindings.begin(), textureBindings.end(), nullptr) != textureBindings.end())
             throw std::runtime_error("Bindless material texture has no usable fallback");
         InitializeGlobalTextureBindings(std::move(textureBindings));
+        if (!GrowFramesAtIdle(device, framesInFlight, assets))
+            throw std::runtime_error("Failed to create material frame buffers");
+    }
+
+    bool VansMaterialManager::GrowFramesAtIdle(VkDevice device, uint32_t count, VansSceneAssetRegistry& assets)
+    {
+        const auto& first = m_FrameMaterialBuffers.front();
+        const bool extending = first.pbr.GetNativeBuffer() != VK_NULL_HANDLE;
+        const VkBufferUsageFlags storage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+        const VkBufferUsageFlags extension = storage | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
+        const VkBufferUsageFlags material = extension | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT;
+        for (uint32_t i = 0; i < count; ++i)
+        {
+            auto& frame = m_FrameMaterialBuffers.at(i);
+            if (frame.pbr.GetNativeBuffer()) continue;
+            // During a live resize only the published buffers belong to this thread.
+            const auto seed = [&](VansVKBuffer FrameMaterialBuffers::*field, const auto& source, VkBufferUsageFlags usage) {
+                const auto& old = first.*field;
+                if (extending && !old.GetNativeBuffer()) return true;
+                auto& buffer = frame.*field;
+                const VkDeviceSize bytes = extending ? old.GetBufferSize() : source.size() * sizeof(source.front());
+                const void* data = extending ? old.GetMappedPtr() : static_cast<const void*>(source.data());
+                return buffer.CreatVulkanBuffer(device, std::max<VkDeviceSize>(bytes, sizeof(source.front())),
+                    VK_FORMAT_R32_SFLOAT, usage, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
+                    buffer.PersistentMap() && (!bytes || buffer.SetBufferData(data, 0, bytes));
+            };
+            if (seed(&FrameMaterialBuffers::pbr, m_GlobalPBRParamData, material) &&
+                (!m_LightingFeatures.cloth || seed(&FrameMaterialBuffers::cloth, m_GlobalClothParamData, extension)) &&
+                ((!extending && m_GlobalHairParamData.empty()) || seed(&FrameMaterialBuffers::hair, m_GlobalHairParamData, storage)) &&
+                (!m_LeafPayloads || seed(&FrameMaterialBuffers::treeLeaf, m_GlobalTreeLeafParamData, extension)) &&
+                (!m_LightingFeatures.skin || seed(&FrameMaterialBuffers::skin, m_GlobalSkinParamData, extension)) &&
+                seed(&FrameMaterialBuffers::custom, m_GlobalCustomMaterialParamData, material)) continue;
+            TrimFramesAtIdle(device, extending ? i : 0);
+            return false;
+        }
+        if (extending && first.hair.GetNativeBuffer())
+            for (auto* asset : assets.GetMaterials())
+                if (auto* hair = dynamic_cast<VansHairMaterial*>(asset)) hair->BindFrameBuffers(*this);
+        return true;
+    }
+
+    void VansMaterialManager::TrimFramesAtIdle(VkDevice device, uint32_t count)
+    {
+        for (auto i = count; i < m_FrameMaterialBuffers.size(); ++i)
+        {
+            auto& frame = m_FrameMaterialBuffers[i];
+            frame.uploaded = {};
+            for (auto* buffer : { &frame.pbr, &frame.cloth, &frame.hair, &frame.treeLeaf, &frame.skin, &frame.custom })
+                if (buffer->GetNativeBuffer()) buffer->DestroyVulkanBuffer(device);
+        }
     }
 
     void VansMaterialManager::WriteGlobalDescriptorBindings(VansVKDescriptorManager& descriptors,
@@ -422,9 +425,9 @@ namespace VansGraphics
         };
         writeBuffer(GLOBAL_BINDING_MATERIAL_SSBO, frame.pbr);
         writeBuffer(GLOBAL_BINDING_CUSTOM_MATERIAL_SSBO, frame.custom);
-        writeBuffer(GLOBAL_BINDING_CLOTH_MATERIAL_SSBO, frame.cloth);
-        writeBuffer(GLOBAL_BINDING_TREE_LEAF_MATERIAL_SSBO, frame.treeLeaf);
-        writeBuffer(GLOBAL_BINDING_SKIN_MATERIAL_SSBO, frame.skin);
+        if (m_LightingFeatures.cloth) writeBuffer(GLOBAL_BINDING_CLOTH_MATERIAL_SSBO, frame.cloth);
+        if (m_LeafPayloads) writeBuffer(GLOBAL_BINDING_TREE_LEAF_MATERIAL_SSBO, frame.treeLeaf);
+        if (m_LightingFeatures.skin) writeBuffer(GLOBAL_BINDING_SKIN_MATERIAL_SSBO, frame.skin);
 
         const auto writeLookup = [&](std::uint32_t binding, VansVKImage& image)
         {
@@ -432,11 +435,17 @@ namespace VansGraphics
                 {{image.GetSampler(), image.GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}});
         };
         writeLookup(GLOBAL_BINDING_BRDF_LUT, m_BRDFIntegralLUT->GetImage());
-        writeLookup(GLOBAL_BINDING_SKIN_BSDF_LUT, m_SkinBSDFLUT->GetImage());
-        writeLookup(GLOBAL_BINDING_SKIN_PROFILE_LUT_ARRAY, m_SkinProfileLUTArray->GetImage());
-        writeLookup(GLOBAL_BINDING_CLOTH_BRDF_LUT, m_ClothBRDFLUT->GetImage());
-        writeLookup(GLOBAL_BINDING_CLOTH_LIGHTING_LUT, m_ClothLightingLUT->GetImage());
-        writeLookup(GLOBAL_BINDING_GRASS_ENERGY_LUT, m_GrassEnergyLUT->GetImage());
+        if (m_SkinProfileLUTArray)
+        {
+            writeLookup(GLOBAL_BINDING_SKIN_BSDF_LUT, m_SkinBSDFLUT->GetImage());
+            writeLookup(GLOBAL_BINDING_SKIN_PROFILE_LUT_ARRAY, m_SkinProfileLUTArray->GetImage());
+        }
+        if (m_LightingFeatures.cloth)
+        {
+            writeLookup(GLOBAL_BINDING_CLOTH_BRDF_LUT, m_ClothBRDFLUT->GetImage());
+            writeLookup(GLOBAL_BINDING_CLOTH_LIGHTING_LUT, m_ClothLightingLUT->GetImage());
+        }
+        if (m_GrassEnergyLUT) writeLookup(GLOBAL_BINDING_GRASS_ENERGY_LUT, m_GrassEnergyLUT->GetImage());
     }
 
     VkDescriptorBufferInfo VansMaterialManager::HairMaterialBinding(std::uint32_t slot) const

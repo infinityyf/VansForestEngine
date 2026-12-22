@@ -31,7 +31,7 @@ namespace VansGraphics
     public:
         static constexpr std::uint32_t Resolution=2048, TileSide=4, TileCount=TileSide*TileSide;
         bool Stage(const VansWorldShadowInput& input,glm::vec3 light,std::uint64_t imageGeneration,
-            std::uint64_t serial);
+            std::uint64_t serial,std::uint32_t resolution=Resolution);
         void Commit(std::uint64_t serial);
         void Reset();
         bool HasJob() const { return m_StagedSerial!=0; }

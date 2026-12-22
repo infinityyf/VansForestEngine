@@ -1,12 +1,44 @@
 #pragma once
 
 #include "UpscalingCore/VansUpscalerTypes.h"
+#include "VansRenderBootstrapSettings.h"
 
 #include <cstdint>
 #include <tuple>
 
 namespace VansGraphics
 {
+	// Standalone resources fixed before the first render pass is created.
+	struct VansRenderStartupResources
+	{
+		std::uint32_t cascadeResolution = kVansRenderBootstrapSettings.cascadeShadowMapSize;
+		std::uint32_t punctualAtlasResolution = kVansRenderBootstrapSettings.punctualShadowAtlasWidth;
+		std::uint32_t textureStreamingBudgetMiB = 0;
+		std::uint32_t worldShadowResolution = 2048;
+		std::uint32_t textureMipBias = 0;
+		std::uint32_t uploadStagingMiB = 512;
+		std::uint32_t maxSceneHeight = 0; // Off backend only. Display and UI keep the requested output extent.
+		std::uint32_t heapBlockMiB = 64;
+		bool minimumSwapchainImages = false;
+		bool rayTracing = true;
+		VansLightingFeatures lightingFeatures;
+		bool depthOfField = true;
+		bool debugPreviews = true;
+		bool automaticMipBias = true;
+		VansSceneFeatures features;
+
+		bool Valid() const
+		{
+			const auto validSize = [](std::uint32_t n) { return n >= 256 && n <= 8192 && !(n & (n - 1)); };
+			return validSize(cascadeResolution) && validSize(punctualAtlasResolution) &&
+				validSize(worldShadowResolution) && textureMipBias <= 8 &&
+				(!maxSceneHeight || (maxSceneHeight >= 144 && maxSceneHeight <= 16384)) &&
+				heapBlockMiB >= 8 && heapBlockMiB <= 256 && !(heapBlockMiB & (heapBlockMiB - 1)) &&
+				uploadStagingMiB >= 32 && uploadStagingMiB <= 1024 &&
+				(textureStreamingBudgetMiB == 0 || (textureStreamingBudgetMiB >= 8 && textureStreamingBudgetMiB <= 65536));
+		}
+	};
+
 	struct VansTransparencyConfig
 	{
 		bool enabled = false;
@@ -105,5 +137,6 @@ namespace VansGraphics
 		VansNearMediaQualityConfig nearMedia;
 		VansCloudShadowQualityConfig cloudShadow;
 		VansTransparencyConfig transparency;
+		VansRenderStartupResources startupResources;
 	};
 }

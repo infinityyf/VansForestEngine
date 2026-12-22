@@ -19,6 +19,7 @@ struct VansMaterialAuthoringAsset
     VansSerializedValue customTextures = VansSerializedValue::Null();
 };
 
+VansMaterialAuthoringAsset MakeOpaquePbrVariant(const VansMaterialAuthoringAsset& source);
 const char* DefaultMaterialAuthoringType();
 std::string MaterialAuthoringTypeOrDefault(const std::string& materialType);
 bool IsCustomShaderMaterialAuthoringType(const std::string& materialType);

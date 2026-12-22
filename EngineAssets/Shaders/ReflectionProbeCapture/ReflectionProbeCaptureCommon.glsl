@@ -53,11 +53,13 @@ void main()
         DirectBRDF_Cloth(surface.shading, cloth, surface.tangent, L, diffuse, specular);
         direct += (diffuse + specular) * radiance;
     }
+#ifndef VANS_NO_RECT_LIGHT
     // 布料的离线反弹沿既有 diffuse 契约，面积几何和发光分布与实时路径共用。
     for (int i = 0; i < capturePunctual.info.w; ++i)
         direct += surface.shading.albedo * ClothDiffuseReflectanceScale(max(dot(N, V), 1e-4), cloth) *
             (vec3(1.0) - cloth.transmittanceRoughness.rgb) *
             CaptureRectDiffuseRadiance(i, worldPosition, N, geometricNormal, footprint);
+#endif
     float NoV = max(dot(N, V), 1e-4);
     vec3 tau = cloth.transmittanceRoughness.rgb;
     // Probe capture records outgoing radiance without recursive specular IBL,
@@ -107,6 +109,7 @@ void main()
                 B * inversesqrt(bitangentLength2), N) * tangentNormal);
     }
 
+#ifndef VANS_NO_FOLIAGE_TRANSMISSION
     if (materialIndex >= 0 && VansHasSubsurfaceTexture(materialDataBuffer.materials[materialIndex].albedo.w))
     {
         vec4 subsurface = texture(globalPBRTextures[nonuniformEXT(materialIndex * 5 + 4)], fragUV);
@@ -117,6 +120,7 @@ void main()
             subsurface.a, footprint, foliage, 1.0, dielectricF0), vec3(0.0)), 1.0);
         return;
     }
+#endif
     vec3 radiance = ShadeCapturePbr(worldPosition, geometricNormal, N, baseColor, roughness, metallic, 1.0, footprint, dielectricF0);
     outColor = vec4(max(radiance + drawData.emissive.rgb, vec3(0.0)), 1.0);
 #endif

@@ -26,7 +26,6 @@ namespace VansGraphics
             {"SSGIPartitionLeaves",VansVKSSGI::Image::PartitionLeaves},
             {"SSGIClipmapDirectionA",VansVKSSGI::Image::ClipmapDirectionA},
             {"SSGIClipmapDirectionB",VansVKSSGI::Image::ClipmapDirectionB},
-            {"SSGIClipmapFilteredDirections",VansVKSSGI::Image::ClipmapFilteredDirections},
             {"SSGIClipmapBaseline",VansVKSSGI::Image::ClipmapBaseline},
 			{"SSGIProbeCacheSurface", VansVKSSGI::Image::ProbeCacheSurface},
 			{"SSGITemporalA", VansVKSSGI::Image::TemporalA},
@@ -204,13 +203,14 @@ namespace VansGraphics
 			return;
 		const auto images = clouds->GetViewResourceImages();
 		const bool write = (access & (VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_MEMORY_WRITE_BIT)) != 0;
-		AppendPhysicalImage(node, "CloudRadiancePhysical", images.radiance, stages, access, write);
-		AppendPhysicalImage(node, "CloudDepthPhysical", images.depth, stages, access, write);
-		AppendPhysicalImage(node, "CloudOpticalDepthPhysical", images.opticalDepth, stages, access, write);
+		AppendPhysicalImage(node, "CloudRadiance", images.radiance, stages, access, write);
+		AppendPhysicalImage(node, "CloudDepth", images.depth, stages, access, write);
+		AppendPhysicalImage(node, "CloudOpticalDepth", images.opticalDepth, stages, access, write);
 	}
 
 	void VansVKDevice::AppendWaterResources(VansFrameSubmitNode& node)
 	{
+		if (!m_StartupResources.features.water) return;
 		if (m_Scene == nullptr || IsIsolatedDeferredDebugOutput(m_CurrentRenderSceneSnapshot))
 			return;
 		auto* passes = VansRenderPassManager::GetInstance();
@@ -299,6 +299,8 @@ namespace VansGraphics
             auto& motion=temporal?temporal->motion:passes->GetMotionVector(GetCurrentGBufferTargetSlot());
             AppendPhysicalImage(node,temporal?"TemporalSurfaceDepth":"Depth",depth.GetImage(),
                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,VK_ACCESS_SHADER_READ_BIT,false);
+            AppendPhysicalImage(node,"Normal",passes->GetNormal(GetCurrentGBufferTargetSlot()).GetImage(),
+                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,VK_ACCESS_SHADER_READ_BIT,false);
             AppendPhysicalImage(node,temporal?"TemporalSurfaceMotion":"MotionVector",motion.GetImage(),
                 VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,VK_ACCESS_SHADER_READ_BIT,false);
             if(m_CurrentRenderSceneSnapshot.postProcess.exposure.m_EnableLocalExposure)
@@ -354,13 +356,14 @@ namespace VansGraphics
 	void VansVKDevice::AppendOpaqueTemporalResources(VansFrameSubmitNode& node,bool gbuffer,bool resolve)
 	{
 	    auto* passes=VansRenderPassManager::GetInstance();
-	    if(!passes || (!gbuffer&&!resolve))return;
+	    resolve &= m_StartupResources.features.temporalUpscaling;
+    if(!passes || (!gbuffer&&!resolve))return;
 	    const auto slot=GetCurrentGBufferTargetSlot();
 	    const auto stages=(gbuffer?VK_PIPELINE_STAGE_TRANSFER_BIT|VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT:0u)|
 	        (resolve?VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT:0u);
 	    const auto access=(gbuffer?VK_ACCESS_TRANSFER_WRITE_BIT|VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT:0u)|
 	        (resolve?VK_ACCESS_SHADER_READ_BIT:0u);
-	    node.resources.push_back({"OpaqueTemporalHints",stages,access,VK_IMAGE_LAYOUT_GENERAL,true,gbuffer,true,false,
+	    if(passes->GetOpaqueTemporalHints(slot).GetImage()) node.resources.push_back({"OpaqueTemporalHints",stages,access,VK_IMAGE_LAYOUT_GENERAL,true,gbuffer,true,false,
 	        VansPhysicalResourceIdentity::ForImage(passes->GetOpaqueTemporalHints(slot).GetImage())});
 	    if(resolve)node.resources.push_back({"OpaqueTemporalReactive",VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
 	        VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT,VK_IMAGE_LAYOUT_GENERAL,true,true,false,false,

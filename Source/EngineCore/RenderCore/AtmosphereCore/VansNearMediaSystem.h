@@ -53,6 +53,8 @@ namespace VansGraphics
 			const Vans::VansLocalFogVector2TextureSourceConfig& source,
 			const Vans::VansLocalFogTextureMapping2DConfig& mapping);
 		bool EndBuild(std::uint32_t slot);
+        bool CreateFrame(std::uint32_t slot);
+        void TrimAtIdle(std::uint32_t count);
 		void Shutdown();
 
 		const std::vector<VkDescriptorImageInfo>& GetDescriptorInfos() const
@@ -97,7 +99,6 @@ namespace VansGraphics
 		VansScene* m_Scene = nullptr;
 		VansTexture* m_NeutralTexture = nullptr;
 		std::array<VansVKBuffer, VansCommandRecordingConfig::MaximumFramesInFlight> m_MetadataBuffers;
-		std::array<bool, VansCommandRecordingConfig::MaximumFramesInFlight> m_MetadataBufferCreated{};
 		VkSampler m_RepeatSampler = VK_NULL_HANDLE;
 		VkSampler m_ClampToEdgeSampler = VK_NULL_HANDLE;
 		VkSampler m_ClampToBorderZeroSampler = VK_NULL_HANDLE;
@@ -167,6 +168,8 @@ namespace VansGraphics
 			const std::vector<VansVolumetricParticleInstanceData>& instances);
 		void InvalidateHistory() { m_HistoryValid = false; }
 		void DiscardRecordedFrame();
+        bool GrowFramesAtIdle(std::uint32_t count);
+        void TrimFramesAtIdle(std::uint32_t count);
 		void BindGlobalDescriptor(VkDescriptorSet globalSet, std::uint32_t slot);
 		void Shutdown();
 
@@ -213,14 +216,13 @@ namespace VansGraphics
 		};
 
 		bool CreateResources();
-		bool CreateDescriptors(bool withParticles);
+		bool GrowPassSlots(bool withParticles, std::uint32_t count);
+        void TrimPassSlots(bool withParticles, std::uint32_t count);
 		bool CreateVolumetricParticleResources();
 		bool ValidateLocalFogFieldDescriptorSupport() const;
 		void UpdateLocalFogFieldDescriptors(std::uint32_t slot);
 		void DestroyResources();
-		void DestroyDescriptors();
 		void DestroyVolumetricParticleResources();
-		void DestroyVolumetricParticleDescriptors();
 		void UploadParameters(std::uint32_t slot);
 		void RefreshLocalFogRegistry();
 		void CollectLocalFogVolumes(std::uint32_t slot);
@@ -245,13 +247,6 @@ namespace VansGraphics
 			VansVKBuffer volumetricParticleTileHeaders;
 			VansVKBuffer volumetricParticleTileIndices;
 			VansVKBuffer volumetricParticleParams;
-			bool paramsCreated = false;
-			bool localFogVolumesCreated = false;
-			bool localFogTileMasksCreated = false;
-			bool volumetricParticlesCreated = false;
-			bool volumetricParticleTileHeadersCreated = false;
-			bool volumetricParticleTileIndicesCreated = false;
-			bool volumetricParticleParamsCreated = false;
 		};
 		std::array<FrameBuffers, VansCommandRecordingConfig::MaximumFramesInFlight> m_FrameBuffers;
 		VansLocalFogFieldResourceTable m_LocalFogFieldResources;

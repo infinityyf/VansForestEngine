@@ -6,6 +6,7 @@
 #include "../../Common/CameraData.glsl"
 #include "../../Common/VansDrawSubmission.glsl"
 #include "../../Common/MotionVector.glsl"
+#include "../../Common/RefractionMask.glsl"
 #include "../../BRDF/BRDFData.glsl"
 
 layout(location = 0) in vec2 frag_uv;
@@ -55,7 +56,8 @@ void main()
     vec3 normal = normalize(TBN * normalSample);
     if (!gl_FrontFacing) normal = -normal;
 
-    outNormal = vec4(normal, -1.0);
+    // -8 是非积水 PBR 的局部折射标记；贴花接收组与材质索引保持原值。
+    outNormal = vec4(normal, EncodeRefractionMask(drawData.passUser0, -1.0));
     outGBuffer0 = vec4(albedo, roughness);
     outGBuffer1 = vec4(metallic, ao, VansEncodePbrSpecularId(specular),
         -decalReceiverGroup);

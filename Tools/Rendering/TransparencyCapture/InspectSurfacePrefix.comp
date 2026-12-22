@@ -1,0 +1,34 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "../../../EngineAssets/Shaders/Common/CameraData.glsl"
+#include "../../../EngineAssets/Shaders/Atmosphere/AtmosphereCommon.glsl"
+#include "../../../EngineAssets/Shaders/Atmosphere/AtmosphereViewCommon.glsl"
+#include "../../../EngineAssets/Shaders/Atmosphere/AtmosphereMediaComposition.glsl"
+#include "../../../EngineAssets/Shaders/Transparency/TransparencySurfaceResolve.glsl"
+#include "../../../EngineAssets/Shaders/Transparency/TransparencySurfaceMedia.glsl"
+layout(local_size_x=8, local_size_y=8) in;
+layout(rgba16f, set=1, binding=0) uniform image2D transparencySceneColor;
+layout(push_constant) uniform InspectParameters { VansTransparencyResolveParamsGPU region; };
+#ifndef TRANSPARENCY_INSPECT_LAYER
+#define TRANSPARENCY_INSPECT_LAYER 0
+#endif
+void main()
+{
+    if (gl_GlobalInvocationID.x >= region.width || gl_GlobalInvocationID.y >= region.height) return;
+    ivec2 pixel = ivec2(gl_GlobalInvocationID.xy+uvec2(region.x,region.y));
+    if (any(greaterThanEqual(pixel,imageSize(transparencySceneColor)))) return;
+    TransparencyRetainedRange range = TransparencyGetRetainedRange(uvec2(pixel));
+    vec4 value = vec4(0.0,0.0,0.0,1.0);
+    if (range.status == TRANSPARENCY_RANGE_COMPLETE && TRANSPARENCY_INSPECT_LAYER < range.frontCount+range.protectedCount)
+    {
+        vec2 uv = (vec2(pixel)+0.5)/vec2(transparencyFrame.width,transparencyFrame.height);
+        TransparencyTransport prefix = TransparencyQuerySurfacePrefix(uv,
+            TransparencyReadRetainedSurface(range,TRANSPARENCY_INSPECT_LAYER),VANS_TRANSPARENCY_RESOLVE_BUILD_SUFFIX);
+        // This fixture has scalar height-fog extinction. Preserve colored S;
+        // reject colored T rather than silently discarding two channels.
+        value = max(abs(prefix.transmittance.r-prefix.transmittance.g),
+                    abs(prefix.transmittance.r-prefix.transmittance.b)) > 1e-6
+            ? vec4(-1000.0) : vec4(prefix.radiance,prefix.transmittance.r);
+    }
+    imageStore(transparencySceneColor,pixel,value);
+}

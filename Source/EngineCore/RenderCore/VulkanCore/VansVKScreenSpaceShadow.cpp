@@ -28,7 +28,7 @@ namespace VansGraphics
             VK_FORMAT_R16_SFLOAT, VK_IMAGE_VIEW_TYPE_2D, false, true, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE))
             throw std::runtime_error("Screen-space shadow image allocation failed");
 
-        m_BaseSize = (std::max)(kVansRenderBootstrapSettings.cascadeShadowMapSize / 4u, 1u);
+        m_BaseSize = (std::max)(passes.GetShadowMap().GetImageDimension().width / 4u, 1u);
         const auto& radii = kVansRenderBootstrapSettings.cascadeFilterRadiusTexels;
         const float queryDiameter = (*std::max_element(radii.begin(), radii.end()) + 1.0f) * 2.0f;
         m_MipCount = (std::min)(
@@ -147,7 +147,6 @@ namespace VansGraphics
             const auto set = m_Sets[slot];
             descriptors->WriteBufferDescriptor(set, SSS_BINDING_MATERIAL_TILES, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                 {{passes.MaterialTiles(slot).GetNativeBuffer(), 0, VK_WHOLE_SIZE}});
-            sample(set, SSS_BINDING_TERRAIN_HEIGHT_OFFSET, passes.GetTerrainShadowHeightOffset(slot));
             sample(set, SSS_BINDING_RECEIVER_MATERIAL, passes.GetGbuffer1(slot));
             sample(set, SSS_BINDING_NORMAL, passes.GetNormal(slot));
             sample(set, SSS_BINDING_GBUFFER2, passes.GetGbuffer2(slot));

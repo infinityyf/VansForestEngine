@@ -1,4 +1,5 @@
 #include "VansSceneMaterialBuilder.h"
+#include "../VansRenderDiagnostics.h"
 #include "../VansRenderNode.h"
 #include "../VansRenderThreadTransaction.h"
 #include "../VansShaderManager.h"
@@ -236,7 +237,9 @@ namespace VansGraphics
 			{ VAN_DEFERRED, {
 				{ VansPass::DEFERRED, "Deferred" },
 				{ VansPass::THIN, "DeferredThin" },
+#ifndef FOREST_SHIPPING
 				{ VansPass::PROBE_VIEW, "DeferredProbe" },
+#endif
 			} },
 			{ VAN_POST_PROCESS, {
 				{ VansPass::POST_PROCESS, "Postprocess" },
@@ -852,6 +855,8 @@ bool VansSceneMaterialBuilder::PopulateMaterial(
         pbr->m_BasePBRParam.m_metallic = ReadMaterialFloatField(sceneMaterial, "metallic", 0.0f);
         pbr->m_BasePBRParam.m_roughness = ReadMaterialFloatField(sceneMaterial, "roughness", 0.5f);
         pbr->m_BasePBRParam.m_ao = ReadMaterialFloatField(sceneMaterial, "ao", 1.0f);
+        pbr->m_EdgeRefraction = ReadMaterialBoolField(sceneMaterial, "edgeRefraction", false);
+        pbr->m_RefractionGlitch = ReadMaterialBoolField(sceneMaterial, "refractionGlitch", false);
         pbr->m_AlphaTestEnabled = ReadMaterialBoolField(sceneMaterial, "alphaTest", false);
         pbr->m_AlphaCutoff = std::clamp(ReadMaterialFloatField(sceneMaterial, "alphaCutoff", 0.5f), 0.0f, 1.0f);
         pbr->m_BasePBRParam.padding = pbr->m_AlphaTestEnabled ? pbr->m_AlphaCutoff : 0.0f;
@@ -1018,7 +1023,7 @@ bool VansSceneMaterialBuilder::PopulateMaterial(
             HasMaterialField(sceneMaterial, "skinBoundaryBleed");
         if (hasDynamicSkinLUTOverride && !skin->m_UseExplicitSkinProfileLUTLayer)
             skin->m_SkinParams.profileLUT.x = -1.0f;
-        skin->m_SkinParams.debugControls.x = std::clamp(
+        if (VansGraphics::kRenderDiagnostics) skin->m_SkinParams.debugControls.x = std::clamp(
             ReadMaterialFloatField(sceneMaterial, "skinDebugView",
                 ReadMaterialFloatField(sceneMaterial, "debugView", skin->m_SkinParams.debugControls.x)), 0.0f, 16.0f);
         break;

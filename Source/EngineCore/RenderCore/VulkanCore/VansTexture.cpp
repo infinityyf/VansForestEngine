@@ -1229,7 +1229,7 @@ namespace VansGraphics
 		return true;
 	}
 
-	bool VansTexture::InitTextureWithoutData(VansVKCommandBuffer& command_buffer, int width, int height, int slice, VkFormat format, VkImageViewType viewType, bool generateMip, bool enableRandomWrite, VkSamplerAddressMode addressMode, uint32_t mipLevelLimit)
+	bool VansTexture::InitTextureWithoutData(VansVKCommandBuffer& command_buffer, int width, int height, int slice, VkFormat format, VkImageViewType viewType, bool generateMip, bool enableRandomWrite, VkSamplerAddressMode addressMode, uint32_t mipLevelLimit, const char* origin)
 	{
 		VansVKDevice* vkDevice = dynamic_cast<VansVKDevice*>(m_GraphicsDevice);
 		const bool isArray = viewType == VK_IMAGE_VIEW_TYPE_2D_ARRAY;
@@ -1257,7 +1257,7 @@ namespace VansGraphics
 		if (!m_Image.CreateVulkanImage(device, extent, format, mipLevels, isArray ? uint32_t(slice) : 1u,
 			is3D ? VK_IMAGE_TYPE_3D : VK_IMAGE_TYPE_2D,
 			VK_IMAGE_USAGE_STORAGE_BIT | VK_IMAGE_USAGE_SAMPLED_BIT | VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT,
-			VK_SAMPLE_COUNT_1_BIT, isCube, true, true, addressMode, false, VK_COMPARE_OP_LESS_OR_EQUAL, viewType))
+			VK_SAMPLE_COUNT_1_BIT, isCube, true, true, addressMode, false, VK_COMPARE_OP_LESS_OR_EQUAL, viewType, {}, origin))
 		{
 			RecordTextureUploadFailure();
 			return false;

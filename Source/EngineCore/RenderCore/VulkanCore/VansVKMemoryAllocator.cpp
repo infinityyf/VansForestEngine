@@ -17,6 +17,8 @@
 
 #include "VansVKMemoryAllocator.h"
 #include <cassert>
+#include "../VansRenderDiagnostics.h"
+#include <cstring>
 
 namespace VansGraphics
 {
@@ -26,7 +28,7 @@ namespace VansGraphics
 		return instance;
 	}
 
-	bool VansVKMemoryAllocator::Initialize(VansVKDevice& device, uint32_t apiVersion, bool memoryBudgetEnabled)
+	bool VansVKMemoryAllocator::Initialize(VansVKDevice& device, uint32_t apiVersion, bool memoryBudgetEnabled, uint32_t blockMiB)
 	{
 		if (m_Allocator != nullptr)
 		{
@@ -50,7 +52,7 @@ namespace VansGraphics
 		info.instance         = device.GetInstance();
 		info.pVulkanFunctions = &vkFns;
 		// Bound unused tails in large-heap blocks under texture-heavy scene residency.
-		info.preferredLargeHeapBlockSize = 64ull * 1024 * 1024;
+		info.preferredLargeHeapBlockSize = VkDeviceSize(blockMiB) << 20;
     info.flags = device.SupportsRayTracing() ? VMA_ALLOCATOR_CREATE_BUFFER_DEVICE_ADDRESS_BIT : 0u;
 		if (memoryBudgetEnabled)
 			info.flags |= VMA_ALLOCATOR_CREATE_EXT_MEMORY_BUDGET_BIT;
@@ -443,6 +445,13 @@ namespace VansGraphics
         return result;
     }
 
+    void VansVKMemoryAllocator::RecordAllocationOrigin(VmaAllocation allocation, const char* origin)
+    {
+        static const bool profiling = VansGraphics::RenderDiagnosticOption("FORESTENGINE_GPU_PROFILE_DUMP_DIR") != nullptr;
+        if (profiling && origin && *origin)
+            SetAllocationDiagnosticName(allocation, (std::string("Origin/") + origin).c_str(), false);
+    }
+
     void VansVKMemoryAllocator::SetAllocationDiagnosticName(VmaAllocation allocation,const char* name,bool overwrite)
     {
         if(!m_Allocator || !allocation)return;
@@ -450,7 +459,7 @@ namespace VansGraphics
         {
             VmaAllocationInfo info{};
             vmaGetAllocationInfo(m_Allocator,allocation,&info);
-            if(info.pName && *info.pName)return;
+            if (info.pName && *info.pName && std::strncmp(info.pName, "Origin/", 7) != 0) return;
         }
         vmaSetAllocationName(m_Allocator,allocation,name);
     }

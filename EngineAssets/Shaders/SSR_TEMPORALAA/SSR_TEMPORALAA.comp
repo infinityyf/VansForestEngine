@@ -11,7 +11,6 @@ layout(set = 1, binding = 0) uniform sampler2D inputColor;
 layout(set = 1, binding = 1) uniform sampler2D inputPosition;
 layout(set = 1, binding = 2, rgba32f) uniform image2D aaResultA;
 layout(set = 1, binding = 3, rgba32f) uniform image2D aaResultB;
-layout(set = 1, binding = 4, rgba32f) writeonly uniform image2D aaResult;
 layout(set = 1, binding = 5) uniform sampler2D inputMotionVector;
 layout(set = 1, binding = 6) uniform sampler2D inputNormal;
 layout(set = 1, binding = 7) uniform sampler2D inputRoughness;
@@ -186,10 +185,6 @@ void StoreReflection(ivec2 pixel, bool evenFrame, vec4 value, uint surface)
         imageStore(aaResultA, pixel, value);
         imageStore(surfaceA, pixel, uvec4(surface));
     }
-    vec3 color = vec3(0.0);
-    if (value.a > 1e-4)
-        color = KarisInverseTonemap(value.rgb) / value.a;
-    imageStore(aaResult, pixel, vec4(color, value.a));
 }
 
 void main()

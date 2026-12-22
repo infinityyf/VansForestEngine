@@ -254,6 +254,7 @@ void CalculateDirectLight_Cloth(BRDFData brdf, ClothMaterialPayload cloth,
         lightResult.directSpecular += sR * sl.color.rgb * sl.intensity * attenuation * coneAtten;
     }
 
+#ifndef VANS_NO_RECT_LIGHT
 #ifdef TILE_LIGHT
     uint clothRectCount = tileLightHdr.rectCount;
 #else
@@ -279,6 +280,7 @@ void CalculateDirectLight_Cloth(BRDFData brdf, ClothMaterialPayload cloth,
             AddClothRectLight(index,brdf,cloth,area,punctualShadowMap,fallbackSelected,lightResult);
         }
     }
+#endif
 }
 
 #endif // BRDF_CLOTH_INCLUDED

@@ -358,6 +358,7 @@ void EvaluateDirectLighting(BRDFData brdf, float transmission, out vec3 diffuse,
             visibility, transmission, diffuse, specular);
     }
 
+#ifndef VANS_NO_RECT_LIGHT
     for (TileLightIterator tileIndex = GetTileRectLights(tileHeader); AdvanceTileLight(tileIndex);)
     {
         uint lightIndex = tileIndex.lightIndex;
@@ -381,6 +382,7 @@ void EvaluateDirectLighting(BRDFData brdf, float transmission, out vec3 diffuse,
         diffuse += rectDiffuse * visibility;
         specular += rectSpecular * visibility;
     }
+#endif
 }
 
 void EvaluateGlassSurface(bool evaluateOptics, out GlassSurfaceEvaluation surface)

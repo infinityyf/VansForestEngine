@@ -8,6 +8,7 @@
 #include "SceneBuild/VansSceneProjectResourceBuilder.h"
 #include "SceneBuild/VansSceneRenderPreparationExecutor.h"
 #include "SceneBuild/VansSceneResourceBatchExecutor.h"
+#include "SceneBuild/VansSceneLoadProfile.h"
 #include "VansShaderManager.h"
 #include "BRDFData/VansLight.h"
 #include "../ProjectSystem/VansProjectManager.h"
@@ -67,8 +68,6 @@ namespace VansGraphics
 {
 namespace
 {
-	using SceneLoadClock = std::chrono::steady_clock;
-
 	enum class SceneGpuMaintenanceOperation
 	{
 		WaitIdle,
@@ -128,26 +127,16 @@ namespace
 				scene, device, operation));
 	}
 
-	double SceneLoadMsSince(SceneLoadClock::time_point start)
-	{
-		return std::chrono::duration<double, std::milli>(SceneLoadClock::now() - start).count();
-	}
-
-	void LogSceneLoadPhase(const char* phase, SceneLoadClock::time_point start)
-	{
-		VANS_LOG("[SceneLoadProfile] " << phase << "=" << SceneLoadMsSince(start) << "ms");
-	}
-
     struct SceneLoadPhaseProfile
     {
         const char* phase;
-        SceneLoadClock::time_point start = SceneLoadClock::now();
+        SceneLoadTime start = SceneLoadStart();
         ~SceneLoadPhaseProfile() { LogSceneLoadPhase(phase, start); }
     };
 
-	bool BindBuiltInRuntimeAssets(VansScene& scene, const char* context)
+	bool BindBuiltInRuntimeAssets(VansScene& scene, const char* context, const VansRenderStartupResources& resources)
 	{
-		for (const Vans::VansBuiltInAssetEntry& entry : Vans::VansBuiltInAssetCatalog::Entries())
+		for (const Vans::VansBuiltInAssetEntry& entry : Vans::VansBuiltInAssetCatalog::Entries(resources.features.water, resources.lightingFeatures.skin, resources.features.weather))
 		{
 			// 配置型内建资产通过内存仓库消费，不参与场景渲染资源别名绑定。
 			if (entry.runtimeAlias == nullptr)
@@ -225,7 +214,7 @@ bool VansGraphics::VansScene::LoadProjectAssets(Vans::VansProjectManager& projec
     VansVKDevice* device)
 {
 	VANS_PROFILE_SCOPE("SceneLoad.LoadProjectAssets", Vans::ProfileCategory::IO);
-	const auto totalStart = SceneLoadClock::now();
+	const auto totalStart = SceneLoadStart();
     VANS_ASSERT_MAIN_THREAD();
     if (device == nullptr)
     {
@@ -238,11 +227,15 @@ bool VansGraphics::VansScene::LoadProjectAssets(Vans::VansProjectManager& projec
     VANS_LOG("[VansScene] Loading project assets from AssetDatabase: " << database->AssetsRoot().string());
     m_RuntimeResourceDevice = device;
 	m_UsingPackagedProjectAssets = false;
+	const auto requested = project.GetProjectSettings().GetRenderRuntimeConfig().startupResources.features;
+	const auto& available = device->GetShaderTarget().features;
+	m_StartupResources.features.physicalSky = requested.physicalSky && available.physicalSky;
+	m_StartupResources.features.clouds = requested.clouds && available.clouds;
 	m_ReflectionProbeSystem.SetPackagedContentMount({});
 	m_AssetRegistry.ClearProjectMeshAliases();
 	try
 	{
-	auto phaseStart = SceneLoadClock::now();
+	auto phaseStart = SceneLoadStart();
 	const Vans::VansSceneAssetDependencyBuildResult assetBatch =
 		Vans::VansSceneAssetDependencyBuilder::BuildResourcePlan(
 			*database,
@@ -257,7 +250,7 @@ bool VansGraphics::VansScene::LoadProjectAssets(Vans::VansProjectManager& projec
 	if (!assetBatch.success)
 		return false;
 
-	phaseStart = SceneLoadClock::now();
+	phaseStart = SceneLoadStart();
     ReleaseAudioSourceBindings();
     m_VideoManager.Clear();
     m_AudioManager.Clear();
@@ -269,7 +262,7 @@ bool VansGraphics::VansScene::LoadProjectAssets(Vans::VansProjectManager& projec
 		<< " models, " << assetBatch.resourcePlan.textures.size() << " textures");
 
     // Engine shaders are registered during InitializeGraphicsSystem().
-	phaseStart = SceneLoadClock::now();
+	phaseStart = SceneLoadStart();
 	if (!VansSceneResourceBatchExecutor::Execute(*this, assetBatch.resourcePlan, project, sceneDocument))
 		return false;
 	std::string passError;
@@ -280,12 +273,12 @@ bool VansGraphics::VansScene::LoadProjectAssets(Vans::VansProjectManager& projec
 	}
 	LogSceneLoadPhase("projectAssets.resourceBatch", phaseStart);
 
-	phaseStart = SceneLoadClock::now();
+	phaseStart = SceneLoadStart();
 	ApplyProjectAudioMixConfig(*this, audioConfig);
 	LogSceneLoadPhase("projectAssets.audioMix", phaseStart);
 
-	phaseStart = SceneLoadClock::now();
-	if (!BindBuiltInRuntimeAssets(*this, "editor runtime"))
+	phaseStart = SceneLoadStart();
+	if (!BindBuiltInRuntimeAssets(*this, "editor runtime", m_StartupResources))
 		return false;
 	for (const auto& [alias, guid] : project.GetConfig().runtimeAssetBindings)
 	{
@@ -325,7 +318,7 @@ bool VansGraphics::VansScene::LoadPackagedProjectAssets(
 	VansVKDevice* device)
 {
 	VANS_PROFILE_SCOPE("SceneLoad.LoadPackagedProjectAssets", Vans::ProfileCategory::IO);
-	const auto totalStart = SceneLoadClock::now();
+	const auto totalStart = SceneLoadStart();
 	VANS_ASSERT_MAIN_THREAD();
 	if (device == nullptr)
 	{
@@ -340,7 +333,7 @@ bool VansGraphics::VansScene::LoadPackagedProjectAssets(
 
 	try
 	{
-		auto phaseStart = SceneLoadClock::now();
+		auto phaseStart = SceneLoadStart();
 		ReleaseAudioSourceBindings();
 		m_VideoManager.Clear();
 		m_AudioManager.Clear();
@@ -353,7 +346,7 @@ bool VansGraphics::VansScene::LoadPackagedProjectAssets(
 			<< packagePlan.resourcePlan.meshes.size() << " models, "
 			<< packagePlan.resourcePlan.textures.size() << " textures");
 
-		phaseStart = SceneLoadClock::now();
+		phaseStart = SceneLoadStart();
 		const Vans::VansSceneResourceLoadContext loadContext =
 			Vans::VansSceneResourceLoadContext::ForPackagedRuntime(
 				packagePlan.contentMount,
@@ -369,12 +362,12 @@ bool VansGraphics::VansScene::LoadPackagedProjectAssets(
 		}
 		LogSceneLoadPhase("packagedProjectAssets.resourceBatch", phaseStart);
 
-		phaseStart = SceneLoadClock::now();
+		phaseStart = SceneLoadStart();
 		ApplyProjectAudioMixConfig(*this, audioConfig);
 		LogSceneLoadPhase("packagedProjectAssets.audioMix", phaseStart);
 
-		phaseStart = SceneLoadClock::now();
-		if (!BindBuiltInRuntimeAssets(*this, "packaged runtime"))
+		phaseStart = SceneLoadStart();
+		if (!BindBuiltInRuntimeAssets(*this, "packaged runtime", m_StartupResources))
 			return false;
 		for (const auto& [alias, guid] : packagePlan.runtimeAssetBindings)
 		{
@@ -586,7 +579,7 @@ VansGraphics::VansSceneLoadResult VansGraphics::VansScene::LoadSceneForRendering
 	};
 
     auto nativeDevice=device->GetLogicDevice();
-    const auto contentStart = SceneLoadClock::now();
+    const auto contentStart = SceneLoadStart();
 	const VansSceneContentBuildResult contentBuild =
 		VansSceneContentBuildExecutor::BuildFromPlan(
             *this,nativeDevice,*device,*prepared.content,sceneSourcePath,project);

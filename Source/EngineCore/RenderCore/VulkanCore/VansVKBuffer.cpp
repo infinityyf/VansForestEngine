@@ -53,7 +53,7 @@ namespace
 	}
 }
 
-bool VansGraphics::VansVKBuffer::CreatVulkanBuffer(VkDevice& logical_device, VkDeviceSize size, VkFormat format, VkBufferUsageFlags usage, VkMemoryPropertyFlags memory_properties)
+bool VansGraphics::VansVKBuffer::CreatVulkanBuffer(VkDevice& logical_device, VkDeviceSize size, VkFormat format, VkBufferUsageFlags usage, VkMemoryPropertyFlags memory_properties, const char* origin)
 {
 	m_BufferSize = size;
 	m_BufferFormat = format;
@@ -83,6 +83,8 @@ bool VansGraphics::VansVKBuffer::CreatVulkanBuffer(VkDevice& logical_device, VkD
 		VANS_LOG_ERROR("Could not create a buffer (VMA).");
 		return false;
 	}
+
+	VansVKMemoryAllocator::Get().RecordAllocationOrigin(m_VansVKBufferAllocation, origin);
 
 	if ((usage & (VK_BUFFER_USAGE_UNIFORM_TEXEL_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT)) != 0)
 	{

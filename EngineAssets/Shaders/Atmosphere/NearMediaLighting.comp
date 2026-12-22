@@ -99,7 +99,7 @@ vec3 EvaluatePunctualLighting(vec3 worldPosition, vec3 outgoingDirection,
     TileLightHeader tileHeader, float anisotropy)
 {
     vec3 lighting = vec3(0.0);
-    for (uint type = 0u; type < 3u; ++type)
+    for (uint type = 0u; type < LOCAL_LIGHT_TYPE_COUNT; ++type)
     {
         TileLightIterator item = type == 0u ? GetTilePointLights(tileHeader) :
             (type == 1u ? GetTileSpotLights(tileHeader) : GetTileRectLights(tileHeader));

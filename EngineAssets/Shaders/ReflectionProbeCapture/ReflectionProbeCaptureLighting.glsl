@@ -132,6 +132,9 @@ vec3 ShadeCaptureSurface(vec3 worldPosition, vec3 geometricNormal, vec3 N, vec3 
     float roughness, float metallic, float ao, float footprint, CaptureFoliage foliage, float sunVisibility, vec3 dielectricF0)
 {
     vec3 V = normalize(captureCamera.position.xyz - worldPosition);
+#ifdef VANS_NO_FOLIAGE_TRANSMISSION
+    foliage = CaptureFoliage(vec3(0.0), 0.0, 1.0, 1.0, false);
+#endif
     vec3 frontNormal = foliage.enabled && dot(N, V) < 0.0 ? -N : N;
     vec3 F0 = mix(dielectricF0, baseColor, metallic);
     vec3 Fambient = FresnelSchlickRoughness(max(dot(frontNormal, V), 0.0), F0, roughness);
@@ -156,6 +159,7 @@ vec3 ShadeCaptureSurface(vec3 worldPosition, vec3 geometricNormal, vec3 N, vec3 
         direct += (directBRDF + CaptureFoliageBacklight(foliage, N, V, L)) * radiance;
     }
 
+#ifndef VANS_NO_RECT_LIGHT
     for (int i = 0; i < capturePunctual.info.w; ++i)
     {
         CaptureRectLight source = capturePunctual.rectLights[i];
@@ -172,6 +176,7 @@ vec3 ShadeCaptureSurface(vec3 worldPosition, vec3 geometricNormal, vec3 N, vec3 
         if (foliage.enabled)
             direct += foliage.transmission * CaptureRectDiffuseRadiance(i, worldPosition, -N, geometricNormal, footprint);
     }
+#endif
 
     return direct + indirect * ao;
 }

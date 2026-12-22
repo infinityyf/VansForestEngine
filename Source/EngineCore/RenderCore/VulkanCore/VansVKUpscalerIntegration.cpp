@@ -293,7 +293,7 @@ namespace VansGraphics
 			}
 			else VANS_LOG_ERROR("[FSR] Upscale failed; temporal reset remains pending");
 		}
-		if (!CopyNativeOutput(command))
+		if (m_UpscalerOutputImage.GetImage() && !CopyNativeOutput(command))
 			VANS_LOG_ERROR("[Upscaler] Native output copy failed");
 	}
 
@@ -387,7 +387,7 @@ namespace VansGraphics
 
         const auto slot = GetFrameResourceSlot();
         auto& opaqueReactive = renderPassManager->GetOpaqueTemporalReactive(GetCurrentGBufferTargetSlot());
-		VansVKImage& opaqueOnly = renderPassManager->GetRawSurfaceRadianceSnapshot(slot);
+		VansVKImage& opaqueOnly = renderPassManager->GetRawOpaqueSceneColor(slot);
 		VansVKImage& sceneColor = renderPassManager->GetColor();
 		VansVKImage& reactive = m_FSRController.GetReactiveMaskImage();
 		VansVKImage& transparency = m_FSRController.GetTransparencyAndCompositionImage();
@@ -584,7 +584,7 @@ namespace VansGraphics
 		if (postProcess.prepared)
 			m_PostProcessParams[GetFrameResourceSlot()].SetBufferData(&postProcess.params, 0, sizeof(postProcess.params));
 
-		VansVKImage& upscalerOutput = m_UpscalerOutputImage;
+		VansVKImage& upscalerOutput = *renderPassManager->GetDisplayPostProcessInput();
 		const VkImageLayout outputLayout = upscalerOutput.GetImageLayout();
 		if (outputLayout != VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
 		{
@@ -613,6 +613,7 @@ namespace VansGraphics
         };
         synchronize(depth,surface?VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
         synchronize(motion,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        synchronize(renderPassManager->GetNormal(GetCurrentGBufferTargetSlot()),VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
 
         renderPassManager->BeginRenderPass(
 			renderPassManager->m_VansDisplayPostProcessPass,
@@ -669,11 +670,26 @@ namespace VansGraphics
 		return m_DLSSEnabled;
 	}
 
+	// With spatial scaling, the existing display pass samples the small HDR image
+	// in normalized UVs. Only the display target and scene UI need output pixels.
+	VkExtent2D VansVKDevice::DisplayInputExtent(VkExtent2D output) const
+	{
+		const auto cap = m_StartupResources.maxSceneHeight;
+		if (!cap || output.height <= cap || m_UpscalerManager.GetEffectiveConfig().backend != VansUpscalerBackend::Off)
+			return output;
+		return {std::max(1u, (output.width * cap + output.height / 2) / output.height), cap};
+	}
+
+	bool VansVKDevice::MatchesDisplayInput(VkExtent2D output)
+	{
+		const bool native = m_UpscalerManager.GetEffectiveConfig().backend == VansUpscalerBackend::Off;
+		return output.width == m_UpscalerOutputExtent.width && output.height == m_UpscalerOutputExtent.height &&
+			(m_UpscalerOutputImage.GetImage() == VK_NULL_HANDLE) == native;
+	}
+
 	bool VansVKDevice::EnsureUpscalerOutputImage(const VkExtent2D& outputExtent)
 	{
-		if (m_UpscalerOutputImage.GetImage() != VK_NULL_HANDLE &&
-			m_UpscalerOutputExtent.width == outputExtent.width &&
-			m_UpscalerOutputExtent.height == outputExtent.height)
+		if (MatchesDisplayInput(outputExtent))
 			return true;
 
 		VansVKImage replacement{};
@@ -689,6 +705,7 @@ namespace VansGraphics
 	{
 		if (outputExtent.width == 0 || outputExtent.height == 0)
 			return false;
+		if (m_UpscalerManager.GetEffectiveConfig().backend == VansUpscalerBackend::Off) return true;
 		if (!image.CreateVulkanImage(
 			m_VansVKLogicDevice,
 			{outputExtent.width, outputExtent.height, 1},
@@ -804,6 +821,7 @@ namespace VansGraphics
 	{
 		const VkExtent2D output = CalculateUpscalerOutputExtent();
 		const VansUpscalerConfig& effective = m_UpscalerManager.GetEffectiveConfig();
+		if (effective.backend == VansUpscalerBackend::Off) return DisplayInputExtent(output);
 		VansExtent2D recommendation;
 		if (effective.backend == VansUpscalerBackend::DLSS)
 		{
@@ -856,13 +874,9 @@ namespace VansGraphics
 		m_RenderHeight = renderExtent.height;
 		renderPassManager->SetupVansDeferredRenderPass(
 			m_VansVKLogicDevice, m_MaintenanceGraphicsCommandBuffer, m_VansVKGraphicsQueue,
-			renderExtent, m_ConfiguredFramesInFlight);
+			renderExtent, m_ConfiguredFramesInFlight, m_StartupResources.features);
 		renderPassManager->SetupVansSkyMotionVectorRenderPass(m_VansVKLogicDevice, renderExtent);
-		renderPassManager->SetupVansHairVisibilityPass(m_VansVKLogicDevice, m_VansVKPhysicalDevice,
-			renderExtent);
-		renderPassManager->SetupVansHairDepthResolvePass(m_VansVKLogicDevice, renderExtent);
-		renderPassManager->SetupVansHairLightingPass(m_VansVKLogicDevice, renderExtent,
-			m_ConfiguredFramesInFlight);
+		renderPassManager->SetupHairPasses(m_VansVKLogicDevice, m_VansVKPhysicalDevice, renderExtent, m_ConfiguredFramesInFlight);
 		renderPassManager->SetupVansDecalRenderPass(m_VansVKLogicDevice, m_MaintenanceGraphicsCommandBuffer, m_VansVKGraphicsQueue, renderExtent, m_ConfiguredFramesInFlight);
 		renderPassManager->SetupVansWaterGBufferPass(m_VansVKLogicDevice, m_MaintenanceGraphicsCommandBuffer,
             m_VansVKGraphicsQueue, renderExtent);
@@ -890,6 +904,7 @@ namespace VansGraphics
 
 	float VansVKDevice::GetTemporalUpscaleMipBias() const
 	{
+		if (!m_StartupResources.automaticMipBias) return 0.0f;
 		const VkExtent2D outputExtent = CalculateUpscalerOutputExtent();
 		return VansUpscaleResolutionPolicy::ComputeMipBias(
 			{ m_RenderWidth, m_RenderHeight },
@@ -901,6 +916,11 @@ namespace VansGraphics
 		const VansRenderRuntimeConfig* project)
 	{
 		VansUpscalerSelectionChange rejected;
+		if (!m_StartupResources.features.temporalUpscaling && requestedConfig.backend != VansUpscalerBackend::Off)
+		{
+			rejected.error = "Temporal upscaling is not available in this target";
+			return rejected;
+		}
 		const auto limit = m_DeviceProperties.limits.maxImageDimension2D;
 		if (!VansUpscaleResolutionPolicy::ValidateOutputExtent({output.width, output.height}, true, 0, rejected.error))
 			return rejected;
@@ -1040,6 +1060,11 @@ namespace VansGraphics
 			return false;
 		}
 		auto previous = CaptureUpscalerRequestState();
+		if (!config.startupResources.Valid() || config.startupResources.rayTracing != m_StartupResources.rayTracing)
+		{
+			error = "Invalid startup resource settings";
+			return false;
+		}
 		if (StageRenderRuntimeConfig(config, nullptr, error))
 			return true;
 		RestoreUpscalerRequestState(std::move(previous));
@@ -1175,8 +1200,7 @@ namespace VansGraphics
 			return false;
 		}
 		const VkExtent2D extent = CalculateUpscalerOutputExtent();
-		if (m_UpscalerOutputImage.GetImage() != VK_NULL_HANDLE &&
-			m_UpscalerOutputExtent.width == extent.width && m_UpscalerOutputExtent.height == extent.height)
+		if (MatchesDisplayInput(extent))
 			return true;
 		if (CreateUpscalerOutputImage(output, extent))
 			return true;
@@ -1215,7 +1239,7 @@ namespace VansGraphics
 			? m_FSRController.GetDisplayExtent()
 			: VkExtent2D{ 0, 0 };
 		auto* renderPassManager = VansRenderPassManager::GetInstance();
-		const bool replaceOutput = output.GetImage() != VK_NULL_HANDLE;
+		const bool replaceOutput = !MatchesDisplayInput(requestedExtent);
 		const bool rebuildDisplay = replaceOutput || !renderPassManager->HasDisplayRenderPasses();
 		const VansUpscalerConfig& effective = m_UpscalerManager.GetEffectiveConfig();
         if (requestedExtent.width == currentExtent.width &&

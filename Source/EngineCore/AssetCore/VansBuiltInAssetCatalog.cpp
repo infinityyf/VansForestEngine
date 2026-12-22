@@ -1,8 +1,9 @@
 #include "VansBuiltInAssetCatalog.h"
+#include <array>
 
 namespace Vans
 {
-const std::vector<VansBuiltInAssetEntry>& VansBuiltInAssetCatalog::Entries()
+const std::vector<VansBuiltInAssetEntry>& VansBuiltInAssetCatalog::Entries(bool waterEnabled, bool skinEnabled, bool weatherEnabled)
 {
 	static const std::vector<VansBuiltInAssetEntry> entries = {
         {
@@ -27,37 +28,37 @@ const std::vector<VansBuiltInAssetEntry>& VansBuiltInAssetCatalog::Entries()
 			"waterDetailWaveNormal",
 			"6ba76755-170f-4915-8054-54699138937c",
 			"EngineAssets/Textures/Water/DetailWaveTexture.png",
-			VansAssetType::Texture
+			VansAssetType::Texture, true
 		},
 		{
 			"rainLayerTexture",
 			"2ae873c5-332c-47ee-9806-c0b0ef2c5b18",
 			"EngineAssets/Textures/Weather/RainLayerTexture.png",
-			VansAssetType::Texture
+			VansAssetType::Texture, false, false, true
 		},
 		{
 			"rainSplashAtlas",
 			"24ccbb4e-637d-4850-8c25-dbf67c8297f0",
 			"EngineAssets/Textures/Weather/RainSplashAtlas.png",
-			VansAssetType::Texture
+			VansAssetType::Texture, false, false, true
 		},
 		{
 			"rainRippleSeed",
 			"15af6efd-d4a4-4d2b-93db-1157b889f691",
 			"EngineAssets/Textures/Weather/RainRippleSeed.png",
-			VansAssetType::Texture
+			VansAssetType::Texture, false, false, true
 		},
 		{
 			"defaultSkinCavity",
 			"5f6d5237-1a6b-4b98-8b22-7cb738d88e09",
 			"EngineAssets/Textures/Default/defaultSkinCavity.png",
-			VansAssetType::Texture
+			VansAssetType::Texture, false, true
 		},
 		{
 			"defaultSkinMask",
 			"b4b0a914-7e03-4b9a-92e9-fd6e73f32842",
 			"EngineAssets/Textures/Default/defaultSkinMask.png",
-			VansAssetType::Texture
+			VansAssetType::Texture, false, true
 		},
 		{
 			nullptr,
@@ -66,7 +67,15 @@ const std::vector<VansBuiltInAssetEntry>& VansBuiltInAssetCatalog::Entries()
 			VansAssetType::UIXaml
 		}
 	};
-	return entries;
+	static const auto variants = [] {
+		std::array<std::vector<VansBuiltInAssetEntry>, 8> selected;
+		for (unsigned mask = 0; mask < selected.size(); ++mask)
+			for (const auto& entry : entries)
+				if ((!entry.requiresWater || (mask & 1)) && (!entry.requiresSkin || (mask & 2)) && (!entry.requiresWeather || (mask & 4)))
+					selected[mask].push_back(entry);
+		return selected;
+	}();
+	return variants[unsigned(waterEnabled) | (unsigned(skinEnabled) << 1) | (unsigned(weatherEnabled) << 2)];
 }
 
 bool VansBuiltInAssetCatalog::IsReservedRuntimeAlias(const std::string& alias)
@@ -83,10 +92,11 @@ bool VansBuiltInAssetCatalog::RegisterAssets(
 	VansAssetDatabase& database,
 	const std::filesystem::path& engineRoot,
 	const VansAssetOperationPolicy& policy,
-	std::vector<std::string>& errors)
+	std::vector<std::string>& errors,
+	bool waterEnabled, bool skinEnabled, bool weatherEnabled)
 {
 	bool success = true;
-	for (const VansBuiltInAssetEntry& entry : Entries())
+	for (const VansBuiltInAssetEntry& entry : Entries(waterEnabled, skinEnabled, weatherEnabled))
 	{
 		std::string error;
 		if (!database.RegisterOrRefresh(engineRoot / entry.sourcePath, policy, error))

@@ -23,7 +23,7 @@
 #include <stdexcept>
 #include <cstring>
 #include <chrono>
-#include <cstdlib>
+#include "../VansRenderDiagnostics.h"
 #include <atomic>
 #include <set>
 #include <cfloat>
@@ -1161,7 +1161,7 @@ namespace VansGraphics
         }
         if(completed.replacement)
         {
-            if(completed.sourcesChanged && std::getenv("FORESTENGINE_AUTOMATION_GI_EVENT_PLAN"))
+            if(completed.sourcesChanged && VansGraphics::RenderDiagnosticOption("FORESTENGINE_AUTOMATION_GI_EVENT_PLAN"))
             {
                 if(const auto bounds=completed.changed.Bounds())
                 {
@@ -1241,7 +1241,7 @@ namespace VansGraphics
         barrier.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_SHADER_READ_BIT;
         command.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,{barrier});
         m_SourceOverlayActive=!m_SourceInvalidations.empty();m_SourceValidityDirty=false;
-        if(std::getenv("FORESTENGINE_AUTOMATION_GI_EVENT_PLAN"))
+        if(VansGraphics::RenderDiagnosticOption("FORESTENGINE_AUTOMATION_GI_EVENT_PLAN"))
             VANS_LOG("[GIWorldSourceOverlay] renderSerial="<<m_Device->GetFrameRecordingSerial()
                 <<" generation="<<m_InstanceGeneration<<" publishedGeneration="<<m_PublishedInstanceGeneration
                 <<" active="<<m_SourceOverlayActive<<" withdrawnReady="<<m_SourceInvalidatedReadyPages);

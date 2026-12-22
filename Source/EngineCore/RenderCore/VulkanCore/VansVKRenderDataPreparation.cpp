@@ -42,11 +42,7 @@ namespace VansGraphics
 		const auto maxCapacity = (std::min)(roundedSlots, deviceSlotLimit);
 		const VkDeviceSize bufferSize = static_cast<VkDeviceSize>(maxCapacity) * sizeof(ModelDataStruct);
 
-		if (!m_Scene->CreateInstanceTransformBuffer(
-			m_VansVKLogicDevice,
-			bufferSize,
-			VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_STORAGE_TEXEL_BUFFER_BIT,
-			VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
+		if (!m_Scene->CreateInstanceTransformBuffer(m_VansVKLogicDevice, bufferSize, m_ConfiguredFramesInFlight))
 			throw std::runtime_error("Failed to create per-slot instance-transform buffers");
 
 		for (auto* node : allRenderNodes)
@@ -62,28 +58,13 @@ namespace VansGraphics
 				throw std::runtime_error("Failed to initialize per-slot instance-transform data");
 		}
 
-		// ── Step 2.5: m_InstanceTransformData CPU 镜像不再写入 ────────────────
-
-		// ── Step 3: 持久映射 ─────────────────────────────────────────────────
-		if (!m_Scene->PersistentlyMapInstanceTransformBuffer())
-			throw std::runtime_error("Failed to map per-slot instance-transform buffers");
-
-		VkDescriptorSetLayoutBinding instanceTransformBufferBinding =
-		{
-			PassBinding::BUFFER_0,
-			VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-			1,
-			VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
-			nullptr
-		};
-		m_Scene->CreateGlobalTransformDescriptorSet(instanceTransformBufferBinding);
 		VANS_LOG("[TransformSlots] loaded=" << allRenderNodes.size()
 			<< " capacity=" << maxCapacity << " bytesPerFrame=" << bufferSize);
 	}
 
 	void VansVKDevice::PrepareSSGIRenderData()
 	{
-        if(!m_SSGI.shader)
+        if (!m_SSGI.params.GetNativeBuffer())
         {
             m_SSGI.Initialize(*this, m_MaintenanceGraphicsCommandBuffer,
                 m_Scene->GetGISettings(), m_RenderWidth, m_RenderHeight);
@@ -92,7 +73,7 @@ namespace VansGraphics
             UploadSSGIParams(m_Scene->GetGISettings());
         }
 		const uint32_t tileSize = VansGIReceiverVisibility::ScreenTileSize;
-		if (!m_GIReceiverVisibility.WriteBuffer().GetNativeBuffer())
+		if ((m_StartupResources.features.ssgi || SupportsRayTracing()) && !m_GIReceiverVisibility.bias.GetNativeBuffer())
 			m_GIReceiverVisibility.Initialize(*this, m_MaintenanceGraphicsCommandBuffer,
 			(m_RenderWidth + tileSize - 1u) / tileSize, (m_RenderHeight + tileSize - 1u) / tileSize);
 	}
@@ -104,13 +85,13 @@ namespace VansGraphics
 		m_GTAO.BindGBufferAtIdle(passes);
         // 场景尚未选择时不猜测 GI 模式；加载绑定后只初始化被选中的屏幕路径。
         if(m_Scene->IsSceneReady())PrepareSSGIRenderData();
-		m_HZB.Initialize(m_MaintenanceGraphicsCommandBuffer, { m_RenderWidth, m_RenderHeight }, passes);
+		m_HZB.Initialize(m_MaintenanceGraphicsCommandBuffer, { m_RenderWidth, m_RenderHeight }, passes, m_StartupResources.features.NeedsOcclusionDepth());
 		m_ScreenSpaceShadow.Initialize(m_VansVKLogicDevice, m_MaintenanceGraphicsCommandBuffer,
 			{ m_RenderWidth, m_RenderHeight }, passes, *m_HZB.SceneDepth(),
 			m_Scene->GetScreenSpacePunctualShadowSettings());
-		m_SSR.Initialize(m_VansVKLogicDevice, m_VansVKGraphicsQueue, m_MaintenanceGraphicsCommandBuffer,
+		if (m_StartupResources.features.ssr) m_SSR.Initialize(m_VansVKLogicDevice, m_VansVKGraphicsQueue, m_MaintenanceGraphicsCommandBuffer,
 			{ m_RenderWidth, m_RenderHeight }, passes, m_HZB.SceneDepth());
-		m_TileLightLists.Initialize(m_VansVKLogicDevice, { m_RenderWidth, m_RenderHeight });
+		m_TileLightLists.Initialize(m_VansVKLogicDevice, { m_RenderWidth, m_RenderHeight }, m_ConfiguredFramesInFlight, m_StartupResources.lightingFeatures.rectLight);
 		PublishGlobalTileLightDescriptors(*m_Scene);
 		PreparePostProcessRenderData();
 	}
@@ -118,10 +99,10 @@ namespace VansGraphics
 	void VansVKDevice::PublishGlobalTileLightDescriptors(VansScene& scene)
 	{
 		const auto& globalSets = scene.GetGlobalDescriptorSets();
-		for (std::uint32_t slot = 0; slot < globalSets.size(); ++slot)
+		for (std::uint32_t slot = 0; slot < m_ConfiguredFramesInFlight && slot < globalSets.size(); ++slot)
 		{
 			const auto lists = m_TileLightLists.GetReadBindings(slot);
-			scene.WriteGlobalTileLightDescriptors(slot, lists.header, lists.indices);
+			if (lists.header.buffer) scene.WriteGlobalTileLightDescriptors(slot, lists.header, lists.indices);
 		}
 	}
 
@@ -140,42 +121,26 @@ namespace VansGraphics
 		m_GTAO.ReleaseAtIdle();
 		ReleasePostProcessRenderDataAtIdle();
 
-		m_Scene->GetMaterialManager()->PrepareLightingLookupTextures(m_MaintenanceGraphicsCommandBuffer);
-		m_Scene->GetRectLightRenderResources().Initialize(m_MaintenanceGraphicsCommandBuffer);
+		m_Scene->GetMaterialManager()->PrepareLightingLookupTextures(m_MaintenanceGraphicsCommandBuffer, m_StartupResources.lightingFeatures, m_StartupResources.features.vegetation);
+		if (m_StartupResources.lightingFeatures.rectLight)
+			m_Scene->GetRectLightRenderResources().Initialize(m_MaintenanceGraphicsCommandBuffer);
 		auto* passes = VansRenderPassManager::GetInstance();
 		PrepareResolutionDependentRenderingData(*passes);
-		m_TransmissionGlass.BindSharedTargetsAtIdle(*passes, GetSSRResult());
-		m_PunctualShadowPreview.Initialize(m_MaintenanceGraphicsCommandBuffer);
+		m_TransmissionGlass.BindSharedTargetsAtIdle(*passes);
+		if (m_StartupResources.debugPreviews)
+			if (m_StartupResources.features.punctualShadows) m_PunctualShadowPreview.Initialize(m_MaintenanceGraphicsCommandBuffer);
 #ifdef _DEBUG
-		VkDebugUtilsObjectNameInfoEXT nameInfo = {};
-		nameInfo.sType = VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT;
-		nameInfo.objectType = VK_OBJECT_TYPE_IMAGE;
-
-		auto* gtaoRaw = m_GTAO.GetImages().raw;
-		auto* ssgiResult = m_SSGI.GetImage(VansVKSSGI::Image::Result);
-		auto* ssrResult = m_SSR.Image(VansVKSSR::Target::Radiance);
-
-		if (gtaoRaw)
-		{
-			nameInfo.objectHandle = reinterpret_cast<uint64_t>(gtaoRaw->GetImage());
-			nameInfo.pObjectName = "GTAORaw";
-			VansGraphics::vkSetDebugUtilsObjectNameEXT(m_VansVKLogicDevice, &nameInfo);
-		}
-
-		if (ssgiResult)
-		{
-			nameInfo.objectHandle = reinterpret_cast<uint64_t>(ssgiResult->GetImage());
-			nameInfo.pObjectName = "SSGIResult";
-			VansGraphics::vkSetDebugUtilsObjectNameEXT(m_VansVKLogicDevice, &nameInfo);
-		}
-
-		if (ssrResult)
-		{
-			nameInfo.objectHandle = reinterpret_cast<uint64_t>(ssrResult->GetImage());
-			nameInfo.pObjectName = "SSRResult";
-			VansGraphics::vkSetDebugUtilsObjectNameEXT(m_VansVKLogicDevice, &nameInfo);
-		}
-
+		const auto name = [&](VansVKImage* image, const char* label) {
+		    if (!image || !VansGraphics::vkSetDebugUtilsObjectNameEXT) return;
+		    VkDebugUtilsObjectNameInfoEXT info{VK_STRUCTURE_TYPE_DEBUG_UTILS_OBJECT_NAME_INFO_EXT};
+		    info.objectType = VK_OBJECT_TYPE_IMAGE;
+		    info.objectHandle = reinterpret_cast<uint64_t>(image->GetImage());
+		    info.pObjectName = label;
+		    VansGraphics::vkSetDebugUtilsObjectNameEXT(m_VansVKLogicDevice, &info);
+		};
+		name(m_GTAO.GetImages().raw, "GTAORaw");
+		name(m_SSGI.GetImage(VansVKSSGI::Image::Result), "SSGIResult");
+		name(m_SSR.Image(VansVKSSR::Target::Radiance), "SSRResult");
 #endif
 		m_SceneRenderResourcesPrepared.store(true, std::memory_order_release);
 	}
@@ -196,20 +161,23 @@ namespace VansGraphics
 		m_Exposure.Initialize(m_VansVKLogicDevice, m_VansVKGraphicsQueue, m_MaintenanceGraphicsCommandBuffer,
 			programs.FindComputeShader("ExposureLuminance"), programs.FindComputeShader("ExposureAdapt"),
 			profile.ToExposureAdaptParams(0.0f), {m_RenderWidth,m_RenderHeight});
-		m_DepthOfField.Initialize(m_VansVKLogicDevice, m_MaintenanceGraphicsCommandBuffer,
-			{ m_RenderWidth, m_RenderHeight }, programs.FindComputeShader("DepthOfField"),
-			profile.ToDepthOfFieldParams(m_RenderWidth, m_RenderHeight));
+		if (m_StartupResources.depthOfField)
+			m_DepthOfField.Initialize(m_VansVKLogicDevice, m_MaintenanceGraphicsCommandBuffer,
+				{ m_RenderWidth, m_RenderHeight }, programs.FindComputeShader("DepthOfField"),
+				profile.ToDepthOfFieldParams(m_RenderWidth, m_RenderHeight));
 
 		m_Bloom.Initialize(m_VansVKLogicDevice, m_MaintenanceGraphicsCommandBuffer,
 			{ m_RenderWidth, m_RenderHeight }, programs.FindComputeShader("BloomPrefilter"),
 			programs.FindComputeShader("BloomDownsample"), programs.FindComputeShader("BloomUpsample"),
 			programs.FindComputeShader("BloomShape"), programs.FindComputeShader("BloomStreak"),
-			profile.ToBloomParams(), profile.ToBloomShapeParams());
+			profile.ToBloomParams(), profile.ToBloomShapeParams(), m_StartupResources.debugPreviews);
 
 		VansPostProcessParamsGPU ppParams = profile.ToGPUParams();
+#ifndef FOREST_SHIPPING
 		const auto reflectionDebugView = m_Scene->GetReflectionProbeSystem()->GetEditorState().debugView;
 		ppParams.m_DebugPassthrough = IsReflectionProbeIsolatedDebugView(reflectionDebugView) ?
 			ReflectionProbeDebugDisplayMode(reflectionDebugView) : (m_Scene->GetGISettings().probeOnlyDeferredOutput ? 1.0f : 0.0f);
+#endif
 
 		for (VansVKBuffer& buffer : m_PostProcessParams)
 		{

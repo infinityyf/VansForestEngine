@@ -51,6 +51,7 @@ namespace VansGraphics
     bool VansScene::RecordTerrainRvtDecals(VansVKCommandBuffer& command,uint32_t slot,
         float terrainSize,uint32_t baseAxis,VkDescriptorSetLayout terrainLayout,VkDescriptorSet terrainSet)
     {
+        if (!m_StartupResources.features.pcg || !m_StartupResources.features.decals) return true;
         const bool requestedOwnership = baseAxis != 0;
         const bool hasProjectedSplines = std::any_of(m_DecalRenderNodes.begin(),m_DecalRenderNodes.end(),
             [&](const auto* node) {

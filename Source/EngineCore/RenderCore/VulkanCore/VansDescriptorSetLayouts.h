@@ -352,6 +352,7 @@ namespace VansGraphics
 		POSTPROCESS_BINDING_MOTION_INPUT = 4,
         POSTPROCESS_BINDING_DEPTH_INPUT = 5,
         POSTPROCESS_BINDING_LUMINANCE_INPUT = 6,
+        POSTPROCESS_BINDING_NORMAL_INPUT = 7,
         POSTPROCESS_BINDING_PP_PARAMS    = 3,   // UNIFORM_BUFFER：VansPostProcessParamsGPU UBO
 	};
 
@@ -500,7 +501,6 @@ namespace VansGraphics
         SSS_BINDING_WORLD_SHADOW = 8,
         SSS_BINDING_WORLD_SHADOW_PARAMS = 9,
         SSS_BINDING_RECEIVER_MATERIAL = 10,
-        SSS_BINDING_TERRAIN_HEIGHT_OFFSET = 11,
         SSS_BINDING_MATERIAL_TILES = 12,
 	};
 
@@ -545,7 +545,6 @@ namespace VansGraphics
 		SSR_TAA_BINDING_POSITION       = 1,
 		SSR_TAA_BINDING_RESULT_A       = 2,
 		SSR_TAA_BINDING_RESULT_B       = 3,
-		SSR_TAA_BINDING_RESULT         = 4,
 		SSR_TAA_BINDING_MOTION_VECTOR  = 5,
 		SSR_TAA_BINDING_NORMAL         = 6,
         SSR_TAA_BINDING_ROUGHNESS      = 7,
@@ -742,7 +741,6 @@ namespace VansGraphics
 	enum TransmissionGlassPassBinding : uint32_t
 	{
 		TRANSMISSION_GLASS_BINDING_OPAQUE_SCENE_COLOR = 0,
-		TRANSMISSION_GLASS_BINDING_SSR_REFLECTION = 1,
 		TRANSMISSION_GLASS_BINDING_OPAQUE_DEPTH = 2,
 		TRANSMISSION_GLASS_BINDING_CASCADE_SHADOW = 3,
 		TRANSMISSION_GLASS_BINDING_PUNCTUAL_SHADOW = 4,
@@ -956,7 +954,7 @@ namespace VansGraphics
 			uint32_t setCount, bool captureCoverage);
 		static void CreateAndAllocate_AmbientSkyCache(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t setCount = 1);
 		static bool CreateAndAllocate_Atmosphere(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t setCount = 1);
-        static bool CreateAndAllocate_SceneMediaResolve(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t setCount);
+        static bool CreateAndAllocate_SceneMediaResolve(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t setCount, bool capture = true);
 		static void CreateAndAllocate_SSR_Trace(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t setCount = 1);
 		static void CreateAndAllocate_SSR_TemporalAA(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t setCount = 1);
 		static void CreateAndAllocate_HIZ(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t mipCount);

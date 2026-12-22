@@ -1,6 +1,7 @@
 #ifndef TERRAIN_DEFERRED_COMMON_GLSL
 #define TERRAIN_DEFERRED_COMMON_GLSL
 
+#include "../Common/SurfaceClass.glsl"
 #include "../Weather/SurfaceWeather.glsl"
 #include "TerrainRvtSampling.glsl"
 #include "TerrainHeightfieldNormal.glsl"
@@ -15,7 +16,6 @@ layout(location = 2) out vec4 outGbuffer1;
 layout(location = 3) out vec4 outGbuffer2;
 layout(location = 4) out vec2 outMotionVector;
 layout(location = 5) out float outTreeLocalVisibility;
-layout(location = 6) out float outTerrainShadowHeightOffset;
 
 vec3 TerrainHeightfieldNormal(vec2 heightUV, vec2 heightDetailGradient)
 {
@@ -69,7 +69,11 @@ void TerrainWriteDeferred(
 
     // River coverage and the rain film are sources for the Type 2 wet-surface
     // response. Accumulated puddle water is evaluated independently below.
+#ifdef VANS_NO_PCG
+    float riverWetness = 0.0;
+#else
     float riverWetness = clamp(PcgRiverWetness(worldPosition.xz), 0.0, 1.0);
+#endif
     vec3 riverWetAlbedo = blendedAlbedo * surfaceWeatherFrame.groundResponse.x;
     float riverWetRoughness = min(blendedRoughness, surfaceWeatherFrame.groundResponse.y);
     blendedAlbedo = mix(blendedAlbedo, riverWetAlbedo, riverWetness);
@@ -89,11 +93,10 @@ void TerrainWriteDeferred(
     outNormal = vec4(finalNormal, puddleAmount);
     outGbuffer0 = vec4(blendedAlbedo, blendedRoughness);
     // 材质微遮蔽下限不改变 GTAO 的接触遮蔽，也不修改直接光或 GI 强度。
-    outGbuffer1 = vec4(0.0, max(surface.ao, terrainMaterialParams.ambientOcclusionFloor), float(MATERIAL_ID_PBR), -1024.0);
+    outGbuffer1 = PackTerrainMaterial(max(surface.ao, terrainMaterialParams.ambientOcclusionFloor), shadowHeightOffset);
     float linearDepth = (ViewMatrix * vec4(worldPosition, 1.0)).z;
     outGbuffer2 = vec4(worldPosition, -linearDepth);
     outTreeLocalVisibility=1.0;
-    outTerrainShadowHeightOffset = shadowHeightOffset;
     outMotionVector = VansMotionVectorFromClip(currentClip, previousClip);
 }
 

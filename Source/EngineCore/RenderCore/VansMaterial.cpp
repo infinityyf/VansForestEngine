@@ -1,4 +1,5 @@
 #include "VansMaterial.h"
+#include "VansRenderDiagnostics.h"
 #include "VansRenderSceneSnapshot.h"
 #include "VansShaderManager.h"
 #include "VansRenderNode.h"
@@ -866,16 +867,13 @@ void VansGraphics::VansMaterialManager::InitializeRuntimeMaterialPools(
 	m_FreeRuntimePBRIndices.clear();
 	m_FreeRuntimeCustomIndices.clear();
 	m_RuntimePbrFallback = fallbackTexture;
-	const VansClothGPUParam defaultCloth{};
-	const VansTreeLeafParamsGPU defaultTreeLeaf{};
-	const VansSkinGPUParam defaultSkin{};
 	for (std::size_t count = 0; count < pbrInstanceCount; ++count)
 	{
 		const int index = static_cast<int>(m_GlobalPBRParamData.size());
 		m_GlobalPBRParamData.emplace_back();
-		m_GlobalClothParamData.push_back(defaultCloth);
-		m_GlobalTreeLeafParamData.push_back(defaultTreeLeaf);
-		m_GlobalSkinParamData.push_back(defaultSkin);
+		if (m_LightingFeatures.cloth) m_GlobalClothParamData.emplace_back();
+		if (m_LeafPayloads) m_GlobalTreeLeafParamData.emplace_back();
+		if (m_LightingFeatures.skin) m_GlobalSkinParamData.emplace_back();
 		m_FreeRuntimePBRIndices.push_back(index);
 	}
 	for (std::size_t count = 0; count < customInstanceCount; ++count)
@@ -928,9 +926,9 @@ VansGraphics::VansMaterial* VansGraphics::VansMaterialManager::AcquireRuntimeMat
 		}
 		clone->SetGlobalMaterialIndex(poolIndex);
 		m_GlobalPBRParamData[poolIndex] = m_GlobalPBRParamData[sourceIndex];
-		m_GlobalClothParamData[poolIndex] = m_GlobalClothParamData[sourceIndex];
-		m_GlobalTreeLeafParamData[poolIndex] = m_GlobalTreeLeafParamData[sourceIndex];
-		m_GlobalSkinParamData[poolIndex] = m_GlobalSkinParamData[sourceIndex];
+		if (m_LightingFeatures.cloth) m_GlobalClothParamData[poolIndex] = m_GlobalClothParamData[sourceIndex];
+		if (m_LeafPayloads) m_GlobalTreeLeafParamData[poolIndex] = m_GlobalTreeLeafParamData[sourceIndex];
+		if (m_LightingFeatures.skin) m_GlobalSkinParamData[poolIndex] = m_GlobalSkinParamData[sourceIndex];
 		if (auto* skinClone = dynamic_cast<VansSkinMaterial*>(clone.get()))
 			ResolveSkinProfileLUTForMaterial(*skinClone, m_GlobalSkinParamData[poolIndex], nullptr);
 		{
@@ -978,9 +976,9 @@ bool VansGraphics::VansMaterialManager::AcquirePbrMaterialSlot(VansPBRMaterial& 
 	for (std::size_t slot = 0; slot < bindings.size(); ++slot)
 		SetGlobalBindlessTextureLocked(first + slot, bindings[slot]);
 	m_GlobalPBRParamData[index] = material.m_BasePBRParam;
-	m_GlobalClothParamData[index] = {};
-	m_GlobalTreeLeafParamData[index] = material.m_TreeLeafParams;
-	m_GlobalSkinParamData[index] = {};
+	if (m_LightingFeatures.cloth) m_GlobalClothParamData[index] = {};
+	if (m_LeafPayloads) m_GlobalTreeLeafParamData[index] = material.m_TreeLeafParams;
+	if (m_LightingFeatures.skin) m_GlobalSkinParamData[index] = {};
 	m_FreeRuntimePBRIndices.pop_back();
 	material.SetGlobalMaterialIndex(index);
     material.SetSampledTextureDependencies(VansMaterialTextureDomain::Bindless,{bindings.begin(),bindings.end()});
@@ -1461,20 +1459,7 @@ void VansGraphics::VansMaterialManager::ClearScenePBRData(VkDevice device)
 	m_ClothLightingLUT.reset();
     m_GrassEnergyLUT.reset();
 
-	// Destroy GPU buffers.
-	for (FrameMaterialBuffers& frame : m_FrameMaterialBuffers)
-	{
-		frame.uploaded = {};
-		frame.pbr.DestroyVulkanBuffer(device);
-		frame.cloth.DestroyVulkanBuffer(device);
-		frame.hair.DestroyVulkanBuffer(device);
-		frame.treeLeaf.DestroyVulkanBuffer(device);
-		frame.skin.DestroyVulkanBuffer(device);
-		frame.custom.DestroyVulkanBuffer(device);
-	}
-
-	// Release descriptor sets and layouts.
-	auto descMgr = VansVKDescriptorManager::GetInstance();
+    TrimFramesAtIdle(device, 0);
 }
 
 void VansGraphics::VansMaterialManager::RegisterGIVoxelMaterial(const VansPBRMaterial& material)
@@ -1840,6 +1825,18 @@ bool VansGraphics::VansMaterialManager::ApplyMaterialParameter(
 		}
 		if (material.m_MaterialType == VansMaterialType::VAN_PBR)
 		{
+			bool enabled = false;
+			if ((key == "edgeRefraction" || key == "refractionGlitch") && ReadMaterialBool(value, enabled))
+			{
+				bool& flag = key == "edgeRefraction" ? pbr->m_EdgeRefraction : pbr->m_RefractionGlitch;
+				if (flag != enabled)
+				{
+					flag = enabled;
+					material.NotifyRenderNodeDrawStateChanged();
+					material.NotifyMaterialContentChanged();
+				}
+				return true;
+			}
 			bool alphaTestEnabled = false;
 			if (key == "alphaTest" && ReadMaterialBool(value, alphaTestEnabled))
 			{
@@ -2067,7 +2064,7 @@ bool VansGraphics::VansMaterialManager::ApplyMaterialParameter(
 			FlushMaterialPayload(material);
 			return true;
 		}
-		if ((key == "skinDebugView" || key == "debugView") && ReadMaterialFloat(value, scalar))
+		if (VansGraphics::kRenderDiagnostics && (key == "skinDebugView" || key == "debugView") && ReadMaterialFloat(value, scalar))
 		{
 			skin->m_SkinParams.debugControls.x = std::clamp(scalar, 0.0f, 16.0f);
 			FlushMaterialPayload(material);
@@ -2416,12 +2413,19 @@ void VansGraphics::VansHairMaterial::BuildHairDescriptors(VansMaterialManager& m
         throw std::runtime_error("Failed to allocate per-slot Hair material descriptors");
 
     WriteHairTextures(*this);
+    BindFrameBuffers(materialManager);
+}
+
+void VansGraphics::VansHairMaterial::BindFrameBuffers(const VansMaterialManager& materialManager)
+{
+    if (m_HairOwnedDescSets.empty()) return;
     auto& manager = *VansVKDescriptorManager::GetInstance();
     manager.BeginDescriptorUpdate();
     for (std::size_t slot = 0; slot < m_HairOwnedDescSets.size(); ++slot)
     {
-        manager.WriteBufferDescriptor(m_HairOwnedDescSets[slot], HAIR_TEXTURE_BINDING_PARAMS,
-            VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, {materialManager.HairMaterialBinding(static_cast<std::uint32_t>(slot))});
+        const auto binding = materialManager.HairMaterialBinding(static_cast<std::uint32_t>(slot));
+        if (binding.buffer) manager.WriteBufferDescriptor(m_HairOwnedDescSets[slot], HAIR_TEXTURE_BINDING_PARAMS,
+            VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, {binding});
     }
     manager.CommitDescriptorUpdates();
 }

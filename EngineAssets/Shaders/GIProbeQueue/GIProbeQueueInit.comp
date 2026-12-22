@@ -60,7 +60,7 @@ void main()
         queueStates[nonuniformEXT(region)].values[GI_ProbeStateAddress(region,probe)]=GIProbeState(vec4(0),vec4(0),uvec4(0));
         uint physical=GI_AtlasPhysicalProbe(region,probe);
         if(physical!=GI_INVALID_ADDRESS)queueIdentities[nonuniformEXT(region)].values[physical]=
-            GIProbeGeometryIdentity(vec4(0),vec4(0),uvec4(0));
+            GIProbeGeometryIdentity(vec4(0),vec4(0),uvec4(0),uvec4[2](uvec4(0),uvec4(0)));
     }
     if((event.z&2u)!=0u)control.requests.z=frame;
     if((event.z&4u)!=0u)control.requests.w=frame;

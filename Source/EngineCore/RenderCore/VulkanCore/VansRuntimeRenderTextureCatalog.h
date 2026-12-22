@@ -49,7 +49,7 @@ public:
         std::optional<glm::vec4> worldRect; // 与当前成功提交的图像一起发布，不随失败帧移动。
         VansRenderTextureDiagnosticGroup diagnosticGroup = VansRenderTextureDiagnosticGroup::None;
         std::uint32_t displayLayer = 0, displayOrder = 0;
-        bool displayOpaque = false;
+        bool displayOpaque = false, weightedKaris = false;
     };
     // 资源 owner 在 RenderThread 发布外部预览源，销毁图像前必须取消；目录不接管所有权。
     bool RegisterSource(Source source, std::string& error);
@@ -59,7 +59,7 @@ public:
     void Publish(std::vector<Source> sources, std::uint64_t sceneEpoch, bool publishBrowserMetadata);
     BrowserSnapshot CaptureSnapshot() const;
     void AnnotateAllocationDiagnostics() const;
-    VansVKImage* Resolve(const std::string& key, std::uint64_t generation, std::uint32_t frameSlot, std::uint32_t gbufferSlot, bool previousFrame = false);
+    VansVKImage* Resolve(const std::string& key, std::uint64_t generation, std::uint32_t frameSlot, std::uint32_t gbufferSlot, bool previousFrame = false, bool* weightedKaris = nullptr);
     VansResolvedRenderTexture ResolveSampled(const std::string& key, std::uint32_t frameSlot, std::uint32_t gbufferSlot);
     void Clear();
 private:

@@ -1,0 +1,116 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// 只读重放控制：抽样像素逐条 cut 独立步进，不使用生产批量游标或 scratch。
+#include "../../../EngineAssets/Shaders/Common/CameraData.glsl"
+#include "../../../EngineAssets/Shaders/Atmosphere/AtmosphereCommon.glsl"
+#include "../../../EngineAssets/Shaders/Atmosphere/AtmosphereViewCommon.glsl"
+#include "../../../EngineAssets/Shaders/Atmosphere/AtmosphereMediaComposition.glsl"
+#include "../../../EngineAssets/Shaders/Transparency/TransparencyFrame.glsl"
+#include "../../../EngineAssets/Shaders/Transparency/TransparencyTransport.glsl"
+#include "../../../EngineAssets/Shaders/Transparency/TransparencyMetadata.glsl"
+#define HAIR_LAYER_DEPTH_BINDING 12
+#include "../../../EngineAssets/Shaders/Hair/HairVisibilityData.glsl"
+#include "../../../EngineAssets/Shaders/Transparency/TransparencyMediaPrefix.glsl"
+#include "../../../EngineAssets/Shaders/Common/CloudParameters.glsl"
+layout(local_size_x=8,local_size_y=8) in;
+layout(set=1,binding=3) uniform sampler3D cloudMainNoise;
+layout(set=1,binding=4) uniform sampler3D cloudDetailNoise;
+layout(set=1,binding=6) uniform sampler2D cloudSceneDepth;
+layout(set=1,binding=10) uniform sampler3D localMediaInjection;
+layout(set=1,binding=11) uniform sampler3D atmosphereClearAerialScattering;
+layout(push_constant) uniform Constants { VansTransparencyResolveParamsGPU region; };
+#include "../../../EngineAssets/Shaders/Atmosphere/AtmosphereBackgroundPath.glsl"
+#include "../../../EngineAssets/Shaders/Cloud/CloudSceneTerminal.glsl"
+float targetDistance;
+bool observed;
+vec3 partialScattering,partialOpticalDepth;
+void ObserveCloudViewStep(float start,float end,ParticipatingMediaSample medium,vec3 s,vec3 tau)
+{
+    if (observed || targetDistance > end) return;
+    partialScattering=s; partialOpticalDepth=tau;
+    IntegrateParticipatingMediaStep(medium,clamp(targetDistance-start,0.0,end-start),partialScattering,partialOpticalDepth);
+    observed=true;
+}
+#define VANS_CLOUD_VIEW_OBSERVE_STEP
+#include "../../../EngineAssets/Shaders/Cloud/CloudViewIntegration.glsl"
+void main()
+{
+    if (gl_GlobalInvocationID.x >= region.width || gl_GlobalInvocationID.y >= region.height) return;
+    uvec2 pixel=gl_GlobalInvocationID.xy+uvec2(region.x,region.y);
+    if (pixel.x%16u != 8u || pixel.y%16u != 8u) return;
+    uint hairBase=HairPixelBase(ivec2(pixel),transparencyFrame.width);
+    uint count=0u;
+    while (count<HAIR_LAYER_COUNT && hairLayerDepths[hairBase+count]!=VANS_TRANSPARENCY_EMPTY_KEY) ++count;
+    if (count==0u) return;
+    vec2 uv=(vec2(pixel)+0.5)/vec2(transparencyFrame.width,transparencyFrame.height);
+    vec3 ray=AtmosphereWorldDirectionFromUv(uv);
+    float terminal=CloudSurfaceTerminalDistance(uv);
+    vec3 cloudS,cloudTau;
+    float cloudOnlyTau,coverage;
+    vec2 distances;
+    ReconstructCloudInterval(uv,terminal,cloudS,cloudTau,cloudOnlyTau,distances,coverage);
+    distances=clamp(distances,vec2(0.0),vec2(terminal));
+    for (uint i=0u;i<count;++i)
+    {
+        uint slot=((pixel.y-region.y)*region.width+pixel.x-region.x)*HAIR_LAYER_COUNT+i;
+        vec3 world=CameraWorldPositionFromDeviceDepth(uv,uintBitsToFloat(hairLayerDepths[hairBase+i]));
+        float distance=length(world-cameraPosition.xyz);
+        vec3 s,tau;
+        ExtractBaseMediaInterval(uv,ray,0.0,distance,s,tau);
+        vec3 t=exp(-min(tau,vec3(80.0)));
+        bool cloudy=distances.y>distances.x && cloudOnlyTau>1.0e-6 && coverage>1.0e-6;
+        if (cloudy && distance>distances.x)
+        {
+            vec3 jointS=cloudS,jointT=exp(-min(cloudTau,vec3(80.0)));
+            if (distance<distances.y)
+            {
+                jointS=vec3(0.0); jointT=vec3(0.0);
+                float fraction=(distance-distances.x)/(distances.y-distances.x);
+                for (int y=0;y<2;++y) for (int x=0;x<2;++x)
+                {
+                    AtmosphereCloudFootprintSample sampleValue=GetAtmosphereCloudFootprintSample(uv,terminal,x,y);
+                    if (sampleValue.weight<=0.0) continue;
+                    vec2 sourceUv=(vec2(sampleValue.texel)+0.5)/vec2(textureSize(atmosphereCloudResult,0));
+                    targetDistance=mix(sampleValue.distances.x,sampleValue.distances.y,fraction);
+                    observed=false;
+                    float sourceTerminal=texelFetch(atmosphereCloudDepth,sampleValue.texel,0).b;
+                    if (isnan(sourceTerminal) || isinf(sourceTerminal) || sourceTerminal<=0.0)
+                    { TransparencyReportMediaQueryError(VANS_TRANSPARENCY_MEDIA_QUERY_INVALID_INPUT); return; }
+                    CloudViewInterval full=IntegrateCloudViewRay(sourceUv,sourceTerminal);
+                    if (!observed || any(notEqual(full.distances,sampleValue.distances)))
+                    { TransparencyReportMediaQueryError(VANS_TRANSPARENCY_MEDIA_QUERY_SOURCE_INTERVAL_MISMATCH); return; }
+                    vec3 stored=texelFetch(atmosphereCloudResult,sampleValue.texel,0).rgb;
+                    vec3 partialT;
+                    for (int c=0;c<3;++c)
+                    {
+                        float sourceScale=full.scattering[c]>0.0 ? stored[c]/full.scattering[c] : 1.0;
+                        float scale=full.opticalDepth[c]>0.0 && full.opticalDepth[c]<=80.0
+                            ? sampleValue.opticalDepth[c]/full.opticalDepth[c] : 1.0;
+                        jointS[c]+=sampleValue.weight*partialScattering[c]*sourceScale;
+                        partialT[c]=exp(-min(partialOpticalDepth[c]*scale,80.0));
+                    }
+                    jointT+=sampleValue.weight*partialT;
+                }
+                jointS/=coverage; jointT=max(jointT/coverage,vec3(1.0e-6));
+            }
+            vec3 beforeS,beforeTau;
+            ExtractBaseMediaInterval(uv,ray,0.0,distances.x,beforeS,beforeTau);
+            vec3 cloudyS=beforeS+exp(-min(beforeTau,vec3(80.0)))*jointS;
+            vec3 cloudyT=exp(-min(beforeTau,vec3(80.0)))*jointT;
+            if (distance>distances.y)
+            {
+                vec3 afterS,afterTau;
+                ExtractBaseMediaInterval(uv,ray,distances.y,distance,afterS,afterTau);
+                cloudyS+=cloudyT*afterS; cloudyT*=exp(-min(afterTau,vec3(80.0)));
+            }
+            s=mix(s,cloudyS,coverage); t=max(mix(t,cloudyT,coverage),vec3(1.0e-6));
+        }
+        uint offset=transparencyFrame.mediaPrefixOffsetWords+slot*VANS_TRANSPARENCY_MEDIA_QUERY_WORDS;
+        TransparencyWriteMediaPrefix(offset,TransparencyTransport(s,t));
+        // 保留原 surface-terminal 查询作为反例，证明实际触发了云内缺口。
+        vec3 oldS,oldTau;
+        ExtractViewMediaInterval(uv,ray,distance,oldS,oldTau);
+        TransparencyWriteMediaPrefix(offset+VANS_TRANSPARENCY_MEDIA_PREFIX_WORDS,
+            TransparencyTransport(oldS,exp(-min(oldTau,vec3(80.0)))));
+    }
+}

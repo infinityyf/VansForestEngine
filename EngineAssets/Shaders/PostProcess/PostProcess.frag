@@ -12,20 +12,20 @@ layout(set = 1, binding = 3) uniform PostProcessParams
     // Exposure
     float  m_ExposureCompensation;
     int    m_EnablePostProcess;
-    float  _pad1;
-    float  _pad2;
+    float  m_RefractionTime;
+    float  m_RefractionFocalScale;
 
     // Bloom
     float  m_BloomIntensity;
     float  m_BloomScatter;
-    float  _pad3;
-    float  _pad4;
+    float  m_RefractionLeft;
+    float  m_RefractionTop;
 
     // Tone Mapping
     int    m_ToneMapperType;
     float  m_WhitePoint;
-    float  _pad5;
-    float  _pad6;
+    float  m_RefractionRight;
+    float  m_RefractionBottom;
 
     // Color Grading
     int    m_EnableColorGrading;
@@ -137,6 +137,8 @@ float LinearDepth(float z)
     float denominator=z*uPP.m_DepthUnproject.z-uPP.m_DepthUnproject.w;
     return abs(denominator)>1e-8 ? abs((uPP.m_DepthUnproject.x-z*uPP.m_DepthUnproject.y)/denominator) : 1e8;
 }
+#include "EdgeRefraction.glsl"
+
 void MotionSurface(vec2 uv,out float depth,out vec2 velocity)
 {
     ivec2 size=textureSize(depthInput,0);
@@ -206,7 +208,7 @@ void main()
         outColor = vec4(clamp(debugColor, 0.0, 1.0), 1.0);
         return;
     }
-    hdr = SceneLensColor(colorUV);
+    hdr = EdgeRefraction(colorUV, SceneLensColor(colorUV));
     vec2 bloomTexel = 1.0 / vec2(textureSize(bloomResult, 0));
     vec2 bloomUV = clamp(uv, bloomTexel * 0.5, vec2(1.0) - bloomTexel * 0.5);
     vec3 bloom = uPP.m_BloomIntensity>0.0 ? texture(bloomResult, bloomUV).rgb : vec3(0.0);

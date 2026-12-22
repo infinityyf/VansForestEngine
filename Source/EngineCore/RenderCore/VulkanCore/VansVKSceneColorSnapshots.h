@@ -21,6 +21,8 @@ namespace VansGraphics
     {
     public:
         void BeginFrame();
+        void RecordRaw(VansVKImage& raw, VansVKCommandBuffer& command)
+        { Record(VansSceneColorSnapshotStage::RawSurfaceRadiance, raw, raw, command); }
         void Record(VansSceneColorSnapshotStage stage, VansVKImage& source, VansVKImage& target,
             VansVKCommandBuffer& command);
         void AppendRawSurfaceUse(VansFrameSubmitNode& node) const;

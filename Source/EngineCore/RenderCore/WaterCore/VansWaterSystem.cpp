@@ -394,15 +394,19 @@ void VansWaterSystem::Initialize(VansVKDevice* device,
         shaderManager.FindComputeShader("WaterWaveParticleFilterX"),
         shaderManager.FindComputeShader("WaterWaveParticleFilterY"),
         shaderManager.FindComputeShader("WaterWaveParticleDerivative") };
-    m_RiverWaves.Clear();
-    for (FrameResources& frame : m_FrameResources)
+    const bool riverEnabled = device->GetShaderTarget().features.pcg;
+    if (riverEnabled)
     {
-        CreateWaterBuffer(frame.riverWaveBuffer, frame.riverWaveCreated,
-            VansRiverWaveSimulation::MaxGpuVectors * sizeof(glm::vec4),
-            VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
-        if (frame.riverWaveCreated)
-            frame.riverWaveBuffer.SetBufferData(m_RiverWaves.GpuData().data(), 0,
-                m_RiverWaves.GpuData().size() * sizeof(glm::vec4));
+        m_RiverWaves.Clear();
+        for (FrameResources& frame : m_FrameResources)
+        {
+            CreateWaterBuffer(frame.riverWaveBuffer, frame.riverWaveCreated,
+                VansRiverWaveSimulation::MaxGpuVectors * sizeof(glm::vec4),
+                VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
+            if (frame.riverWaveCreated)
+                frame.riverWaveBuffer.SetBufferData(m_RiverWaves.GpuData().data(), 0,
+                    m_RiverWaves.GpuData().size() * sizeof(glm::vec4));
+        }
     }
     m_FlowMapShader = shaderManager.FindComputeShader("WaterFlowMap");
     m_WaterSSRShader = shaderManager.FindComputeShader("WaterSSR");
@@ -857,7 +861,7 @@ void VansWaterSystem::SetupDescriptors(
     {
         if (frame.gbufParamsCreated && frame.compParamsCreated &&
             frame.ssrParamsCreated && frame.thicknessParamsCreated &&
-            frame.riverWaveCreated)
+            (!m_Device->GetShaderTarget().features.pcg || frame.riverWaveCreated))
             continue;
         VANS_LOG_ERROR("[VansWaterSystem] Frame-local water buffer allocation failed");
         Shutdown();
@@ -909,8 +913,9 @@ void VansWaterSystem::SetupDescriptors(
         FrameResources& frame = m_FrameResources[slot];
         frame.gbufPassSet = sets[slot];
         descMgr->BeginDescriptorUpdate();
-        descMgr->WriteBufferDescriptor(frame.gbufPassSet,WATER_GBUF_BINDING_RIVER_PARTICLES,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-            {{GetNativeBuffer(frame.riverWaveBuffer,frame.riverWaveCreated),0,VansRiverWaveSimulation::MaxGpuVectors*sizeof(glm::vec4)}});
+        if (frame.riverWaveCreated)
+            descMgr->WriteBufferDescriptor(frame.gbufPassSet,WATER_GBUF_BINDING_RIVER_PARTICLES,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                {{GetNativeBuffer(frame.riverWaveBuffer,frame.riverWaveCreated),0,VansRiverWaveSimulation::MaxGpuVectors*sizeof(glm::vec4)}});
 
         descMgr->WriteBufferDescriptor(
             frame.gbufPassSet,
@@ -1513,11 +1518,13 @@ void VansWaterSystem::Update(std::uint32_t frameSlot, float deltaTime, const glm
     FrameResources& frame = m_FrameResources[frameSlot];
     const auto* splineFields = m_SplineFields ? m_SplineFields->Snapshot() : nullptr;
     m_WaterLevel = config.m_WaterLevel;
-    m_RiverWaves.Update(deltaTime,splineFields,
-        glm::vec2(cameraPos.x,cameraPos.z),config.m_River.m_Wavelength,config.m_River.m_Lifetime);
     if (frame.riverWaveCreated)
+    {
+        m_RiverWaves.Update(deltaTime,splineFields,
+            glm::vec2(cameraPos.x,cameraPos.z),config.m_River.m_Wavelength,config.m_River.m_Lifetime);
         frame.riverWaveBuffer.SetBufferData(m_RiverWaves.GpuData().data(), 0,
             m_RiverWaves.GpuData().size() * sizeof(glm::vec4));
+    }
 
     const float windLength = spectrum.m_WindSpeed * spectrum.m_WindSpeed / 9.81f;
     const float spectralFourSigma = 5.5f * windLength

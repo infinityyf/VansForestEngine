@@ -23,8 +23,8 @@ namespace
 {
 using namespace VansGraphics;
 namespace fs = std::filesystem;
-constexpr std::array<const char*, 8> ProgramNames{
-    "Skin", "Subsurface", "HIZSeed", "OcclusionHIZSeed", "ReflectionProbeCapture", "ClothProbeCapture",
+constexpr std::array ProgramNames{
+    "Skin", "Subsurface", "HIZSeed", "ReflectionProbeCapture", "ClothProbeCapture",
     "SSGIProbeCache", "SSGIUniformProbeSurface"};
 void Check(bool ok, const char* message) { if (!ok) throw std::runtime_error(message); }
 unsigned validationErrors = 0;
@@ -359,9 +359,14 @@ bool TestShaderStageSharingContract()
         validationErrors = 0;
         TemporarySources temporary;
         NativeDevice native; native.Initialize();
-        auto& manager = VansShaderManager::Get(); RegisterEngineShaders();
+        auto& manager = VansShaderManager::Get(); RegisterEngineShaders(VansWindowsShaderTarget);
         std::vector<VansShaderEntry> entries;
-        for (const char* name : ProgramNames) entries.push_back(*manager.FindShaderEntry(name));
+        for (const char* name : ProgramNames)
+        {
+            auto* entry = manager.FindShaderEntry(name);
+            Check(entry != nullptr, name);
+            entries.push_back(*entry);
+        }
         manager.Clear();
         const auto engine = fs::current_path();
         const auto sources = temporary.path / "Source";
@@ -442,7 +447,6 @@ bool TestShaderStageSharingContract()
             original.at("ClothProbeCapture").at(VK_SHADER_STAGE_FRAGMENT_BIT), "Probe material fragment programs were merged");
         Check(original.at("Skin").at(VK_SHADER_STAGE_VERTEX_BIT) == original.at("Subsurface").at(VK_SHADER_STAGE_VERTEX_BIT), "Surface vertex programs differ");
         Check(original.at("Skin").at(VK_SHADER_STAGE_FRAGMENT_BIT) != original.at("Subsurface").at(VK_SHADER_STAGE_FRAGMENT_BIT), "Material fragment programs were merged");
-        Check(original.at("HIZSeed").at(VK_SHADER_STAGE_COMPUTE_BIT) == original.at("OcclusionHIZSeed").at(VK_SHADER_STAGE_COMPUTE_BIT), "HiZ seed programs differ");
         Check(original.at("SSGIProbeCache").at(VK_SHADER_STAGE_COMPUTE_BIT) !=
             original.at("SSGIUniformProbeSurface").at(VK_SHADER_STAGE_COMPUTE_BIT), "SSGI sibling stages were merged");
         auto& artifactCache = Vans::VansShaderArtifactCache::Get();

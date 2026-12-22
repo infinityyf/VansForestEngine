@@ -112,6 +112,15 @@ namespace VansGraphics
 			desc.enabled = VansRenderPassCatalog::IsPassEnabled(entry.condition, features);
 			desc.reads = entry.reads;
 			desc.writes = entry.writes;
+            const auto disabled = [&features](const auto& access) {
+                return (!features.vegetationEnabled && (access.name == "TreeLocalVisibility" || access.name == "VegetationDrawData")) ||
+                    (!features.ssgiEnabled && access.name == "GIData") ||
+                    (!features.ssrEnabled && access.name == "SSR") ||
+                    (!features.physicalSkyEnabled && access.name.rfind("Atmosphere", 0) == 0) ||
+                    (!features.waterEnabled && access.name == "WaterGBuffer");
+            };
+            desc.reads.erase(std::remove_if(desc.reads.begin(), desc.reads.end(), disabled), desc.reads.end());
+            desc.writes.erase(std::remove_if(desc.writes.begin(), desc.writes.end(), disabled), desc.writes.end());
             if (!features.usesRayTracingGI)
                 desc.reads.erase(std::remove_if(desc.reads.begin(), desc.reads.end(), [](const auto& read) {
                     return read.name == "RayTracingGI";
@@ -209,7 +218,7 @@ namespace VansGraphics
 					{ { "ClothStagingBuffers", VansRenderResourceUsage::TransferSrc } },
 					{ { "ClothVertexBuffers", VansRenderResourceUsage::TransferDst } },
 					{ "Cloth render vertex update" } },
-				{ VansRenderPassNames::VegetationCompute, VansRenderQueueClass::Compute, false, true, VansRenderPassCondition::Always,
+				{ VansRenderPassNames::VegetationCompute, VansRenderQueueClass::Compute, false, true, VansRenderPassCondition::VegetationEnabled,
 					{ { "VegetationInputs", VansRenderResourceUsage::StorageRead },
 					  { "OcclusionHZB", VansRenderResourceUsage::SampledRead } },
 					{ { "VegetationDrawData", VansRenderResourceUsage::StorageWrite },
@@ -251,12 +260,11 @@ namespace VansGraphics
                       { "GBuffer1", VansRenderResourceUsage::ColorAttachmentWrite },
                       { "GBuffer2", VansRenderResourceUsage::ColorAttachmentWrite },
 					  { "TreeLocalVisibility",VansRenderResourceUsage::ColorAttachmentWrite },
-                      { "TerrainShadowHeightOffset", VansRenderResourceUsage::ColorAttachmentWrite },
 					  { "MotionVector", VansRenderResourceUsage::ColorAttachmentWrite },
 					  { "Depth", VansRenderResourceUsage::DepthStencilAttachmentWrite } },
 					{ "Deferred GBuffer", "GBuffer normal", "GBuffer material buffers", "GBuffer depth",
 					  "Existing material types and shader pass coverage" } },
-				{ VansRenderPassNames::TerrainRvtFeedback, VansRenderQueueClass::Graphics, false, false, VansRenderPassCondition::Always,
+				{ VansRenderPassNames::TerrainRvtFeedback, VansRenderQueueClass::Graphics, false, false, VansRenderPassCondition::TerrainEnabled,
 					{ { "GBuffer1", VansRenderResourceUsage::SampledRead },
 					  { "GBuffer2", VansRenderResourceUsage::SampledRead } },
 					{ { "TerrainRvtFeedbackReadback", VansRenderResourceUsage::StorageWrite },
@@ -285,18 +293,19 @@ namespace VansGraphics
 					{ { "HZB", VansRenderResourceUsage::StorageWrite },
 					  { "OcclusionHZB", VansRenderResourceUsage::StorageWrite } },
 					{ "HZB" } },
+#ifndef FOREST_SHIPPING
 				{ VansRenderPassNames::PunctualShadowDebug, VansRenderQueueClass::Graphics, false, false, VansRenderPassCondition::Always,
 					{ { "PunctualShadowAtlas0", VansRenderResourceUsage::SampledRead },
 					  { "PunctualShadowAtlas1", VansRenderResourceUsage::SampledRead } },
 					{ { "PunctualShadowDebugPreview", VansRenderResourceUsage::StorageWrite } },
 					{} },
+#endif
 				{ VansRenderPassNames::ScreenSpaceShadow, VansRenderQueueClass::Graphics, true, false, VansRenderPassCondition::Always,
 					{ { "Depth", VansRenderResourceUsage::SampledRead },
 					  { "GBuffer", VansRenderResourceUsage::SampledRead },
                       { "Normal", VansRenderResourceUsage::SampledRead },
                       { "CascadeShadowDepth", VansRenderResourceUsage::SampledRead },
-                      { "WorldShadowDepth", VansRenderResourceUsage::SampledRead },
-                      { "TerrainShadowHeightOffset", VansRenderResourceUsage::SampledRead } },
+                      { "WorldShadowDepth", VansRenderResourceUsage::SampledRead } },
 					{ { "MaterialTiles", VansRenderResourceUsage::StorageWrite },
                       { "CascadeShadowMinMax", VansRenderResourceUsage::StorageWrite },
 					  { "ScreenSpaceShadow", VansRenderResourceUsage::StorageWrite } },
@@ -338,7 +347,7 @@ namespace VansGraphics
                       { "VideoTextures", VansRenderResourceUsage::SampledRead } },
                     { { "RayTracingGI", VansRenderResourceUsage::StorageWrite } },
                     { "GI/probe integration" } },
-				{ VansRenderPassNames::AtmosphereStaticLuts, VansRenderQueueClass::Compute, false, true, VansRenderPassCondition::Always,
+				{ VansRenderPassNames::AtmosphereStaticLuts, VansRenderQueueClass::Compute, false, true, VansRenderPassCondition::PhysicalSky,
 					{},
 					{ { "AtmosphereTransmittance", VansRenderResourceUsage::StorageWrite },
 					  { "AtmosphereMultiScattering", VansRenderResourceUsage::StorageWrite } },
@@ -347,7 +356,7 @@ namespace VansGraphics
 					{},
 					{ { "CloudShadow", VansRenderResourceUsage::StorageWrite } },
 					{ "Current-frame cloud shadow clipmaps" } },
-				{ VansRenderPassNames::AtmosphereViewLuts, VansRenderQueueClass::Compute, true, true, VansRenderPassCondition::Always,
+				{ VansRenderPassNames::AtmosphereViewLuts, VansRenderQueueClass::Compute, true, true, VansRenderPassCondition::PhysicalSky,
 					{ { "AtmosphereTransmittance", VansRenderResourceUsage::SampledRead },
 					  { "AtmosphereMultiScattering", VansRenderResourceUsage::SampledRead },
 					  { "CloudShadow", VansRenderResourceUsage::SampledRead } },
@@ -356,7 +365,7 @@ namespace VansGraphics
 					  { "AtmosphereAerialClearScattering", VansRenderResourceUsage::StorageWrite },
 					  { "AtmosphereAerialOpticalDepth", VansRenderResourceUsage::StorageWrite } },
 					{ "Physical sky and aerial perspective" } },
-				{ VansRenderPassNames::GIData, VansRenderQueueClass::Compute, true, true, VansRenderPassCondition::Always,
+				{ VansRenderPassNames::GIData, VansRenderQueueClass::Compute, true, true, VansRenderPassCondition::SSGI,
 					{ { "GBuffer", VansRenderResourceUsage::SampledRead },
 					  { "HZB", VansRenderResourceUsage::SampledRead },
 					  { "RayTracingGI", VansRenderResourceUsage::SampledRead },
@@ -367,7 +376,7 @@ namespace VansGraphics
 					  { "PreConvolvedDiffuseEnvironment", VansRenderResourceUsage::SampledRead } },
 					{ { "GIData", VansRenderResourceUsage::StorageWrite } },
 					{ "SSGI", "GI SH paths" } },
-				{ VansRenderPassNames::SSR, VansRenderQueueClass::Graphics, true, false, VansRenderPassCondition::Always,
+				{ VansRenderPassNames::SSR, VansRenderQueueClass::Graphics, true, false, VansRenderPassCondition::SSR,
 					{ { "HZB", VansRenderResourceUsage::SampledRead },
 					  { "SceneColor", VansRenderResourceUsage::SampledRead } },
 					{ { "SSR", VansRenderResourceUsage::StorageWrite } },
@@ -540,12 +549,14 @@ namespace VansGraphics
 					  { "LocalMediaOpticalDepth", VansRenderResourceUsage::SampledRead } },
 					{ { "HairLighting", VansRenderResourceUsage::ColorAttachmentWrite } },
 					{ "Hair lighting" } },
+#ifndef FOREST_SHIPPING
                 { VansRenderPassNames::HairDebug, VansRenderQueueClass::Graphics, true, false, VansRenderPassCondition::HasHair,
                     { { "HairVisibilityData", VansRenderResourceUsage::StorageRead },
                       { "HairOpticalDepth", VansRenderResourceUsage::StorageRead },
                       { "HairLighting", VansRenderResourceUsage::SampledRead } },
                     { { "HairDebugPreview", VansRenderResourceUsage::StorageWrite } },
                     { "On-demand Hair intermediate previews" } },
+#endif
 				{ VansRenderPassNames::DepthOfFieldPrepare, VansRenderQueueClass::Compute, true, true, VansRenderPassCondition::Always,
 					{ { "SceneColor", VansRenderResourceUsage::SampledRead },
                       { "GBuffer2", VansRenderResourceUsage::SampledRead } },
@@ -617,6 +628,7 @@ namespace VansGraphics
 					{ { "UpscalerHDRColor", VansRenderResourceUsage::SampledRead },
 					  { "Exposure", VansRenderResourceUsage::SampledRead },
 					  { "Bloom", VansRenderResourceUsage::SampledRead },
+                      { "Normal", VansRenderResourceUsage::SampledRead },
                       { "Depth", VansRenderResourceUsage::SampledRead },
                       { "MotionVector", VansRenderResourceUsage::SampledRead } },
 					{ { "FinalDisplayColor", VansRenderResourceUsage::ColorAttachmentWrite } },
@@ -636,16 +648,22 @@ namespace VansGraphics
 	{
 		switch (condition)
 		{
-		case VansRenderPassCondition::RayTracingGI:
-			return features.usesRayTracingGI;
+		case VansRenderPassCondition::SSGI: return features.ssgiEnabled;
+		case VansRenderPassCondition::SSR: return features.ssrEnabled;
+		case VansRenderPassCondition::PhysicalSky: return features.physicalSkyEnabled;
+		case VansRenderPassCondition::RayTracingGI: return features.usesRayTracingGI;
 		case VansRenderPassCondition::Always:
 			return true;
 		case VansRenderPassCondition::HasPunctualShadowJobs:
 			return features.hasPunctualShadowJobs;
 		case VansRenderPassCondition::HasHair:
             return features.hasHair;
+        case VansRenderPassCondition::TerrainEnabled:
+            return features.terrainEnabled;
+        case VansRenderPassCondition::VegetationEnabled:
+            return features.vegetationEnabled;
         case VansRenderPassCondition::HasWater:
-			return features.hasWater;
+			return features.waterEnabled && features.hasWater;
 		case VansRenderPassCondition::HasDecal:
 			return features.hasDecal;
 		case VansRenderPassCondition::HasForwardOpaquePreAtmosphere:

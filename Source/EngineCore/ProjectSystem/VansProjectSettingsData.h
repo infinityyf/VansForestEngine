@@ -26,6 +26,7 @@ namespace Vans
 		VansTextureStreamingMode textureStreaming = VansTextureStreamingMode::Disabled;
 		VansProjectAtmosphereQualitySettings atmosphereQualitySettings;
 		VansProjectNearMediaQualitySettings nearMediaQualitySettings;
+		VansGraphics::VansRenderStartupResources startupResources;
 		VansProjectCloudShadowQualitySettings cloudShadowQualitySettings;
 		VansProjectTransparencySettings transparencySettings;
 		VansProjectMainCameraHiZCullSettings mainCameraHiZCullSettings;

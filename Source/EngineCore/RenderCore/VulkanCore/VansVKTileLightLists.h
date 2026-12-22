@@ -20,13 +20,16 @@ namespace VansGraphics
             VkDescriptorBufferInfo indices;
         };
 
-        void Initialize(VkDevice& device, VkExtent2D extent);
+        void Initialize(VkDevice& device, VkExtent2D extent, std::uint32_t count, bool rect = true);
+        bool GrowAtIdle(VkDevice& device, std::uint32_t count);
+        void TrimAtIdle(VkDevice& device, std::uint32_t count);
         void ReleaseAtIdle(VkDevice& device);
         void Record(VansVKCommandBuffer& commands, std::uint32_t slot,
             VkDescriptorSetLayout globalLayout, VkDescriptorSet globalSet, bool asyncCompute);
         ReadBindings GetReadBindings(std::uint32_t slot) const;
 
     private:
+        std::uint32_t m_WordsPerTile = 0;
         struct Frame
         {
             VansVKBuffer header;
@@ -39,7 +42,6 @@ namespace VansGraphics
         std::vector<VkDescriptorSet> m_Sets;
         VansVKBuffer m_Params;
         VansComputeShader* m_Shader = nullptr;
-        std::uint32_t m_GroupsX = 0;
-        std::uint32_t m_GroupsY = 0;
+        VkExtent2D m_Grid{};
     };
 }

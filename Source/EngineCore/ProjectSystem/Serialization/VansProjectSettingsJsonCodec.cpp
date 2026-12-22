@@ -15,6 +15,13 @@ namespace VansGraphics
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(VansRenderOutputConfig, width, height)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(VansCommandRecordingConfig,
 	parallelEnabled, framesInFlight, asyncComputeEnabled)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(VansSceneFeatures, terrain, vegetation, pcg, water, hair, decals,
+	clouds, weather, punctualShadows, occlusion, temporalUpscaling, ssgi, ssr, physicalSky)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(VansLightingFeatures,
+	skin, cloth, subsurface, foliageTransmission, rectLight, localReflectionProbe)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(VansRenderStartupResources,
+	cascadeResolution, punctualAtlasResolution, worldShadowResolution, textureStreamingBudgetMiB, textureMipBias, uploadStagingMiB,
+	maxSceneHeight, heapBlockMiB, minimumSwapchainImages, rayTracing, lightingFeatures, depthOfField, debugPreviews, automaticMipBias, features)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(VansAtmosphereQualityConfig,
 	transmittanceWidth, transmittanceHeight, multiScatteringWidth,
 	multiScatteringHeight, skyViewWidth, skyViewHeight,
@@ -239,6 +246,16 @@ bool VansProjectSettingsJsonCodec::DecodeRenderSettings(
 			return false;
 		}
 
+		settings.startupResources = root.value("startupResources", VansGraphics::VansRenderStartupResources{});
+		settings.startupResources.features.capture = settings.transparencySettings.enabled;
+#ifdef FOREST_SHIPPING
+		settings.startupResources.debugPreviews = settings.upscalerSettings.fsrDebugView = false;
+#endif
+		if (!settings.startupResources.Valid())
+		{
+			error = "startupResources requires power-of-two shadow sizes (256..8192), textureMipBias 0..8, upload staging 32..1024 MiB and a streaming budget of 0 or 8..65536 MiB";
+			return false;
+		}
 		auto& nearMediaSettings = settings.nearMediaQualitySettings;
 		root.at("nearMediaQuality").get_to(nearMediaSettings);
 		if (nearMediaSettings.tileSize == 0 || nearMediaSettings.slices == 0 ||
@@ -319,6 +336,7 @@ nlohmann::json VansProjectSettingsJsonCodec::EncodeRenderSettings(
 	root["outputResolution"] = settings.renderOutputSettings;
 	root["atmosphereQuality"] = settings.atmosphereQualitySettings;
 	root["nearMediaQuality"] = settings.nearMediaQualitySettings;
+	root["startupResources"] = settings.startupResources;
 	root["cloudShadowQuality"] = settings.cloudShadowQualitySettings;
 	root["mainCameraHiZCulling"] = settings.mainCameraHiZCullSettings;
 	root["cameraLensLimits"] = settings.cameraLensLimits;

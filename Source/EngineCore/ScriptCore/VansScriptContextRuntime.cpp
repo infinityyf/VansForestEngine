@@ -901,6 +901,40 @@ int LuaComponentSetEnabled(lua_State* L)
 	return 0;
 }
 
+template<class Apply>
+int ForEachRenderNode(lua_State* L, Apply apply)
+{
+	auto* handle = CheckComponent(L, 1);
+	auto* render = handle ? dynamic_cast<VansScriptRenderComponent*>(handle->component) : nullptr;
+	if (!render) return luaL_error(L, "expected a render component");
+	if (render->m_RenderNodes.empty())
+	{
+		if (render->m_RenderNode) apply(render->m_RenderNode);
+	}
+	else
+	{
+		for (auto* node : render->m_RenderNodes)
+			if (node) apply(node);
+	}
+	return 0;
+}
+
+int LuaComponentSetRefractionGlitch(lua_State* L)
+{
+	luaL_checktype(L, 2, LUA_TBOOLEAN);
+	const bool enabled = lua_toboolean(L, 2) != 0;
+	return ForEachRenderNode(L, [enabled](auto* node) { node->SetInstanceRefractionGlitch(enabled); });
+}
+
+int LuaComponentSetGlitchStrength(lua_State* L)
+{
+	const auto value = luaL_checknumber(L, 2);
+	if (!std::isfinite(value) || value < 0 || value > 1)
+		return luaL_argerror(L, 2, "expected glitch strength in [0, 1]");
+	const auto strength = static_cast<std::uint8_t>(std::lround(value * 255));
+	return ForEachRenderNode(L, [strength](auto* node) { node->SetInstanceGlitchStrength(strength); });
+}
+
 int LuaComponentIsEnabled(lua_State* L)
 {
 	auto* component = CheckComponent(L, 1)->component;
@@ -4945,7 +4979,20 @@ void VansScriptContext::VansScriptSetup()
 	if (!m_LuaState)
 		throw std::runtime_error("Failed to create Lua state");
 	s_Instance = this;
+#ifdef FOREST_SHIPPING
+	const luaL_Reg libraries[] = {
+		{LUA_GNAME, luaopen_base}, {LUA_LOADLIBNAME, luaopen_package}, {LUA_COLIBNAME, luaopen_coroutine},
+		{LUA_TABLIBNAME, luaopen_table}, {LUA_IOLIBNAME, luaopen_io}, {LUA_OSLIBNAME, luaopen_os},
+		{LUA_STRLIBNAME, luaopen_string}, {LUA_MATHLIBNAME, luaopen_math}, {LUA_UTF8LIBNAME, luaopen_utf8}
+	};
+	for (const auto& lib : libraries)
+	{
+		luaL_requiref(m_LuaState, lib.name, lib.func, 1);
+		lua_pop(m_LuaState, 1);
+	}
+#else
 	luaL_openlibs(m_LuaState);
+#endif
 	VansInstallLuaFileReaders(m_LuaState);
 	RegisterLuaBindings();
 	InstallLuaSearchPath();
@@ -5064,6 +5111,8 @@ void VansScriptContext::RegisterLuaBindings()
 		{ "is_bound", LuaComponentIsValid },
 		{ "set_enabled", LuaComponentSetEnabled },
 		{ "is_enabled", LuaComponentIsEnabled },
+		{ "set_refraction_glitch", LuaComponentSetRefractionGlitch },
+		{ "set_glitch_strength", LuaComponentSetGlitchStrength },
 		{ "get_name", LuaComponentGetName },
 		{ "play", LuaComponentPlay },
 		{ "pause", LuaComponentPause },

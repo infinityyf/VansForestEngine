@@ -182,8 +182,6 @@ namespace VansGraphics
         std::atomic<std::uint32_t> m_RenderTextureCatalogRequested{0};
 		std::uint32_t m_CameraRenderFrameIndex = 0;
 		std::uint32_t m_CurrentCameraFrameIndex = 0;
-		bool m_CameraFrameResourcesReady = false;
-		bool m_LightFrameResourcesReady = false;
 		// Backend-owned value copy. Never retain the producer packet or scene pointers
 		// across the main-thread -> render-backend boundary.
 		VansRenderViewSnapshot m_CurrentRenderView{};
@@ -219,10 +217,8 @@ namespace VansGraphics
         bool PrepareMainOpaqueGpuDraw(VansRenderPassManager* passes,VansVKCommandBuffer& command,int framebufferIndex);
 		bool m_HasCurrentRenderView = false;
 
-		bool InitializeCameraFrameResources();
-		void DestroyCameraFrameResources();
-		bool InitializeLightFrameResources();
-		void DestroyLightFrameResources();
+		bool GrowFrameInputsAtIdle(uint32_t count);
+		void TrimFrameInputsAtIdle(uint32_t count);
 		bool UploadRenderLightFrameData(const VansRenderLightFrameData& frameData);
 
 		//memory update
@@ -339,6 +335,8 @@ namespace VansGraphics
 
 		VkExtent2D CalculateUpscalerOutputExtent() const;
 		VkExtent2D CalculateUpscalerRenderExtent() const;
+		VkExtent2D DisplayInputExtent(VkExtent2D output) const;
+		bool MatchesDisplayInput(VkExtent2D output);
 		void RecreateSceneResolutionResources(const VkExtent2D& renderExtent);
 		bool ProcessPendingUpscalerConfig(std::string& error);
 		bool PreparePendingUpscalerConfig(VansVKImage& output, std::string& error);
@@ -490,7 +488,7 @@ namespace VansGraphics
 		VkDescriptorBufferInfo GetScreenSpaceShadowParamsBinding() const { return m_ScreenSpaceShadow.ParamsBinding(); }
 		void UploadScreenSpaceShadowSettingsAtIdle(const VansScreenSpacePunctualShadowSettings& settings)
 		{ m_ScreenSpaceShadow.UploadSettingsAtIdle(settings); }
-		VansVKImage* GetSSRResult() const { return m_SSR.Image(VansVKSSR::Target::Result); }
+		VansVKImage* GetSSRHistory() const { return m_SSR.History(m_CurrentCameraFrameIndex); }
 		std::array<VansVKSSR::NamedImage, VansVKSSR::TargetCount> GetSSRImages() const { return m_SSR.Images(); }
 		VansVKSSGI& GetSSGI() { return m_SSGI; }
 		const VansVKSSGI& GetSSGI() const { return m_SSGI; }
@@ -503,8 +501,8 @@ namespace VansGraphics
 			const auto& buffer = m_PostProcessParams[slot];
 			return {buffer.GetNativeBuffer(), 0, buffer.GetBufferSize()};
 		}
-		VansVKImage* ResolveRuntimeRenderTexture(const std::string& key, std::uint64_t generation, bool previousFrame = false)
-		{ return m_RenderTextureCatalog.Resolve(key,generation,GetFrameResourceSlot(),GetCurrentGBufferTargetSlot(),previousFrame); }
+		VansVKImage* ResolveRuntimeRenderTexture(const std::string& key, std::uint64_t generation, bool previousFrame = false, bool* weightedKaris = nullptr)
+		{ return m_RenderTextureCatalog.Resolve(key,generation,GetFrameResourceSlot(),GetCurrentGBufferTargetSlot(),previousFrame,weightedKaris); }
 		std::uint64_t GetFrameRecordingSerial() const { return CurrentFrameContext().frameNumber; }
         void RetainOverlayTextureInput(VansVKImage& image)
         { CurrentFrameSlot().textureReaderLeases.push_back(image.RetainNativeResources()); }
@@ -716,9 +714,6 @@ namespace VansGraphics
 
 		void UpdatePunctualShadowDebugPreview(VansRenderPassManager& passes, VansVKCommandBuffer& commands);
 
-		void UpdateAtmosphereStaticLuts(VansVKCommandBuffer& commandBuffer);
-		void UpdateCloudShadow(VansVKCommandBuffer& commandBuffer);
-		void UpdateAtmosphereViewLuts(VansVKCommandBuffer& commandBuffer);
 		void UpdateLocalMedia(VansVKCommandBuffer& commandBuffer);
 		void RecordSceneMediaBackground(VansRenderPassManager* passes, VansVKCommandBuffer& commandBuffer);
 		void UpdateVolumetricCloud(VansVKCommandBuffer& commandBuffer);
@@ -861,13 +856,14 @@ namespace VansGraphics
 			VansVKCommandBuffer giTrace;
 			VansVKCommandBuffer giProbeUpdate;
 			VansVKCommandBuffer giData;
+			enum class Requirement { Always, RayTracing, Vegetation, SSGI, SSR };
 			struct VansCommandEntry
 			{
 				VansVKCommandBuffer& buffer;
 				VansQueueRole queue;
 				const char* createName;
 				const char* resetName;
-                bool requiresRayTracing = false;
+				Requirement requirement = Requirement::Always;
 			};
 			std::array<VansCommandEntry, 11> Entries()
 			{
@@ -875,14 +871,14 @@ namespace VansGraphics
 					{ shadowMaps, VansQueueRole::Graphics, "ShadowMaps", "shadow maps" },
 					{ gbuffer, VansQueueRole::Graphics, "GBuffer", "GBuffer" },
 					{ gbufferMaterial, VansQueueRole::Graphics, "GBufferMaterial", "GBuffer-material" },
-					{ graphicsSSR, VansQueueRole::Graphics, "GraphicsSSR", "graphics SSR" },
+					{ graphicsSSR, VansQueueRole::Graphics, "GraphicsSSR", "graphics SSR", Requirement::SSR },
 					{ graphicsScreen, VansQueueRole::Graphics, "GraphicsScreen", "graphics-screen" },
-					{ vegetation, VansQueueRole::Compute, "Vegetation", "vegetation" },
+					{ vegetation, VansQueueRole::Compute, "Vegetation", "vegetation", Requirement::Vegetation },
 					{ earlyAux, VansQueueRole::Compute, "EarlyAux", "early auxiliary" },
 					{ asyncAtmosphere, VansQueueRole::Compute, "AsyncAtmosphere", "async atmosphere" },
-					{ giTrace, VansQueueRole::Compute, "GITrace", "GI geometry trace", true },
-					{ giProbeUpdate, VansQueueRole::Compute, "GIProbeUpdate", "GI probe update", true },
-					{ giData, VansQueueRole::Compute, "GIData", "GI-data" }
+					{ giTrace, VansQueueRole::Compute, "GITrace", "GI geometry trace", Requirement::RayTracing },
+					{ giProbeUpdate, VansQueueRole::Compute, "GIProbeUpdate", "GI probe update", Requirement::RayTracing },
+					{ giData, VansQueueRole::Compute, "GIData", "GI-data", Requirement::SSGI }
 				}};
 			}
 		};
@@ -981,18 +977,18 @@ namespace VansGraphics
 		VansAtmosphereQualityConfig m_AtmosphereQualityConfig;
 		VansNearMediaQualityConfig m_NearMediaQualityConfig;
 		VansCloudShadowQualityConfig m_CloudShadowQualityConfig;
+		VansRenderStartupResources m_StartupResources;
 		VansTransparencyConfig m_TransparencyConfig;
 		VansTransparencyCaptureResources m_TransparencyCapture;
         struct TransparencyResolveResources
         {
-            bool Ensure(std::string& error);
+            void Ensure(bool capture);
             void Destroy();
 
             VkDescriptorSetLayout layout = VK_NULL_HANDLE;
             std::vector<VkDescriptorSet> sets;
+            VkDescriptorSetLayout backgroundLayout = VK_NULL_HANDLE;
             std::vector<VkDescriptorSet> backgroundSets;
-            std::array<VkImageView, VansCommandRecordingConfig::MaximumFramesInFlight> views{};
-            std::array<VkImageView, VansCommandRecordingConfig::MaximumFramesInFlight> hairViews{};
             std::array<VkImage, 6> backgroundImages{};
             bool backgroundRecorded = false;
             VansComputeShader* sceneMediaBackground = nullptr;
@@ -1167,7 +1163,8 @@ namespace VansGraphics
 	public:
 		VansVKDevice(VkExtent2D resolution, INativeWindowProvider* nativeWindowProvider = nullptr,
 			VansPresentationMode presentationMode = VansPresentationMode::Window,
-			bool requirePresentCompletion = false, VkPresentModeKHR presentMode = VK_PRESENT_MODE_MAILBOX_KHR);
+			bool requirePresentCompletion = false, VkPresentModeKHR presentMode = VK_PRESENT_MODE_MAILBOX_KHR,
+			const VansRenderStartupResources& resources = {});
 		~VansVKDevice() override;
 
 		bool IsInitialized() const { return m_VulkanInitialized; }

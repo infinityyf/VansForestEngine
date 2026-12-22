@@ -2,6 +2,25 @@
 #define REFLECTION_PROBE_DATA_INCLUDED
 #extension GL_EXT_nonuniform_qualifier : require
 
+struct ReflectionProbeSample
+{
+    vec3 specular;
+    float coverage;
+    float topWeight;
+    int topIndex;
+    vec3 parallaxDelta;
+};
+
+#include "../SkyLighting/SkyLighting.glsl"
+
+#ifdef VANS_NO_LOCAL_REFLECTION_PROBE
+const uint reflectionProbeDebugView = 0u;
+const vec4 reflectionProbeLightingParams = vec4(0.35, 0.75, 0.0, 1.0);
+ReflectionProbeSample SampleReflectionProbes(vec3 P, vec3 N, vec3 R, float roughness)
+{
+    return ReflectionProbeSample(vec3(0.0), 0.0, 0.0, -1, vec3(0.0));
+}
+#else
 const uint REFLECTION_PROBE_ENABLED = 1u;
 const uint REFLECTION_PROBE_BOX_PROJECTION = 2u;
 const int REFLECTION_PROBE_MAX_BLEND = 4;
@@ -50,17 +69,6 @@ uvec2 ReflectionProbeCandidateRange(vec3 P)
     uint index = cell.x + dimensions.x * (cell.y + dimensions.y * cell.z);
     return uvec2(reflectionProbeIndexWords[index * 2u], reflectionProbeIndexWords[index * 2u + 1u]);
 }
-
-struct ReflectionProbeSample
-{
-    vec3 specular;
-    float coverage;
-    float topWeight;
-    int topIndex;
-    vec3 parallaxDelta;
-};
-
-#include "../SkyLighting/SkyLighting.glsl"
 
 float ReflectionProbeInfluence(vec3 P, ReflectionProbeGPU probe)
 {
@@ -223,4 +231,5 @@ ReflectionProbeSample SampleReflectionProbes(vec3 P, vec3 N, vec3 R, float rough
     return result;
 }
 
+#endif
 #endif

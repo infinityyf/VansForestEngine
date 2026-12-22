@@ -67,6 +67,17 @@ namespace
             root = root.parent_path();
         }
     }
+    glm::vec4 PairCode(uint32_t code)
+    {
+        return glm::vec4(glm::unpackHalf1x16(uint16_t(1024u+code*(1u+SSGI_CLIPMAP_RADIX))));
+    }
+    template<class Field>
+    uint32_t ClipmapCode(Field& field,uint32_t bin,uint32_t pixel,uint32_t pixels)
+    {
+        const auto pair=glm::packHalf1x16(field[(SSGI_CLIPMAP_DIRECTION_COUNT+bin/8u)*pixels+pixel][bin/2u%4u])-1024u;
+        return bin%2u?pair/SSGI_CLIPMAP_RADIX:pair%SSGI_CLIPMAP_RADIX;
+    }
+
     struct Image { VkImage image{}; VkImageView view{}; VkDeviceMemory memory{}; VkFormat format{}; uint32_t components = 4, width = Width, height = Height, mipLevels = 1,layers=1; bool half = false; };
     struct Buffer { VkBuffer buffer{}; VkDeviceMemory memory{}; void* mapped{}; VkDeviceSize size{}; };
     struct Pipeline { VkDescriptorSetLayout setLayout{}; VkPipelineLayout layout{}; VkShaderModule shader{}; VkPipeline pipeline{}; };
@@ -819,13 +830,13 @@ namespace
         // 实际M/C历史：保留、照明响应、表面更换、过期和冷帧非有限值。
         Plane(90);
         const uint32_t fieldPixels=images[ClipmapDirection].width*images[ClipmapDirection].height;
-        const auto field=[&](glm::vec4 observation,glm::vec3 metadata)
+        const auto field=[&](glm::vec4 observation,float code)
         {
-            std::vector<glm::vec4> result(fieldPixels*SSGI_CLIPMAP_STATE_LAYERS,glm::vec4(metadata,0));
+            std::vector<glm::vec4> result(fieldPixels*SSGI_CLIPMAP_STATE_LAYERS,PairCode(uint32_t(code)));
             std::fill(result.begin(),result.begin()+fieldPixels*SSGI_CLIPMAP_DIRECTION_COUNT,observation);
             return result;
         };
-        const auto observed=field(glm::vec4(1,2,3,.5f),glm::vec3(1,1,0));
+        const auto observed=field(glm::vec4(1,2,3,.5f),17.f);
         Begin();Upload(ClipmapPreviousDirection,observed);Submit();
         history.frameParams=glm::vec4(1,0,0,0);history.lightingMaximum.w=4;history.lightingMinimum=glm::vec4(0);
         std::memcpy(buffers[1].mapped,&history,sizeof(history));
@@ -835,17 +846,8 @@ namespace
             for(uint32_t y=0;y<staggerHeight;++y)for(uint32_t x=0;x<staggerWidth;++x)if((x+y)&1u)
             {
                 const auto pixel=y*staggerWidth+x;
-                if(retained[bin*fieldPixels+pixel]!=glm::vec4(1,2,3,.5f))
-                {
-                    const auto value=retained[bin*fieldPixels+pixel];
-                    const auto metadata=retained[(bin+SSGI_CLIPMAP_DIRECTION_COUNT)*fieldPixels+pixel];
-                    std::cerr<<"Retained direction bin="<<bin<<" cache="<<x<<','<<y<<" M/C="
-                        <<value.x<<','<<value.y<<','<<value.z<<','<<value.w<<" metadata="
-                        <<metadata.x<<','<<metadata.y<<','<<metadata.z<<'\n';
-                }
                 Expect(retained[bin*fieldPixels+pixel]==glm::vec4(1,2,3,.5f),"Retained direction changed M/C");
-                const auto meta=retained[(bin+SSGI_CLIPMAP_DIRECTION_COUNT)*fieldPixels+pixel];
-                Expect(meta.y==1.f && meta.z==1.f,"Retained direction did not advance accepted-frame age exactly once");
+                Expect(ClipmapCode(retained,bin,pixel,fieldPixels)==18.f,"Retained direction did not advance accepted-frame age exactly once");
             }
         history.frameParams.w=1;history.lightingMinimum.w=.125f;
         std::memcpy(buffers[1].mapped,&history,sizeof(history));
@@ -856,7 +858,7 @@ namespace
             {
                 const auto pixel=y*staggerWidth+x;
                 Expect(weakResponse[bin*fieldPixels+pixel]==glm::vec4(1,2,3,.5f),"Weak lighting event erased geometry-qualified direction history");
-                Expect(weakResponse[(bin+SSGI_CLIPMAP_DIRECTION_COUNT)*fieldPixels+pixel].z==2.f,
+                Expect(ClipmapCode(weakResponse,bin,pixel,fieldPixels)==19.f,
                     "Weak lighting advanced the direction clock faster than accepted frames and broke scheduled refresh coverage");
             }
         history.lightingMinimum.w=1.f;
@@ -866,9 +868,9 @@ namespace
         uint32_t fresh=0,carried=0;
         for(uint32_t bin=0;bin<SSGI_CLIPMAP_DIRECTION_COUNT;++bin)
         {
-            const auto meta=strongResponse[(bin+SSGI_CLIPMAP_DIRECTION_COUNT)*fieldPixels];
-            fresh+=meta.y>=1.f && meta.z==0.f;
-            carried+=meta.y>=1.f && meta.z>0.f && meta.z<=3.f;
+            const auto code=uint32_t(ClipmapCode(strongResponse,bin,0,fieldPixels));
+            fresh+=code>=17 && code%17==0;
+            carried+=code>=17 && code%17>0 && code%17<=3;
         }
         Expect(fresh==SSGI_CLIPMAP_RAY_COUNT && carried==SSGI_CLIPMAP_DIRECTION_COUNT-SSGI_CLIPMAP_RAY_COUNT,
             "Strong light response changed the forced ray budget or advanced unsampled history beyond accepted frames");
@@ -878,7 +880,7 @@ namespace
         const auto displaced=Read(ClipmapDirection);
         for(uint32_t i=0;i<fieldPixels*SSGI_CLIPMAP_DIRECTION_COUNT;++i)
             Expect(displaced[i]==glm::vec4(0),"Direction history crossed a different world surface");
-        Begin();Upload(ClipmapPreviousDirection,field(glm::vec4(1,2,3,.5f),glm::vec3(1,1,16)));Submit();
+        Begin();Upload(ClipmapPreviousDirection,field(glm::vec4(1,2,3,.5f),33.f));Submit();
         gather(true,nullptr,&stableHistorySurface);
         const auto expired=Read(ClipmapDirection);
         for(uint32_t i=0;i<fieldPixels*SSGI_CLIPMAP_DIRECTION_COUNT;++i)
@@ -893,14 +895,14 @@ namespace
             "Cold direction cache read poisoned history");
         for(uint32_t i=0;i<fieldPixels*SSGI_CLIPMAP_DIRECTION_COUNT;++i)
             Expect(cold[i]==glm::vec4(0),"Cold direction cache promoted stale radiance");
-        Begin();Upload(ClipmapPreviousDirection,field(glm::vec4(0),glm::vec3(0)));Submit();
+        Begin();Upload(ClipmapPreviousDirection,field(glm::vec4(0),0.f));Submit();
         history={};history.screenSize=info.screenSize;
         std::memcpy(buffers[1].mapped,&history,sizeof(history));
         std::cout<<"SSGI_CLIPMAP_DIRECTION_HISTORY_PASS retained=1 localResponse=1 disocclusion=1 expiry=1 coldNaN=1\n";
 
         // 相关的B/C来自同一来源；任意非负过滤权重都必须得到0.75。
         // 分别平均B和C再相乘会错误得到约1，不能用滤波误差容忍它。
-        auto correlated=field(glm::vec4(0),glm::vec3(1,1,0));
+        auto correlated=field(glm::vec4(0),17.f);
         std::vector<glm::vec4> baselines(fieldPixels,glm::vec4(1));
         for(uint32_t pixel=0;pixel<fieldPixels;++pixel)
         {
@@ -912,30 +914,30 @@ namespace
         for(const auto value:Read(ClipmapFiltered))
             Expect(glm::all(glm::lessThan(glm::abs(glm::vec3(value)-glm::vec3(.75f)),glm::vec3(.001f))) && value.a>=.25f && value.a<=.75f,
                 "Direction filtering broke correlated baseline/coverage products");
-        Begin();Upload(ClipmapDirection,field(glm::vec4(0,0,0,1),glm::vec3(1,1,0)));Barrier();filter();Submit();
+        Begin();Upload(ClipmapDirection,field(glm::vec4(0,0,0,1),17.f));Barrier();filter();Submit();
         for(const auto value:Read(ClipmapFiltered))
             Expect(glm::vec3(value)==glm::vec3(0) && value.a==1.f,"Known black screen direction triggered world fallback");
         Begin();Upload(GatherCache,std::vector<glm::vec4>(fieldPixels,glm::vec4(2,2,2,1)));
-        Upload(ClipmapDirection,field(glm::vec4(0),glm::vec3(0)));Barrier();filter();Submit();
+        Upload(ClipmapDirection,field(glm::vec4(0),0.f));Barrier();filter();Submit();
         for(const auto value:Read(ClipmapFiltered))
             Expect(glm::vec3(value)==glm::vec3(2) && value.a==0.f,"Missing directional support lost world baseline");
-        const auto isolated=[&](glm::vec4 neighbors,glm::vec3 neighborMetadata)
+        const auto isolated=[&](glm::vec4 neighbors,float neighborCode)
         {
-            auto values=field(neighbors,neighborMetadata);
+            auto values=field(neighbors,neighborCode);
             for(uint32_t bin=0;bin<SSGI_CLIPMAP_DIRECTION_COUNT;++bin)
             {
                 values[bin*fieldPixels+1]=glm::vec4(32,32,32,1);
-                values[(bin+SSGI_CLIPMAP_DIRECTION_COUNT)*fieldPixels+1]=glm::vec4(5,1,0,0);
+                values[(SSGI_CLIPMAP_DIRECTION_COUNT+bin/8u)*fieldPixels+1]=PairCode(17);
             }
             Begin();Upload(GatherCache,std::vector<glm::vec4>(fieldPixels,glm::vec4(1)));
             Upload(ClipmapDirection,values);Barrier();filter();Submit();
             return Read(ClipmapFiltered)[1];
         };
-        const auto withMiss=isolated(glm::vec4(0),glm::vec3(0,1,0));
+        const auto withMiss=isolated(glm::vec4(0),17.f);
         // 3x2夹具顶部中点，5x5二项式核含边缘复制，中心权重为66/256。
         Expect(std::abs(withMiss.x-(1.f+31.f*66.f/256.f))<.01f && std::abs(withMiss.a-66.f/256.f)<.001f,
             "Known misses were treated as zero-distance geometry and isolated a bright sample");
-        Expect(std::abs(isolated(glm::vec4(0,0,0,1),glm::vec3(.5f,1,0)).x-32.f*66.f/256.f)<.001f,
+        Expect(std::abs(isolated(glm::vec4(0,0,0,1),17.f).x-32.f*66.f/256.f)<.001f,
             "Stochastic source distance selected radiance samples on the same receiver plane");
         auto separatedReceiver=position;
         const uint32_t centerAnchor=std::min<uint32_t>(SSGI_CLIPMAP_TILE_SIZE+SSGI_CLIPMAP_ANCHOR_OFFSET,Width-1)+
@@ -943,13 +945,13 @@ namespace
         for(uint32_t i=0;i<Count;++i)if(i!=centerAnchor)separatedReceiver[i].z+=2.f;
         const auto priorCacheSurface=Read(GatherSurface);
         Begin();Upload(Position,separatedReceiver);Upload(GatherSurface,std::vector<glm::vec4>(fieldPixels,glm::vec4(0,0,1,10)));Submit();
-        const auto separatedValue=isolated(glm::vec4(0,0,0,1),glm::vec3(.5f,1,0));
+        const auto separatedValue=isolated(glm::vec4(0,0,0,1),17.f);
         std::cout<<"SSGI receiver boundary value="<<separatedValue.x<<" expected=32\n";
         // RGBA16F写入允许32下方一个half ULP；不放宽跨面的照明混合。
         Expect(std::abs(separatedValue.x-32.f)<=.015625f,
             "Directional reuse crossed separated parallel receiver planes");
         Begin();Upload(Position,position);Upload(GatherSurface,priorCacheSurface);Submit();
-        Expect(std::abs(isolated(glm::vec4(0),glm::vec3(0)).x-32.f)<=.015625f,
+        Expect(std::abs(isolated(glm::vec4(0),0.f).x-32.f)<=.015625f,
             "Filtering promoted unknown neighbors into measured baseline samples");
         std::cout<<"SSGI_CLIPMAP_DIRECTION_FILTER_PASS correlatedProducts=1 black=1 missing=1 knownMissDistance=1 receiverGeometryBoundary=1 stochasticDistanceIndependent=1\n";
 
@@ -1441,7 +1443,7 @@ namespace
         auto movedSource=historySurface;
         for(uint32_t i=0;i<Count;++i)if(i!=anchor)movedSource[i].x+=4.f;
         const uint32_t fieldPixels=images[ClipmapDirection].width*images[ClipmapDirection].height;
-        std::vector<glm::vec4> directions(fieldPixels*SSGI_CLIPMAP_STATE_LAYERS,glm::vec4(5,4,0,0));
+        std::vector<glm::vec4> directions(fieldPixels*SSGI_CLIPMAP_STATE_LAYERS,PairCode(68));
         std::fill(directions.begin(),directions.begin()+fieldPixels*SSGI_CLIPMAP_DIRECTION_COUNT,glm::vec4(32,32,32,1));
         VansSSGIHistoryParameters motionHistory{};motionHistory.screenSize=info.screenSize;
         motionHistory.frameParams.x=1;motionHistory.lightingMaximum.w=5;
@@ -1458,9 +1460,9 @@ namespace
         for(uint32_t bin=0;bin<SSGI_CLIPMAP_DIRECTION_COUNT;++bin)
         {
             const auto value=changed[bin*fieldPixels+cachePixel];
-            const auto metadata=changed[(bin+SSGI_CLIPMAP_DIRECTION_COUNT)*fieldPixels+cachePixel];
-            cleared+=value==glm::vec4(0) && metadata.y>=1.f && metadata.z==0.f;
-            carried+=value==glm::vec4(32,32,32,1) && metadata.z==1.f;
+            const auto code=uint32_t(ClipmapCode(changed,bin,cachePixel,fieldPixels));
+            cleared+=value==glm::vec4(0) && code>=17 && code%17==0;
+            carried+=value==glm::vec4(32,32,32,1) && code==69;
         }
         Expect(cleared>=3u && carried>0u && Read(Raw)[anchor].a<0.f,
             "Source motion did not replace stale directional lighting and propagate its weighted correction while retaining receiver history");
@@ -2279,6 +2281,22 @@ namespace
             Expect(std::isfinite(value.w) && value.w<.001f,
                 "Angular frame selection introduced a hard normal boundary");
         }
+        const glm::vec4 bright(8,4,2,1);
+        const auto close=[](glm::vec4 a,glm::vec4 b,float tolerance=1e-5f){
+            return glm::all(glm::lessThan(glm::abs(a-b),glm::vec4(tolerance)));
+        };
+        const float excess=glm::dot(glm::vec3(bright),glm::vec3(.2126f,.7152f,.0722f))-.02f;
+        const auto isolated=bright*(.125f/excess);
+        Expect(close(results[20].lighting,isolated) && close(results[24].lighting,isolated),
+            "An isolated or invalidated observation exceeded its rise budget or lost chromaticity");
+        Expect(close(results[21].lighting,glm::vec4(.08f,.12f,.05f,.75f)) &&
+            close(results[22].lighting,glm::vec4(0,0,0,1)) && close(results[23].lighting,bright),
+            "Normal bounce, black occlusion or established HDR lighting was clipped");
+        Expect(close(results[25].lighting,bright*((.38f-.75f*.19f)/(.25f*excess))),
+            "Clipmap rise bound ignored the retained fraction of the old directional contribution");
+        Expect(close(results[26].lighting,bright,.005f),
+            "Repeated independent HDR hits did not recover their radiance and coverage");
+        std::cout<<"SSGI_CLIPMAP_OBSERVATION_PASS isolated=1 invalidation=1 normal=1 black=1 sustained=1 partial=1 recovery=1\n";
         std::cout<<"SSGI_CLIPMAP_DIRECTION_MATH_PASS knownZero=1 black=1 partial=1 missing=1 corruption=1 age=1 frameAxes=1 cosineCenters=1 geometricFrame=1 continuousSelection=1\n";
     }
 

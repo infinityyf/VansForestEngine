@@ -1,21 +1,26 @@
 #extension GL_EXT_nonuniform_qualifier : require
 #include "DeferredInputs.glsl"
+#ifndef VANS_NO_SSR
+#include "../Common/SSRReflection.glsl"
+#endif
 
 #include "../BRDF/ReflectionProbeDebug.glsl"
 // 面光源发光贴图数组：最多 32 层，每层 256×256，完整 mip（在 RectLightLTC.glsl 引入前声明）。
 #define RECT_LIGHT_EMISSIVE_ENABLED
 layout( set = 1, binding = 15 ) uniform sampler2DArray rectLightEmissive;
 #include "../Lighting/RectLightLTC.glsl"
-#ifdef THIN_SURFACE
+#if defined(THIN_SURFACE) && !defined(VANS_NO_CLOTH_LIGHTING)
 #include "../BRDF/BRDFCloth.glsl"
+#endif
+#if defined(THIN_SURFACE) && !defined(VANS_NO_FOLIAGE_TRANSMISSION)
 #include "../BRDF/TreeLeafData.glsl"
 #include "../BRDF/BRDFVegetation.glsl"
 #include "../BRDF/BRDFGrass.glsl"
-#else
-#include "../BRDF/BRDFSkin.glsl"
-#include "../BRDF/BRDFSubsurface.glsl"
 #endif
-#include "SurfaceClass.glsl"
+#if !defined(THIN_SURFACE) && !defined(VANS_NO_SKIN_LIGHTING)
+#include "../BRDF/BRDFSkin.glsl"
+#endif
+#include "../Common/SurfaceClass.glsl"
 
 #define IES_PROFILE_SET 1
 #define IES_PROFILE_BINDING 16
@@ -26,7 +31,8 @@ float SampleScreenSpaceShadow(vec2 uv)
     return clamp(texture(screenSpaceShadow, uv).r, 0.0, 1.0);
 }
 
-#ifndef THIN_SURFACE
+#if !defined(THIN_SURFACE) && !defined(VANS_NO_SUBSURFACE)
+#include "../BRDF/BRDFSubsurface.glsl"
 float DielectricF0FromIOR(float ior)
 {
     float ratio = (ior - 1.0) / (ior + 1.0);
@@ -69,7 +75,11 @@ bool EvaluateSubsurfaceSourceAtUV(vec2 uv, int materialIndex, BRDFData center, f
     sampleBRDF.fresnel0 = center.fresnel0;
     sampleBRDF.positionWS = sampleGBuffer2.xyz;
     sampleBRDF.viewDirection = normalize(cameraPosition.xyz - sampleBRDF.positionWS);
+#ifdef VANS_NO_SSGI
+    sampleBRDF.indirectDiffuse = GI_BlendRegionLighting(sampleBRDF.positionWS, GIReceiverNormals(sampleBRDF.geometricNormal, sampleBRDF.normal), 1.0);
+#else
     sampleBRDF.indirectDiffuse = texture(ssgi, uv).rgb;
+#endif
     sampleBRDF.indirectSpecular = vec4(0.0);
 
     LightResult sampleLighting;
@@ -160,7 +170,7 @@ void main()
     vec3 normal = DecalSafeNormal(normalData.xyz, vec3(0.0, 1.0, 0.0));
     vec3 color = gbufferData0.xyz;
     float roughness = gbufferData0.w;
-    float metallic = gbufferData1.x;
+    float metallic = SurfaceMetallic(gbufferData1);
     float ao = gbufferData1.y;
     float materialID = gbufferData1.z;
     int matID = DecodeDecalReceiverMaterialID(materialID);
@@ -207,9 +217,16 @@ void main()
     brdfData.viewDirection = viewDirection;
     brdfData.positionWS = position_world;
     
-    // SSGI 的时域阶段已对齐当前帧 UV。
+#ifdef VANS_NO_SSGI
+    brdfData.indirectDiffuse = GI_BlendRegionLighting(brdfData.positionWS, GIReceiverNormals(brdfData.geometricNormal, brdfData.normal), 1.0);
+#else
     brdfData.indirectDiffuse = texture(ssgi, fragTexCoord).rgb;
-    brdfData.indirectSpecular = imageLoad(ssr,ivec2(fragTexCoord * ScreenParams.xy)).rgba;
+#endif
+#ifdef VANS_NO_SSR
+    brdfData.indirectSpecular = vec4(0.0);
+#else
+    brdfData.indirectSpecular = SSRReflection(imageLoad(ssr,ivec2(fragTexCoord * ScreenParams.xy)));
+#endif
     
     bool thin = IsThinSurface(matID, normalData.w);
 #ifdef THIN_SURFACE
@@ -227,58 +244,54 @@ void main()
     float sssShadow = SampleScreenSpaceShadow(fragTexCoord);
     bool tree = matID == MATERIAL_ID_TREE || matID == MATERIAL_ID_STATIC_LEAF;
     // 树干与叶片都取场景阴影和本树离线可见度的较小值。
+#ifndef VANS_NO_VEGETATION
     if (tree)
         sssShadow = min(sssShadow, texelFetch(treeLocalVisibilityInput, ivec2(gl_FragCoord.xy), 0).r);
+#endif
     float leafTranslucency = clamp(normalData.w, 0.0, 1.0);
 
 #ifdef THIN_SURFACE
-    if (matID == MATERIAL_ID_CLOTH || matID == MATERIAL_ID_GRASS)
+#ifndef VANS_NO_CLOTH_LIGHTING
+    if (matID == MATERIAL_ID_CLOTH)
     {
-        bool grass = matID == MATERIAL_ID_GRASS;
-        bool sampleBack = grass;
-        ClothMaterialPayload cloth;
-        if (!grass)
-        {
-            cloth = GetClothMaterialPayload(int(round(gbufferData1.w)));
-            cloth.sheenColorWeight.a = clamp(gbufferData1.x, 0.0, 1.0);
-            sampleBack = Max3Cloth(cloth.transmittanceRoughness.rgb) > 0.0;
-        }
-
-        // 草和透光布料共用背面 GI。背面不复用正面可见度，也不沿法线偏入地下。
+        ClothMaterialPayload cloth = GetClothMaterialPayload(int(round(gbufferData1.w)));
+        cloth.sheenColorWeight.a = clamp(gbufferData1.x, 0.0, 1.0);
         vec3 backIrradiance = vec3(0.0);
-        if (sampleBack)
+        if (Max3Cloth(cloth.transmittanceRoughness.rgb) > 0.0)
             backIrradiance = GI_BlendRegionLighting(position_world, GIReceiverNormals(-normal, -normal), 0.0);
-
         brdfData.ao = clamp(brdfData.ao, 0.0, 1.0);
-        if (grass)
-        {
-            float transmission = clamp(normalData.w, 0.0, 1.0);
-            brdfData.metallic = 0.0;
-            brdfData.fresnel0 = vec3(0.04);
-            float backAO = clamp(min(ao, imageLoad(gtao, gtaoCoord).g), 0.0, 1.0);
-            vec3 L = normalize(uDirectionLight.direction.xyz);
-            float sunShadow = min(sssShadow, GrassContactShadow(brdfData.positionWS, L,
-                uSSS.directionalRayParams.x, uSSS.directionalRayParams, uSSS.fadeParams.z));
-            vec4 grassEnergy = GrassIntegratedEnergy(
-                max(dot(brdfData.normal, brdfData.viewDirection), 0.0), brdfData.roughness);
-            CalculateDirectLight_Grass(brdfData, transmission, grassEnergy, sunShadow,
-                punctualShadowMap, lightResult);
-            AmbientBRDF_Grass(brdfData, backIrradiance, transmission, backAO, grassEnergy,
-                clamp(gbufferData1.w, 0.0, 2.0), lightResult);
-        }
-        else
-        {
-            vec3 clothTangent;
-            vec3 clothBitangent;
-            DecodeClothTangentFrame(DecalSafeNormal(normalData.xyz, vec3(0.0, 1.0, 0.0)),
-                normalData.w, normal, clothTangent, clothBitangent);
-            CalculateDirectLight_Cloth(brdfData, cloth, clothTangent,
-                                       punctualShadowMap, sssShadow, lightResult);
-            AmbientBRDF_Cloth(brdfData, cloth, clothTangent, viewDirection, backIrradiance,
-                              lightResult.ambientDiffuse, lightResult.ambientSpecular);
-        }
+        vec3 clothTangent;
+        vec3 clothBitangent;
+        DecodeClothTangentFrame(DecalSafeNormal(normalData.xyz, vec3(0.0, 1.0, 0.0)),
+            normalData.w, normal, clothTangent, clothBitangent);
+        CalculateDirectLight_Cloth(brdfData, cloth, clothTangent,
+                                   punctualShadowMap, sssShadow, lightResult);
+        AmbientBRDF_Cloth(brdfData, cloth, clothTangent, viewDirection, backIrradiance,
+                          lightResult.ambientDiffuse, lightResult.ambientSpecular);
     }
     else
+#endif
+#ifndef VANS_NO_FOLIAGE_TRANSMISSION
+#ifndef VANS_NO_VEGETATION
+    if (matID == MATERIAL_ID_GRASS)
+    {
+        vec3 backIrradiance = GI_BlendRegionLighting(position_world, GIReceiverNormals(-normal, -normal), 0.0);
+        float transmission = clamp(normalData.w, 0.0, 1.0);
+        brdfData.metallic = 0.0;
+        brdfData.fresnel0 = vec3(0.04);
+        float backAO = clamp(min(ao, imageLoad(gtao, gtaoCoord).g), 0.0, 1.0);
+        vec3 L = normalize(uDirectionLight.direction.xyz);
+        float sunShadow = min(sssShadow, GrassContactShadow(brdfData.positionWS, L,
+            uSSS.directionalRayParams.x, uSSS.directionalRayParams, uSSS.fadeParams.z));
+        vec4 grassEnergy = GrassIntegratedEnergy(
+            max(dot(brdfData.normal, brdfData.viewDirection), 0.0), brdfData.roughness);
+        CalculateDirectLight_Grass(brdfData, transmission, grassEnergy, sunShadow,
+            punctualShadowMap, lightResult);
+        AmbientBRDF_Grass(brdfData, backIrradiance, transmission, backAO, grassEnergy,
+            clamp(gbufferData1.w, 0.0, 2.0), lightResult);
+    }
+    else
+#endif
     {
         int treeMaterialIndex = staticLeafIndex >= 0 ? staticLeafIndex : int(round(gbufferData1.w));
         // 薄叶双面透射仅影响当前像素，不写入探针 SH。
@@ -303,6 +316,14 @@ void main()
         lightResult.ambientSpecular *= 0.35;
     }
 #else
+    {
+        brdfData.metallic = 0.0;
+        CalculateDirectLight(brdfData, sssShadow, punctualShadowMap, lightResult);
+        AmbientBRDF(brdfData, viewDirection, lightResult.ambientDiffuse, lightResult.ambientSpecular);
+    }
+#endif
+#else
+#ifndef VANS_NO_SKIN_LIGHTING
     if (matID == MATERIAL_ID_SKIN)
     {
         float curvature = normalData.w;
@@ -319,16 +340,22 @@ void main()
 			punctualShadowMap, sssShadow, lightResult);
         AmbientBRDF_Skin(brdfData, skin, viewDirection, lightResult.ambientDiffuse, lightResult.ambientSpecular);
 
+#ifndef VANS_SHIPPING
         vec3 skinDebugColor = vec3(0.0);
         if (!ReflectionProbeIsIsolatedDebugView() && deferredProbeDebug.x <= 0.5 && TrySkinDebugView(brdfData, skin, curvature, lightResult, skinDebugColor))
         {
+#ifndef VANS_NO_SSGI
             outDiffuseExitantRadiance = vec4(
                 max(lightResult.directDiffuse + lightResult.ambientDiffuse, vec3(0.0)), 1.0);
+#endif
             outColor = vec4(skinDebugColor, 1.0);
             return;
         }
+#endif
     }
-    else if (matID == MATERIAL_ID_EMISSIVE)
+    else
+#endif
+    if (matID == MATERIAL_ID_EMISSIVE)
     {
         float emissiveIntensity = roughness; // 发光材质用 GBuffer0.w 保存强度。
         lightResult.directDiffuse = color.rgb * emissiveIntensity;
@@ -336,6 +363,7 @@ void main()
     else
     {
         // 树干、普通 PBR 和不透明次表面材质共用一次光照求值，避免内联三份灯光遍历。
+#ifndef VANS_NO_SUBSURFACE
         bool subsurface = matID == MATERIAL_ID_SUBSURFACE;
         int materialIndex = 0;
         SubsurfaceParams sss;
@@ -354,9 +382,10 @@ void main()
             float ior = clamp(mat.padding, 1.0, 2.5);
             brdfData.fresnel0 = vec3(DielectricF0FromIOR(ior));
         }
-
+#endif
         CalculateDirectLight(brdfData, sssShadow, punctualShadowMap, lightResult);
         AmbientBRDF(brdfData, viewDirection, lightResult.ambientDiffuse, lightResult.ambientSpecular);
+#ifndef VANS_NO_SUBSURFACE
 
         if (subsurface)
         {
@@ -371,13 +400,20 @@ void main()
             lightResult.directDiffuse = diffused + transmission;
             lightResult.ambientDiffuse = vec3(0.0);
         }
+#endif
     }
 
 #endif
+#ifndef VANS_NO_SSGI
     // SSGI 历史只保留直接与间接漫反射，显示诊断不得覆盖此附件。
     outDiffuseExitantRadiance = vec4(
         max(lightResult.directDiffuse + lightResult.ambientDiffuse, vec3(0.0)), 1.0);
+#endif
 
+    outColor.rgb = lightResult.directDiffuse + lightResult.directSpecular;
+    outColor.rgb += lightResult.ambientDiffuse + lightResult.ambientSpecular;
+#ifndef VANS_SHIPPING
+#ifndef VANS_NO_LOCAL_REFLECTION_PROBE
     bool isolated = ReflectionProbeIsIsolatedDebugView();
     if (isolated && (linearDepth <= 0.0 || reflectionProbeDebugView >= 12u))
     {
@@ -392,9 +428,10 @@ void main()
         }
         return;
     }
+#else
+    const bool isolated = false;
+#endif
 
-    outColor.rgb = lightResult.directDiffuse + lightResult.directSpecular;
-    outColor.rgb += lightResult.ambientDiffuse + lightResult.ambientSpecular;
     if (!isolated && AmbientSkyCacheDebugMode() != 0u)
 	{
 		vec3 debugReflection = reflect(-viewDirection, normal);
@@ -407,6 +444,7 @@ void main()
 			outColor = vec4(vec3(1.0 - skyVisibility.visibility), 1.0);
 		return;
 	}
+#ifndef VANS_NO_LOCAL_REFLECTION_PROBE
     if (reflectionProbeDebugView != 0u)
     {
         vec3 probeNormal = normal;
@@ -449,6 +487,8 @@ void main()
         else if (reflectionProbeDebugView == 7u) outColor = vec4(brdfData.indirectSpecular.rgb, 1.0);
         return;
     }
+#endif
+#endif
 	// 此阶段必须保持无介质的表面辐亮度；大气、指数高度雾和局部体积雾
 	// 只在 Atmosphere Composite 中按区间传输方程合成一次。
     outColor.a = 1;

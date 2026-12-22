@@ -18,7 +18,7 @@ layout(set = GI_WORK_SET, binding = GI_WORK_BINDING, std430) GI_WORK_ACCESS buff
     uvec4 probeCommand; // admitted probes: restore, atlas and state
     uvec4 lightingCommand; // padded lighting-input groups
     uvec4 prefixCommand; // one group for a nonempty lighting list
-    GIProbeWorkEntry entries[]; // 32 B；反馈继续使用原有 16 B 身份。
+    GIProbeWorkEntry entries[]; // 64 B；反馈继续使用原有 16 B 身份。
 } giProbeWork;
 
 uint GI_WorkRayOffset(uint entry)

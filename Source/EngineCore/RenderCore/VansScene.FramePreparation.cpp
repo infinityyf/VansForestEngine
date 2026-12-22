@@ -1,4 +1,5 @@
 #include "VansScene.h"
+#include "VansRenderDiagnostics.h"
 #include "SceneBuild/VansSceneCrowdRuntime.h"
 #include "VansSceneHairPhysics.h"
 #include "VansSceneCloth.h"
@@ -51,6 +52,25 @@
 #include <unordered_map>
 #include <utility>
 #include <vector>
+
+namespace
+{
+    // PBR 地表使用 Normal.w 保存积水量，只有非地表标准材质可在该通道登记折射。
+    std::int32_t SurfaceEffectCode(const VansGraphics::VansRenderNode& node)
+    {
+        if (node.m_GroundWeatherEffects || !node.m_Material ||
+            node.m_Material->m_MaterialType != VansGraphics::VAN_PBR)
+            return static_cast<std::int32_t>(node.m_GroundWeatherEffects);
+        // 运行时在实例上叠加，关闭后仍继承原材质。共享材质的其他物体不受影响。
+        // -4..-258 为角色实例的故障强度，0 强度还原原有表面设置。
+        if (const auto strength = node.InstanceGlitchStrength()) return -3 - strength;
+        if (node.HasInstanceRefractionGlitch()) return -3; // FEATHERED_GLITCH_TAG
+        const auto* pbr = dynamic_cast<const VansGraphics::VansPBRMaterial*>(node.m_Material);
+        if (!pbr || !pbr->m_EdgeRefraction) return 0;
+        // 与 Common/RefractionMask.glsl 对应。天气位保持原有非负编码。
+        return pbr->m_RefractionGlitch ? -2 : -1;
+    }
+}
 
 bool VansGraphics::VansScene::RefreshMainRenderProxySources(const RuntimeRenderStorage* renderStorage)
 {
@@ -162,7 +182,8 @@ void VansGraphics::VansScene::ReleaseStaleMainRenderProxyBindings(VansRenderMuta
 		if (!m_RenderProxyHandleAllocator.Release(it->second.handle))
 			VANS_LOG_ERROR("[VansScene] Failed to release stale render proxy handle.");
         ReleaseRenderSourceResources(it->first);
-		it = m_MainRenderProxyBindings.erase(it);
+		m_RefractiveSources.erase(it->first);
+        it = m_MainRenderProxyBindings.erase(it);
 	}
 }
 
@@ -190,7 +211,11 @@ void VansGraphics::VansScene::CaptureMainRenderProxyBinding(
 		if (enabled && binding.renderComponent.IsValid())
 			enabled = renderStorage->GetHeader(binding.renderComponent)->effectiveEnabled;
 	}
-	const auto transformSlot = node->m_TransfromIndex >= 0
+	if (enabled && cullClass == VansMainCameraCullClass::Opaque && SurfaceEffectCode(*node) < 0)
+        m_RefractiveSources.insert(node);
+    else if (!m_RefractiveSources.empty())
+        m_RefractiveSources.erase(node);
+    const auto transformSlot = node->m_TransfromIndex >= 0
 		? static_cast<std::uint32_t>(node->m_TransfromIndex)
 		: VANS_INVALID_RENDER_TRANSFORM_SLOT;
 	if (enabled)
@@ -261,7 +286,8 @@ void VansGraphics::VansScene::ReleaseMainRenderProxyBinding(
 	mutations.AddDestroy(bindingIt->second.handle);
 	if (!m_RenderProxyHandleAllocator.Release(bindingIt->second.handle))
 		VANS_LOG_ERROR("[VansScene] Failed to release render proxy handle.");
-	m_MainRenderProxyBindings.erase(bindingIt);
+	m_RefractiveSources.erase(node);
+    m_MainRenderProxyBindings.erase(bindingIt);
 	m_MainRenderProxySourcesDirty = true;
 }
 
@@ -287,10 +313,10 @@ VansGraphics::VansScene::PrepareMainThreadRenderFrame(
 	VansRenderSceneFrameSnapshot& snapshot = output.scene;
 	if (m_CrowdRuntime)
 		m_CrowdRuntime->Capture(view.position, snapshot.crowd);
-	m_RainRuntime.Update(weatherDeltaTime);
+	if (m_StartupResources.features.weather) m_RainRuntime.Update(weatherDeltaTime);
 	m_WindRuntime.Update(weatherDeltaTime);
 	const Vans::VansRainState& rainState = m_RainRuntime.State();
-	snapshot.surfaceWeather.enabled = rainState.enabled;
+	snapshot.surfaceWeather.enabled = m_StartupResources.features.weather && rainState.enabled;
 	snapshot.surfaceWeather.normalizedIntensity = rainState.normalizedIntensity;
 	snapshot.surfaceWeather.filmWetness = rainState.filmWetness;
 	snapshot.surfaceWeather.puddleFill = rainState.puddleFill;
@@ -298,7 +324,7 @@ VansGraphics::VansScene::PrepareMainThreadRenderFrame(
 		std::fmod(rainState.visualTimeSeconds, 4096.0));
 	const Vans::VansRainSettings& rainSettings = m_RainRuntime.Settings();
 	snapshot.wind = GetWindProvider().SampleWind();
-    snapshot.treeWind=m_TreeWindRuntime.Update(snapshot.wind,weatherDeltaTime);
+    if (m_StartupResources.features.vegetation) snapshot.treeWind=m_TreeWindRuntime.Update(snapshot.wind,weatherDeltaTime);
 	snapshot.surfaceWeather.windDirection = glm::vec2(snapshot.wind.direction[0], snapshot.wind.direction[2]);
 	snapshot.surfaceWeather.windSpeedMetersPerSecond = snapshot.wind.speedMetersPerSecond;
 	snapshot.surfaceWeather.fallSpeedMetersPerSecond = rainSettings.fallSpeedMetersPerSecond;
@@ -331,9 +357,10 @@ VansGraphics::VansScene::PrepareMainThreadRenderFrame(
 	snapshot.vegetationUpdates = std::move(m_PendingVegetationUpdates);
 	m_PendingVegetationUpdates.clear();
 	const auto reflectionDebugView = m_ReflectionProbeSystem.GetEditorState().debugView;
-	snapshot.reflectionProbeIsolatedDebugOutput = IsReflectionProbeIsolatedDebugView(reflectionDebugView);
+	snapshot.reflectionProbeIsolatedDebugOutput = kRenderDiagnostics && IsReflectionProbeIsolatedDebugView(reflectionDebugView);
 	snapshot.mainCameraHiZCullSettings = m_MainCameraHiZCullSettings;
 	snapshot.gi.settings = m_GISettings;
+	if (!kRenderDiagnostics) snapshot.gi.settings.probeOnlyDeferredOutput = false;
 	snapshot.gi.rebuildProbeResources = m_GIProbeResourcesDirty;
 	snapshot.gi.updateParameters = m_GIParametersDirty;
 	snapshot.gi.prepared = true;
@@ -415,7 +442,7 @@ VansGraphics::VansScene::PrepareMainThreadRenderFrame(
         if(profile.m_DOFUseCameraLens)
             snapshot.postProcess.depthOfField.m_FocalLengthMm=0.5f*profile.m_SensorHeightMm*std::abs(view.projection[1][1]);
 		snapshot.postProcess.enableAutoExposure = profile.m_EnablePostProcess && profile.m_EnableAutoExposure;
-		snapshot.postProcess.enableDepthOfField = profile.m_EnablePostProcess && profile.m_EnableDOF;
+		snapshot.postProcess.enableDepthOfField = m_StartupResources.depthOfField && profile.m_EnablePostProcess && profile.m_EnableDOF;
 		snapshot.postProcess.enableBloom = profile.m_EnablePostProcess &&
             ((profile.m_EnableBloom && profile.m_BloomIntensity > 0.0f) ||
                 (profile.m_EnableLensFlare && profile.m_LensFlareIntensity > 0.0f));
@@ -498,13 +525,17 @@ VansGraphics::VansScene::PrepareMainThreadRenderFrame(
             shadowCamera.farPlane = view.farClip;
             shadowCamera.viewportWidth = view.viewportWidth;
             shadowCamera.viewportHeight = view.viewportHeight;
-            m_LightManager.UpdateLightShadowMatrixData(shadowCamera, directionalLighting);
+            m_LightManager.UpdateLightShadowMatrixData(shadowCamera, directionalLighting, m_StartupResources.cascadeResolution);
         }
         {
             VANS_PROFILE_SCOPE("Light::BuildFrameData", Vans::ProfileCategory::RenderPrepare);
-            snapshot.light = m_LightManager.BuildRenderLightFrameData(std::move(directionalLighting), &snapshot.punctualShadow);
-            snapshot.light.skyLighting = BuildSkyLightingFrame(m_EnvironmentSettings.skyLighting.intensity,
-                m_EnvironmentSettings.skyLighting.enabled);
+            // Disabled shadows publish an empty light list with the shared cascade camera.
+            if (!m_StartupResources.features.punctualShadows) snapshot.punctualShadow.prepared = true;
+            snapshot.light = m_LightManager.BuildRenderLightFrameData(std::move(directionalLighting),
+			m_StartupResources.features.punctualShadows ? &snapshot.punctualShadow : nullptr,
+                m_StartupResources.punctualAtlasResolution);
+            const auto sky = GetSkyLightingSettings();
+            snapshot.light.skyLighting = BuildSkyLightingFrame(sky.intensity, sky.enabled);
         }
     }
     catch(...)
@@ -1029,7 +1060,7 @@ VansGraphics::VansScene::PrepareMainThreadRenderFrame(
                     draw.proxy=proxyBinding.handle; draw.stableOrder=source.stableOrder;
                     draw.transformIndex=proxyBinding.capturedTransformIndex; draw.mesh=mesh; draw.resourceBinding=resource;
                     draw.geometry=geometry; draw.geometryRevision=geometryRevision; draw.instanceData=instance;
-                    draw.instanceData.passUser0=static_cast<std::int32_t>(node->m_GroundWeatherEffects);
+                    draw.instanceData.passUser0 = SurfaceEffectCode(*node);
                     draw.requiresGlobalMaterialIndex=material && material->RequiresGlobalMaterialIndex();
                     if (source.opaqueDrawIndex == UINT32_MAX)
                     {
@@ -1081,13 +1112,45 @@ VansGraphics::VansScene::PrepareMainThreadRenderFrame(
         m_DirtyRenderSources.clear();
         m_RenderSourceLayoutDirty=false; m_RenderSourcePublicationReady=true;
     }
-	snapshot.features.hasWater = HasWaterNodes();
-    snapshot.features.hasHair = std::any_of(m_HairRenderNodes.begin(), m_HairRenderNodes.end(),
+	// 只投影已登记的折射网格。没有可信包围盒或穿过近裁面时，交给逐像素遮罩判定。
+    if (!m_RefractiveSources.empty())
+    {
+        auto& params = snapshot.postProcess.params;
+        params.m_RefractionTime = static_cast<float>(context.timing.elapsedSeconds);
+        params.m_RefractionFocalScale = 0.5f * std::abs(view.projection[1][1]);
+        const auto vp = view.projection * view.view;
+        glm::vec2 lo(1.0f), hi(0.0f);
+        for (const auto* node : m_RefractiveSources)
+        {
+            const auto index = m_MainRenderProxyBindings.at(node).capturedCasterIndex;
+            if (index >= snapshot.shadowCasters.size() || !snapshot.shadowCasters[index].hasBounds)
+            { lo = glm::vec2(0); hi = glm::vec2(1); break; }
+            const auto& box = snapshot.shadowCasters[index].bounds.aabb;
+            // 覆盖折射采样半径，屏幕矩形只做粗剔除。
+            for (int i = 0; i < 8; ++i)
+            {
+                const glm::vec3 corner = glm::mix(box.min - 0.25f, box.max + 0.25f,
+                    glm::bvec3(i & 1, i & 2, i & 4));
+                const auto clip = vp * glm::vec4(corner, 1);
+                if (clip.w <= 0.001f) { lo = glm::vec2(0); hi = glm::vec2(1); break; }
+                const auto uv = glm::vec2(clip) / clip.w * glm::vec2(0.5f,-0.5f) + 0.5f;
+                lo = glm::min(lo, uv);
+                hi = glm::max(hi, uv);
+            }
+        }
+        params.m_RefractionLeft = lo.x;
+        params.m_RefractionTop = lo.y;
+        params.m_RefractionRight = hi.x;
+        params.m_RefractionBottom = hi.y;
+    }
+    snapshot.features.hasWater = HasWaterNodes();
+	snapshot.features.physicalSkyEnabled = IsPhysicalSkyEnabled();
+    snapshot.features.hasHair = m_StartupResources.features.hair && std::any_of(m_HairRenderNodes.begin(), m_HairRenderNodes.end(),
         [](const VansRenderNode* node) { return node && node->IsEnabled(); });
-	snapshot.features.hasDecal = HasDecalNodes();
+	snapshot.features.hasDecal = m_StartupResources.features.decals && HasDecalNodes();
 	snapshot.features.hasForwardOpaquePreAtmosphere =
 		HasForwardOpaquePreAtmosphereNodes();
-	snapshot.features.hasRainPrecipitation = rainState.enabled &&
+	snapshot.features.hasRainPrecipitation = m_StartupResources.features.weather && rainState.enabled &&
 		rainState.normalizedIntensity > 1.0e-4f;
 	if (hasParticleInstances)
 	{
@@ -1350,42 +1413,45 @@ void VansGraphics::VansScene::PrepareRenderBackendData(
     VANS_PROFILE_SCOPE("Scene::PrepareRenderBackendData", Vans::ProfileCategory::RenderPrepare);
 	if (!sceneSnapshot.sceneReady)
 		return;
-	VansSurfaceWeatherFrameGPU weatherFrame;
-	const auto& weather = sceneSnapshot.surfaceWeather;
-	weatherFrame.state = glm::vec4(
-		weather.enabled ? 1.0f : 0.0f,
-		weather.normalizedIntensity,
-		weather.filmWetness,
-		weather.puddleFill);
-	weatherFrame.motion = glm::vec4(
-		weather.windDirection,
-		weather.windSpeedMetersPerSecond,
-		weather.fallSpeedMetersPerSecond);
-	weatherFrame.precipitation = glm::vec4(
-		weather.maximumVisibleDistanceMeters,
-		weather.splashLifetimeSeconds,
-		weather.splashRadiusMeters,
-		0.0f);
-	weatherFrame.surface = glm::vec4(
-		weather.rippleScaleMeters,
-		weather.rippleStrength,
-		weather.visualTimeSeconds,
-		0.0f);
-	weatherFrame.puddleField0 = glm::vec4(
-		weather.puddleScaleMeters, weather.puddleDetailScale,
-		weather.puddleThreshold, weather.puddleSoftness);
-	weatherFrame.puddleField1 = glm::vec4(
-		weather.puddleStrength, weather.puddleSeed, 0.0f, 0.0f);
-	weatherFrame.groundResponse = glm::vec4(
-		weather.wetAlbedoScale, weather.wetRoughness,
-		weather.puddleRoughness, weather.puddleFresnel0);
-	VansVKDevice* vkDevice = dynamic_cast<VansVKDevice*>(m_GraphicsDevice);
-	if (vkDevice == nullptr ||
-		!m_SurfaceWeatherFrameBuffers.at(vkDevice->GetFrameResourceSlot()).SetBufferData(
-			&weatherFrame, 0, sizeof(weatherFrame)))
-		throw std::runtime_error("Surface-weather frame UBO upload failed.");
+	auto* vkDevice = static_cast<VansVKDevice*>(m_GraphicsDevice);
+	if (m_StartupResources.features.weather || m_StartupResources.features.terrain)
+	{
+		VansSurfaceWeatherFrameGPU weatherFrame;
+		const auto& weather = sceneSnapshot.surfaceWeather;
+		weatherFrame.state = glm::vec4(
+			weather.enabled ? 1.0f : 0.0f,
+			weather.normalizedIntensity,
+			weather.filmWetness,
+			weather.puddleFill);
+		weatherFrame.motion = glm::vec4(
+			weather.windDirection,
+			weather.windSpeedMetersPerSecond,
+			weather.fallSpeedMetersPerSecond);
+		weatherFrame.precipitation = glm::vec4(
+			weather.maximumVisibleDistanceMeters,
+			weather.splashLifetimeSeconds,
+			weather.splashRadiusMeters,
+			0.0f);
+		weatherFrame.surface = glm::vec4(
+			weather.rippleScaleMeters,
+			weather.rippleStrength,
+			weather.visualTimeSeconds,
+			0.0f);
+		weatherFrame.puddleField0 = glm::vec4(
+			weather.puddleScaleMeters, weather.puddleDetailScale,
+			weather.puddleThreshold, weather.puddleSoftness);
+		weatherFrame.puddleField1 = glm::vec4(
+			weather.puddleStrength, weather.puddleSeed, 0.0f, 0.0f);
+		weatherFrame.groundResponse = glm::vec4(
+			weather.wetAlbedoScale, weather.wetRoughness,
+			weather.puddleRoughness, weather.puddleFresnel0);
+		if (vkDevice == nullptr ||
+			!m_SurfaceWeatherFrameBuffers.at(vkDevice->GetFrameResourceSlot()).SetBufferData(
+				&weatherFrame, 0, sizeof(weatherFrame)))
+			throw std::runtime_error("Surface-weather frame UBO upload failed.");
+	}
 
-	if (vkDevice)
+	if (vkDevice && m_StartupResources.features.pcg)
 	{
 		if (!m_SplineFieldResources) m_SplineFieldResources=std::make_unique<VansPcgSplineFieldResources>(*vkDevice);
 		if (sceneSnapshot.splineFieldUpdate || !m_SplineFieldResources->DescriptorSet())
@@ -1514,29 +1580,32 @@ void VansGraphics::VansScene::RecordFrameUploads(
 			}
 		}
 	}
-	auto* node = IsRenderNodeEnabledForCurrentFrame(m_TerrainRenderNode)
-		? static_cast<VansTerrainRenderNode*>(m_TerrainRenderNode) : nullptr;
-	auto* terrain = node ? node->GetTerrain() : nullptr;
-	if (m_TerrainRvtFeedback)
-		m_TerrainRvtFeedback->ConsumeRetired(frameSlot, sceneSnapshot.sceneEpoch);
-	if (terrain)
-		terrain->RecordRvt(cmd, frameSlot, m_TerrainRvtFeedback
-			? m_TerrainRvtFeedback->BaseDemand() : VansTerrainRvtDemand{});
-	const auto* rvt = terrain ? terrain->PendingRvtDiagnostics() : nullptr;
-	if (rvt && rvt->effective)
+	if (m_StartupResources.features.terrain)
 	{
-		if (!RecordTerrainRvtDecals(cmd, frameSlot, rvt->worldSize, rvt->basePagesPerAxis,
-			terrain->m_DescriptorSetLayout, terrain->m_DescriptorSets.at(frameSlot)) ||
-			!PrepareTerrainRvtFeedback(cmd, frameSlot))
-			terrain->DisableRvtForFrame(frameSlot,
-				"Terrain RVT resources or pipelines are unavailable. Using direct terrain and decal rendering.");
+		auto* node = IsRenderNodeEnabledForCurrentFrame(m_TerrainRenderNode)
+			? static_cast<VansTerrainRenderNode*>(m_TerrainRenderNode) : nullptr;
+		auto* terrain = node ? node->GetTerrain() : nullptr;
+		if (m_TerrainRvtFeedback)
+			m_TerrainRvtFeedback->ConsumeRetired(frameSlot, sceneSnapshot.sceneEpoch);
+		if (terrain)
+			terrain->RecordRvt(cmd, frameSlot, m_TerrainRvtFeedback
+				? m_TerrainRvtFeedback->BaseDemand() : VansTerrainRvtDemand{});
+		const auto* rvt = terrain ? terrain->PendingRvtDiagnostics() : nullptr;
+		if (rvt && rvt->effective)
+		{
+			if (!RecordTerrainRvtDecals(cmd, frameSlot, rvt->worldSize, rvt->basePagesPerAxis,
+				terrain->m_DescriptorSetLayout, terrain->m_DescriptorSets.at(frameSlot)) ||
+				!PrepareTerrainRvtFeedback(cmd, frameSlot))
+				terrain->DisableRvtForFrame(frameSlot,
+					"Terrain RVT resources or pipelines are unavailable. Using direct terrain and decal rendering.");
+		}
+		else
+		{
+			RecordTerrainRvtDecals(cmd, frameSlot, 0.0f, 0, VK_NULL_HANDLE, VK_NULL_HANDLE);
+		}
+		if ((!rvt || !rvt->effective) && m_TerrainRvtFeedback)
+			m_TerrainRvtFeedback->ResetDemand();
 	}
-	else
-	{
-		RecordTerrainRvtDecals(cmd, frameSlot, 0.0f, 0, VK_NULL_HANDLE, VK_NULL_HANDLE);
-	}
-	if ((!rvt || !rvt->effective) && m_TerrainRvtFeedback)
-		m_TerrainRvtFeedback->ResetDemand();
     m_MaterialManager.RecordPendingSkinProfileLUTUploads(cmd);
     VansTexture* emissiveArray = m_RectLightRenderResources.EmissiveArray();
     const auto& uploads = m_VideoManager.RecordPendingUploads(cmd, frameSlot, emissiveArray, sceneSnapshot.rectLightVideos);
@@ -1555,6 +1624,7 @@ void VansGraphics::VansScene::RecordFrameUploads(
 
 void VansGraphics::VansScene::FinishTerrainRvtFrame(bool accepted)
 {
+	if (!m_StartupResources.features.terrain) return;
 	if (m_TerrainRvtFeedback)
 		m_TerrainRvtFeedback->FinishFrame(
 			static_cast<VansVKDevice*>(m_GraphicsDevice)->GetFrameResourceSlot(), accepted);

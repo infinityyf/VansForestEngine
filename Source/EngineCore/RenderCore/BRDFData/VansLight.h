@@ -68,10 +68,11 @@ namespace VansGraphics
 
 		VansPreparedDirectionalLighting PrepareDirectionalLighting() const;
 		static void UpdateLightShadowMatrixData(const VansPunctualShadowCameraData& cameraData,
-			VansPreparedDirectionalLighting& prepared);
+			VansPreparedDirectionalLighting& prepared, int cascadeMapSize = kVansRenderBootstrapSettings.cascadeShadowMapSize);
 		// Main 只构建结构化值快照；shadow meta 与 GPU ABI 打包归 backend。
 		VansRenderLightFrameData BuildRenderLightFrameData(VansPreparedDirectionalLighting prepared,
-			VansRenderPunctualShadowFrameInput* shadows = nullptr);
+			VansRenderPunctualShadowFrameInput* shadows = nullptr,
+			uint32_t atlasSize = kVansRenderBootstrapSettings.punctualShadowAtlasWidth);
 
 		static glm::vec3 ComputeAtmosphereSunColor(
 			const glm::vec3& sunDir,

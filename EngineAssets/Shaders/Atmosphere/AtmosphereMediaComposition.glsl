@@ -260,7 +260,9 @@ void ExtractViewMediaInterval(
     vec3 clearOpticalDepth;
     ExtractBaseMediaInterval(uv, rayDirection, 0.0, terminalDistance,
         clearScattering, clearOpticalDepth);
-
+    scattering = clearScattering;
+    opticalDepth = clearOpticalDepth;
+#ifndef VANS_NO_CLOUDS
     vec3 cloudScattering;
     vec3 cloudOpticalDepth;
     vec2 cloudDistances;
@@ -270,11 +272,7 @@ void ExtractViewMediaInterval(
     float cloudEntry = clamp(cloudDistances.x, 0.0, terminalDistance);
     float cloudExit = clamp(cloudDistances.y, 0.0, terminalDistance);
     if (cloudCoverage <= 1.0e-6 || cloudExit <= cloudEntry)
-    {
-        scattering = clearScattering;
-        opticalDepth = clearOpticalDepth;
         return;
-    }
 
     vec3 cloudyScattering = vec3(0.0);
     vec3 cloudyOpticalDepth = vec3(0.0);
@@ -296,6 +294,7 @@ void ExtractViewMediaInterval(
         exp(-min(clearOpticalDepth, vec3(80.0))),
         exp(-min(cloudyOpticalDepth, vec3(80.0))),
         cloudCoverage), vec3(1.0e-6)));
+#endif
 }
 
 vec3 CompositeSurfaceMedia(

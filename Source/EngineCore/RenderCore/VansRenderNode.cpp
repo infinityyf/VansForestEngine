@@ -1041,8 +1041,9 @@ void VansGraphics::VansPostProcessRenderNode::UpdateFrameInputBindings(
     auto* surface=temporal.Published()?&temporal.Images(slot):nullptr;
     auto& depth=surface?surface->depth:passes->GetDepth(device.GetCurrentGBufferTargetSlot());
     auto& motion=surface?surface->motion:passes->GetMotionVector(device.GetCurrentGBufferTargetSlot());
-    const std::array<uint64_t,2> allocations{motion.GetAllocationRevision(),depth.GetAllocationRevision()};
-    if(!m_FrameInputSetDirty[slot] && m_MotionAllocations[slot]==allocations)return;
+    auto& normal=passes->GetNormal(device.GetCurrentGBufferTargetSlot());
+    const std::array<uint64_t,3> allocations{motion.GetAllocationRevision(),depth.GetAllocationRevision(),normal.GetAllocationRevision()};
+    if(!m_FrameInputSetDirty[slot] && m_SurfaceAllocations[slot]==allocations)return;
     auto* bloomResult=device.GetBloomResult();
     auto* exposureCurrent=device.GetExposureImages().currentEV;
     auto* luminance=device.GetExposureImages().luminance;
@@ -1099,7 +1100,9 @@ void VansGraphics::VansPostProcessRenderNode::UpdateFrameInputBindings(
 			{ params });
 	}
 
-	descMgr->WriteImageDescriptor(passSet,POSTPROCESS_BINDING_MOTION_INPUT,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+	descMgr->WriteImageDescriptor(passSet,POSTPROCESS_BINDING_NORMAL_INPUT,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        {{normal.GetSampler(),normal.GetImageView(),VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}});
+    descMgr->WriteImageDescriptor(passSet,POSTPROCESS_BINDING_MOTION_INPUT,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
         {{motion.GetSampler(),motion.GetImageView(),VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}});
     if(luminance)descMgr->WriteImageDescriptor(passSet,POSTPROCESS_BINDING_LUMINANCE_INPUT,
         VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
@@ -1107,7 +1110,7 @@ void VansGraphics::VansPostProcessRenderNode::UpdateFrameInputBindings(
     descMgr->WriteImageDescriptor(passSet,POSTPROCESS_BINDING_DEPTH_INPUT,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
         {{depth.GetSampler(),depth.GetImageView(),surface?VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL:VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL}});
     descMgr->CommitDescriptorUpdates();
-    m_MotionAllocations[slot]=allocations;
+    m_SurfaceAllocations[slot]=allocations;
 	m_FrameInputSetDirty[slot] = false;
 	m_DescriptorsetsDirty = std::any_of(m_FrameInputSetDirty.begin(), m_FrameInputSetDirty.end(),
 		[](bool dirty) { return dirty; });
@@ -1137,7 +1140,7 @@ void VansGraphics::VansDeferredRenderNode::MarkDescriptorSetsDirty()
 {
 	auto* renderPassManager = VansRenderPassManager::GetInstance();
 	const std::uint32_t targetCount = renderPassManager != nullptr
-		? renderPassManager->GetDecalFrameTargetCount() : 1u;
+		? renderPassManager->GetGBufferFrameTargetCount() : 1u;
 	for (std::uint32_t slot = 0; slot < m_FrameInputSetDirty.size(); ++slot)
 		m_FrameInputSetDirty[slot] = slot < targetCount;
 	m_DescriptorsetsDirty = true;
@@ -1146,42 +1149,47 @@ void VansGraphics::VansDeferredRenderNode::MarkDescriptorSetsDirty()
 void VansGraphics::VansDeferredRenderNode::UpdateDescriptorSets(VansMaterialManager& materialManager)
 {
 	auto* runtimeDevice = m_Scene->GetRuntimeResourceDevice();
-	const std::uint32_t activeSlot = runtimeDevice ? runtimeDevice->GetFrameResourceSlot() : 0u;
-	const auto* receiverVisibility = runtimeDevice ? &runtimeDevice->GetGIReceiverVisibility().WriteBuffer() : nullptr;
-	const VkBuffer receiverVisibilityBuffer = receiverVisibility ? receiverVisibility->GetNativeBuffer() : VK_NULL_HANDLE;
-    const auto* ssgi=runtimeDevice?&runtimeDevice->GetSSGI():nullptr;
-    auto* ssgiFilterResult=ssgi?ssgi->RecordedLightingImage():nullptr;
-    if(!ssgiFilterResult)return;
+	if (!runtimeDevice) return;
+	const auto activeSlot = runtimeDevice->GetFrameResourceSlot();
+	const auto& features = runtimeDevice->GetShaderTarget().features;
+	const auto* receiverVisibility = &runtimeDevice->GetGIReceiverVisibility().WriteBuffer();
+	const VkBuffer receiverVisibilityBuffer = receiverVisibility->GetNativeBuffer();
+	const auto* ssgi = &runtimeDevice->GetSSGI();
+	auto* ssgiFilterResult = ssgi->RecordedLightingImage();
+	auto* reflection = runtimeDevice->GetSSRHistory();
+	if ((features.ssgi && !ssgiFilterResult) || (features.ssr && !reflection)) return;
+	const std::array<VkImageView, 2> views{ssgiFilterResult ? ssgiFilterResult->GetImageView() : VK_NULL_HANDLE,
+	    reflection ? reflection->GetImageView() : VK_NULL_HANDLE};
     auto* descMgr=VansVKDescriptorManager::GetInstance();
     const auto writeLighting=[&](size_t setIndex)
     {
-        descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex],DEFERRED_BINDING_SSGI,
+        if (ssgiFilterResult) descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex],DEFERRED_BINDING_SSGI,
             VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            {{ssgiFilterResult->GetSampler(),ssgiFilterResult->GetImageView(),VK_IMAGE_LAYOUT_GENERAL}});
+            {{ssgiFilterResult->GetSampler(),views[0],VK_IMAGE_LAYOUT_GENERAL}});
+        if (reflection) descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex],DEFERRED_BINDING_SSR,
+            VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,{{VK_NULL_HANDLE,views[1],VK_IMAGE_LAYOUT_GENERAL}});
     };
     if(!m_FrameInputSetDirty[activeSlot] && m_ReceiverVisibilityWriteBuffer[activeSlot]==receiverVisibilityBuffer)
     {
         // 只更新已退休帧槽的真实变化输入，保留其它GBuffer/灯光绑定。
-        if(m_SSGILightingView[activeSlot]!=ssgiFilterResult->GetImageView())
+        if(m_LightingViews[activeSlot]!=views)
         {
             descMgr->BeginDescriptorUpdate();
             for(size_t set=2u*activeSlot;set<2u*(activeSlot+1u);++set)writeLighting(set);
             descMgr->CommitDescriptorUpdates();
-            m_SSGILightingView[activeSlot]=ssgiFilterResult->GetImageView();
+            m_LightingViews[activeSlot]=views;
         }
         return;
     }
 
-	auto* gtaoResult = runtimeDevice ? runtimeDevice->GetGTAOImages().result : nullptr;
-	auto* ssrAaResult = runtimeDevice ? runtimeDevice->GetSSRResult() : nullptr;
-	auto* screenSpaceShadow = runtimeDevice ? runtimeDevice->GetScreenSpaceShadowResult() : nullptr;
-	auto* screenSpaceShadowHZB = runtimeDevice ? runtimeDevice->GetSceneDepthPyramid() : nullptr;
+	auto* gtaoResult = runtimeDevice->GetGTAOImages().result;
+	auto* screenSpaceShadow = runtimeDevice->GetScreenSpaceShadowResult();
+	auto* screenSpaceShadowHZB = runtimeDevice->GetSceneDepthPyramid();
 	VansTexture* rectLightEmissive = m_Scene->GetRectLightRenderResources().EmissiveArray();
-	const auto* ambientSky = runtimeDevice ? &runtimeDevice->GetAmbientSkyCache() : nullptr;
-	const auto [ambientSkyCacheX, ambientSkyCacheY, ambientSkyCacheZ] =
-		ambientSky ? ambientSky->GetImages() : std::array<VansVKImage*, 3>{};
-	if (gtaoResult == nullptr || ssgiFilterResult == nullptr || ssrAaResult == nullptr ||
-		screenSpaceShadow == nullptr || screenSpaceShadowHZB == nullptr || rectLightEmissive == nullptr ||
+	const auto* ambientSky = &runtimeDevice->GetAmbientSkyCache();
+	const auto [ambientSkyCacheX, ambientSkyCacheY, ambientSkyCacheZ] = ambientSky->GetImages();
+	if (gtaoResult == nullptr ||
+		screenSpaceShadow == nullptr || screenSpaceShadowHZB == nullptr || (m_Scene->LightingFeatures().rectLight && !rectLightEmissive) ||
 		ambientSkyCacheX == nullptr || ambientSkyCacheY == nullptr || ambientSkyCacheZ == nullptr ||
 		ssgi->params.GetNativeBuffer() == VK_NULL_HANDLE ||
 		ambientSky->InfoBuffer(activeSlot).GetNativeBuffer() == VK_NULL_HANDLE ||
@@ -1204,75 +1212,60 @@ void VansGraphics::VansDeferredRenderNode::UpdateDescriptorSets(VansMaterialMana
     {
 	const std::uint32_t frameSlot = static_cast<std::uint32_t>(setIndex / 2u);
 	const bool hasDecalTarget = setIndex % 2u == 0u && frameSlot < rp->GetDecalFrameTargetCount();
-
-	descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_GBUFFER_0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-		{ { rp->GetNormal(gbufferTargetSlot).GetSampler(), rp->GetNormal(gbufferTargetSlot).GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } });
-	descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_GBUFFER_1, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-		{ { rp->GetGbuffer0(gbufferTargetSlot).GetSampler(), rp->GetGbuffer0(gbufferTargetSlot).GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } });
-	descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_GBUFFER_2, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-		{ { rp->GetGbuffer1(gbufferTargetSlot).GetSampler(), rp->GetGbuffer1(gbufferTargetSlot).GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } });
-	descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_GBUFFER_3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-		{ { rp->GetGbuffer2(gbufferTargetSlot).GetSampler(), rp->GetGbuffer2(gbufferTargetSlot).GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } });
-    auto& treeVisibility=rp->GetTreeLocalVisibility(gbufferTargetSlot);
-    descMgr->WriteBufferDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_MATERIAL_TILES,
-        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, {{rp->MaterialTiles(gbufferTargetSlot).GetNativeBuffer(), 0, VK_WHOLE_SIZE}});
-    descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex],DEFERRED_BINDING_TREE_LOCAL_VISIBILITY,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-        {{treeVisibility.GetSampler(),treeVisibility.GetImageView(),VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}});
-	descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_DEPTH, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-		{ { rp->GetDepth(gbufferTargetSlot).GetSampler(), rp->GetDepth(gbufferTargetSlot).GetImageView(), VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL } });
-	descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_GTAO, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-		{ { gtaoResult->GetSampler(), gtaoResult->GetImageView(), VK_IMAGE_LAYOUT_GENERAL } });
-    writeLighting(setIndex);
-	descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_SSR, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-		{ { ssrAaResult->GetSampler(), ssrAaResult->GetImageView(), VK_IMAGE_LAYOUT_GENERAL } });
-	descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_SHADOW_MAP, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-		{ { rp->GetCascadeShadowSampler(), rp->GetCascadeShadowArrayView(), VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL } });
-	descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_PUNCTUAL_SHADOW, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-		rp->GetPunctualShadowDescriptorInfos());
-	descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_SCREEN_SPACE_SHADOW, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-		{ { screenSpaceShadow->GetSampler(), screenSpaceShadow->GetImageView(), VK_IMAGE_LAYOUT_GENERAL } });
-	descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_RECT_LIGHT_EMISSIVE, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-		{ { rectLightEmissive->GetImage().GetSampler(), rectLightEmissive->GetImage().GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } });
-	descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_IES_PROFILES, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-		{ { m_Scene->GetIESProfileManager()->GetIESProfileTexture().GetSampler(), m_Scene->GetIESProfileManager()->GetIESProfileArrayView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } });
-	descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_SCREEN_SPACE_SHADOW_HIZ, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-		{ { screenSpaceShadowHZB->GetSampler(), screenSpaceShadowHZB->GetImageView(), VK_IMAGE_LAYOUT_GENERAL } });
-	descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_AMBIENT_SKY_CACHE_X, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-		{ { ambientSkyCacheX->GetSampler(), ambientSkyCacheX->GetImageView(), VK_IMAGE_LAYOUT_GENERAL } });
-	descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_AMBIENT_SKY_CACHE_Y, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-		{ { ambientSkyCacheY->GetSampler(), ambientSkyCacheY->GetImageView(), VK_IMAGE_LAYOUT_GENERAL } });
-	descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_AMBIENT_SKY_CACHE_Z, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-		{ { ambientSkyCacheZ->GetSampler(), ambientSkyCacheZ->GetImageView(), VK_IMAGE_LAYOUT_GENERAL } });
-	descMgr->WriteBufferDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_AMBIENT_SKY_CACHE_PARAMS, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-		{ { ambientSky->InfoBuffer(frameSlot).GetNativeBuffer(), 0,
-			ambientSky->InfoBuffer(frameSlot).GetBufferSize() } });
-	descMgr->WriteBufferDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_SCREEN_SPACE_SHADOW_PARAMS, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-		{runtimeDevice->GetScreenSpaceShadowParamsBinding()});
-	descMgr->WriteBufferDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_GI_INFO, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-		{ { ssgi->params.GetNativeBuffer(), 0, ssgi->params.GetBufferSize() } });
-	descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_GI_VISIBILITY, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-		giDescriptors->visibility);
-	descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_GI_IRRADIANCE, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-		giDescriptors->irradiance);
-    descMgr->WriteBufferDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_GI_RECEIVER_VISIBILITY, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-        {{receiverVisibilityBuffer, 0, receiverVisibility->GetBufferSize()}});
-    descMgr->WriteBufferDescriptor(frameBufferInputDescriptorSets[setIndex], DEFERRED_BINDING_GI_PROBE_LAYOUT, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-        giDescriptors->layout);
-    descMgr->WriteBufferDescriptor(frameBufferInputDescriptorSets[setIndex],
-        DEFERRED_BINDING_GI_PROBE_STATE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, giDescriptors->probeState);
-        for (uint32_t channel = 0; channel < 3; ++channel)
+const auto set = frameBufferInputDescriptorSets[setIndex];
+const auto sampled = [&](uint32_t binding, VansVKImage& image, VkImageLayout layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) {
+    descMgr->WriteImageDescriptor(set, binding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        {{image.GetSampler(), image.GetImageView(), layout}});
+};
+sampled(DEFERRED_BINDING_GBUFFER_0, rp->GetNormal(gbufferTargetSlot));
+sampled(DEFERRED_BINDING_GBUFFER_1, rp->GetGbuffer0(gbufferTargetSlot));
+sampled(DEFERRED_BINDING_GBUFFER_2, rp->GetGbuffer1(gbufferTargetSlot));
+sampled(DEFERRED_BINDING_GBUFFER_3, rp->GetGbuffer2(gbufferTargetSlot));
+sampled(DEFERRED_BINDING_DEPTH, rp->GetDepth(gbufferTargetSlot), VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+auto& treeVisibility = rp->GetTreeLocalVisibility(gbufferTargetSlot);
+if (treeVisibility.GetImage()) sampled(DEFERRED_BINDING_TREE_LOCAL_VISIBILITY, treeVisibility);
+descMgr->WriteBufferDescriptor(set, DEFERRED_BINDING_MATERIAL_TILES, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+    {{rp->MaterialTiles(gbufferTargetSlot).GetNativeBuffer(), 0, VK_WHOLE_SIZE}});
+descMgr->WriteImageDescriptor(set, DEFERRED_BINDING_GTAO, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+    {{gtaoResult->GetSampler(), gtaoResult->GetImageView(), VK_IMAGE_LAYOUT_GENERAL}});
+writeLighting(setIndex);
+descMgr->WriteImageDescriptor(set, DEFERRED_BINDING_SHADOW_MAP, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+    {{rp->GetCascadeShadowSampler(), rp->GetCascadeShadowArrayView(), VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL}});
+descMgr->WriteImageDescriptor(set, DEFERRED_BINDING_PUNCTUAL_SHADOW, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+    rp->GetPunctualShadowDescriptorInfos());
+sampled(DEFERRED_BINDING_SCREEN_SPACE_SHADOW, *screenSpaceShadow, VK_IMAGE_LAYOUT_GENERAL);
+if (rectLightEmissive) sampled(DEFERRED_BINDING_RECT_LIGHT_EMISSIVE, rectLightEmissive->GetImage());
+auto* ies = m_Scene->GetIESProfileManager();
+descMgr->WriteImageDescriptor(set, DEFERRED_BINDING_IES_PROFILES, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+    {{ies->GetIESProfileTexture().GetSampler(), ies->GetIESProfileArrayView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}});
+sampled(DEFERRED_BINDING_SCREEN_SPACE_SHADOW_HIZ, *screenSpaceShadowHZB, VK_IMAGE_LAYOUT_GENERAL);
+sampled(DEFERRED_BINDING_AMBIENT_SKY_CACHE_X, *ambientSkyCacheX, VK_IMAGE_LAYOUT_GENERAL);
+sampled(DEFERRED_BINDING_AMBIENT_SKY_CACHE_Y, *ambientSkyCacheY, VK_IMAGE_LAYOUT_GENERAL);
+sampled(DEFERRED_BINDING_AMBIENT_SKY_CACHE_Z, *ambientSkyCacheZ, VK_IMAGE_LAYOUT_GENERAL);
+const auto& skyParams = ambientSky->InfoBuffer(frameSlot);
+descMgr->WriteBufferDescriptor(set, DEFERRED_BINDING_AMBIENT_SKY_CACHE_PARAMS, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+    {{skyParams.GetNativeBuffer(), 0, skyParams.GetBufferSize()}});
+descMgr->WriteBufferDescriptor(set, DEFERRED_BINDING_SCREEN_SPACE_SHADOW_PARAMS, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+    {runtimeDevice->GetScreenSpaceShadowParamsBinding()});
+descMgr->WriteBufferDescriptor(set, DEFERRED_BINDING_GI_INFO, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+    {{ssgi->params.GetNativeBuffer(), 0, ssgi->params.GetBufferSize()}});
+descMgr->WriteImageDescriptor(set, DEFERRED_BINDING_GI_VISIBILITY, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, giDescriptors->visibility);
+descMgr->WriteImageDescriptor(set, DEFERRED_BINDING_GI_IRRADIANCE, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, giDescriptors->irradiance);
+if (receiverVisibilityBuffer) descMgr->WriteBufferDescriptor(set, DEFERRED_BINDING_GI_RECEIVER_VISIBILITY,
+    VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, {{receiverVisibilityBuffer, 0, receiverVisibility->GetBufferSize()}});
+descMgr->WriteBufferDescriptor(set, DEFERRED_BINDING_GI_PROBE_LAYOUT, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, giDescriptors->layout);
+descMgr->WriteBufferDescriptor(set, DEFERRED_BINDING_GI_PROBE_STATE, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, giDescriptors->probeState);
+        for (uint32_t channel = 0; channel < 3 && rp->GetDecalFrameTargetCount(); ++channel)
         {
             VansVKImage& image = !hasDecalTarget ? rp->GetEmptyDecal()
                 : channel == 0 ? rp->GetDecalColor(frameSlot)
                 : channel == 1 ? rp->GetDecalNormal(frameSlot)
                 : rp->GetDecalRoughness(frameSlot);
-            descMgr->WriteImageDescriptor(frameBufferInputDescriptorSets[setIndex],
-                DEFERRED_BINDING_DECAL_COLOR + channel, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-                {{image.GetSampler(), image.GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}});
+            sampled(DEFERRED_BINDING_DECAL_COLOR + channel, image);
         }
     }
 	descMgr->CommitDescriptorUpdates();
-    m_SSGILightingView[activeSlot]=ssgiFilterResult->GetImageView();
+    m_LightingViews[activeSlot]=views;
 	m_ReceiverVisibilityWriteBuffer[activeSlot] = receiverVisibilityBuffer;
 	m_FrameInputSetDirty[activeSlot] = false;
 	m_DescriptorsetsDirty = std::any_of(m_FrameInputSetDirty.begin(), m_FrameInputSetDirty.end(),
@@ -1289,10 +1282,12 @@ void VansGraphics::VansDeferredRenderNode::Draw(VansVKCommandBuffer& cmd, Global
     const uint32_t tiles = SurfaceTileCount(device->GetRenderWidth(), device->GetRenderHeight(), SURFACE_DRAW_SIZE);
     DrawPass(cmd, globalState, VansPass::DEFERRED, tiles);
     DrawPass(cmd, globalState, VansPass::THIN, tiles);
+#ifndef FOREST_SHIPPING
     const auto& frame = device->GetCurrentRenderSceneSnapshot();
     if (frame.gi.prepared && frame.gi.settings.probeOnlyDeferredOutput &&
         !frame.reflectionProbeIsolatedDebugOutput && device->SupportsRayTracing())
         DrawPass(cmd, globalState, VansPass::PROBE_VIEW);
+#endif
 }
 
 // ===========================================================================

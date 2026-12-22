@@ -25,6 +25,7 @@ namespace Vans
 		std::vector<std::filesystem::path> includeRoots;
 		std::filesystem::path artifactRoot;
 		std::uint64_t sourceRevision = 0;
+		std::vector<std::string> featureDefines;
 	};
 
 	struct VansCompiledShaderStage
@@ -88,6 +89,7 @@ namespace Vans
 		VansShaderDependencyScanResult m_Dependencies;
 		std::shared_ptr<const VansShaderCompilerExecutable> m_Executable;
 		std::string m_CompilerFingerprint;
+		std::wstring m_Options;
 		std::string m_Fingerprint;
 	};
 

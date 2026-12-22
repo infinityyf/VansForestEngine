@@ -63,6 +63,7 @@ namespace VansGraphics
         m_EmissiveArray->InitTextureArray(maintenance,
             256, 256, VANS_MAX_RECT_EMISSION_TEXTURES, VK_FORMAT_R8G8B8A8_SRGB, /*generateMip=*/true,
             VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
+        m_EmissiveArray->GetImage().SetAllocationDiagnosticName("Lighting/Rect/EmissionArray");
     }
 
     void VansRectLightRenderResources::ReleaseAtIdle()

@@ -35,13 +35,9 @@ bool SSGI_ClipmapFramesAligned(mat3 left,mat3 right)
 
 float SSGI_ClipmapObservationWeight(float oldCount,float inverseProbabilitySum,float response)
 {
-    // p=1/层内bin数。固定刷新时间步乘1/p，避免亮方向采样更频繁后
-    // 改变缓存值的驻留时间分布。最大层面积限制保证更新仍为凸组合。
-    float timeWeight=min(inverseProbabilitySum/float(SSGI_CLIPMAP_RAY_COUNT),1.0);
-    // 首个观测独立初始化，之后一直保持固定期望时间步；不能在自适应PDF下
-    // 按观测次数切换权重，否则低采样方向的启动期驻留时间也依赖照明值。
-    float weight=oldCount>0.0?timeWeight:1.0;
-    return max(weight,clamp(response,0.0,1.0));
+    // 首次观测独立初始化。后续按 1/p 校正，避免亮方向的采样频率改变历史权重。
+    if(oldCount<=0.0)return 1.0;
+    return max(min(inverseProbabilitySum/float(SSGI_CLIPMAP_RAY_COUNT),1.0),clamp(response,0.0,1.0));
 }
 
 bool SSGI_ClipmapDirectionKnown(SSGIClipmapDirection state)
@@ -49,18 +45,18 @@ bool SSGI_ClipmapDirectionKnown(SSGIClipmapDirection state)
     return state.observations >= 1.0 && state.observations <= SSGI_CLIPMAP_MAX_OBSERVATIONS &&
         state.age >= 0.0 && state.age <= SSGI_CLIPMAP_MAX_HISTORY_AGE &&
         state.coverage >= 0.0 && state.coverage <= 1.0 &&
-        all(greaterThanEqual(state.screen,vec3(0))) &&
-        !any(isnan(state.screen)) && !any(isinf(state.screen)) &&
-        !isnan(state.coverage) && !isinf(state.coverage) &&
-        !isnan(state.age) && !isinf(state.age);
+        all(greaterThanEqual(state.screen,vec3(0))) && !any(isinf(state.screen));
 }
 
 SSGIClipmapDirection SSGI_ReadClipmapDirection(sampler2DArray source, ivec2 cache, uint bin)
 {
     vec4 measured = texelFetch(source, ivec3(cache, int(bin)), 0);
-    vec4 metadata = texelFetch(source, ivec3(cache, int(bin + SSGI_CLIPMAP_DIRECTION_COUNT)), 0);
+    float code = texelFetch(source, ivec3(cache, int(SSGI_CLIPMAP_DIRECTION_COUNT + bin/8u)), 0)[bin/2u%4u];
+    uint pair = packHalf2x16(vec2(code,0.0)) - 1024u;
+    if (pair >= SSGI_CLIPMAP_RADIX*SSGI_CLIPMAP_RADIX) return SSGI_EmptyClipmapDirection();
+    uint bits = (bin&1u)==0u ? pair%SSGI_CLIPMAP_RADIX : pair/SSGI_CLIPMAP_RADIX;
     SSGIClipmapDirection state = SSGIClipmapDirection(measured.rgb, measured.a,
-        metadata.y, metadata.z);
+        float(bits / SSGI_CLIPMAP_AGES), float(bits % SSGI_CLIPMAP_AGES));
     return SSGI_ClipmapDirectionKnown(state) ? state : SSGI_EmptyClipmapDirection();
 }
 

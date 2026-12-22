@@ -1,0 +1,31 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "../../../EngineAssets/Shaders/Transparency/TransparencySurfaceResolve.glsl"
+#include "../../../EngineAssets/Shaders/Transparency/TransparencyHairTransport.glsl"
+layout(local_size_x=8,local_size_y=8) in;
+layout(rgba16f,set=1,binding=0) uniform image2D transparencySceneColor;
+layout(push_constant) uniform ControlParameters { VansTransparencyResolveParamsGPU region; };
+TransparencyTransport TransparencyQuerySurfacePrefix(vec2 uv,VansTransparencySurfaceRecordGPU surface,uint phase)
+{
+    return TransparencyIdentity();
+}
+TransparencyTransport TransparencyEvaluateSurface(VansTransparencySurfaceRecordGPU surface,vec2 uv,uint phase,uint querySource,out bool nativeAlpha)
+{
+    nativeAlpha=true;
+    uvec2 pixel = uvec2(uv*vec2(transparencyFrame.width,transparencyFrame.height));
+    // 仅供只读重放控制实验：固定逐像素光照输入，保留真实深度、τ、窗口与背景。
+    vec3 mean = vec3(float(pixel.x%31u+1u)*0.03125,
+        float(pixel.y%23u+1u)*0.0625,float((pixel.x^pixel.y)%19u+1u)*0.125);
+    return TransparencyHairMeanTransport(vec4(mean,1.0),uintBitsToFloat(surface.payloadIndex));
+}
+TransparencyTransport TransparencyEvaluateUnqueriedSurface(VansTransparencySurfaceRecordGPU surface,vec2 uv)
+{ return TransparencyUnpackSurface(surface); }
+void main()
+{
+    if(gl_GlobalInvocationID.x>=region.width || gl_GlobalInvocationID.y>=region.height)return;
+    uvec2 pixel=gl_GlobalInvocationID.xy+uvec2(region.x,region.y);
+    if(any(greaterThanEqual(pixel,uvec2(imageSize(transparencySceneColor)))))return;
+    vec2 uv=(vec2(pixel)+0.5)/vec2(transparencyFrame.width,transparencyFrame.height);
+    bool writeColor;
+    TransparencyResolveSurfacePixel(pixel,uv,imageLoad(transparencySceneColor,ivec2(pixel)),writeColor,region.phase,region.querySource,region.resolveStateOffsetWords);
+}

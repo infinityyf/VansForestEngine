@@ -362,8 +362,7 @@ public:
         if(!ssgi.directional)
         {
             capture("clipmapDirections",VansVKSSGI::ClipmapDirectionImage(current));
-            capture("previousClipmapDirections",VansVKSSGI::ClipmapDirectionImage(current^1u));
-            capture("clipmapFilteredDirections",VansVKSSGI::Image::ClipmapFilteredDirections);
+            capture("clipmapFilteredDirections",VansVKSSGI::ClipmapDirectionImage(current^1u));
         }
         if(ssgi.partitioned)
         {

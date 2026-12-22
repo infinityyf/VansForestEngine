@@ -154,6 +154,12 @@ namespace VansGraphics
         bool usesResolvedTemporalSurfaces=false;
         bool usesRayTracingGI = false;
         bool usesFixedWorldGI = false;
+    bool ssgiEnabled = true;
+    bool ssrEnabled = true;
+        bool terrainEnabled = true;
+        bool vegetationEnabled = true;
+        bool waterEnabled = true;
+    bool physicalSkyEnabled = true;
 
 		bool Any() const
 		{

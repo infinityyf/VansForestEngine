@@ -5,7 +5,7 @@
 #include "VansVKDescriptorManager.h"
 #include "../VansShaderManager.h"
 #include "../../Util/VansLog.h"
-#include <cstdlib>
+#include "../VansRenderDiagnostics.h"
 #include <cstring>
 #include <stdexcept>
 
@@ -13,10 +13,12 @@ void VansGraphics::VansVKGIReceiverVisibility::Initialize(VansVKDevice& device, 
 {
     m_MemoryPublication = device.GetGIMemoryPublication();
     auto& receiver = *this;
+    const bool screen = device.GetShaderTarget().features.ssgi;
+    const bool trace = screen && device.SupportsRayTracing();
     VkDevice logicalDevice = device.GetLogicDevice();
     const auto usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
-    const char* alternate = std::getenv("FORESTENGINE_GI_ALTERNATE_RECEIVER");
-    const bool alternateEnabled = device.SupportsRayTracing() && alternate && std::strcmp(alternate, "1") == 0;
+    const char* alternate = VansGraphics::RenderDiagnosticOption("FORESTENGINE_GI_ALTERNATE_RECEIVER");
+    const bool alternateEnabled = trace && alternate && std::strcmp(alternate, "1") == 0;
     receiver.alternateShader = alternateEnabled ?
         VansShaderManager::Get().FindComputeShader("GIReceiverVisibilityAlternate") : nullptr;
     if (alternateEnabled && !receiver.alternateShader)
@@ -28,7 +30,8 @@ void VansGraphics::VansVKGIReceiverVisibility::Initialize(VansVKDevice& device, 
         throw std::runtime_error("Failed to begin GI receiver visibility initialization");
     for (auto* buffer : {&m_Visibility[0], &m_Visibility[1], &receiver.bias})
     {
-        const VkDeviceSize allocation = buffer == &receiver.bias ? 16 + VkDeviceSize(width) * height * 32 : bytes;
+        if (!screen && buffer != &receiver.bias) continue;
+        const VkDeviceSize allocation = !trace ? 16 : buffer == &receiver.bias ? 16 + VkDeviceSize(width) * height * 32 : bytes;
         if (!buffer->CreatVulkanBuffer(logicalDevice, allocation, VK_FORMAT_R32_UINT, usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
             throw std::runtime_error("Failed to allocate GI receiver visibility history");
         command.FillBuffer(buffer->GetNativeBuffer(), 0, allocation, 0u);
@@ -45,9 +48,9 @@ void VansGraphics::VansVKGIReceiverVisibility::Initialize(VansVKDevice& device, 
         !command.ResetCommandBuffer(false))
         throw std::runtime_error("Failed to initialize GI receiver visibility history");
     receiver.state = {};
-    receiver.enabled = device.SupportsRayTracing() && std::getenv("FOREST_DISABLE_GI_RECEIVER_VISIBILITY") == nullptr;
+    receiver.enabled = trace && VansGraphics::RenderDiagnosticOption("FOREST_DISABLE_GI_RECEIVER_VISIBILITY") == nullptr;
     // SSGI 仍读取已清零的可见性与偏移头。没有硬件路径时无需追踪工作区和管线。
-    if (!device.SupportsRayTracing())
+    if (!trace)
     {
         RefreshMemory();
         return;

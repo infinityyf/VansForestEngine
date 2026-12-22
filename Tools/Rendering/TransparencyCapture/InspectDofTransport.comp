@@ -1,0 +1,32 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "../../../EngineAssets/Shaders/Common/CameraData.glsl"
+#include "../../../EngineAssets/Shaders/Atmosphere/AtmosphereCommon.glsl"
+#include "../../../EngineAssets/Shaders/Atmosphere/AtmosphereViewCommon.glsl"
+#include "../../../EngineAssets/Shaders/Atmosphere/AtmosphereMediaComposition.glsl"
+#include "../../../EngineAssets/Shaders/Transparency/TransparencySurfaceResolve.glsl"
+layout(local_size_x=8,local_size_y=8) in;
+layout(rgba16f,set=1,binding=0) uniform image2D transparencySceneColor;
+layout(push_constant) uniform Constants { VansTransparencyResolveParamsGPU region; };
+#include "../../../EngineAssets/Shaders/Transparency/TransparencySurfaceMedia.glsl"
+#include "../../../EngineAssets/Shaders/Transparency/TransparencyHairResolve.glsl"
+#include "../../../EngineAssets/Shaders/Transparency/TransparencySurfaceEvaluation.glsl"
+void main()
+{
+    if(gl_GlobalInvocationID.x>=region.width || gl_GlobalInvocationID.y>=region.height)return;
+    uvec2 pixel=gl_GlobalInvocationID.xy+uvec2(region.x,region.y);
+    vec2 uv=(vec2(pixel)+0.5)/vec2(transparencyFrame.width,transparencyFrame.height);
+    bool writeColor;
+    TransparencyResolveSurfacePixel(pixel,uv,imageLoad(transparencySceneColor,ivec2(pixel)),writeColor,region.phase,region.querySource,region.resolveStateOffsetWords);
+    if(!writeColor)return;
+    uint dense=TransparencyDensePixel(pixel,transparencyFrame);
+    uint base=region.resolveStateOffsetWords+dense*VANS_TRANSPARENCY_RESOLVE_STATE_WORDS;
+    TransparencyResolveState state=TransparencyLoadResolveState(base);
+#ifdef VANS_DOF_INSPECT_TRANSMITTANCE
+    state.transport.radiance=state.transport.transmittance;
+#endif
+    state.transport.transmittance=vec3(0.0);
+    state.alphaRetention=0.0;
+    state.flags|=TRANSPARENCY_RESOLVE_GENERAL;
+    TransparencyStoreResolveState(base,state,vec4(state.transport.radiance,1.0));
+}

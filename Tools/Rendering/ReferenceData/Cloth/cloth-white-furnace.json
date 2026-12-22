@@ -1,0 +1,18 @@
+{
+  "samples": 65536,
+  "configurations": 20736,
+  "worst": {
+    "energy": 1.0,
+    "nov": 0.0001,
+    "roughness": 0.045,
+    "sheen_roughness": 0.045,
+    "anisotropy": 0,
+    "phi": 0.0,
+    "sheen_weight": 0,
+    "specular_weight": 0,
+    "tau": 0
+  },
+  "tolerance": 0.005,
+  "method": "uniform diffuse + GGX VNDF + Charlie balanced MIS",
+  "scope": "CPU reference, not a GPU image or timing acceptance result"
+}

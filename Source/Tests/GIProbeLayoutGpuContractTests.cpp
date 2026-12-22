@@ -2201,7 +2201,25 @@ bool TestGIProbeIntegrationGpuContract()
 
             std::vector<uint8_t> previous;
             constexpr double pi=3.14159265358979323846;
-            for(uint32_t phase=0;phase<12;++phase)
+            // Independent solid angle for an octahedral cell, including the equator fold.
+            const auto solidAngle=[&](uint32_t ray)
+            {
+                const int side=int(std::sqrt(double(rays))),x=ray%side,y=ray/side;
+                const auto vertex=[&](int i,int j)
+                {
+                    const double u=2.0*i/side-1.0,v=2.0*j/side-1.0,h=1.0-std::abs(u)-std::abs(v);
+                    return glm::normalize(h>=0?glm::dvec3(u,h,v):
+                        glm::dvec3(std::copysign(1.0-std::abs(v),u),h,std::copysign(1.0-std::abs(u),v)));
+                };
+                const auto a=vertex(x,y),b=vertex(x+1,y),c=vertex(x+1,y+1),d=vertex(x,y+1);
+                const auto area=[](glm::dvec3 p,glm::dvec3 q,glm::dvec3 r)
+                {
+                    return 2.0*std::atan2(std::abs(glm::dot(p,glm::cross(q,r))),
+                        1.0+glm::dot(p,q)+glm::dot(q,r)+glm::dot(r,p));
+                };
+                return (x<side/2)==(y<side/2)?area(a,b,d)+area(b,c,d):area(a,b,c)+area(a,c,d);
+            };
+            for(uint32_t phase=0;phase<13;++phase)
             {
                 for(uint32_t entry=0;entry<2;++entry)for(uint32_t ray=0;ray<rays;++ray)
                 {
@@ -2218,6 +2236,15 @@ bool TestGIProbeIntegrationGpuContract()
                 if(world&&phase==7)radiance.back().y=glm::packHalf2x16({2.5f,-float(GIProbeScatterVoxelBudget)});
                 work[1].w=work[2].w=phase==5?2u:phase==10?4u:0u;
                 packedWork=PackGIWork(work,workLighting,{scratchPrefix,0,0,0});
+                if(phase==12)
+                {
+                    // Only work item zero has a targeted emitter. Analytic integral in +Y,
+                    // with an occluded second sample, neither adding a distance observation.
+                    const glm::uvec4 samples[]={
+                        {glm::packHalf2x16({0,1}),glm::packHalf2x16({0,3}),glm::packHalf2x16({.25f,.5f}),glm::packHalf2x16({.125f,63})},
+                        {glm::packHalf2x16({0,-1}),glm::packHalf2x16({0,2}),0,glm::packHalf2x16({0,95})}};
+                    std::memcpy(packedWork.data()+sizeof(GIProbeWorkHeader)+offsetof(GIProbeWorkEntry,emitters),samples,sizeof(samples));
+                }
                 upload(0,hitT.data(),sizes[0]);upload(2,radiance.data(),sizes[2]);upload(5,packedWork.data(),sizes[5]);
                 if(world)upload(8,scatter.data(),sizes[8]);
                 const auto data=dispatchAtlas(phase==0);
@@ -2265,6 +2292,18 @@ bool TestGIProbeIntegrationGpuContract()
                         if(expected>=0)
                         {
                             const double tolerance=phase==2?(slot==1?.015:rays==100?.055:.015):phase==3?.04:.006;
+                            if(phase==12 && probe==0)
+                            {
+                                const auto kernel=[&](double cosine)
+                                {
+                                    return slot==1 ? std::max(0.0,cosine) :
+                                        std::pow(std::clamp((cosine-.75)*4.0,0.0,1.0),4.0);
+                                };
+                                double sum=0;
+                                for(uint32_t i=0;i<rays;++i)
+                                    sum+=kernel(glm::dot(n,RegressionOctahedralDirection(i,rays)))*solidAngle(i);
+                                expected+=.25*kernel(n.y)/sum;
+                            }
                             const auto desired=glm::dvec3(expected,expected*2,expected*.5)*(slot==1?pi:1.0);
                             if(glm::any(glm::greaterThan(glm::abs(glm::dvec3(actual)-desired),glm::dvec3(tolerance*(slot==1?pi:1.0))+glm::abs(desired)*.0011)))
                                 throw std::runtime_error("E/L analytic constant, linear, hemisphere, black or immediate light response failed: phase="+std::to_string(phase)+" slot="+std::to_string(slot)+" actual="+std::to_string(actual.x)+" expected="+std::to_string(desired.x));
@@ -2277,7 +2316,7 @@ bool TestGIProbeIntegrationGpuContract()
                 previous=data;
             }
             std::cout<<"[GIProbeIntegrationGPU] world="<<world<<" sparse="<<sparse<<" spacing="<<spacing<<" rays="<<rays
-                <<" PASS: E=piL, directional L, linear/hemisphere, black, immediate response, normalized moments, coverage, query-failure retention, reuse/defer, mirrored borders\n";
+                <<" PASS: E=piL, directional L, targeted emitter, linear/hemisphere, black, immediate response, normalized moments, coverage, query-failure retention, reuse/defer, mirrored borders\n";
         }
         std::cout<<"[GIProbeIntegrationGPU] validationErrors="<<validationErrors<<'\n';
         return validationErrors==0;

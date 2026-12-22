@@ -43,7 +43,7 @@ namespace VansGraphics
     class VansVKHair
     {
     public:
-        void Initialize(VkDevice device);
+        void Initialize(VkDevice device, bool debugPreviews = true);
         void ShutdownAtIdle();
         void ReleaseTargetsAtIdle();
         void ReleaseLightingAtIdle();

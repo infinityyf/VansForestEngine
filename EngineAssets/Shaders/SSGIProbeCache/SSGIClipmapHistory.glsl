@@ -34,12 +34,20 @@ vec3 SSGI_ClipmapHistoryGeometryNormal(ivec2 pixel,ivec2 size,vec4 center,vec3 s
 void SSGI_StoreClipmapDirections(ivec2 cache,
     SSGIClipmapDirection states[SSGI_CLIPMAP_DIRECTION_COUNT])
 {
-    for(uint bin=0u;bin<SSGI_CLIPMAP_DIRECTION_COUNT;++bin)
+    // Two base-85 digits per normal half. The offset excludes zero and denormals.
+    for(uint base=0u;base<SSGI_CLIPMAP_DIRECTION_COUNT;base+=8u)
     {
-        SSGIClipmapDirection state=states[bin];
-        imageStore(outputDirections,ivec3(cache,int(bin)),vec4(state.screen,state.coverage));
-        imageStore(outputDirections,ivec3(cache,int(bin+SSGI_CLIPMAP_DIRECTION_COUNT)),
-            vec4(0,state.observations,state.age,0));
+        uvec4 codes=uvec4(1024u);
+        [[unroll]] for(uint i=0u;i<8u;++i)
+        {
+            SSGIClipmapDirection state=states[base+i];
+            imageStore(outputDirections,ivec3(cache,int(base+i)),vec4(state.screen,state.coverage));
+            uint digit=uint(state.observations)*SSGI_CLIPMAP_AGES+uint(state.age);
+            codes[i/2u]+=digit*((i&1u)==0u?1u:SSGI_CLIPMAP_RADIX);
+        }
+        uvec2 pairs=codes.xz|(codes.yw<<16u);
+        imageStore(outputDirections,ivec3(cache,int(SSGI_CLIPMAP_DIRECTION_COUNT+base/8u)),
+            vec4(unpackHalf2x16(pairs.x),unpackHalf2x16(pairs.y)));
     }
 }
 
@@ -59,36 +67,31 @@ uint SSGI_LoadClipmapDirections(ivec2 anchor,ivec2 fullSize,vec4 position,vec3 g
     ivec2 first=ivec2(floor(cachePosition)),selected=ivec2(-1);
     vec4 selectedSurface=vec4(0);
     float closest=3.402823e38;
-    // 先仅按几何选择一个历史锚点，全部方向共用同一来源。若要求四个tap
-    // 每个方向都已观测，jitter会持续侵蚀稀疏历史；按方向挑有值tap又会引入选择偏差。
-    // 空间混合由后续方向滤波唯一负责，这里不再重复混合和量化M/C。
+    // 全部方向共用最近的几何匹配锚点。按方向挑有效样本会引入选择偏差。
+    ivec2 oldAnchor;
     for(int y=0;y<2;++y)for(int x=0;x<2;++x)
     {
         ivec2 cache=first+ivec2(x,y);
         if(any(lessThan(cache,ivec2(0))) || any(greaterThanEqual(cache,textureSize(previousDirections,0).xy)))continue;
-        ivec2 oldAnchor=min(cache*SSGI_CLIPMAP_TILE_SIZE+ivec2(SSGI_CLIPMAP_ANCHOR_OFFSET),fullSize-1);
-        vec4 surface=texelFetch(inputHistorySurface,oldAnchor,0);
+        ivec2 candidate=min(cache*SSGI_CLIPMAP_TILE_SIZE+ivec2(SSGI_CLIPMAP_ANCHOR_OFFSET),fullSize-1);
+        vec4 surface=texelFetch(inputHistorySurface,candidate,0);
         if(!SSGI_HistorySurfaceMatches(surface,position,geometry,shading,material,
             footprint*float(SSGI_CLIPMAP_TILE_SIZE)))continue;
         vec3 delta=surface.xyz-position.xyz;
         float distance=dot(delta,delta);
-        if(distance<closest){closest=distance;selected=cache;selectedSurface=surface;}
+        if(distance<closest){closest=distance;selected=cache;oldAnchor=candidate;selectedSurface=surface;}
     }
     if(selected.x<0)return 0u;
-    // 仅对已按几何选中的共同锚点恢复一次旧几何法线；不为每个bin重复查询。
-    ivec2 oldAnchor=min(selected*SSGI_CLIPMAP_TILE_SIZE+ivec2(SSGI_CLIPMAP_ANCHOR_OFFSET),fullSize-1);
     vec3 oldShading=SSGI_DecodeSurfaceNormal(selectedSurface);
     vec3 oldGeometry=SSGI_ClipmapHistoryGeometryNormal(oldAnchor,fullSize,selectedSurface,oldShading),tangent,bitangent;
     vec3 oldFrame=SSGI_ClipmapFrameNormal(oldGeometry,oldShading);
     BuildTBN(oldFrame,tangent,bitangent);
     if(!SSGI_ClipmapFramesAligned(basis,mat3(tangent,bitangent,oldFrame)))return 0u;
-    // 年龄只计成功接受帧；光照变化已由补样及观测更新权重处理。
-    // 加速这个时钟会让16帧补样保证失效，反复制造高方差的首个观测。
+    // 年龄只计成功接受帧，保证 16 帧补样周期。
     uint known=0u;
     for(uint bin=0u;bin<SSGI_CLIPMAP_DIRECTION_COUNT;++bin)
     {
         SSGIClipmapDirection state=SSGI_ReadClipmapDirection(previousDirections,selected,bin);
-        // 读取时非法方向已清零，只有年龄发生变化。
         state.age+=1.0;
         if(state.observations==0.0 || state.age>SSGI_CLIPMAP_MAX_HISTORY_AGE)continue;
         states[bin]=state;

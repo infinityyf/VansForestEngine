@@ -201,7 +201,7 @@ void VerifyInputLease(Fixture& fixture, GuiPort& gui, const std::shared_ptr<Vans
 }
 
 void Verify(Fixture& fixture,GuiPort& gui,VansRenderTexturePreviewSession& session,const std::shared_ptr<VansEditorPreviewRegistry>& registry,
-    VkFormat format,VkSampleCountFlagBits samples,bool sampled,RenderTexturePreviewViewSpec view,VkClearColorValue clear,int expected,std::uint64_t ownerGeneration)
+    VkFormat format,VkSampleCountFlagBits samples,bool sampled,RenderTexturePreviewViewSpec view,VkClearColorValue clear,int expected,std::uint64_t ownerGeneration,bool weightedKaris=false)
 {
     auto& device=fixture.device;auto logic=device.GetLogicDevice();
     const bool readOnlyDepth = format == VK_FORMAT_D32_SFLOAT;
@@ -234,7 +234,7 @@ void Verify(Fixture& fixture,GuiPort& gui,VansRenderTexturePreviewSession& sessi
     source.SetTrackedImageLayout(sourceLayout);
     fixture.Submit();
     VansRuntimeRenderTextureCatalog::Source publish;publish.key="external:contract";publish.name="Native preview fixture";publish.category="Contract";publish.owner="Fixture";
-    publish.ownerGeneration=ownerGeneration;publish.images={&source};std::string error;
+    publish.weightedKaris=weightedKaris;publish.ownerGeneration=ownerGeneration;publish.images={&source};std::string error;
     Check(device.RegisterRuntimeRenderTextureSource(publish,error),error);Check(!device.RegisterRuntimeRenderTextureSource(publish,error),"duplicate registration accepted");
     device.RefreshRuntimeRenderTextureCatalog();
     VANS_INIT_MAIN_THREAD();const auto sources=session.Sources({"Contract"});Check(sources.size()==1&&sources[0].previewable,"source not discovered");
@@ -336,6 +336,8 @@ bool RunRenderTexturePreviewGpuContractTests()
         VkClearColorValue clear{};for(auto& value:clear.float32)value=.25f;
         Verify(fixture,gui,session,registry,VK_FORMAT_R32G32B32A32_SFLOAT,VK_SAMPLE_COUNT_1_BIT,true,view,clear,64,1);
         Verify(fixture,gui,session,registry,VK_FORMAT_R32G32B32A32_SFLOAT,VK_SAMPLE_COUNT_1_BIT,false,view,clear,64,2);
+        clear.float32[3]=.5f;
+        Verify(fixture,gui,session,registry,VK_FORMAT_R32G32B32A32_SFLOAT,VK_SAMPLE_COUNT_1_BIT,true,{},clear,170,20,true);
         view.minimum=-16;view.maximum=16;for(auto& value:clear.int32)value=0;
         Verify(fixture,gui,session,registry,VK_FORMAT_R32_SINT,VK_SAMPLE_COUNT_1_BIT,true,view,clear,128,3);
         view.minimum=0;view.maximum=16;for(auto& value:clear.uint32)value=12;

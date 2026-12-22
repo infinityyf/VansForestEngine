@@ -13,7 +13,7 @@
 
 #include <algorithm>
 #include <cmath>
-#include <cstdlib>
+#include "../VansRenderDiagnostics.h"
 #include <cstring>
 #include <utility>
 
@@ -77,7 +77,7 @@ bool VansGraphics::VansMainCameraVisibilityState::EnsureActiveGpuResources(
 		VK_FORMAT_R32_SFLOAT,
 		VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
 		VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT);
-	const char* randomReadSetting=std::getenv("FORESTENGINE_MAIN_CAMERA_VISIBILITY_RANDOM_READ");
+	const char* randomReadSetting=VansGraphics::RenderDiagnosticOption("FORESTENGINE_MAIN_CAMERA_VISIBILITY_RANDOM_READ");
 	const bool hasRandomReadSetting=randomReadSetting && randomReadSetting[0]!='\0';
 	const bool requestRandomRead=!hasRandomReadSetting || std::strcmp(randomReadSetting,"1")==0;
 	if (hasRandomReadSetting && !requestRandomRead && std::strcmp(randomReadSetting,"0")!=0)

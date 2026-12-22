@@ -1,4 +1,5 @@
 #include "VansLight.h"
+#include "../VansRenderDiagnostics.h"
 #include "../VansRenderBootstrapSettings.h"
 #include "../../SceneCore/VansSceneLightComponentConfig.h"
 #include "../../Util/VansLog.h"
@@ -124,7 +125,7 @@ namespace
 	{
 		static const bool enabled = []
 		{
-			const char* value = std::getenv("FORESTENGINE_CASCADE_FIXED_FAR_BASIS");
+			const char* value = VansGraphics::RenderDiagnosticOption("FORESTENGINE_CASCADE_FIXED_FAR_BASIS");
 			const bool fixedBasis = value && value[0] == '1' && value[1] == '\0';
 			VANS_LOG("[CascadeFixedBasis] enabled=" << fixedBasis);
 			return fixedBasis;
@@ -581,11 +582,10 @@ VansGraphics::VansLightManager::ComputeCelestialLightingState(
 }
 
 void VansGraphics::VansLightManager::UpdateLightShadowMatrixData(
-    const VansPunctualShadowCameraData& cameraData, VansPreparedDirectionalLighting& prepared)
+    const VansPunctualShadowCameraData& cameraData, VansPreparedDirectionalLighting& prepared, int cascadeMapSize)
 {
 	const int cascadeCount = static_cast<int>(kVansRenderBootstrapSettings.cascadeCount);
 	const float* cascadeSplits = kVansRenderBootstrapSettings.cascadeSplits.data();
-	const int cascadeMapSize = static_cast<int>(kVansRenderBootstrapSettings.cascadeShadowMapSize);
 
     for (auto& dirLight : prepared.sceneLights)
     {
@@ -706,7 +706,7 @@ bool VansGraphics::VansLightManager::BuildRenderLightBufferPayload(
 
 VansGraphics::VansRenderLightFrameData
 VansGraphics::VansLightManager::BuildRenderLightFrameData(VansPreparedDirectionalLighting prepared,
-	VansRenderPunctualShadowFrameInput* shadows)
+	VansRenderPunctualShadowFrameInput* shadows, uint32_t atlasSize)
 {
 	if (shadows)
 	{
@@ -779,8 +779,7 @@ VansGraphics::VansLightManager::BuildRenderLightFrameData(VansPreparedDirectiona
 			i, WorldLightIndex::PointSlots + WorldLightIndex::SpotSlots, frameData.rectLights[i].m_Range);
 	if (shadows) shadows->prepared = true;
 	frameData.worldLightIndex = m_WorldLightIndex.Finish();
-	frameData.punctualShadowMapWidth =
-		kVansRenderBootstrapSettings.punctualShadowAtlasWidth;
+	frameData.punctualShadowMapWidth = atlasSize;
 	frameData.frameSequence = m_LightFrameSequence += 1.0f;
 	BuildCookieFrame(frameData);
 	frameData.prepared = true;

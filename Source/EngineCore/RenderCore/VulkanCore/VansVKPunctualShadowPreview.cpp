@@ -1,4 +1,5 @@
 #include "VansVKPunctualShadowPreview.h"
+#include "../VansRenderDiagnostics.h"
 
 #include "VansDescriptorSetLayouts.h"
 #include "VansRenderPass.h"
@@ -18,6 +19,7 @@ namespace VansGraphics
 
     void VansVKPunctualShadowPreview::Initialize(VansVKCommandBuffer& maintenance)
     {
+        if (!VansGraphics::kRenderDiagnostics) return;
         constexpr int previewAtlasResolution = 512;
         m_Preview = std::make_unique<VansTexture>();
         m_Preview->InitTextureWithoutData(maintenance,
@@ -25,6 +27,7 @@ namespace VansGraphics
             previewAtlasResolution, 1, VK_FORMAT_R8G8B8A8_UNORM, VK_IMAGE_VIEW_TYPE_2D,
             false, true, VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE);
 
+        m_Preview->GetImage().SetAllocationDiagnosticName("Debug/PunctualShadowPreview");
         m_Shader = VansShaderManager::Get().FindComputeShader("PunctualShadowDebug");
         VansDescriptorSetLayoutFactory::CreateAndAllocate_PunctualShadowDebug(
             m_Layout, m_Sets, VansCommandRecordingConfig::MaximumFramesInFlight);

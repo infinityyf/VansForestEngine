@@ -24,7 +24,7 @@ layout(set=0,binding=6,std430) buffer QueueIdentities
 { GIProbeGeometryIdentity values[]; } queueIdentities[GI_MAX_REGION_COUNT];
 layout(set=0,binding=7,std430) buffer QueueStats
 { uvec4 frame;GIProbeQueueRegionStats regions[GI_MAX_REGION_COUNT]; } queueStats;
-struct GIQueueCandidate { GIProbeWorkEntry work;uvec4 cost; };
+struct GIQueueCandidate { GIProbeSchedule work;uvec4 cost; };
 uvec4 GI_QueueLoad4(uint word)
 {return uvec4(queueStorage.words[word],queueStorage.words[word+1u],queueStorage.words[word+2u],queueStorage.words[word+3u]);}
 void GI_QueueStore4(uint word,uvec4 value)
@@ -32,7 +32,7 @@ void GI_QueueStore4(uint word,uvec4 value)
 GIQueueCandidate GI_QueueCandidate(uint index)
 {
     uint word=queueInput.value.storage.x+index*12u;
-    return GIQueueCandidate(GIProbeWorkEntry(GI_QueueLoad4(word),GI_QueueLoad4(word+4u)),GI_QueueLoad4(word+8u));
+    return GIQueueCandidate(GIProbeSchedule(GI_QueueLoad4(word),GI_QueueLoad4(word+4u)),GI_QueueLoad4(word+8u));
 }
 void GI_QueueStoreCandidate(uint index,GIQueueCandidate value)
 {

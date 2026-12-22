@@ -19,7 +19,7 @@ namespace VansGraphics
         VansVKHZB();
         ~VansVKHZB();
 
-        void Initialize(VansVKCommandBuffer& maintenance, VkExtent2D extent, VansRenderPassManager& passes);
+        void Initialize(VansVKCommandBuffer& maintenance, VkExtent2D extent, VansRenderPassManager& passes, bool occlusion = true);
         void BindGBufferAtIdle(VansRenderPassManager& passes);
         void ReleaseAtIdle();
 
@@ -44,8 +44,7 @@ namespace VansGraphics
 
         void BindMips();
 
-        Pyramid m_SceneDepth;
-        Pyramid m_OcclusionDepth;
+        std::vector<Pyramid> m_Pyramids;
         VkExtent2D m_Extent{};
         std::uint32_t m_MipCount = 0;
     };

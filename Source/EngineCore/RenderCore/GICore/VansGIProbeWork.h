@@ -21,8 +21,9 @@ namespace VansGraphics
     {
         glm::uvec4 scheduling{};
         glm::uvec4 service{};
+        glm::uvec4 emitters[2]{};
     };
-    static_assert(sizeof(GIProbeWorkEntry)==32);
+    static_assert(sizeof(GIProbeWorkEntry)==64);
     enum GIProbeFeedbackStatus : uint32_t
     {
         GIProbeComplete = 1u,

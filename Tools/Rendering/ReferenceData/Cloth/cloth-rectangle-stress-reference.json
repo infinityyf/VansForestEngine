@@ -1,0 +1,2292 @@
+{
+  "method": "balance MIS: area + GGX VNDF + Charlie NDF + sphere",
+  "samples_per_proposal": 131072,
+  "cases": 60,
+  "max_convergence_absolute": 0.00115813931819847,
+  "max_convergence_relative": 0.0021337027537264037,
+  "lambert_analytic": 0.5541264239795719,
+  "lambert_reference": 0.5541524629786109,
+  "scope": "offline unit-radiance reference; no claim of runtime LTC accuracy",
+  "results": [
+    {
+      "material": "cotton",
+      "nov": 0.015,
+      "phi": 0.7853981633974483,
+      "center": [
+        0,
+        0,
+        0.1
+      ],
+      "half_size": [
+        4,
+        4
+      ],
+      "rotation": null,
+      "reference": [
+        0.6617901037330894,
+        0.015305286838280027,
+        0.1697934506354031
+      ],
+      "convergence_absolute": 3.0362307032877345e-06,
+      "convergence_relative": 5.186152191993952e-06,
+      "parameters": {
+        "roughness": 0.85,
+        "anisotropy": 0.1,
+        "sheen_roughness": 0.7,
+        "sheen_weight": 0.2,
+        "specular_weight": 0.2,
+        "tau": 0
+      }
+    },
+    {
+      "material": "cotton",
+      "nov": 0.015,
+      "phi": 0.7853981633974483,
+      "center": [
+        2,
+        0,
+        0.05
+      ],
+      "half_size": [
+        2,
+        0.1
+      ],
+      "rotation": null,
+      "reference": [
+        0.29764107907203513,
+        0.002345585113905209,
+        0.0682191774268235
+      ],
+      "convergence_absolute": 8.454489382547781e-05,
+      "convergence_relative": 0.0002826344293614624,
+      "parameters": {
+        "roughness": 0.85,
+        "anisotropy": 0.1,
+        "sheen_roughness": 0.7,
+        "sheen_weight": 0.2,
+        "specular_weight": 0.2,
+        "tau": 0
+      }
+    },
+    {
+      "material": "cotton",
+      "nov": 0.015,
+      "phi": 0.7853981633974483,
+      "center": [
+        0,
+        0,
+        2
+      ],
+      "half_size": [
+        2,
+        4
+      ],
+      "rotation": [
+        [
+          1.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.5000000000000001,
+          -0.8660254037844386
+        ],
+        [
+          0.0,
+          0.8660254037844386,
+          0.5000000000000001
+        ]
+      ],
+      "reference": [
+        0.3827028669216223,
+        0.012281634305279872,
+        0.06813334253512283
+      ],
+      "convergence_absolute": 1.6708559727629524e-05,
+      "convergence_relative": 4.77701123267943e-05,
+      "parameters": {
+        "roughness": 0.85,
+        "anisotropy": 0.1,
+        "sheen_roughness": 0.7,
+        "sheen_weight": 0.2,
+        "specular_weight": 0.2,
+        "tau": 0
+      }
+    },
+    {
+      "material": "cotton",
+      "nov": 0.015,
+      "phi": 0.7853981633974483,
+      "center": [
+        1,
+        -1,
+        2
+      ],
+      "half_size": [
+        0.02,
+        3
+      ],
+      "rotation": [
+        [
+          1.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.5000000000000001,
+          -0.8660254037844386
+        ],
+        [
+          0.0,
+          0.8660254037844386,
+          0.5000000000000001
+        ]
+      ],
+      "reference": [
+        0.0027533397370068367,
+        2.6147651557259967e-05,
+        0.0006587009611192607
+      ],
+      "convergence_absolute": 5.151929516693764e-07,
+      "convergence_relative": 0.00016099985335943582,
+      "parameters": {
+        "roughness": 0.85,
+        "anisotropy": 0.1,
+        "sheen_roughness": 0.7,
+        "sheen_weight": 0.2,
+        "specular_weight": 0.2,
+        "tau": 0
+      }
+    },
+    {
+      "material": "cotton",
+      "nov": 0.25,
+      "phi": 0.7853981633974483,
+      "center": [
+        0,
+        0,
+        0.1
+      ],
+      "half_size": [
+        4,
+        4
+      ],
+      "rotation": null,
+      "reference": [
+        0.8426532485478685,
+        0.008214033894633857,
+        0.09182759155420984
+      ],
+      "convergence_absolute": 9.187815160904833e-07,
+      "convergence_relative": 1.1587335521769775e-06,
+      "parameters": {
+        "roughness": 0.85,
+        "anisotropy": 0.1,
+        "sheen_roughness": 0.7,
+        "sheen_weight": 0.2,
+        "specular_weight": 0.2,
+        "tau": 0
+      }
+    },
+    {
+      "material": "cotton",
+      "nov": 0.25,
+      "phi": 0.7853981633974483,
+      "center": [
+        2,
+        0,
+        0.05
+      ],
+      "half_size": [
+        2,
+        0.1
+      ],
+      "rotation": null,
+      "reference": [
+        0.3793672836298001,
+        0.0018797209051504386,
+        0.0440992458564733
+      ],
+      "convergence_absolute": 1.8987162012373826e-05,
+      "convergence_relative": 5.265381144892798e-05,
+      "parameters": {
+        "roughness": 0.85,
+        "anisotropy": 0.1,
+        "sheen_roughness": 0.7,
+        "sheen_weight": 0.2,
+        "specular_weight": 0.2,
+        "tau": 0
+      }
+    },
+    {
+      "material": "cotton",
+      "nov": 0.25,
+      "phi": 0.7853981633974483,
+      "center": [
+        0,
+        0,
+        2
+      ],
+      "half_size": [
+        2,
+        4
+      ],
+      "rotation": [
+        [
+          1.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.5000000000000001,
+          -0.8660254037844386
+        ],
+        [
+          0.0,
+          0.8660254037844386,
+          0.5000000000000001
+        ]
+      ],
+      "reference": [
+        0.4875279631522748,
+        0.006193400521951869,
+        0.03585343852708682
+      ],
+      "convergence_absolute": 1.6079576536542906e-05,
+      "convergence_relative": 3.611390452971804e-05,
+      "parameters": {
+        "roughness": 0.85,
+        "anisotropy": 0.1,
+        "sheen_roughness": 0.7,
+        "sheen_weight": 0.2,
+        "specular_weight": 0.2,
+        "tau": 0
+      }
+    },
+    {
+      "material": "cotton",
+      "nov": 0.25,
+      "phi": 0.7853981633974483,
+      "center": [
+        1,
+        -1,
+        2
+      ],
+      "half_size": [
+        0.02,
+        3
+      ],
+      "rotation": [
+        [
+          1.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.5000000000000001,
+          -0.8660254037844386
+        ],
+        [
+          0.0,
+          0.8660254037844386,
+          0.5000000000000001
+        ]
+      ],
+      "reference": [
+        0.0035075496428325597,
+        1.9952074180282012e-05,
+        0.0003793184737406494
+      ],
+      "convergence_absolute": 1.3718285150122501e-06,
+      "convergence_relative": 0.0003707670168412436,
+      "parameters": {
+        "roughness": 0.85,
+        "anisotropy": 0.1,
+        "sheen_roughness": 0.7,
+        "sheen_weight": 0.2,
+        "specular_weight": 0.2,
+        "tau": 0
+      }
+    },
+    {
+      "material": "cotton",
+      "nov": 0.85,
+      "phi": 0.7853981633974483,
+      "center": [
+        0,
+        0,
+        0.1
+      ],
+      "half_size": [
+        4,
+        4
+      ],
+      "rotation": null,
+      "reference": [
+        0.9300983429302679,
+        0.0039065653067573885,
+        0.0263179570537899
+      ],
+      "convergence_absolute": 1.0276808107834157e-06,
+      "convergence_relative": 1.1699900462674732e-06,
+      "parameters": {
+        "roughness": 0.85,
+        "anisotropy": 0.1,
+        "sheen_roughness": 0.7,
+        "sheen_weight": 0.2,
+        "specular_weight": 0.2,
+        "tau": 0
+      }
+    },
+    {
+      "material": "cotton",
+      "nov": 0.85,
+      "phi": 0.7853981633974483,
+      "center": [
+        2,
+        0,
+        0.05
+      ],
+      "half_size": [
+        2,
+        0.1
+      ],
+      "rotation": null,
+      "reference": [
+        0.4206971326660342,
+        0.0015333501607091961,
+        0.013929490716390257
+      ],
+      "convergence_absolute": 7.700503453883512e-05,
+      "convergence_relative": 0.000187887195137089,
+      "parameters": {
+        "roughness": 0.85,
+        "anisotropy": 0.1,
+        "sheen_roughness": 0.7,
+        "sheen_weight": 0.2,
+        "specular_weight": 0.2,
+        "tau": 0
+      }
+    },
+    {
+      "material": "cotton",
+      "nov": 0.85,
+      "phi": 0.7853981633974483,
+      "center": [
+        0,
+        0,
+        2
+      ],
+      "half_size": [
+        2,
+        4
+      ],
+      "rotation": [
+        [
+          1.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.5000000000000001,
+          -0.8660254037844386
+        ],
+        [
+          0.0,
+          0.8660254037844386,
+          0.5000000000000001
+        ]
+      ],
+      "reference": [
+        0.5409096002598776,
+        0.0024884032347291664,
+        0.008911038951764625
+      ],
+      "convergence_absolute": 4.627118190159152e-06,
+      "convergence_relative": 8.844263231722668e-06,
+      "parameters": {
+        "roughness": 0.85,
+        "anisotropy": 0.1,
+        "sheen_roughness": 0.7,
+        "sheen_weight": 0.2,
+        "specular_weight": 0.2,
+        "tau": 0
+      }
+    },
+    {
+      "material": "cotton",
+      "nov": 0.85,
+      "phi": 0.7853981633974483,
+      "center": [
+        1,
+        -1,
+        2
+      ],
+      "half_size": [
+        0.02,
+        3
+      ],
+      "rotation": [
+        [
+          1.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.5000000000000001,
+          -0.8660254037844386
+        ],
+        [
+          0.0,
+          0.8660254037844386,
+          0.5000000000000001
+        ]
+      ],
+      "reference": [
+        0.003889369672151231,
+        1.5890892912732755e-05,
+        9.820542860916952e-05
+      ],
+      "convergence_absolute": 1.0306591692005145e-06,
+      "convergence_relative": 0.0002674175910049053,
+      "parameters": {
+        "roughness": 0.85,
+        "anisotropy": 0.1,
+        "sheen_roughness": 0.7,
+        "sheen_weight": 0.2,
+        "specular_weight": 0.2,
+        "tau": 0
+      }
+    },
+    {
+      "material": "velvet",
+      "nov": 0.015,
+      "phi": 0.7853981633974483,
+      "center": [
+        0,
+        0,
+        0.1
+      ],
+      "half_size": [
+        4,
+        4
+      ],
+      "rotation": null,
+      "reference": [
+        0.3116531282584582,
+        0.005512326466475531,
+        0.6206870601726713
+      ],
+      "convergence_absolute": 6.335355928754893e-08,
+      "convergence_relative": 1.5100103038262685e-07,
+      "parameters": {
+        "roughness": 0.8,
+        "anisotropy": 0.2,
+        "sheen_roughness": 0.45,
+        "sheen_weight": 0.8,
+        "specular_weight": 0.15,
+        "tau": 0
+      }
+    },
+    {
+      "material": "velvet",
+      "nov": 0.015,
+      "phi": 0.7853981633974483,
+      "center": [
+        2,
+        0,
+        0.05
+      ],
+      "half_size": [
+        2,
+        0.1
+      ],
+      "rotation": null,
+      "reference": [
+        0.13997551657376292,
+        0.0007966253452501596,
+        0.24892733931902114
+      ],
+      "convergence_absolute": 3.761214368258603e-05,
+      "convergence_relative": 0.00013136346912461744,
+      "parameters": {
+        "roughness": 0.8,
+        "anisotropy": 0.2,
+        "sheen_roughness": 0.45,
+        "sheen_weight": 0.8,
+        "specular_weight": 0.15,
+        "tau": 0
+      }
+    },
+    {
+      "material": "velvet",
+      "nov": 0.015,
+      "phi": 0.7853981633974483,
+      "center": [
+        0,
+        0,
+        2
+      ],
+      "half_size": [
+        2,
+        4
+      ],
+      "rotation": [
+        [
+          1.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.5000000000000001,
+          -0.8660254037844386
+        ],
+        [
+          0.0,
+          0.8660254037844386,
+          0.5000000000000001
+        ]
+      ],
+      "reference": [
+        0.18007735819932,
+        0.004681609876365733,
+        0.20490555748235062
+      ],
+      "convergence_absolute": 2.669426195822666e-05,
+      "convergence_relative": 7.503941567683353e-05,
+      "parameters": {
+        "roughness": 0.8,
+        "anisotropy": 0.2,
+        "sheen_roughness": 0.45,
+        "sheen_weight": 0.8,
+        "specular_weight": 0.15,
+        "tau": 0
+      }
+    },
+    {
+      "material": "velvet",
+      "nov": 0.015,
+      "phi": 0.7853981633974483,
+      "center": [
+        1,
+        -1,
+        2
+      ],
+      "half_size": [
+        0.02,
+        3
+      ],
+      "rotation": [
+        [
+          1.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.5000000000000001,
+          -0.8660254037844386
+        ],
+        [
+          0.0,
+          0.8660254037844386,
+          0.5000000000000001
+        ]
+      ],
+      "reference": [
+        0.0012956766834897296,
+        9.488581427781182e-06,
+        0.0023111892203527963
+      ],
+      "convergence_absolute": 7.195751773958828e-07,
+      "convergence_relative": 0.00026138349602620846,
+      "parameters": {
+        "roughness": 0.8,
+        "anisotropy": 0.2,
+        "sheen_roughness": 0.45,
+        "sheen_weight": 0.8,
+        "specular_weight": 0.15,
+        "tau": 0
+      }
+    },
+    {
+      "material": "velvet",
+      "nov": 0.25,
+      "phi": 0.7853981633974483,
+      "center": [
+        0,
+        0,
+        0.1
+      ],
+      "half_size": [
+        4,
+        4
+      ],
+      "rotation": null,
+      "reference": [
+        0.681175387380301,
+        0.005297933261271633,
+        0.2742817455066084
+      ],
+      "convergence_absolute": 6.702155034288282e-07,
+      "convergence_relative": 8.193075636950799e-07,
+      "parameters": {
+        "roughness": 0.8,
+        "anisotropy": 0.2,
+        "sheen_roughness": 0.45,
+        "sheen_weight": 0.8,
+        "specular_weight": 0.15,
+        "tau": 0
+      }
+    },
+    {
+      "material": "velvet",
+      "nov": 0.25,
+      "phi": 0.7853981633974483,
+      "center": [
+        2,
+        0,
+        0.05
+      ],
+      "half_size": [
+        2,
+        0.1
+      ],
+      "rotation": null,
+      "reference": [
+        0.3077457326208798,
+        0.0011469882449534703,
+        0.13532687601627996
+      ],
+      "convergence_absolute": 3.041638463752161e-05,
+      "convergence_relative": 6.981770471659144e-05,
+      "parameters": {
+        "roughness": 0.8,
+        "anisotropy": 0.2,
+        "sheen_roughness": 0.45,
+        "sheen_weight": 0.8,
+        "specular_weight": 0.15,
+        "tau": 0
+      }
+    },
+    {
+      "material": "velvet",
+      "nov": 0.25,
+      "phi": 0.7853981633974483,
+      "center": [
+        0,
+        0,
+        2
+      ],
+      "half_size": [
+        2,
+        4
+      ],
+      "rotation": [
+        [
+          1.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.5000000000000001,
+          -0.8660254037844386
+        ],
+        [
+          0.0,
+          0.8660254037844386,
+          0.5000000000000001
+        ]
+      ],
+      "reference": [
+        0.39463011697292166,
+        0.004284216083677656,
+        0.0804339660995464
+      ],
+      "convergence_absolute": 2.4237541245974992e-05,
+      "convergence_relative": 9.755905725767755e-05,
+      "parameters": {
+        "roughness": 0.8,
+        "anisotropy": 0.2,
+        "sheen_roughness": 0.45,
+        "sheen_weight": 0.8,
+        "specular_weight": 0.15,
+        "tau": 0
+      }
+    },
+    {
+      "material": "velvet",
+      "nov": 0.25,
+      "phi": 0.7853981633974483,
+      "center": [
+        1,
+        -1,
+        2
+      ],
+      "half_size": [
+        0.02,
+        3
+      ],
+      "rotation": [
+        [
+          1.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.5000000000000001,
+          -0.8660254037844386
+        ],
+        [
+          0.0,
+          0.8660254037844386,
+          0.5000000000000001
+        ]
+      ],
+      "reference": [
+        0.002838217506261144,
+        1.2969656282075702e-05,
+        0.0010054041501296538
+      ],
+      "convergence_absolute": 9.038210978949864e-07,
+      "convergence_relative": 0.0003927950875980516,
+      "parameters": {
+        "roughness": 0.8,
+        "anisotropy": 0.2,
+        "sheen_roughness": 0.45,
+        "sheen_weight": 0.8,
+        "specular_weight": 0.15,
+        "tau": 0
+      }
+    },
+    {
+      "material": "velvet",
+      "nov": 0.85,
+      "phi": 0.7853981633974483,
+      "center": [
+        0,
+        0,
+        0.1
+      ],
+      "half_size": [
+        4,
+        4
+      ],
+      "rotation": null,
+      "reference": [
+        0.8807598603646742,
+        0.0030630840914969465,
+        0.03585858555837638
+      ],
+      "convergence_absolute": 4.4293261569627873e-07,
+      "convergence_relative": 5.025877144391245e-07,
+      "parameters": {
+        "roughness": 0.8,
+        "anisotropy": 0.2,
+        "sheen_roughness": 0.45,
+        "sheen_weight": 0.8,
+        "specular_weight": 0.15,
+        "tau": 0
+      }
+    },
+    {
+      "material": "velvet",
+      "nov": 0.85,
+      "phi": 0.7853981633974483,
+      "center": [
+        2,
+        0,
+        0.05
+      ],
+      "half_size": [
+        2,
+        0.1
+      ],
+      "rotation": null,
+      "reference": [
+        0.40477780749252085,
+        0.0012130028443968863,
+        0.01901834114186367
+      ],
+      "convergence_absolute": 0.000113178050111018,
+      "convergence_relative": 0.0002994433218660637,
+      "parameters": {
+        "roughness": 0.8,
+        "anisotropy": 0.2,
+        "sheen_roughness": 0.45,
+        "sheen_weight": 0.8,
+        "specular_weight": 0.15,
+        "tau": 0
+      }
+    },
+    {
+      "material": "velvet",
+      "nov": 0.85,
+      "phi": 0.7853981633974483,
+      "center": [
+        0,
+        0,
+        2
+      ],
+      "half_size": [
+        2,
+        4
+      ],
+      "rotation": [
+        [
+          1.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.5000000000000001,
+          -0.8660254037844386
+        ],
+        [
+          0.0,
+          0.8660254037844386,
+          0.5000000000000001
+        ]
+      ],
+      "reference": [
+        0.5198414711186293,
+        0.0021019030310001664,
+        0.007281859946607739
+      ],
+      "convergence_absolute": 1.9971146336006385e-05,
+      "convergence_relative": 4.006591323164732e-05,
+      "parameters": {
+        "roughness": 0.8,
+        "anisotropy": 0.2,
+        "sheen_roughness": 0.45,
+        "sheen_weight": 0.8,
+        "specular_weight": 0.15,
+        "tau": 0
+      }
+    },
+    {
+      "material": "velvet",
+      "nov": 0.85,
+      "phi": 0.7853981633974483,
+      "center": [
+        1,
+        -1,
+        2
+      ],
+      "half_size": [
+        0.02,
+        3
+      ],
+      "rotation": [
+        [
+          1.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.5000000000000001,
+          -0.8660254037844386
+        ],
+        [
+          0.0,
+          0.8660254037844386,
+          0.5000000000000001
+        ]
+      ],
+      "reference": [
+        0.0037344871175783545,
+        1.318341364639722e-05,
+        8.194206319519847e-05
+      ],
+      "convergence_absolute": 1.0590718773086615e-06,
+      "convergence_relative": 0.00028238681810148025,
+      "parameters": {
+        "roughness": 0.8,
+        "anisotropy": 0.2,
+        "sheen_roughness": 0.45,
+        "sheen_weight": 0.8,
+        "specular_weight": 0.15,
+        "tau": 0
+      }
+    },
+    {
+      "material": "satin",
+      "nov": 0.015,
+      "phi": 0.7853981633974483,
+      "center": [
+        0,
+        0,
+        0.1
+      ],
+      "half_size": [
+        4,
+        4
+      ],
+      "rotation": null,
+      "reference": [
+        0.056299481202329776,
+        0.36580293756352233,
+        0.11655071021877016
+      ],
+      "convergence_absolute": 0.0003550488480060787,
+      "convergence_relative": 0.000661161572172056,
+      "parameters": {
+        "roughness": 0.25,
+        "anisotropy": 0.85,
+        "sheen_roughness": 0.5,
+        "sheen_weight": 0.15,
+        "specular_weight": 1,
+        "tau": 0
+      }
+    },
+    {
+      "material": "satin",
+      "nov": 0.015,
+      "phi": 0.7853981633974483,
+      "center": [
+        2,
+        0,
+        0.05
+      ],
+      "half_size": [
+        2,
+        0.1
+      ],
+      "rotation": null,
+      "reference": [
+        0.02589590366187593,
+        0.0035307028353136452,
+        0.04708585280474718
+      ],
+      "convergence_absolute": 1.4805371305819104e-05,
+      "convergence_relative": 0.00033579291583829085,
+      "parameters": {
+        "roughness": 0.25,
+        "anisotropy": 0.85,
+        "sheen_roughness": 0.5,
+        "sheen_weight": 0.15,
+        "specular_weight": 1,
+        "tau": 0
+      }
+    },
+    {
+      "material": "satin",
+      "nov": 0.015,
+      "phi": 0.7853981633974483,
+      "center": [
+        0,
+        0,
+        2
+      ],
+      "half_size": [
+        2,
+        4
+      ],
+      "rotation": [
+        [
+          1.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.5000000000000001,
+          -0.8660254037844386
+        ],
+        [
+          0.0,
+          0.8660254037844386,
+          0.5000000000000001
+        ]
+      ],
+      "reference": [
+        0.03300148494138725,
+        0.36918677672293654,
+        0.04053767408703498
+      ],
+      "convergence_absolute": 6.020258327667227e-06,
+      "convergence_relative": 2.2855136805611145e-05,
+      "parameters": {
+        "roughness": 0.25,
+        "anisotropy": 0.85,
+        "sheen_roughness": 0.5,
+        "sheen_weight": 0.15,
+        "specular_weight": 1,
+        "tau": 0
+      }
+    },
+    {
+      "material": "satin",
+      "nov": 0.015,
+      "phi": 0.7853981633974483,
+      "center": [
+        1,
+        -1,
+        2
+      ],
+      "half_size": [
+        0.02,
+        3
+      ],
+      "rotation": [
+        [
+          1.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.5000000000000001,
+          -0.8660254037844386
+        ],
+        [
+          0.0,
+          0.8660254037844386,
+          0.5000000000000001
+        ]
+      ],
+      "reference": [
+        0.00023724562701152776,
+        6.773014908178711e-05,
+        0.000442457184531004
+      ],
+      "convergence_absolute": 2.817582608910128e-08,
+      "convergence_relative": 5.8253436945952354e-05,
+      "parameters": {
+        "roughness": 0.25,
+        "anisotropy": 0.85,
+        "sheen_roughness": 0.5,
+        "sheen_weight": 0.15,
+        "specular_weight": 1,
+        "tau": 0
+      }
+    },
+    {
+      "material": "satin",
+      "nov": 0.25,
+      "phi": 0.7853981633974483,
+      "center": [
+        0,
+        0,
+        0.1
+      ],
+      "half_size": [
+        4,
+        4
+      ],
+      "rotation": null,
+      "reference": [
+        0.632075405244114,
+        0.1915072099336061,
+        0.054865486568135245
+      ],
+      "convergence_absolute": 7.541226029861292e-06,
+      "convergence_relative": 1.3378625583248418e-05,
+      "parameters": {
+        "roughness": 0.25,
+        "anisotropy": 0.85,
+        "sheen_roughness": 0.5,
+        "sheen_weight": 0.15,
+        "specular_weight": 1,
+        "tau": 0
+      }
+    },
+    {
+      "material": "satin",
+      "nov": 0.25,
+      "phi": 0.7853981633974483,
+      "center": [
+        2,
+        0,
+        0.05
+      ],
+      "half_size": [
+        2,
+        0.1
+      ],
+      "rotation": null,
+      "reference": [
+        0.2907873303862819,
+        0.0011652486196439614,
+        0.02711332444339781
+      ],
+      "convergence_absolute": 2.582037956200267e-05,
+      "convergence_relative": 0.00010419951714140826,
+      "parameters": {
+        "roughness": 0.25,
+        "anisotropy": 0.85,
+        "sheen_roughness": 0.5,
+        "sheen_weight": 0.15,
+        "specular_weight": 1,
+        "tau": 0
+      }
+    },
+    {
+      "material": "satin",
+      "nov": 0.25,
+      "phi": 0.7853981633974483,
+      "center": [
+        0,
+        0,
+        2
+      ],
+      "half_size": [
+        2,
+        4
+      ],
+      "rotation": [
+        [
+          1.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.5000000000000001,
+          -0.8660254037844386
+        ],
+        [
+          0.0,
+          0.8660254037844386,
+          0.5000000000000001
+        ]
+      ],
+      "reference": [
+        0.3705754735476283,
+        0.19189728461900216,
+        0.01743129659579798
+      ],
+      "convergence_absolute": 2.6318397703006813e-05,
+      "convergence_relative": 5.869723176018651e-05,
+      "parameters": {
+        "roughness": 0.25,
+        "anisotropy": 0.85,
+        "sheen_roughness": 0.5,
+        "sheen_weight": 0.15,
+        "specular_weight": 1,
+        "tau": 0
+      }
+    },
+    {
+      "material": "satin",
+      "nov": 0.25,
+      "phi": 0.7853981633974483,
+      "center": [
+        1,
+        -1,
+        2
+      ],
+      "half_size": [
+        0.02,
+        3
+      ],
+      "rotation": [
+        [
+          1.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.5000000000000001,
+          -0.8660254037844386
+        ],
+        [
+          0.0,
+          0.8660254037844386,
+          0.5000000000000001
+        ]
+      ],
+      "reference": [
+        0.002664091837603956,
+        2.031675550057811e-05,
+        0.00021141819712824203
+      ],
+      "convergence_absolute": 9.46253807477572e-07,
+      "convergence_relative": 0.0003795601712215129,
+      "parameters": {
+        "roughness": 0.25,
+        "anisotropy": 0.85,
+        "sheen_roughness": 0.5,
+        "sheen_weight": 0.15,
+        "specular_weight": 1,
+        "tau": 0
+      }
+    },
+    {
+      "material": "satin",
+      "nov": 0.85,
+      "phi": 0.7853981633974483,
+      "center": [
+        0,
+        0,
+        0.1
+      ],
+      "half_size": [
+        4,
+        4
+      ],
+      "rotation": null,
+      "reference": [
+        0.8595884235586612,
+        0.03928131939125522,
+        0.009134978727821165
+      ],
+      "convergence_absolute": 4.052552666855558e-05,
+      "convergence_relative": 4.5733980866809837e-05,
+      "parameters": {
+        "roughness": 0.25,
+        "anisotropy": 0.85,
+        "sheen_roughness": 0.5,
+        "sheen_weight": 0.15,
+        "specular_weight": 1,
+        "tau": 0
+      }
+    },
+    {
+      "material": "satin",
+      "nov": 0.85,
+      "phi": 0.7853981633974483,
+      "center": [
+        2,
+        0,
+        0.05
+      ],
+      "half_size": [
+        2,
+        0.1
+      ],
+      "rotation": null,
+      "reference": [
+        0.39650799116212976,
+        0.0032459570399213664,
+        0.004914955725210996
+      ],
+      "convergence_absolute": 0.0002953594314848429,
+      "convergence_relative": 0.0007590221028239332,
+      "parameters": {
+        "roughness": 0.25,
+        "anisotropy": 0.85,
+        "sheen_roughness": 0.5,
+        "sheen_weight": 0.15,
+        "specular_weight": 1,
+        "tau": 0
+      }
+    },
+    {
+      "material": "satin",
+      "nov": 0.85,
+      "phi": 0.7853981633974483,
+      "center": [
+        0,
+        0,
+        2
+      ],
+      "half_size": [
+        2,
+        4
+      ],
+      "rotation": [
+        [
+          1.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.5000000000000001,
+          -0.8660254037844386
+        ],
+        [
+          0.0,
+          0.8660254037844386,
+          0.5000000000000001
+        ]
+      ],
+      "reference": [
+        0.5055253415137524,
+        0.038876898273721386,
+        0.0021524040733158652
+      ],
+      "convergence_absolute": 1.3890829211882227e-05,
+      "convergence_relative": 2.608703217740721e-05,
+      "parameters": {
+        "roughness": 0.25,
+        "anisotropy": 0.85,
+        "sheen_roughness": 0.5,
+        "sheen_weight": 0.15,
+        "specular_weight": 1,
+        "tau": 0
+      }
+    },
+    {
+      "material": "satin",
+      "nov": 0.85,
+      "phi": 0.7853981633974483,
+      "center": [
+        1,
+        -1,
+        2
+      ],
+      "half_size": [
+        0.02,
+        3
+      ],
+      "rotation": [
+        [
+          1.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.5000000000000001,
+          -0.8660254037844386
+        ],
+        [
+          0.0,
+          0.8660254037844386,
+          0.5000000000000001
+        ]
+      ],
+      "reference": [
+        0.003633797332417985,
+        3.6676512779388035e-05,
+        2.4851007449122224e-05
+      ],
+      "convergence_absolute": 1.536659584950792e-07,
+      "convergence_relative": 4.468110095466805e-05,
+      "parameters": {
+        "roughness": 0.25,
+        "anisotropy": 0.85,
+        "sheen_roughness": 0.5,
+        "sheen_weight": 0.15,
+        "specular_weight": 1,
+        "tau": 0
+      }
+    },
+    {
+      "material": "narrow_satin",
+      "nov": 0.015,
+      "phi": 0.7853981633974483,
+      "center": [
+        0,
+        0,
+        0.1
+      ],
+      "half_size": [
+        4,
+        4
+      ],
+      "rotation": null,
+      "reference": [
+        0.051442715501120465,
+        0.3288603760882844,
+        0.16391307203569125
+      ],
+      "convergence_absolute": 0.00115813931819847,
+      "convergence_relative": 0.0021337027537264037,
+      "parameters": {
+        "roughness": 0.045,
+        "anisotropy": 0.95,
+        "sheen_roughness": 0.045,
+        "sheen_weight": 0.2,
+        "specular_weight": 1,
+        "tau": 0
+      }
+    },
+    {
+      "material": "narrow_satin",
+      "nov": 0.015,
+      "phi": 0.7853981633974483,
+      "center": [
+        2,
+        0,
+        0.05
+      ],
+      "half_size": [
+        2,
+        0.1
+      ],
+      "rotation": null,
+      "reference": [
+        0.023659296028448188,
+        1.9991303468307187e-05,
+        0.014803446370550801
+      ],
+      "convergence_absolute": 1.8890996356327877e-06,
+      "convergence_relative": 8.716266512451264e-05,
+      "parameters": {
+        "roughness": 0.045,
+        "anisotropy": 0.95,
+        "sheen_roughness": 0.045,
+        "sheen_weight": 0.2,
+        "specular_weight": 1,
+        "tau": 0
+      }
+    },
+    {
+      "material": "narrow_satin",
+      "nov": 0.015,
+      "phi": 0.7853981633974483,
+      "center": [
+        0,
+        0,
+        2
+      ],
+      "half_size": [
+        2,
+        4
+      ],
+      "rotation": [
+        [
+          1.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.5000000000000001,
+          -0.8660254037844386
+        ],
+        [
+          0.0,
+          0.8660254037844386,
+          0.5000000000000001
+        ]
+      ],
+      "reference": [
+        0.03015415249767653,
+        0.7066167225746206,
+        0.03177183231532643
+      ],
+      "convergence_absolute": 1.1160244679175868e-05,
+      "convergence_relative": 1.603343812236145e-05,
+      "parameters": {
+        "roughness": 0.045,
+        "anisotropy": 0.95,
+        "sheen_roughness": 0.045,
+        "sheen_weight": 0.2,
+        "specular_weight": 1,
+        "tau": 0
+      }
+    },
+    {
+      "material": "narrow_satin",
+      "nov": 0.015,
+      "phi": 0.7853981633974483,
+      "center": [
+        1,
+        -1,
+        2
+      ],
+      "half_size": [
+        0.02,
+        3
+      ],
+      "rotation": [
+        [
+          1.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.5000000000000001,
+          -0.8660254037844386
+        ],
+        [
+          0.0,
+          0.8660254037844386,
+          0.5000000000000001
+        ]
+      ],
+      "reference": [
+        0.0002167938075908907,
+        3.329196931690231e-07,
+        0.00038608347664765256
+      ],
+      "convergence_absolute": 6.323885001891351e-07,
+      "convergence_relative": 0.0010965880987367298,
+      "parameters": {
+        "roughness": 0.045,
+        "anisotropy": 0.95,
+        "sheen_roughness": 0.045,
+        "sheen_weight": 0.2,
+        "specular_weight": 1,
+        "tau": 0
+      }
+    },
+    {
+      "material": "narrow_satin",
+      "nov": 0.25,
+      "phi": 0.7853981633974483,
+      "center": [
+        0,
+        0,
+        0.1
+      ],
+      "half_size": [
+        4,
+        4
+      ],
+      "rotation": null,
+      "reference": [
+        0.6686280975471147,
+        0.2673726252783797,
+        0.00010282661612961778
+      ],
+      "convergence_absolute": 1.4081985709735179e-05,
+      "convergence_relative": 2.899821811328089e-05,
+      "parameters": {
+        "roughness": 0.045,
+        "anisotropy": 0.95,
+        "sheen_roughness": 0.045,
+        "sheen_weight": 0.2,
+        "specular_weight": 1,
+        "tau": 0
+      }
+    },
+    {
+      "material": "narrow_satin",
+      "nov": 0.25,
+      "phi": 0.7853981633974483,
+      "center": [
+        2,
+        0,
+        0.05
+      ],
+      "half_size": [
+        2,
+        0.1
+      ],
+      "rotation": null,
+      "reference": [
+        0.30762097884851686,
+        2.2107914383782e-06,
+        6.559406011981613e-06
+      ],
+      "convergence_absolute": 9.919090925597507e-05,
+      "convergence_relative": 0.0003224427028342493,
+      "parameters": {
+        "roughness": 0.045,
+        "anisotropy": 0.95,
+        "sheen_roughness": 0.045,
+        "sheen_weight": 0.2,
+        "specular_weight": 1,
+        "tau": 0
+      }
+    },
+    {
+      "material": "narrow_satin",
+      "nov": 0.25,
+      "phi": 0.7853981633974483,
+      "center": [
+        0,
+        0,
+        2
+      ],
+      "half_size": [
+        2,
+        4
+      ],
+      "rotation": [
+        [
+          1.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.5000000000000001,
+          -0.8660254037844386
+        ],
+        [
+          0.0,
+          0.8660254037844386,
+          0.5000000000000001
+        ]
+      ],
+      "reference": [
+        0.39198835777564256,
+        0.2673791123795188,
+        4.918437955315611e-07
+      ],
+      "convergence_absolute": 1.891140396453883e-05,
+      "convergence_relative": 3.054584886529038e-05,
+      "parameters": {
+        "roughness": 0.045,
+        "anisotropy": 0.95,
+        "sheen_roughness": 0.045,
+        "sheen_weight": 0.2,
+        "specular_weight": 1,
+        "tau": 0
+      }
+    },
+    {
+      "material": "narrow_satin",
+      "nov": 0.25,
+      "phi": 0.7853981633974483,
+      "center": [
+        1,
+        -1,
+        2
+      ],
+      "half_size": [
+        0.02,
+        3
+      ],
+      "rotation": [
+        [
+          1.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.5000000000000001,
+          -0.8660254037844386
+        ],
+        [
+          0.0,
+          0.8660254037844386,
+          0.5000000000000001
+        ]
+      ],
+      "reference": [
+        0.0028182033949707332,
+        3.430676059885281e-08,
+        4.899756319984251e-11
+      ],
+      "convergence_absolute": 3.920530468283154e-07,
+      "convergence_relative": 0.0001391150205318599,
+      "parameters": {
+        "roughness": 0.045,
+        "anisotropy": 0.95,
+        "sheen_roughness": 0.045,
+        "sheen_weight": 0.2,
+        "specular_weight": 1,
+        "tau": 0
+      }
+    },
+    {
+      "material": "narrow_satin",
+      "nov": 0.85,
+      "phi": 0.7853981633974483,
+      "center": [
+        0,
+        0,
+        0.1
+      ],
+      "half_size": [
+        4,
+        4
+      ],
+      "rotation": null,
+      "reference": [
+        0.8765907694849099,
+        0.04004170631897684,
+        9.397410120813311e-35
+      ],
+      "convergence_absolute": 5.443936368454416e-05,
+      "convergence_relative": 5.965818089216264e-05,
+      "parameters": {
+        "roughness": 0.045,
+        "anisotropy": 0.95,
+        "sheen_roughness": 0.045,
+        "sheen_weight": 0.2,
+        "specular_weight": 1,
+        "tau": 0
+      }
+    },
+    {
+      "material": "narrow_satin",
+      "nov": 0.85,
+      "phi": 0.7853981633974483,
+      "center": [
+        2,
+        0,
+        0.05
+      ],
+      "half_size": [
+        2,
+        0.1
+      ],
+      "rotation": null,
+      "reference": [
+        0.40322609547969285,
+        7.04906991399909e-06,
+        4.7767273618469624e-39
+      ],
+      "convergence_absolute": 0.00013100765597140462,
+      "convergence_relative": 0.0003249176572468737,
+      "parameters": {
+        "roughness": 0.045,
+        "anisotropy": 0.95,
+        "sheen_roughness": 0.045,
+        "sheen_weight": 0.2,
+        "specular_weight": 1,
+        "tau": 0
+      }
+    },
+    {
+      "material": "narrow_satin",
+      "nov": 0.85,
+      "phi": 0.7853981633974483,
+      "center": [
+        0,
+        0,
+        2
+      ],
+      "half_size": [
+        2,
+        4
+      ],
+      "rotation": [
+        [
+          1.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.5000000000000001,
+          -0.8660254037844386
+        ],
+        [
+          0.0,
+          0.8660254037844386,
+          0.5000000000000001
+        ]
+      ],
+      "reference": [
+        0.5139106664962745,
+        0.040040531388011016,
+        6.192643581561291e-48
+      ],
+      "convergence_absolute": 2.6643165052187e-05,
+      "convergence_relative": 4.816106013568491e-05,
+      "parameters": {
+        "roughness": 0.045,
+        "anisotropy": 0.95,
+        "sheen_roughness": 0.045,
+        "sheen_weight": 0.2,
+        "specular_weight": 1,
+        "tau": 0
+      }
+    },
+    {
+      "material": "narrow_satin",
+      "nov": 0.85,
+      "phi": 0.7853981633974483,
+      "center": [
+        1,
+        -1,
+        2
+      ],
+      "half_size": [
+        0.02,
+        3
+      ],
+      "rotation": [
+        [
+          1.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.5000000000000001,
+          -0.8660254037844386
+        ],
+        [
+          0.0,
+          0.8660254037844386,
+          0.5000000000000001
+        ]
+      ],
+      "reference": [
+        0.0036947111874561893,
+        6.846865143038581e-08,
+        1.0565648911756518e-69
+      ],
+      "convergence_absolute": 5.744906390690169e-07,
+      "convergence_relative": 0.00015549234800184674,
+      "parameters": {
+        "roughness": 0.045,
+        "anisotropy": 0.95,
+        "sheen_roughness": 0.045,
+        "sheen_weight": 0.2,
+        "specular_weight": 1,
+        "tau": 0
+      }
+    },
+    {
+      "material": "linen",
+      "nov": 0.015,
+      "phi": 0.7853981633974483,
+      "center": [
+        0,
+        0,
+        0.1
+      ],
+      "half_size": [
+        4,
+        4
+      ],
+      "rotation": null,
+      "reference": [
+        0.5621091908510821,
+        0.008465420548191866,
+        0.13583469111006782
+      ],
+      "convergence_absolute": 1.9287429577907744e-06,
+      "convergence_relative": 5.410140275332821e-06,
+      "parameters": {
+        "roughness": 0.9,
+        "anisotropy": 0.2,
+        "sheen_roughness": 0.7,
+        "sheen_weight": 0.2,
+        "specular_weight": 0.15,
+        "tau": 0.2
+      }
+    },
+    {
+      "material": "linen",
+      "nov": 0.015,
+      "phi": 0.7853981633974483,
+      "center": [
+        2,
+        0,
+        0.05
+      ],
+      "half_size": [
+        2,
+        0.1
+      ],
+      "rotation": null,
+      "reference": [
+        0.2524645465978718,
+        0.0015661095766010494,
+        0.05456903261907916
+      ],
+      "convergence_absolute": 3.3661623099423554e-05,
+      "convergence_relative": 0.0001424749369595945,
+      "parameters": {
+        "roughness": 0.9,
+        "anisotropy": 0.2,
+        "sheen_roughness": 0.7,
+        "sheen_weight": 0.2,
+        "specular_weight": 0.15,
+        "tau": 0.2
+      }
+    },
+    {
+      "material": "linen",
+      "nov": 0.015,
+      "phi": 0.7853981633974483,
+      "center": [
+        0,
+        0,
+        2
+      ],
+      "half_size": [
+        2,
+        4
+      ],
+      "rotation": [
+        [
+          1.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.5000000000000001,
+          -0.8660254037844386
+        ],
+        [
+          0.0,
+          0.8660254037844386,
+          0.5000000000000001
+        ]
+      ],
+      "reference": [
+        0.34122314196694903,
+        0.006697243776292374,
+        0.05450705522712048
+      ],
+      "convergence_absolute": 4.584818005526348e-06,
+      "convergence_relative": 1.7822013619002373e-05,
+      "parameters": {
+        "roughness": 0.9,
+        "anisotropy": 0.2,
+        "sheen_roughness": 0.7,
+        "sheen_weight": 0.2,
+        "specular_weight": 0.15,
+        "tau": 0.2
+      }
+    },
+    {
+      "material": "linen",
+      "nov": 0.015,
+      "phi": 0.7853981633974483,
+      "center": [
+        1,
+        -1,
+        2
+      ],
+      "half_size": [
+        0.02,
+        3
+      ],
+      "rotation": [
+        [
+          1.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.5000000000000001,
+          -0.8660254037844386
+        ],
+        [
+          0.0,
+          0.8660254037844386,
+          0.5000000000000001
+        ]
+      ],
+      "reference": [
+        0.00235820266765465,
+        1.8819190528760172e-05,
+        0.0005269960600211198
+      ],
+      "convergence_absolute": 9.80649971772836e-07,
+      "convergence_relative": 0.00045229196301578605,
+      "parameters": {
+        "roughness": 0.9,
+        "anisotropy": 0.2,
+        "sheen_roughness": 0.7,
+        "sheen_weight": 0.2,
+        "specular_weight": 0.15,
+        "tau": 0.2
+      }
+    },
+    {
+      "material": "linen",
+      "nov": 0.25,
+      "phi": 0.7853981633974483,
+      "center": [
+        0,
+        0,
+        0.1
+      ],
+      "half_size": [
+        4,
+        4
+      ],
+      "rotation": null,
+      "reference": [
+        0.6866031903783477,
+        0.00444205867792792,
+        0.07346208092229904
+      ],
+      "convergence_absolute": 1.2029991631745673e-06,
+      "convergence_relative": 1.7778334084915633e-06,
+      "parameters": {
+        "roughness": 0.9,
+        "anisotropy": 0.2,
+        "sheen_roughness": 0.7,
+        "sheen_weight": 0.2,
+        "specular_weight": 0.15,
+        "tau": 0.2
+      }
+    },
+    {
+      "material": "linen",
+      "nov": 0.25,
+      "phi": 0.7853981633974483,
+      "center": [
+        2,
+        0,
+        0.05
+      ],
+      "half_size": [
+        2,
+        0.1
+      ],
+      "rotation": null,
+      "reference": [
+        0.30877326721724424,
+        0.0012138299951802048,
+        0.035283494577161144
+      ],
+      "convergence_absolute": 1.168501356135776e-05,
+      "convergence_relative": 5.6908033716491206e-05,
+      "parameters": {
+        "roughness": 0.9,
+        "anisotropy": 0.2,
+        "sheen_roughness": 0.7,
+        "sheen_weight": 0.2,
+        "specular_weight": 0.15,
+        "tau": 0.2
+      }
+    },
+    {
+      "material": "linen",
+      "nov": 0.25,
+      "phi": 0.7853981633974483,
+      "center": [
+        0,
+        0,
+        2
+      ],
+      "half_size": [
+        2,
+        4
+      ],
+      "rotation": [
+        [
+          1.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.5000000000000001,
+          -0.8660254037844386
+        ],
+        [
+          0.0,
+          0.8660254037844386,
+          0.5000000000000001
+        ]
+      ],
+      "reference": [
+        0.41335052527695554,
+        0.003275034497671676,
+        0.02868203548306103
+      ],
+      "convergence_absolute": 2.1949906470031255e-05,
+      "convergence_relative": 5.409178921625727e-05,
+      "parameters": {
+        "roughness": 0.9,
+        "anisotropy": 0.2,
+        "sheen_roughness": 0.7,
+        "sheen_weight": 0.2,
+        "specular_weight": 0.15,
+        "tau": 0.2
+      }
+    },
+    {
+      "material": "linen",
+      "nov": 0.25,
+      "phi": 0.7853981633974483,
+      "center": [
+        1,
+        -1,
+        2
+      ],
+      "half_size": [
+        0.02,
+        3
+      ],
+      "rotation": [
+        [
+          1.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.5000000000000001,
+          -0.8660254037844386
+        ],
+        [
+          0.0,
+          0.8660254037844386,
+          0.5000000000000001
+        ]
+      ],
+      "reference": [
+        0.0028768110692404193,
+        1.3597544984334266e-05,
+        0.0003034483419827014
+      ],
+      "convergence_absolute": 1.8872453688575062e-06,
+      "convergence_relative": 0.0006433512529926644,
+      "parameters": {
+        "roughness": 0.9,
+        "anisotropy": 0.2,
+        "sheen_roughness": 0.7,
+        "sheen_weight": 0.2,
+        "specular_weight": 0.15,
+        "tau": 0.2
+      }
+    },
+    {
+      "material": "linen",
+      "nov": 0.85,
+      "phi": 0.7853981633974483,
+      "center": [
+        0,
+        0,
+        0.1
+      ],
+      "half_size": [
+        4,
+        4
+      ],
+      "rotation": null,
+      "reference": [
+        0.7487213519052345,
+        0.0020525323804912797,
+        0.02105436494576647
+      ],
+      "convergence_absolute": 1.4895159302641403e-06,
+      "convergence_relative": 2.0301262660888974e-06,
+      "parameters": {
+        "roughness": 0.9,
+        "anisotropy": 0.2,
+        "sheen_roughness": 0.7,
+        "sheen_weight": 0.2,
+        "specular_weight": 0.15,
+        "tau": 0.2
+      }
+    },
+    {
+      "material": "linen",
+      "nov": 0.85,
+      "phi": 0.7853981633974483,
+      "center": [
+        2,
+        0,
+        0.05
+      ],
+      "half_size": [
+        2,
+        0.1
+      ],
+      "rotation": null,
+      "reference": [
+        0.33824978700044106,
+        0.0008626284545084843,
+        0.011144596437874556
+      ],
+      "convergence_absolute": 6.197380866751478e-05,
+      "convergence_relative": 0.00018755412169467415,
+      "parameters": {
+        "roughness": 0.9,
+        "anisotropy": 0.2,
+        "sheen_roughness": 0.7,
+        "sheen_weight": 0.2,
+        "specular_weight": 0.15,
+        "tau": 0.2
+      }
+    },
+    {
+      "material": "linen",
+      "nov": 0.85,
+      "phi": 0.7853981633974483,
+      "center": [
+        0,
+        0,
+        2
+      ],
+      "half_size": [
+        2,
+        4
+      ],
+      "rotation": [
+        [
+          1.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.5000000000000001,
+          -0.8660254037844386
+        ],
+        [
+          0.0,
+          0.8660254037844386,
+          0.5000000000000001
+        ]
+      ],
+      "reference": [
+        0.45152406313846116,
+        0.0012752642794926048,
+        0.007129025702717299
+      ],
+      "convergence_absolute": 9.63596906033981e-06,
+      "convergence_relative": 2.260475530036409e-05,
+      "parameters": {
+        "roughness": 0.9,
+        "anisotropy": 0.2,
+        "sheen_roughness": 0.7,
+        "sheen_weight": 0.2,
+        "specular_weight": 0.15,
+        "tau": 0.2
+      }
+    },
+    {
+      "material": "linen",
+      "nov": 0.85,
+      "phi": 0.7853981633974483,
+      "center": [
+        1,
+        -1,
+        2
+      ],
+      "half_size": [
+        0.02,
+        3
+      ],
+      "rotation": [
+        [
+          1.0,
+          0.0,
+          0.0
+        ],
+        [
+          0.0,
+          0.5000000000000001,
+          -0.8660254037844386
+        ],
+        [
+          0.0,
+          0.8660254037844386,
+          0.5000000000000001
+        ]
+      ],
+      "reference": [
+        0.0031502284937621507,
+        8.856501953231356e-06,
+        7.857722864911581e-05
+      ],
+      "convergence_absolute": 8.478925629011938e-08,
+      "convergence_relative": 3.234829346523809e-05,
+      "parameters": {
+        "roughness": 0.9,
+        "anisotropy": 0.2,
+        "sheen_roughness": 0.7,
+        "sheen_weight": 0.2,
+        "specular_weight": 0.15,
+        "tau": 0.2
+      }
+    }
+  ]
+}

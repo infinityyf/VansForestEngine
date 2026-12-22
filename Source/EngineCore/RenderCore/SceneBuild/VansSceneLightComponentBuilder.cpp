@@ -354,7 +354,7 @@ VansSceneLightBuildResult VansSceneLightComponentBuilder::BuildLights(
 		VANS_LOG("[LoadSceneObjects] 创建聚光灯组件 '" << object.m_ObjectName << "' idx=" << idx);
 	}
 
-	if (config.rectLight.has_value())
+	if (config.rectLight && scene.LightingFeatures().rectLight)
 	{
 		ensureObjectTransform();
 		const Vans::VansSceneRectLightComponentConfig& rl = *config.rectLight;

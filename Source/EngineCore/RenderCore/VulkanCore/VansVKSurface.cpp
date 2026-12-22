@@ -241,7 +241,7 @@ namespace VansGraphics
 		info.imageColorSpace = VK_COLOR_SPACE_SRGB_NONLINEAR_KHR;
 		info.imageArrayLayers = 1;
 		info.minImageCount = caps.minImageCount;
-		if (!caps.maxImageCount || info.minImageCount < caps.maxImageCount) ++info.minImageCount;
+		if (!minimumImages && (!caps.maxImageCount || info.minImageCount < caps.maxImageCount)) ++info.minImageCount;
 		info.preTransform = (caps.supportedTransforms & VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR)
 			? VK_SURFACE_TRANSFORM_IDENTITY_BIT_KHR : caps.currentTransform;
 		info.imageSharingMode = VK_SHARING_MODE_EXCLUSIVE;

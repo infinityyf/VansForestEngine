@@ -291,9 +291,11 @@ namespace VansGraphics
 
 	public:
 
-        void PrepareLightingLookupTextures(VansVKCommandBuffer& maintenance);
+        void PrepareLightingLookupTextures(VansVKCommandBuffer& maintenance, const VansLightingFeatures& lighting, bool vegetation);
         void PrepareSceneMaterials(VansSceneAssetRegistry& assets, std::size_t runtimeInstanceCapacity,
-            VkDevice device, VansVKCommandBuffer& maintenance);
+            VkDevice device, VansVKCommandBuffer& maintenance, uint32_t framesInFlight);
+        bool GrowFramesAtIdle(VkDevice device, uint32_t count, VansSceneAssetRegistry& assets);
+        void TrimFramesAtIdle(VkDevice device, uint32_t count);
         void WriteGlobalDescriptorBindings(VansVKDescriptorManager& descriptors,
             VkDescriptorSet globalSet, std::uint32_t slot) const;
         VkDescriptorBufferInfo HairMaterialBinding(std::uint32_t slot) const;
@@ -379,6 +381,8 @@ namespace VansGraphics
 	private:
 		using MaterialTables = std::array<std::shared_ptr<const std::vector<std::uint8_t>>, 6>;
 		MaterialTables m_PublishedTables;
+		VansLightingFeatures m_LightingFeatures{};
+		bool m_LeafPayloads = true;
 		struct FrameMaterialBuffers
 		{
 			MaterialTables uploaded;
@@ -576,6 +580,8 @@ namespace VansGraphics
 
 		VansBasePBRParam m_BasePBRParam;
 		bool m_AlphaTestEnabled = false;
+		bool m_EdgeRefraction = false;
+		bool m_RefractionGlitch = false;
 		float m_AlphaCutoff = 0.5f;
 		VansTreeLeafParamsGPU m_TreeLeafParams;
 
@@ -856,6 +862,7 @@ namespace VansGraphics
 
 
 		void BuildHairDescriptors(VansMaterialManager& materialManager);
+        void BindFrameBuffers(const VansMaterialManager& materialManager);
 
 	};
 

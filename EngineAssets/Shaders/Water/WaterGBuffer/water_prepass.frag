@@ -2,7 +2,9 @@
 #extension GL_GOOGLE_include_directive : require
 
 #include "../../Common/CameraData.glsl"
+#ifndef VANS_NO_PCG
 #include "../../Common/PcgSplineFields.glsl"
+#endif
 #include "../../Weather/SurfaceWeather.glsl"
 
 layout(location = 0) in vec3 inWorldPos;
@@ -19,7 +21,9 @@ layout(location=9) in vec2 inRiverBaseGradient;
 #include "water_surface_params.glsl"
 #include "water_surface.glsl"
 layout(set = 1, binding = 6) uniform sampler2D detailNormalMap;
+#ifndef VANS_NO_PCG
 #include "river_wave_particles.glsl"
+#endif
 
 layout(location = 0) out vec4 outWaterNormal;
 layout(location = 1) out vec4 outWaterScatterThickness;
@@ -102,7 +106,11 @@ void main()
     vec3 geometryNormal=cross(dFdx(inWorldPos),dFdy(inWorldPos));
     geometryNormal*=inversesqrt(max(dot(geometryNormal,geometryNormal),1e-20));
     if(dot(geometryNormal,viewDirection)<0.0)geometryNormal=-geometryNormal;
+#ifdef VANS_NO_PCG
+    const vec3 blend=vec3(0);
+#else
     vec3 blend=PcgWaterBlend(inWorldXZ);
+#endif
     float riverWeight=blend.x;
     vec3 dx=vec3(1,0,0),dz=vec3(0,0,1);
     if(riverWeight<1)
@@ -121,6 +129,7 @@ void main()
         }
     }
     float riverHeight;vec2 velocity=vec2(0);vec4 properties=vec4(0);
+#ifndef VANS_NO_PCG
     if(riverWeight>0 && PcgRiverSurface(inWorldXZ,riverHeight,velocity))
     {
         properties=PcgRiverProperties(inWorldXZ);
@@ -136,6 +145,7 @@ void main()
         dx=mix(dx,river.dPdx,riverWeight)+inTransitionDelta*blend.y;
         dz=mix(dz,river.dPdz,riverWeight)+inTransitionDelta*blend.z;
     }
+#endif
     vec3 base=normalize(cross(dz,dx));
     vec2 detail=WaterDetailSlope(worldDx,worldDy,velocity,riverWeight,properties);
     if(riverWeight>0 && riverWeight<1)

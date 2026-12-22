@@ -8,15 +8,18 @@ namespace VansGraphics
 	enum class VansRenderPassCondition
 	{
 		Always,
-		RayTracingGI,
+		RayTracingGI, SSGI, SSR,
 		HasPunctualShadowJobs,
 		HasWater,
+		TerrainEnabled,
+		VegetationEnabled,
         HasHair,
 		HasDecal,
 		HasForwardOpaquePreAtmosphere,
 		HasRainPrecipitation,
 		UsesDirectTransparency,
-		UsesUnifiedTransparency
+		UsesUnifiedTransparency,
+		PhysicalSky
 	};
 
 	namespace VansRenderPassNames

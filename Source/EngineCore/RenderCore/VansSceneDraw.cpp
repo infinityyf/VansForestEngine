@@ -604,7 +604,7 @@ bool VansGraphics::VansScene::QueryTransparencyCaptureInput(std::uint32_t width,
         if (!IsRenderNodeEnabledForCurrentFrame(node) || !ShouldDrawMainCameraNode(node)) continue;
         std::uint32_t triangles = 0u;
         if (!CaptureTriangleCount(*node, triangles, error)) return false;
-        if (triangles && nodes==&m_HairRenderNodes && GetEnvironmentSettings().volumetricClouds.enabled)
+        if (triangles && nodes==&m_HairRenderNodes && m_VolumetricCloudSystem && GetEnvironmentSettings().volumetricClouds.enabled)
         {
             // 当前前缀适配器只证明内建相同几何/coverage/BSDF；自定义导出不得被静默替换。
             struct RequiredHairPass { const char* pass; const char* shader; };
@@ -719,8 +719,8 @@ bool VansGraphics::VansScene::QueryTransparencyCaptureInput(std::uint32_t width,
         std::uint64_t(primitiveCount)+VansRainRenderSystem::SourcePrimitiveCount>UINT32_MAX))
     { error="Rain source owner or global primitive identity range is unavailable";return false; }
     auto candidate = VansTransparencyCaptureWorkload::Build(width,height,std::move(footprints),error,
-        GetEnvironmentSettings().volumetricClouds.enabled,
-        GetEnvironmentSettings().volumetricClouds.enabled && hairPrimitives,rainKernelSources, &workload,m_ParticleRenderSystem.MotionResourceBytesPerSlot());
+        m_VolumetricCloudSystem && GetEnvironmentSettings().volumetricClouds.enabled,
+        m_VolumetricCloudSystem && GetEnvironmentSettings().volumetricClouds.enabled && hairPrimitives,rainKernelSources, &workload,m_ParticleRenderSystem.MotionResourceBytesPerSlot());
     if (!candidate) return false;
 
     if (candidate->RequiresRadianceQueries())
@@ -864,8 +864,10 @@ void VansGraphics::VansScene::PrewarmDeferredShading(VkDevice& device, GlobalSta
     m_DeferredNode->PrewarmDrawPipeline(device, state, &build[0], VansPass::DEFERRED);
     m_DeferredNode->PrewarmDrawPipeline(device, state, &build[1], VansPass::THIN);
     // 较短的程序在渲染线程取得本地强引用，与后台主光照编译重叠。
+#ifndef FOREST_SHIPPING
     if (m_RuntimeResourceDevice && m_RuntimeResourceDevice->SupportsRayTracing())
         m_DeferredNode->PrewarmDrawPipeline(device, state, nullptr, VansPass::PROBE_VIEW);
+#endif
 }
 
 void VansGraphics::VansScene::DeferredShading(VansVKCommandBuffer& cmd, GlobalStateData state)

@@ -10,7 +10,7 @@ bool VansSceneRenderPreparationExecutor::PrepareAfterSceneContentLoaded(VansScen
 {
 	if (!scene.PrepareImpactDecalPools()) return false;
 	if (!scene.PrepareCombatSurfaces(device)) return false;
-	scene.PrepareMaterialResources(device.GetLogicDevice(), device.GetMaintenanceGraphicsCommandBuffer());
+	scene.PrepareMaterialResources(device.GetLogicDevice(), device.GetMaintenanceGraphicsCommandBuffer(), device.GetConfiguredFramesInFlight());
 
 	device.PrepareInstanceTransformData();
 	scene.CreateGlobalDescriptorSet(device.GetLogicDevice());

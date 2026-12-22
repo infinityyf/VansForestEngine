@@ -237,7 +237,7 @@ void main()
                         ++allocatedSlots;
                         queueStates[0].values[chosen]=GIProbeState(vec4(0),vec4(0),uvec4(0));
                         queueControls[0].values[chosen]=GIProbeQueueControl(uvec4(0),uvec4(0u,0u,frame,frame),uvec4(frame,0,0,frame));
-                        queueIdentities[0].values[chosen]=GIProbeGeometryIdentity(vec4(0),vec4(0),uvec4(0));
+                        queueIdentities[0].values[chosen]=GIProbeGeometryIdentity(vec4(0),vec4(0),uvec4(0),uvec4[2](uvec4(0),uvec4(0)));
                     }
                 }
                 // Publish the lane0 counters before any lane evaluates whether

@@ -19,18 +19,18 @@ namespace VansGraphics
 	{
 		float   m_ExposureCompensation = 0.0f;
 		int32_t m_EnablePostProcess = 1;
-		float   _pad1 = 0.0f;
-		float   _pad2 = 0.0f;
+		float   m_RefractionTime = 0.0f;
+		float   m_RefractionFocalScale = 0.0f;
 
 		float   m_BloomIntensity = 0.12f;
 		float   m_BloomScatter = 0.7f;
-		float   _pad3 = 0.0f;
-		float   _pad4 = 0.0f;
+		float   m_RefractionLeft = 0.0f;
+		float   m_RefractionTop = 0.0f;
 
 		int32_t m_ToneMapperType = 1;
 		float   m_WhitePoint = 11.2f;
-		float   _pad5 = 0.0f;
-		float   _pad6 = 0.0f;
+		float   m_RefractionRight = 0.0f;
+		float   m_RefractionBottom = 0.0f;
 
 		int32_t m_EnableColorGrading = 1;
 		float   m_Contrast = 1.0f;

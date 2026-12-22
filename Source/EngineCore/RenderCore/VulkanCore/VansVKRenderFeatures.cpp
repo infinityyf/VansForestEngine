@@ -1,4 +1,5 @@
 #include "VansVKDevice.h"
+#include "../VansRenderDiagnostics.h"
 #include "../../../../EngineAssets/Shaders/SSGI/SSGIReconstructSplitPolicy.h"
 
 #include "VansVKDescriptorManager.h"
@@ -88,12 +89,13 @@ namespace VansGraphics
         if(!raw)return;
         const auto globalLayout=m_Scene->GetGlobalDescriptorSetLayout();
         const auto globalSet=m_Scene->GetGlobalDescriptorSet();
-        if(ssgi.directional && !ssgi.partitioned)
+        if(!ssgi.partitioned)
         {
-            auto* current=m_SSGI.GetImage(ssgi.ProbeHistoryImage(ssgi.history.WriteIndex()));
+            const auto write=ssgi.history.WriteIndex();
+        auto* current=ssgi.GetImage(ssgi.directional ? ssgi.ProbeHistoryImage(write) : ssgi.ClipmapDirectionImage(write^1u));
             auto* descriptors=VansVKDescriptorManager::GetInstance();
             descriptors->BeginDescriptorUpdate();
-            descriptors->WriteImageDescriptor(ssgi.sets[slot],SSGI_BINDING_PROBE_CACHE_RADIANCE,
+            descriptors->WriteImageDescriptor(ssgi.sets[slot],ssgi.directional ? SSGI_BINDING_PROBE_CACHE_RADIANCE : PassBinding::TEXTURE_2,
                 VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,{{current->GetSampler(),current->GetImageView(),VK_IMAGE_LAYOUT_GENERAL}});
             descriptors->CommitDescriptorUpdates();
         }
@@ -228,7 +230,7 @@ namespace VansGraphics
     void VansVKDevice::FilterClipmapSSGIDirections(VansVKCommandBuffer& command)
     {
         if(m_SSGI.directional)return;
-        auto* output=m_SSGI.GetImage(VansVKSSGI::Image::ClipmapFilteredDirections);
+        auto* output=m_SSGI.GetImage(VansVKSSGI::ClipmapDirectionImage(m_SSGI.history.WriteIndex()^1u));
         if(!output || !m_SSGI.clipmapFilterShader || !m_SSGI.clipmapFilterLayout)
             throw std::logic_error("Clipmap SSGI directional filter is incomplete");
         const auto extent=output->GetImageDimension();
@@ -239,32 +241,13 @@ namespace VansGraphics
     }
 
 	void VansVKDevice::TemporalFilterSSGI(VansRenderPassManager* renderPassManager, VansVKCommandBuffer& computeCmd)
-
 	{
-
-
 		uint32_t writeIdx = m_SSGI.history.WriteIndex();
-
-
-
-
-
 		computeCmd.EnsureComputeShader(*m_SSGI.temporalShader, { m_Scene->GetGlobalDescriptorSetLayout(), m_SSGI.temporalLayout });
-
 		computeCmd.DispatchCompute(*m_SSGI.temporalShader, (m_RenderWidth + 7) / 8, (m_RenderHeight + 7) / 8, 1,
 			{ m_Scene->GetGlobalDescriptorSet(), m_SSGI.temporalSets[2u * GetFrameResourceSlot() + writeIdx] });
         m_RecordedGIConsumerWork.ssgi.temporalPixels += uint64_t(m_RenderWidth) * m_RenderHeight;
-
 	}
-
-
-
-
-
-
-
-
-
 
     void VansVKDevice::UpdateGIReceiverDescriptorSet()
     {
@@ -314,7 +297,6 @@ namespace VansGraphics
     }
 
 	void VansVKDevice::UpdateGIDataDescriptorSets(VansRenderPassManager* renderPassManager)
-
 	{
 		const VansFrameResourceSelection frameResources = GetCurrentFrameResourceSelection();
 		const uint32_t frameSlot = frameResources.frameSlot;
@@ -339,207 +321,68 @@ namespace VansGraphics
 		const bool resetReceiverHistory = std::none_of(
 			m_GIDataDescSetGeneration.begin(), m_GIDataDescSetGeneration.end(),
 			[this](uint64_t generation) { return IsFeatureDescriptorCurrent(generation); });
-
 		VansVKImage& skyDiffuse = diffuseIrradiance->GetImage();
         auto& ssgiSky=m_SSGI.directional?sky.Radiance()->GetImage():skyDiffuse;
-
-
-
-
 		VansVKImage* ssgiResult = m_SSGI.GetImage(VansVKSSGI::Image::Result);
-
 		const auto giDescriptors = rayTracingContext.BuildGIConsumerDescriptors();
 		auto* hzbResult = GetSceneDepthPyramid();
-
 		VansVKImage* ssgiTemporalA = m_SSGI.GetImage(VansVKSSGI::Image::TemporalA);
-
 		VansVKImage* ssgiTemporalB = m_SSGI.GetImage(VansVKSSGI::Image::TemporalB);
-
-
-
 		VansVKImage* ssgiSurfaceHistoryA = m_SSGI.GetImage(VansVKSSGI::Image::SurfaceHistoryA);
-
 		VansVKImage* ssgiSurfaceHistoryB = m_SSGI.GetImage(VansVKSSGI::Image::SurfaceHistoryB);
-
 		VansVKImage* ssgiFilterResult = m_SSGI.RecordedLightingImage();
 		VansVKImage* ssgiProbeCacheRadiance = m_SSGI.GetImage(
             m_SSGI.partitioned?VansVKSSGI::Image::PartitionRadiance:
                 m_SSGI.directional?VansVKSSGI::Image::ProbeCacheRadiance:VansVKSSGI::Image::ClipmapBaseline);
 		VansVKImage* ssgiProbeCacheSurface = m_SSGI.GetImage(
 			VansVKSSGI::Image::ProbeCacheSurface);
-
-
-
 		if (m_SSGI.probeCacheSets.size() < 2u * VansCommandRecordingConfig::MaximumFramesInFlight ||
 			m_SSGI.temporalSets.size() < 2u * VansCommandRecordingConfig::MaximumFramesInFlight ||
 			m_SSGI.sets.size() != VansCommandRecordingConfig::MaximumFramesInFlight ||
             (receiver.enabled && receiver.sets.size() != VansCommandRecordingConfig::MaximumFramesInFlight) ||
             ssgiResult == nullptr || !giDescriptors || hzbResult == nullptr || ssgiTemporalA == nullptr || ssgiTemporalB == nullptr ||
-
 			ssgiFilterResult == nullptr ||
 			ssgiProbeCacheRadiance == nullptr || ssgiProbeCacheSurface == nullptr ||
 			ssgiSurfaceHistoryA == nullptr || ssgiSurfaceHistoryB == nullptr)
-
 		{
-
 			return;
-
 		}
-		const VkDescriptorSet ssgiSet = m_SSGI.sets[frameSlot];
-
-
-
-		VansVKDescriptorManager::GetInstance()->BeginDescriptorUpdate();
-
-		VansVKDescriptorManager::GetInstance()->WriteBufferDescriptor(ssgiSet, PassBinding::CBUFFER_6, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, {
-
-					{
-
-						m_SSGI.params.GetNativeBuffer(),
-
-						0,
-
-						m_SSGI.params.GetBufferSize()
-
-					}
-
-				}, 0);
-
-
-
-		auto& normal = renderPassManager->GetNormal(gbufferTargetSlot);
-
-		auto& depth = renderPassManager->GetDepth(gbufferTargetSlot);
-
-		auto& diffuseExitantRadianceHistory = renderPassManager->GetDiffuseExitantRadianceHistory();
-
-		auto& positionGbuffer = renderPassManager->GetGbuffer2(gbufferTargetSlot);
-
-		auto& materialGbuffer = renderPassManager->GetGbuffer1(gbufferTargetSlot);
-
-		VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(ssgiSet, PassBinding::TEXTURE_0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, {
-
-					{
-
-						normal.GetSampler(),
-
-						normal.GetImageView(),
-
-						VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-
-					}
-
-				}, 0);
-
-        if(m_SSGI.directional)
-            VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(ssgiSet,PassBinding::TEXTURE_1,
-                VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,{{depth.GetSampler(),depth.GetImageView(),VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL}});
-
-        if(!m_SSGI.directional)
-        {
-            auto* filtered=m_SSGI.GetImage(VansVKSSGI::Image::ClipmapFilteredDirections);
-            VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(ssgiSet,PassBinding::TEXTURE_2,
-                VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,{{filtered->GetSampler(),filtered->GetImageView(),VK_IMAGE_LAYOUT_GENERAL}});
-        }
-
-		VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(ssgiSet, PassBinding::TEXTURE_3, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, {
-
-					{
-
-						positionGbuffer.GetSampler(),
-
-						positionGbuffer.GetImageView(),
-
-						VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-
-					}
-
-				}, 0);
-
-		VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(ssgiSet, PassBinding::TEXTURE_4, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, {
-
-					{
-
-						ssgiSky.GetSampler(),
-
-						ssgiSky.GetImageView(),
-
-						VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-
-					}
-
-				}, 0);
-
-
-
-		VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(ssgiSet, PassBinding::UAV_IMAGE_4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, {
-
-					{
-
-						ssgiResult->GetSampler(),
-
-						ssgiResult->GetImageView(),
-
-						VK_IMAGE_LAYOUT_GENERAL
-
-					}
-
-				}, 0);
-
-
-
-        if(m_SSGI.directional)
-            VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(ssgiSet,PassBinding::TEXTURE_10,
-                VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,{{hzbResult->GetSampler(),hzbResult->GetImageView(),VK_IMAGE_LAYOUT_GENERAL}});
-
-		VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(ssgiSet, PassBinding::TEXTURE_11, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, {
-
-					{
-
-						materialGbuffer.GetSampler(),
-
-						materialGbuffer.GetImageView(),
-
-						VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL
-
-					}
-
-				}, 0);
-
-		VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(
-			ssgiSet,
-			SSGI_BINDING_GI_IRRADIANCE,
-			VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-			giDescriptors->irradiance,
-			0);
-		VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(
-			ssgiSet,
-			SSGI_BINDING_GI_VISIBILITY,
-			VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-			giDescriptors->visibility,
-			0);
-		VansVKDescriptorManager::GetInstance()->WriteBufferDescriptor(
-			ssgiSet,
-			SSGI_BINDING_GI_PROBE_STATE,
-			VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-			giDescriptors->probeState,
-			0);
-		VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(
-			ssgiSet,
-			SSGI_BINDING_PROBE_CACHE_RADIANCE,
-			VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-			{{ ssgiProbeCacheRadiance->GetSampler(), ssgiProbeCacheRadiance->GetImageView(), VK_IMAGE_LAYOUT_GENERAL }},
-			0);
-		VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(
-			ssgiSet,
-			SSGI_BINDING_PROBE_CACHE_SURFACE,
-			VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-			{{ ssgiProbeCacheSurface->GetSampler(), ssgiProbeCacheSurface->GetImageView(), VK_IMAGE_LAYOUT_GENERAL }},
-			0);
-
-        VansVKDescriptorManager::GetInstance()->WriteBufferDescriptor(ssgiSet, 28u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-            {{m_SSGI.temporalParams[frameSlot].GetNativeBuffer(), 0, m_SSGI.temporalParams[frameSlot].GetBufferSize()}});
+        const VkDescriptorSet ssgiSet = m_SSGI.sets[frameSlot];
         auto* descriptorManager = VansVKDescriptorManager::GetInstance();
+        auto& normal = renderPassManager->GetNormal(gbufferTargetSlot);
+        auto& depth = renderPassManager->GetDepth(gbufferTargetSlot);
+        auto& diffuseExitantRadianceHistory = renderPassManager->GetDiffuseExitantRadianceHistory();
+        auto& positionGbuffer = renderPassManager->GetGbuffer2(gbufferTargetSlot);
+        auto& materialGbuffer = renderPassManager->GetGbuffer1(gbufferTargetSlot);
+        const auto sampled = [&](uint32_t binding, VansVKImage& image, VkImageLayout layout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL)
+        {
+            descriptorManager->WriteImageDescriptor(ssgiSet, binding, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+                {{image.GetSampler(), image.GetImageView(), layout}}, 0);
+        };
+        descriptorManager->BeginDescriptorUpdate();
+        descriptorManager->WriteBufferDescriptor(ssgiSet, PassBinding::CBUFFER_6, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            {{m_SSGI.params.GetNativeBuffer(), 0, m_SSGI.params.GetBufferSize()}}, 0);
+        sampled(PassBinding::TEXTURE_0, normal);
+        if(m_SSGI.directional)
+        {
+            sampled(PassBinding::TEXTURE_1, depth, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+            sampled(PassBinding::TEXTURE_10, *hzbResult, VK_IMAGE_LAYOUT_GENERAL);
+        }
+        sampled(PassBinding::TEXTURE_3, positionGbuffer);
+        sampled(PassBinding::TEXTURE_4, ssgiSky);
+        sampled(PassBinding::TEXTURE_11, materialGbuffer);
+        descriptorManager->WriteImageDescriptor(ssgiSet, PassBinding::UAV_IMAGE_4, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
+            {{ssgiResult->GetSampler(), ssgiResult->GetImageView(), VK_IMAGE_LAYOUT_GENERAL}}, 0);
+        descriptorManager->WriteImageDescriptor(ssgiSet, SSGI_BINDING_GI_IRRADIANCE,
+            VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, giDescriptors->irradiance, 0);
+        descriptorManager->WriteImageDescriptor(ssgiSet, SSGI_BINDING_GI_VISIBILITY,
+            VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, giDescriptors->visibility, 0);
+        descriptorManager->WriteBufferDescriptor(ssgiSet, SSGI_BINDING_GI_PROBE_STATE,
+            VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, giDescriptors->probeState, 0);
+        sampled(SSGI_BINDING_PROBE_CACHE_RADIANCE, *ssgiProbeCacheRadiance, VK_IMAGE_LAYOUT_GENERAL);
+        sampled(SSGI_BINDING_PROBE_CACHE_SURFACE, *ssgiProbeCacheSurface, VK_IMAGE_LAYOUT_GENERAL);
+        descriptorManager->WriteBufferDescriptor(ssgiSet, 28u, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+            {{m_SSGI.temporalParams[frameSlot].GetNativeBuffer(), 0, m_SSGI.temporalParams[frameSlot].GetBufferSize()}});
         if(m_SSGI.directional)
         {
             const auto& stats=m_SSGI.directionalStats[frameSlot];
@@ -579,8 +422,7 @@ namespace VansGraphics
                 30u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, {biasInfo});
         if (resetReceiverHistory)
             receiver.state.frame = 0; // Only a resource generation change resets GI history.
-
-        VansVKDescriptorManager::GetInstance()->WriteBufferDescriptor(ssgiSet,
+        descriptorManager->WriteBufferDescriptor(ssgiSet,
             25u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, giDescriptors->layout);
 		auto& motionVector = renderPassManager->GetMotionVector(gbufferTargetSlot);
 		for (uint32_t setIndex = 2u * frameSlot; setIndex < 2u * (frameSlot + 1u); ++setIndex)
@@ -609,9 +451,12 @@ namespace VansGraphics
                 descriptorManager->WriteImageDescriptor(probeCacheSet,SSGI_PROBE_CACHE_BINDING_DIRECTIONS_HISTORY,
                     VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,{{previousDirections->GetSampler(),previousDirections->GetImageView(),VK_IMAGE_LAYOUT_GENERAL}});
                 const auto filterSet=m_SSGI.clipmapFilterSets.at(2u*frameSlot+historyWrite);
-                const auto& statistics=m_SSGI.clipmapStats[frameSlot];
-                descriptorManager->WriteBufferDescriptor(probeCacheSet,SSGI_CLIPMAP_STATISTICS_BINDING,
-                    VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,{{statistics.GetNativeBuffer(),0,statistics.GetBufferSize()}});
+                if(kRenderDiagnostics)
+                {
+                    const auto& statistics=m_SSGI.clipmapStats[frameSlot];
+                    descriptorManager->WriteBufferDescriptor(probeCacheSet,SSGI_CLIPMAP_STATISTICS_BINDING,
+                        VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,{{statistics.GetNativeBuffer(),0,statistics.GetBufferSize()}});
+                }
                 VansVKImage* sources[]={directions,ssgiProbeCacheRadiance,ssgiProbeCacheSurface,
                     &positionGbuffer,&normal,&materialGbuffer};
                 for(uint32_t binding=0;binding<6u;++binding)
@@ -620,142 +465,109 @@ namespace VansGraphics
                     descriptorManager->WriteImageDescriptor(filterSet,binding,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                         {{source->GetSampler(),source->GetImageView(),binding<3u?VK_IMAGE_LAYOUT_GENERAL:VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}});
                 }
-                auto* filtered=m_SSGI.GetImage(VansVKSSGI::Image::ClipmapFilteredDirections);
                 descriptorManager->WriteImageDescriptor(filterSet,6u,VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
-                    {{filtered->GetSampler(),filtered->GetImageView(),VK_IMAGE_LAYOUT_GENERAL}});
+                    {{previousDirections->GetSampler(),previousDirections->GetImageView(),VK_IMAGE_LAYOUT_GENERAL}});
                 descriptorManager->WriteBufferDescriptor(filterSet,7u,VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
                     {{m_SSGI.params.GetNativeBuffer(),0,m_SSGI.params.GetBufferSize()}});
             }
-            VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(
+            descriptorManager->WriteImageDescriptor(
                 probeCacheSet, SSGI_PROBE_CACHE_BINDING_NORMAL,
                 VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                 {{ normal.GetSampler(), normal.GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL }}, 0);
-            VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(
+            descriptorManager->WriteImageDescriptor(
                 probeCacheSet, SSGI_PROBE_CACHE_BINDING_DEPTH,
                 VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                 {{ depth.GetSampler(), depth.GetImageView(), VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL }}, 0);
-            VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(
+            descriptorManager->WriteImageDescriptor(
                 probeCacheSet, SSGI_PROBE_CACHE_BINDING_POSITION,
                 VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                 {{ positionGbuffer.GetSampler(), positionGbuffer.GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL }}, 0);
-            VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(
+            descriptorManager->WriteImageDescriptor(
                 probeCacheSet, SSGI_PROBE_CACHE_BINDING_MATERIAL,
                 VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                 {{ materialGbuffer.GetSampler(), materialGbuffer.GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL }}, 0);
-            VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(
+            descriptorManager->WriteImageDescriptor(
                 probeCacheSet, SSGI_PROBE_CACHE_BINDING_SKY_DIFFUSE,
                 VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                 {{ ssgiSky.GetSampler(), ssgiSky.GetImageView(),
                 VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL }}, 0);
-            VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(
+            descriptorManager->WriteImageDescriptor(
                 probeCacheSet, SSGI_PROBE_CACHE_BINDING_OUTPUT_RADIANCE,
                 VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
                 {{ cacheOutput->GetSampler(), cacheOutput->GetImageView(), VK_IMAGE_LAYOUT_GENERAL }}, 0);
-            VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(
+            descriptorManager->WriteImageDescriptor(
                 probeCacheSet, SSGI_PROBE_CACHE_BINDING_OUTPUT_SURFACE,
                 VK_DESCRIPTOR_TYPE_STORAGE_IMAGE,
                 {{ ssgiProbeCacheSurface->GetSampler(), ssgiProbeCacheSurface->GetImageView(), VK_IMAGE_LAYOUT_GENERAL }}, 0);
-            VansVKDescriptorManager::GetInstance()->WriteBufferDescriptor(
+            descriptorManager->WriteBufferDescriptor(
                 probeCacheSet, SSGI_PROBE_CACHE_BINDING_INFO_UBO,
                 VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
                 {{ m_SSGI.params.GetNativeBuffer(), 0, m_SSGI.params.GetBufferSize() }}, 0);
-            VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(
+            descriptorManager->WriteImageDescriptor(
                 probeCacheSet, SSGI_PROBE_CACHE_BINDING_SCREEN_IRRADIANCE,
                 VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, giDescriptors->irradiance, 0);
-            VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(
+            descriptorManager->WriteImageDescriptor(
                 probeCacheSet, SSGI_PROBE_CACHE_BINDING_GI_VISIBILITY,
                 VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, giDescriptors->visibility, 0);
             // New shader path indexes the eight state buffers through one native
             // descriptor array, removing an eight-way switch from every probe tap.
-            VansVKDescriptorManager::GetInstance()->WriteBufferDescriptor(
+            descriptorManager->WriteBufferDescriptor(
                 probeCacheSet,
                 SSGI_PROBE_CACHE_BINDING_GI_PROBE_STATE,
                 VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
                 giDescriptors->probeState,
                 0);
-            VansVKDescriptorManager::GetInstance()->WriteBufferDescriptor(probeCacheSet,
+            descriptorManager->WriteBufferDescriptor(probeCacheSet,
                 20u, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, giDescriptors->layout);
-            VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(
+            descriptorManager->WriteImageDescriptor(
                 probeCacheSet,
                 SSGI_PROBE_CACHE_BINDING_COLOR,
                 VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                 {{ diffuseExitantRadianceHistory.GetSampler(), diffuseExitantRadianceHistory.GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL }},
                 0);
-            VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(
+            descriptorManager->WriteImageDescriptor(
                 probeCacheSet,
                 SSGI_PROBE_CACHE_BINDING_HIZ_DEPTH,
                 VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
                 {{ hzbResult->GetSampler(), hzbResult->GetImageView(), VK_IMAGE_LAYOUT_GENERAL }},
                 0);
-
             VansVKImage* historySurface = historyWrite == 0u ? ssgiSurfaceHistoryB : ssgiSurfaceHistoryA;
-            VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(probeCacheSet, SSGI_PROBE_CACHE_BINDING_HISTORY_SURFACE,
+            descriptorManager->WriteImageDescriptor(probeCacheSet, SSGI_PROBE_CACHE_BINDING_HISTORY_SURFACE,
                 VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, {{historySurface->GetSampler(), historySurface->GetImageView(), VK_IMAGE_LAYOUT_GENERAL}});
-            VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(probeCacheSet, SSGI_PROBE_CACHE_BINDING_MOTION_VECTOR,
+            descriptorManager->WriteImageDescriptor(probeCacheSet, SSGI_PROBE_CACHE_BINDING_MOTION_VECTOR,
                 VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, {{motionVector.GetSampler(), motionVector.GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}});
-            VansVKDescriptorManager::GetInstance()->WriteBufferDescriptor(probeCacheSet, SSGI_PROBE_CACHE_BINDING_HISTORY_INFO,
+            descriptorManager->WriteBufferDescriptor(probeCacheSet, SSGI_PROBE_CACHE_BINDING_HISTORY_INFO,
 				VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, {{m_SSGI.temporalParams[frameSlot].GetNativeBuffer(), 0,
 					m_SSGI.temporalParams[frameSlot].GetBufferSize()}});
         }
-
-		VansVKDescriptorManager::GetInstance()->CommitDescriptorUpdates();
-
-
-
-
-
-		VansVKDescriptorManager::GetInstance()->BeginDescriptorUpdate();
-		VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(m_SSGI.temporalSets[2u * frameSlot], SSGITemporalPassBinding::SSGI_TEMPORAL_BINDING_POSITION, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, { { positionGbuffer.GetSampler(), positionGbuffer.GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } }, 0);
-
-		VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(m_SSGI.temporalSets[2u * frameSlot], SSGITemporalPassBinding::SSGI_TEMPORAL_BINDING_MOTION_VECTOR, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, { { motionVector.GetSampler(), motionVector.GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } }, 0);
-
-		VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(m_SSGI.temporalSets[2u * frameSlot], SSGITemporalPassBinding::SSGI_TEMPORAL_BINDING_HISTORY_GI, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, { { ssgiTemporalB->GetSampler(), ssgiTemporalB->GetImageView(), VK_IMAGE_LAYOUT_GENERAL } }, 0);
-
-		VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(m_SSGI.temporalSets[2u * frameSlot], SSGITemporalPassBinding::SSGI_TEMPORAL_BINDING_CURRENT_GI, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, { { ssgiResult->GetSampler(), ssgiResult->GetImageView(), VK_IMAGE_LAYOUT_GENERAL } }, 0);
-
-		VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(m_SSGI.temporalSets[2u * frameSlot], SSGITemporalPassBinding::SSGI_TEMPORAL_BINDING_ACCUMULATED_GI, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, { { ssgiTemporalA->GetSampler(), ssgiTemporalA->GetImageView(), VK_IMAGE_LAYOUT_GENERAL } }, 0);
-
-		VansVKDescriptorManager::GetInstance()->WriteBufferDescriptor(m_SSGI.temporalSets[2u * frameSlot], SSGITemporalPassBinding::SSGI_TEMPORAL_BINDING_INFO_UBO, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, { { m_SSGI.temporalParams[frameSlot].GetNativeBuffer(), 0, m_SSGI.temporalParams[frameSlot].GetBufferSize() } }, 0);
-		VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(m_SSGI.temporalSets[2u * frameSlot], SSGITemporalPassBinding::SSGI_TEMPORAL_BINDING_HISTORY_SURFACE, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, { { ssgiSurfaceHistoryB->GetSampler(), ssgiSurfaceHistoryB->GetImageView(), VK_IMAGE_LAYOUT_GENERAL } }, 0);
-		VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(m_SSGI.temporalSets[2u * frameSlot], SSGITemporalPassBinding::SSGI_TEMPORAL_BINDING_CURRENT_NORMAL, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, { { normal.GetSampler(), normal.GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } }, 0);
-		VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(m_SSGI.temporalSets[2u * frameSlot], SSGITemporalPassBinding::SSGI_TEMPORAL_BINDING_CURRENT_MATERIAL, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, { { materialGbuffer.GetSampler(), materialGbuffer.GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } }, 0);
-		VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(m_SSGI.temporalSets[2u * frameSlot], SSGITemporalPassBinding::SSGI_TEMPORAL_BINDING_OUTPUT_SURFACE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, { { ssgiSurfaceHistoryA->GetSampler(), ssgiSurfaceHistoryA->GetImageView(), VK_IMAGE_LAYOUT_GENERAL } }, 0);
-
-		VansVKDescriptorManager::GetInstance()->CommitDescriptorUpdates();
-
-
-
-		VansVKDescriptorManager::GetInstance()->BeginDescriptorUpdate();
-
-		VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(m_SSGI.temporalSets[2u * frameSlot + 1u], SSGITemporalPassBinding::SSGI_TEMPORAL_BINDING_POSITION, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, { { positionGbuffer.GetSampler(), positionGbuffer.GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } }, 0);
-
-		VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(m_SSGI.temporalSets[2u * frameSlot + 1u], SSGITemporalPassBinding::SSGI_TEMPORAL_BINDING_MOTION_VECTOR, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, { { motionVector.GetSampler(), motionVector.GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } }, 0);
-
-		VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(m_SSGI.temporalSets[2u * frameSlot + 1u], SSGITemporalPassBinding::SSGI_TEMPORAL_BINDING_HISTORY_GI, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, { { ssgiTemporalA->GetSampler(), ssgiTemporalA->GetImageView(), VK_IMAGE_LAYOUT_GENERAL } }, 0);
-
-		VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(m_SSGI.temporalSets[2u * frameSlot + 1u], SSGITemporalPassBinding::SSGI_TEMPORAL_BINDING_CURRENT_GI, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, { { ssgiResult->GetSampler(), ssgiResult->GetImageView(), VK_IMAGE_LAYOUT_GENERAL } }, 0);
-
-		VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(m_SSGI.temporalSets[2u * frameSlot + 1u], SSGITemporalPassBinding::SSGI_TEMPORAL_BINDING_ACCUMULATED_GI, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, { { ssgiTemporalB->GetSampler(), ssgiTemporalB->GetImageView(), VK_IMAGE_LAYOUT_GENERAL } }, 0);
-
-		VansVKDescriptorManager::GetInstance()->WriteBufferDescriptor(m_SSGI.temporalSets[2u * frameSlot + 1u], SSGITemporalPassBinding::SSGI_TEMPORAL_BINDING_INFO_UBO, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, { { m_SSGI.temporalParams[frameSlot].GetNativeBuffer(), 0, m_SSGI.temporalParams[frameSlot].GetBufferSize() } }, 0);
-		VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(m_SSGI.temporalSets[2u * frameSlot + 1u], SSGITemporalPassBinding::SSGI_TEMPORAL_BINDING_HISTORY_SURFACE, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, { { ssgiSurfaceHistoryA->GetSampler(), ssgiSurfaceHistoryA->GetImageView(), VK_IMAGE_LAYOUT_GENERAL } }, 0);
-		VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(m_SSGI.temporalSets[2u * frameSlot + 1u], SSGITemporalPassBinding::SSGI_TEMPORAL_BINDING_CURRENT_NORMAL, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, { { normal.GetSampler(), normal.GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } }, 0);
-		VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(m_SSGI.temporalSets[2u * frameSlot + 1u], SSGITemporalPassBinding::SSGI_TEMPORAL_BINDING_CURRENT_MATERIAL, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, { { materialGbuffer.GetSampler(), materialGbuffer.GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL } }, 0);
-		VansVKDescriptorManager::GetInstance()->WriteImageDescriptor(m_SSGI.temporalSets[2u * frameSlot + 1u], SSGITemporalPassBinding::SSGI_TEMPORAL_BINDING_OUTPUT_SURFACE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, { { ssgiSurfaceHistoryB->GetSampler(), ssgiSurfaceHistoryB->GetImageView(), VK_IMAGE_LAYOUT_GENERAL } }, 0);
-
-		VansVKDescriptorManager::GetInstance()->CommitDescriptorUpdates();
-
-
-
+		descriptorManager->CommitDescriptorUpdates();
+        using Temporal = SSGITemporalPassBinding;
+        const auto& params = m_SSGI.temporalParams[frameSlot];
+        for (unsigned parity = 0; parity < 2; ++parity)
+        {
+            const VkDescriptorSet set = m_SSGI.temporalSets[2u * frameSlot + parity];
+            const auto bind = [&](uint32_t binding, VansVKImage& image, VkImageLayout layout,
+                                  VkDescriptorType type = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER) {
+                descriptorManager->WriteImageDescriptor(set, binding, type, {{image.GetSampler(), image.GetImageView(), layout}}, 0);
+            };
+            descriptorManager->BeginDescriptorUpdate();
+            bind(Temporal::SSGI_TEMPORAL_BINDING_POSITION, positionGbuffer, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            bind(Temporal::SSGI_TEMPORAL_BINDING_MOTION_VECTOR, motionVector, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            bind(Temporal::SSGI_TEMPORAL_BINDING_HISTORY_GI, *(parity ? ssgiTemporalA : ssgiTemporalB), VK_IMAGE_LAYOUT_GENERAL);
+            bind(Temporal::SSGI_TEMPORAL_BINDING_CURRENT_GI, *ssgiResult, VK_IMAGE_LAYOUT_GENERAL, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+            bind(Temporal::SSGI_TEMPORAL_BINDING_ACCUMULATED_GI, *(parity ? ssgiTemporalB : ssgiTemporalA), VK_IMAGE_LAYOUT_GENERAL, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+            descriptorManager->WriteBufferDescriptor(set, Temporal::SSGI_TEMPORAL_BINDING_INFO_UBO, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+                {{params.GetNativeBuffer(), 0, params.GetBufferSize()}}, 0);
+            bind(Temporal::SSGI_TEMPORAL_BINDING_HISTORY_SURFACE, *(parity ? ssgiSurfaceHistoryA : ssgiSurfaceHistoryB), VK_IMAGE_LAYOUT_GENERAL);
+            bind(Temporal::SSGI_TEMPORAL_BINDING_CURRENT_NORMAL, normal, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            bind(Temporal::SSGI_TEMPORAL_BINDING_CURRENT_MATERIAL, materialGbuffer, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            bind(Temporal::SSGI_TEMPORAL_BINDING_OUTPUT_SURFACE, *(parity ? ssgiSurfaceHistoryB : ssgiSurfaceHistoryA), VK_IMAGE_LAYOUT_GENERAL, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE);
+            descriptorManager->CommitDescriptorUpdates();
+        }
 		MarkFeatureDescriptorCurrent(m_GIDataDescSetGeneration[frameSlot]);
 		m_GIDataGBufferTargetSlot[frameSlot] = gbufferTargetSlot;
 		m_GIDataReceiverWriteBuffer[frameSlot] = receiverWriteBuffer;
-
 	}
-
-
-
-
 	void VansVKDevice::AtrousFilterSSGI(VansRenderPassManager* renderPassManager, VansVKCommandBuffer& computeCmd)
 	{
 		if (m_SSGI.atrousShader == nullptr ||
@@ -855,7 +667,7 @@ namespace VansGraphics
 	void VansVKDevice::UpdatePunctualShadowDebugPreview(
 		VansRenderPassManager& passes, VansVKCommandBuffer& commands)
 	{
-		if (m_PunctualShadowFrameState.ConsumeDebugPreviewRefreshRequest() &&
+		if (m_StartupResources.features.punctualShadows && m_PunctualShadowFrameState.ConsumeDebugPreviewRefreshRequest() &&
 			m_PunctualShadowPreview.Record(commands, GetFrameResourceSlot(), passes))
 			CurrentFrameContext().punctualShadowDebugPreviewWritten = true;
 	}
@@ -868,7 +680,7 @@ namespace VansGraphics
                 m_Scene->GetGlobalDescriptorSetLayout(), m_Scene->GetGlobalDescriptorSet(),
                 camera ? glm::vec3(camera->GetPosition()) : glm::vec3(0.0f),
                 GetFrameResourceSlot(), GetAmbientSkyCacheDebugMode(), m_AsyncComputeEnabled,
-                !m_SSGI.history.HasHistory()},
+                m_StartupResources.features.ssgi ? !m_SSGI.history.HasHistory() : m_CameraRenderFrameIndex == 0},
             m_RecordedGIConsumerWork.ambientSky);
 	}
 

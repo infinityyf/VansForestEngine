@@ -1359,7 +1359,8 @@ VansSceneAssetDependencyBuildResult VansSceneAssetDependencyBuilder::BuildResour
 	const std::vector<VansAssetGuid>& projectRenderPasses,
 	VansTextureStreamingMode streamingMode,
 	const VansSceneMaterialPlanCandidate* materialCandidate,
-	const VansPcgResourcePlan* vegetationResources)
+	const VansPcgResourcePlan* vegetationResources,
+	bool waterEnabled, bool skinEnabled, bool weatherEnabled)
 {
 	VansSceneAssetDependencyBuildResult result;
 	const VansSerializedValue& sceneDocument = inputDocument;
@@ -2141,7 +2142,7 @@ VansSceneAssetDependencyBuildResult VansSceneAssetDependencyBuilder::BuildResour
 
 	if (builtInAssetDatabase != nullptr)
 	{
-		for (const VansBuiltInAssetEntry& entry : VansBuiltInAssetCatalog::Entries())
+		for (const VansBuiltInAssetEntry& entry : VansBuiltInAssetCatalog::Entries(waterEnabled, skinEnabled, weatherEnabled))
 		{
 			VansAssetGuid guid;
 			if (!VansAssetGuid::TryParse(entry.guid, guid))

@@ -69,7 +69,8 @@ VansSceneContentBuildResult VansSceneContentBuildExecutor::BuildFromPlan(
 				"Project camera lens settings failed: " + cameraSettingsError);
 		}
 	}
-	scene.GetReflectionProbeSystem()->LoadFromSceneConfig(buildPlan.reflectionProbes, sceneSourcePathString, project.root);
+	if (device.GetShaderTarget().lightingFeatures.localReflectionProbe)
+		scene.GetReflectionProbeSystem()->LoadFromSceneConfig(buildPlan.reflectionProbes, sceneSourcePathString, project.root);
 	ApplyGISettings(scene, renderSettings.globalIllumination);
 
 	std::string materialError;
@@ -101,7 +102,8 @@ VansSceneContentBuildResult VansSceneContentBuildExecutor::BuildFromPlan(
 		}
 	}
 
-	if (buildPlan.splines)
+	const auto& features = device.GetShaderTarget().features;
+	if (features.pcg && features.terrain && buildPlan.splines)
 	{
 		std::string error;
 		auto field = Vans::VansPcgSplineFieldStorage::Load(
@@ -110,14 +112,14 @@ VansSceneContentBuildResult VansSceneContentBuildExecutor::BuildFromPlan(
 		if (field) VANS_LOG("[PCG] Loaded baked spline fields.");
 		else field=Vans::VansPcgSplineFieldBuilder::Build(*buildPlan.splines, buildPlan.terrain->asset, {}, error);
 		VansWaterGeometryConfig geometry;
-		if (buildPlan.water)
+		if (features.water && buildPlan.water)
 		{
 			const auto& source=buildPlan.water->geometry;
 			if (source.meshDim) geometry.m_MeshDim=*source.meshDim;
 			if (source.lodCount) geometry.m_LodCount=*source.lodCount;
 			if (source.basePatchSize) geometry.m_BasePatchSize=*source.basePatchSize;
 		}
-		if (!field || (buildPlan.water && !VansWaterGeometryClipmap::ValidateRiverFieldBudget(*field,geometry,error)) ||
+		if (!field || (features.water && buildPlan.water && !VansWaterGeometryClipmap::ValidateRiverFieldBudget(*field,geometry,error)) ||
 			!scene.PublishSplineField(field, error))
 		{
 			VANS_LOG_ERROR("[PCG] Spline field build failed: " << error);
@@ -128,7 +130,7 @@ VansSceneContentBuildResult VansSceneContentBuildExecutor::BuildFromPlan(
 		scene.SetSplineAssetGuid(buildPlan.splineAssetGuid);
 	}
 	std::shared_ptr<const Vans::VansTerrainAsset> effectiveTerrain;
-	if (buildPlan.terrain)
+	if (features.terrain && buildPlan.terrain)
 	{
 		auto terrain = *buildPlan.terrain;
 		if (const auto& field = scene.GetSplineFieldSnapshot()) terrain.asset = field->effectiveTerrain;
@@ -144,10 +146,11 @@ VansSceneContentBuildResult VansSceneContentBuildExecutor::BuildFromPlan(
 	}
 
 	// 空集合不分配植被 GPU 批次，允许随后在编辑器中绑定用户新建的配方。
+	if (features.vegetation)
 	{
 		std::string error;
 		if (!VansSceneEnvironmentNodeBuilder::BuildVegetationNode(scene, nativeDevice,
-			buildPlan.vegetation ? *buildPlan.vegetation : Vans::VansPcgRecipeAsset{}, project.repository, error))
+			features.pcg && buildPlan.vegetation ? *buildPlan.vegetation : Vans::VansPcgRecipeAsset{}, project.repository, error))
 		{
 			VANS_LOG_ERROR("[SceneBuild] Vegetation node build failed: " << error);
 			return failure(
@@ -156,7 +159,7 @@ VansSceneContentBuildResult VansSceneContentBuildExecutor::BuildFromPlan(
 		}
 	}
 
-	if (buildPlan.water)
+	if (features.water && buildPlan.water)
 	{
 		std::string error;
 		if (!VansSceneEnvironmentNodeBuilder::BuildWaterNode(

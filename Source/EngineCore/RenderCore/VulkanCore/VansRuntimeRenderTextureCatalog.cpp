@@ -79,7 +79,7 @@ void VansRuntimeRenderTextureCatalog::Publish(
         auto& info = entry.info;
 
         bool changed = !info.generation || entry.epoch != epoch ||
-            entry.source.ownerGeneration != source.ownerGeneration ||
+            entry.source.ownerGeneration != source.ownerGeneration || entry.source.weightedKaris != source.weightedKaris ||
             entry.allocationRevisions.size() != source.images.size();
         entry.allocationRevisions.resize(source.images.size());
         bool initialized = false;
@@ -196,7 +196,7 @@ VansRuntimeRenderTextureCatalog::BrowserSnapshot VansRuntimeRenderTextureCatalog
     return m_Snapshot;
 }
 
-VansVKImage* VansRuntimeRenderTextureCatalog::Resolve(const std::string& key,std::uint64_t generation,std::uint32_t frameSlot,std::uint32_t gbufferSlot,bool previousFrame)
+VansVKImage* VansRuntimeRenderTextureCatalog::Resolve(const std::string& key,std::uint64_t generation,std::uint32_t frameSlot,std::uint32_t gbufferSlot,bool previousFrame,bool* weightedKaris)
 {
     VANS_ASSERT_RENDER_THREAD();
     const auto found = m_Entries.find(key);
@@ -206,6 +206,7 @@ VansVKImage* VansRuntimeRenderTextureCatalog::Resolve(const std::string& key,std
     const auto slot = previousFrame ? source.previousSlot : source.currentSlot != UINT32_MAX ? source.currentSlot :
         source.slots == VansRenderTextureSlotBinding::Single ? 0u : source.slots == VansRenderTextureSlotBinding::GBuffer ? gbufferSlot : frameSlot;
     if (slot >= source.images.size()) return nullptr;
+    if (weightedKaris) *weightedKaris = source.weightedKaris;
     auto* image = source.images[slot];
     return image && image->GetImage() && image->GetImageLayout() != VK_IMAGE_LAYOUT_UNDEFINED ? image : nullptr;
 }

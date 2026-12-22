@@ -19,7 +19,7 @@ namespace VansGraphics
         constexpr std::array<const char*, VansVKSSR::TargetCount> ImageNames = {
             "Runtime.SSR.HitDistance", "Runtime.SSR.Result",
             "Runtime.SSR.AA.ResultA", "Runtime.SSR.AA.ResultB",
-            "Runtime.SSR.AA.SurfaceA", "Runtime.SSR.AA.SurfaceB", "Runtime.SSR.AA.Result"
+            "Runtime.SSR.AA.SurfaceA", "Runtime.SSR.AA.SurfaceB"
         };
     }
 
@@ -56,6 +56,7 @@ namespace VansGraphics
                 VANS_LOG_ERROR("[SSR] Failed to create " << ImageNames[index]);
                 return false;
             }
+            texture->GetImage().SetAllocationDiagnosticName(ImageNames[index], false);
             m_Targets[index] = std::move(texture);
             return true;
         };
@@ -88,9 +89,6 @@ namespace VansGraphics
             VANS_LOG_ERROR("[SSR] Failed to initialize temporal surface history.");
             return false;
         }
-
-        if (!create(Target::Result, VK_FORMAT_R32G32B32A32_SFLOAT, m_Extent))
-            return false;
 
         VANS_LOG("[SSR] Trace=" << m_TraceExtent.width << "x" << m_TraceExtent.height
             << " temporal=" << m_Extent.width << "x" << m_Extent.height);
@@ -184,7 +182,6 @@ namespace VansGraphics
             sample(temporalSet, SSR_TAA_BINDING_POSITION, position);
             storage(temporalSet, SSR_TAA_BINDING_RESULT_A, Target::HistoryA);
             storage(temporalSet, SSR_TAA_BINDING_RESULT_B, Target::HistoryB);
-            storage(temporalSet, SSR_TAA_BINDING_RESULT, Target::Result);
             sample(temporalSet, SSR_TAA_BINDING_MOTION_VECTOR, motion);
             sample(temporalSet, SSR_TAA_BINDING_NORMAL, normal);
             sample(temporalSet, SSR_TAA_BINDING_ROUGHNESS, roughness);

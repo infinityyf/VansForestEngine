@@ -32,9 +32,15 @@ public:
 bool VansScene::UpdateSplineSurfaceRenderNodes(const Vans::VansPcgSplineFieldSnapshot& field, std::string& error)
 {
     VANS_ASSERT_MAIN_THREAD();
-    bool changed = field.surfaces.size() != m_SplineSurfaces.size();
+    const auto enabled = [&](const auto& road) {
+        return m_StartupResources.features.decals || road->mode == Vans::VansPcgSplineSurfaceMode::RoadMesh;
+    };
+    size_t count = 0;
+    bool changed = false;
     for (const auto& [id, road] : field.surfaces)
     {
+        if (!enabled(road)) continue;
+        ++count;
         if (!GetMaterialAsset(road->material.ToString()))
         { error = "Spline surface material is not loaded: " + road->material.ToString(); return false; }
         if (road->mode == Vans::VansPcgSplineSurfaceMode::MaterialDecal &&
@@ -52,7 +58,7 @@ bool VansScene::UpdateSplineSurfaceRenderNodes(const Vans::VansPcgSplineFieldSna
             (old != m_SplineSurfaces.end() &&
                 (old->second.node->GetNodeType() == DECAL_NODE) != isDecal);
     }
-    if (!changed) return true;
+    if (!changed && count == m_SplineSurfaces.size()) return true;
     // 与普通运行时节点的结构修改共用线程事务边界，旧帧退出后才能替换其网格。
     if (IsSceneReady() && m_RenderThreadTransactionExecutor &&
         !ExecuteRenderThreadTransaction(std::make_unique<SplineRoadMutationBarrier>()))
@@ -69,6 +75,7 @@ bool VansScene::UpdateSplineSurfaceRenderNodes(const Vans::VansPcgSplineFieldSna
     {
         for (const auto& [id, road] : field.surfaces)
         {
+            if (!enabled(road)) continue;
             const auto old = m_SplineSurfaces.find(id);
             const bool isDecal = road->mode != Vans::VansPcgSplineSurfaceMode::RoadMesh;
             if (old != m_SplineSurfaces.end() && old->second.fingerprint == road->fingerprint &&
@@ -160,7 +167,8 @@ bool VansScene::UpdateSplineSurfaceRenderNodes(const Vans::VansPcgSplineFieldSna
     catch (const std::exception& exception) { rollback(); error=exception.what(); return false; }
     for (auto it=m_SplineSurfaces.begin();it!=m_SplineSurfaces.end();)
     {
-        if (field.surfaces.count(it->first)) { ++it; continue; }
+        const auto found = field.surfaces.find(it->first);
+        if (found != field.surfaces.end() && enabled(found->second)) { ++it; continue; }
         auto* node=it->second.node;
         ReleaseMainRenderProxyBinding(node,m_PendingRenderMutations);
         if (node->m_TransfromIndex >= 0) m_TransformSlotAllocator.FreeSlot(node->m_TransfromIndex);
@@ -217,6 +225,11 @@ std::shared_ptr<const Vans::VansTerrainAsset> VansScene::ResolveEffectiveTerrain
 bool VansScene::PublishSplineField(std::shared_ptr<const Vans::VansPcgSplineFieldSnapshot> field,
     std::string& error, bool retainFixedProbeLayout, const Vans::VansTerrainDirtyRect* changedHeights)
 {
+    if (!m_StartupResources.features.pcg || !m_StartupResources.features.terrain)
+    {
+        error = "Spline fields require PCG and terrain in the project render settings.";
+        return false;
+    }
     if (!field || !field->effectiveTerrain) {error="Incomplete spline field cannot be published.";return false;}
     if (field==m_SplineField) return true;
     if (m_WaterSystem && !VansWaterGeometryClipmap::ValidateRiverFieldBudget(*field,GetWaterConfig().m_Geometry,error)) return false;

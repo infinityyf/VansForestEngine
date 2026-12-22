@@ -1,6 +1,8 @@
 #version 450
 #extension GL_GOOGLE_include_directive : require
+#ifndef VANS_NO_PCG
 #include "../../Common/PcgSplineFields.glsl"
+#endif
 
 layout(location = 0) in vec2 inMeshPos;
 layout(push_constant) uniform WaterPatchPC
@@ -16,7 +18,9 @@ layout(push_constant) uniform WaterPatchPC
 #include "water_surface_params.glsl"
 #include "water_surface.glsl"
 
+#ifndef VANS_NO_PCG
 #include "river_wave_particles.glsl"
+#endif
 
 const uint EDGE_LEFT = 1u;
 const uint EDGE_RIGHT = 2u;
@@ -104,15 +108,21 @@ void main()
         meshPosition = mix(inMeshPos, parentGrid, morph);
     }
     vec2 worldXZ = pc.patchWorldOrigin + meshPosition * pc.patchWorldSize;
+#ifdef VANS_NO_PCG
+    const vec3 blend=vec3(0);
+    const bool river=false;
+#else
     vec3 blend=PcgWaterBlend(worldXZ);
     float riverHeight;vec2 riverVelocity;
     bool river=blend.x>0 && PcgRiverSurface(worldXZ,riverHeight,riverVelocity);
     if(!river)blend=vec3(0);
+#endif
     outRiverGeometryFilter=vec2(pc.patchWorldSize/float(max(params.geometryParams.y-1,1)),
         pc.lodLevel+1<params.geometryParams.x?morph:0);
     outTransitionDelta=vec3(0);outRiverBaseGradient=vec2(0);
     SurfaceData surface;
     vec3 worldPosition;
+#ifndef VANS_NO_PCG
     if(river)
     {
         float footprint=pc.patchWorldSize/float(max(params.geometryParams.y-1,1));
@@ -125,6 +135,7 @@ void main()
         surface.dPdx.y+=gradient.x;surface.dPdz.y+=gradient.y;
         worldPosition=vec3(worldXZ.x,riverHeight+wave.x,worldXZ.y)+surface.displacement;
     }
+#endif
     if(blend.x<1)
     {
         SurfaceData ocean=SampleSurface(worldXZ,pc.patchWorldSize);

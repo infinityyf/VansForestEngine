@@ -9,6 +9,7 @@
 #define GI_LAYOUT_BINDING 6
 #include "../GI/GIProbeLayoutData.glsl"
 #include "../GI/GIProbeWorkData.glsl"
+#include "../GI/GIEmitterSample.glsl"
 #ifdef GI_WORLD_ENABLED
 #define GI_WORLD_SET 0
 #define GI_WORLD_SCATTER_BINDING 8
@@ -123,6 +124,19 @@ void main()
             }
         }
         barrier();
+    }
+    // Integral already contains dOmega. Never change angular normalization,
+    // transport coverage, relocation or distance moments for a targeted ray.
+    if(lane<100u)
+    {
+        for(uint k=0u;k<2u;++k)
+        {
+            uvec4 data=giProbeWork.entries[entry].emitters[k];
+            if(data.w==0u)continue;
+            vec3 direction=GI_EmitterDirection(data),flux=GI_EmitterIntegral(data);
+            if(lane<25u)sumE+=flux*max(dot(ne,direction),0.0);
+            sumL.rgb+=flux*pow(clamp((dot(nr,direction)-.75)/.25,0.0,1.0),4.0);
+        }
     }
     // Black and unseeded directions stay in the denominator. E stores irradiance;
     // L stores directional radiance and coverage, with no temporal accumulation.

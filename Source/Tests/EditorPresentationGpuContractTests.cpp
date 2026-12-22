@@ -1125,13 +1125,36 @@ bool RunEditorFrameFailureGpuContractTests()
                 Check(fixture.api.GetPlayState() == Vans::EditorAPI::EnginePlayState::Edit,
                     "Failure contract must remain in Editor mode");
                 auto recording = fixture.project.GetProjectSettings().GetRenderRuntimeConfig();
-                for (const unsigned framesInFlight : {1u, 2u})
+                for (const unsigned framesInFlight : {1u, 2u, 1u, 2u})
                 {
                     recording.commandRecording.framesInFlight = framesInFlight;
                     const auto applied = ApplyRenderSettings(*device, &fixture.renderer, recording);
                     Check(applied.accepted, "Frame-ring reconfiguration failed: " + applied.error);
+                    if (framesInFlight == 1)
+                    {
+                        // Fail once after the new frame data has been staged, then allow ring recovery.
+                        static const auto create = vkCreateSemaphore;
+                        struct Restore { ~Restore() { vkCreateSemaphore = create; } } restore;
+                        vkCreateSemaphore = [](VkDevice, const VkSemaphoreCreateInfo*, const VkAllocationCallbacks*, VkSemaphore*) {
+                            vkCreateSemaphore = create;
+                            return VK_ERROR_OUT_OF_DEVICE_MEMORY;
+                        };
+                        auto grow = recording.commandRecording;
+                        grow.framesInFlight = 2;
+                        const auto rejected = ApplyRenderSettings(*device, &fixture.renderer, grow);
+                        Check(!rejected.accepted && vkCreateSemaphore == create, "Frame growth failure did not roll back");
+                    }
                     Check(device->GetConfiguredFramesInFlight() == framesInFlight,
                         "Frame-ring test did not select the requested slot count");
+                    for (unsigned slot = 0; slot < VansCommandRecordingConfig::MaximumFramesInFlight; ++slot)
+                    {
+                        const bool active = slot < framesInFlight;
+                        Check(bool(device->GetCameraDataBuffer(slot).GetNativeBuffer()) == active &&
+                            bool(device->GetLightDataBuffer(slot).GetNativeBuffer()) == active &&
+                            bool(device->GetLightCookieDataBuffer(slot).GetNativeBuffer()) == active &&
+                            bool(fixture.scene.GetInstanceTransformDataBuffer(slot).GetNativeBuffer()) == active,
+                            "Frame input allocation does not match the active slot count");
+                    }
                     for (unsigned frame = 0; frame < 3; ++frame)
                     {
                         VansTimer::Update();
@@ -1140,7 +1163,7 @@ bool RunEditorFrameFailureGpuContractTests()
                             "Reconfigured frame graph did not retain its device/queue binding");
                     }
                 }
-                std::cout << "EDITOR_FRAME_RING_RECONFIGURE_PASS frames_in_flight=1,2 mode=Editor\n";
+                std::cout << "EDITOR_FRAME_RING_RECONFIGURE_PASS frames_in_flight=1,2,1,2 rollback=2 mode=Editor\n";
                 // 保留第二帧槽的待退役图；槽 0 的同步对象在逻辑设备销毁前仍存活。
                 for (unsigned frame = 0; frame < 2; ++frame)
                 {
@@ -1471,7 +1494,6 @@ void PrintPublishedFixtureImageMap(VansScene& scene,VansVKDevice& device,const c
         print("GBuffer","gbuffer1",passes.GetGbuffer1(slot).GetImage(),slot);
         print("GBuffer","gbuffer2",passes.GetGbuffer2(slot).GetImage(),slot);
         print("GBuffer","treeVisibility",passes.GetTreeLocalVisibility(slot).GetImage(),slot);
-        print("GBuffer","terrainShadowHeight",passes.GetTerrainShadowHeightOffset(slot).GetImage(),slot);
         print("GBuffer","temporalHints",passes.GetOpaqueTemporalHints(slot).GetImage(),slot);
         print("GBuffer","temporalReactive",passes.GetOpaqueTemporalReactive(slot).GetImage(),slot);
     }
@@ -1479,7 +1501,6 @@ void PrintPublishedFixtureImageMap(VansScene& scene,VansVKDevice& device,const c
         print("RenderPass","rawOpaqueSceneColor",passes.GetRawOpaqueSceneColor(slot).GetImage(),slot);
     for(std::uint32_t slot=0;slot<passes.GetSceneColorSnapshotTargetCount();++slot)
     {
-        print("RenderPass","rawSurfaceSnapshot",passes.GetRawSurfaceRadianceSnapshot(slot).GetImage(),slot);
         print("RenderPass","viewBackground",passes.GetViewBackground(slot).GetImage(),slot);
     }
     const auto& temporalSurface = device.GetTemporalSurface();

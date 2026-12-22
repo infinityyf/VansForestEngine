@@ -53,6 +53,7 @@ namespace Vans
 			const std::vector<VansAssetGuid>& projectRenderPasses = {},
 			VansTextureStreamingMode streamingMode = VansTextureStreamingMode::Disabled,
 			const VansSceneMaterialPlanCandidate* materialCandidate = nullptr,
-			const VansPcgResourcePlan* vegetationResources = nullptr);
+			const VansPcgResourcePlan* vegetationResources = nullptr,
+			bool waterEnabled = true, bool skinEnabled = true, bool weatherEnabled = true);
 	};
 }

@@ -4,6 +4,7 @@
 #include "../VulkanCore/VansVKBindlessTextureTable.h"
 #include "../VansRenderRuntimeConfig.h"
 #include "../GICore/VansGIInstanceMaterial.h"
+#include "../../../../EngineAssets/Shaders/GI/GIEmissivePolicy.h"
 #include <glm/glm.hpp>
 #include <array>
 #include <unordered_map>
@@ -16,6 +17,7 @@ class VansVKDevice;
 class VansRenderNode;
 class VansMaterial;
 class VansPBRMaterial;
+class VansMesh;
 
 inline constexpr std::uint32_t MaxClothRayTextureBindings = 2048;
 using VansRayTracingMaterialOverrides = std::unordered_map<const VansRenderNode*, VansMaterial*>;
@@ -62,6 +64,12 @@ public:
     std::vector<const VansRenderNode*> instanceNodes;
     std::vector<GIInstanceMaterialGPU> materials;
     std::vector<glm::vec4> emission;
+    // Instance scales remain indexed by TLAS instance. Compact projected areas follow them on upload.
+    std::vector<glm::vec4> emitterTable;
+    std::array<float, GI_EMITTER_LIMIT> emitterPowers{};
+    std::array<uint32_t, GI_EMITTER_LIMIT> emitterInstances{};
+    void CollectEmitter(const VansMesh& mesh, const glm::mat4& transform, uint32_t instance);
+    std::vector<glm::vec4> PackEmission() const;
     std::vector<VansMaterialTextureBinding> textureBindings;
     VansRayTracingMaterialBindings ProjectMaterialOverrides(const VansRayTracingMaterialOverrides& overrides) const;
 

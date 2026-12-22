@@ -36,7 +36,8 @@ bool Admit(uint candidateIndex,GIQueueCandidate candidate)
     if(info.work.w>scratchRemaining || queueWorks[nonuniformEXT(region)].header.x>=info.work.z ||
         queueControls[nonuniformEXT(region)].values[stateAddress].service.x==queueInput.value.frame.x)return false;
     uint workIndex=queueWorks[nonuniformEXT(region)].header.x++;
-    queueWorks[nonuniformEXT(region)].entries[workIndex]=candidate.work;
+    queueWorks[nonuniformEXT(region)].entries[workIndex]=GIProbeWorkEntry(
+        candidate.work.scheduling,candidate.work.service,uvec4[2](uvec4(0),uvec4(0)));
     queueControls[nonuniformEXT(region)].values[stateAddress].service.x=queueInput.value.frame.x;
     queueControls[nonuniformEXT(region)].values[stateAddress].service.w=workIndex;
     remaining-=uvec4(1,candidate.cost.xy,rays);worldLighting-=candidate.cost.zw;scratchRemaining-=info.work.w;

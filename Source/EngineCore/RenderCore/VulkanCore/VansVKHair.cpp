@@ -1,4 +1,5 @@
 #include "VansVKHair.h"
+#include "../VansRenderDiagnostics.h"
 
 #include "VansDescriptorSetLayouts.h"
 #include "VansFrameSubmitOrchestrator.h"
@@ -52,7 +53,7 @@ namespace
     }
 }
 
-void VansVKHair::Initialize(VkDevice device)
+void VansVKHair::Initialize(VkDevice device, bool debugPreviews)
 {
     m_Device = device;
     auto& programs = VansShaderManager::Get();
@@ -60,7 +61,7 @@ void VansVKHair::Initialize(VkDevice device)
     m_PackedDepthResolve = programs.FindGraphicsShader("HairPackedDepthResolve");
     m_PackedLightingSeed = programs.FindGraphicsShader("HairPackedLightingSeed");
     m_CompositeShader = programs.FindGraphicsShader("HairComposite");
-    m_DebugShader = programs.FindComputeShader("HairDebug");
+    m_DebugShader = VansGraphics::kRenderDiagnostics && debugPreviews ? programs.FindComputeShader("HairDebug") : nullptr;
 }
 
 void VansVKHair::ShutdownAtIdle()

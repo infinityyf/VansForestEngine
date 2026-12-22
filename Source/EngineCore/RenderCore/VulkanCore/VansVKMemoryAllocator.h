@@ -47,7 +47,7 @@ namespace VansGraphics
 		static VansVKMemoryAllocator& Get();
 
 		// Lifecycle ----------------------------------------------------
-		bool Initialize(VansVKDevice& device, uint32_t apiVersion, bool memoryBudgetEnabled);
+		bool Initialize(VansVKDevice& device, uint32_t apiVersion, bool memoryBudgetEnabled, uint32_t blockMiB);
 		void Shutdown();
 		void BeginFrame();
 		VansVKHeapBudget QueryLargestDeviceLocalHeap() const;
@@ -107,6 +107,7 @@ namespace VansGraphics
 			uint32_t& memoryTypeIndex, VkMemoryPropertyFlags& properties) const;
 		VansGpuMemorySnapshot QueryMemorySnapshot() const;
         std::string BuildDetailedAllocationMap() const;
+        void RecordAllocationOrigin(VmaAllocation allocation, const char* origin);
         void SetAllocationDiagnosticName(VmaAllocation allocation,const char* name,bool overwrite = true);
 		void LogMemoryStats() const;
 

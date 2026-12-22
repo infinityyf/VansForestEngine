@@ -1,7 +1,7 @@
 #ifndef GI_PROBE_GEOMETRY_TYPES_GLSL
 #define GI_PROBE_GEOMETRY_TYPES_GLSL
 // identity.w 是最近一次完整几何提交的非零帧号；失败追踪保留旧帧号。
-struct GIProbeGeometryIdentity { vec4 basePosition,traceOffset;uvec4 identity; };
+struct GIProbeGeometryIdentity { vec4 basePosition,traceOffset;uvec4 identity;uvec4 emitters[2]; };
 // 同一世界采样原点重复刷新使用同一散射样本，调度序号不参与随机输入。
 uint GI_ProbeOriginSeed(vec3 origin)
 {
