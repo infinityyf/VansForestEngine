@@ -115,9 +115,11 @@ struct ScenePreviewFixture
         Check(renderer.InitializeFrameExecution(), "Real render-thread initialization failed");
         if (applyProjectRendering)
         {
-            const auto applied = ApplyRenderSettings(device, &renderer,
-                project.GetProjectSettings().GetRenderRuntimeConfig());
+            const auto& settings = project.GetProjectSettings().GetRenderRuntimeConfig();
+            const auto applied = ApplyRenderSettings(device, &renderer, settings);
             Check(applied.accepted, applied.error);
+            Check(device.SupportsRayTracing() == (settings.startupResources.rayTracing && device.GetShaderTarget().rayTracing),
+                "Project RT selection ignored the project setting or the device capability");
         }
         scene.BindRenderThreadTransactionExecutor(&renderer);
         api.BindRenderSystem(&renderer);
@@ -161,6 +163,13 @@ struct ScenePreviewFixture
         for (const auto& diagnostic : loaded.diagnostics)
             std::cerr << "[ScenePreviewGPU] " << diagnostic.code << ": " << diagnostic.message << '\n';
         Check(loaded.success && scene.IsSceneReady(), "Actual project scene did not reach Ready");
+        if (applyProjectRendering && !device.SupportsRayTracing())
+        {
+            Check(scene.GetRayTracingGeometry().instanceGeometry.empty() &&
+                !device.GetRayTracingContext().IsReady() && !device.GetGIReceiverVisibility().enabled &&
+                !device.GetPathTracingCapabilities().rendererAvailable,
+                "Raster preview without hardware RT retained ray tracing resources");
+        }
         return root;
     }
 };

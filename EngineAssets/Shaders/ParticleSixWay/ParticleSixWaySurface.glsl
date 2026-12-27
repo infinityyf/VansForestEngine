@@ -4,7 +4,7 @@
 #include "../Common/TileLightData.glsl"
 #define VANS_WORLD_SHADOW_RECEIVER
 #include "../Lights/LightsData.glsl"
-#include "../Atmosphere/AtmosphereMediaComposition.glsl"
+#include "../Particle/ParticleMedia.glsl"
 
 layout(location = 0) in vec4 fragColor;
 layout(location = 1) in vec2 fragUV;
@@ -162,19 +162,25 @@ vec3 EvalSixWayLighting(SixWaySample sixWay)
     float viewDepth = -(ViewMatrix * vec4(fragWorldPos, 1.0)).z;
 
     vec3 mainLightDir = normalize(uDirectionLight.direction.xyz);
+#ifdef VANS_PT_PARTICLE
+    float mainShadow = 1.0;
+#else
     float mainShadow = SampleCascadeShadow(
         fragWorldPos, ParticleShadowNormal(mainLightDir), cascadeShadowMap, viewDepth);
+#endif
     float mainSixWay = EvalSixWay(mainLightDir, sixWay);
     vec3 mainLightIrradiance =
         uDirectionLight.color.rgb * uDirectionLight.intensity;
     result += mainSixWay * mainLightIrradiance *
         mainShadow * pushConst.sixWayParams0.x;
 
+#ifndef VANS_PT_PARTICLE
     TileLightHeader tile = GetFragTileLightHeader();
     for (TileLightIterator slot = GetTilePointLights(tile); AdvanceTileLight(slot);)
         AccumulatePointLight(slot.lightIndex, sixWay, result);
     for (TileLightIterator slot = GetTileSpotLights(tile); AdvanceTileLight(slot);)
         AccumulateSpotLight(slot.lightIndex, sixWay, result);
+#endif
 
     result += EvalEnvironmentGI(sixWay);
     return result;

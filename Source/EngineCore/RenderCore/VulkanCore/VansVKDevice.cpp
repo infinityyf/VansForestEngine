@@ -1,5 +1,9 @@
 #include "../../../Graphics/Vulkan/VansVKFunctions.h"
 #include "VansVKDevice.h"
+#include "VansVKFaultReport.h"
+#include "../VansRenderDiagnostics.h"
+#include "../PathTracingCore/VansPathTracer.h"
+#include "../PathTracingCore/VansPathNRC.h"
 #include "VansVKTextureStreaming.h"
 #include "VansVKSampler.h"
 #include "VansTexture.h"
@@ -296,13 +300,42 @@ namespace VansGraphics
 		VansGraphics::vkGetDeviceQueue(m_VansVKLogicDevice, queue_family_index, queue_index, &queue);
 	}
 
+    void VansVKDevice::ReportGraphicsProgress(VkResult result, const char* operation)
+    {
+        if (result!=VK_ERROR_DEVICE_LOST || !m_GraphicsCheckpoints.Enabled()) return;
+        const auto progress=m_GraphicsCheckpoints.Report(result,m_VansVKGraphicsQueue);
+        if (!progress.empty()) VANS_LOG_ERROR("[Vulkan checkpoints] observedAt="<<operation<<" "<<progress);
+    }
+
+    void VansVKDevice::ReportDeviceFault(const char* operation, const VansFrameContextRingSlot* failed)
+    {
+        if (!m_DeviceLost) return;
+        ReportGraphicsProgress(VK_ERROR_DEVICE_LOST,operation);
+        if (!m_ReadDeviceFault) return;
+        const auto report = ReadVulkanFaultOnce(m_VansVKLogicDevice, VK_ERROR_DEVICE_LOST, m_ReadDeviceFault,
+            m_DeviceFaultDumpPath.c_str());
+        VANS_LOG_ERROR("[Vulkan device fault] " << report << " observedAt=" << operation);
+        for (auto& slot : m_FrameContextRingSlots)
+            if (&slot == failed || slot.submitGraph.HasPendingWork())
+            {
+                // Host records only. A pending slot does not imply a faulting command.
+                VANS_LOG_ERROR("[Vulkan pending] slot=" << slot.slotIndex << " serial=" << slot.frameContext.frameNumber
+                    << " observed=" << (&slot == failed) << " cmd=" << slot.graphicsCommandBuffer.GetVKCommandBuffer()
+                    << "\n" << slot.submitGraph.BuildCrossFrameWaitSummary());
+            }
+    }
+
 	bool VansVKDevice::WaitForDevice()
 	{
-		VkResult result = VansGraphics::vkDeviceWaitIdle(m_VansVKLogicDevice);
+		if (m_DeviceIdle.DrainedAfterLoss(m_VansVKLogicDevice)) return false;
+		auto result = m_DeviceIdle.Wait(m_VansVKLogicDevice, m_DeviceLost);
+        if (m_ReadbackRetirement.Pending())
+            result = m_ReadbackRetirement.Retire(m_VansVKLogicDevice, m_ImmediateGraphicsCommandBuffer, result);
 		if (VK_SUCCESS != result)
 		{
 			m_DeviceLost = m_DeviceLost || result == VK_ERROR_DEVICE_LOST;
-			VANS_LOG_ERROR("Waiting on a device failed.");
+            if (result == VK_ERROR_DEVICE_LOST) ReportDeviceFault("deviceIdle");
+			VANS_LOG_ERROR("[VansVKDevice] Device idle failed, result=" << static_cast<int>(result));
 			return false;
 		}
 
@@ -360,7 +393,8 @@ namespace VansGraphics
 
 	void VansVKDevice::RefreshAsyncComputeState()
 	{
-		const bool enabled = m_AsyncComputeRequested && m_QueueCapabilities.SupportsAsyncCompute();
+		const bool enabled = m_AsyncComputeRequested && m_QueueCapabilities.SupportsAsyncCompute() &&
+            m_PathTracingConfig.mode == VansRenderMode::Raster;
 		if (enabled == m_AsyncComputeEnabled)
 			return;
 		m_AsyncComputeEnabled = enabled;
@@ -622,6 +656,8 @@ namespace VansGraphics
 			desired_extensions.push_back(VK_EXT_DEBUG_UTILS_EXTENSION_NAME);
 #endif
 
+        const auto baseExtensionCount = static_cast<uint32_t>(desired_extensions.size());
+        m_NrcUnavailable = PTNrc::PrepareInstance(m_StartupResources.prepareNRC, available_extensions, desired_extensions);
 		//application info
 		VkApplicationInfo application_info =
 		{
@@ -653,6 +689,12 @@ namespace VansGraphics
 #endif
 
 		VkResult result = VansGraphics::vkCreateInstance(&instance_create_info, nullptr, &m_VansVKInstance);
+        if (result != VK_SUCCESS && instance_create_info.enabledExtensionCount > baseExtensionCount)
+        {
+            m_NrcUnavailable = "NRC extensions rejected by the Vulkan instance";
+            instance_create_info.enabledExtensionCount = baseExtensionCount;
+            result = VansGraphics::vkCreateInstance(&instance_create_info, nullptr, &m_VansVKInstance);
+        }
 		if ((result != VK_SUCCESS) || (m_VansVKInstance == VK_NULL_HANDLE))
 		{
 			VANS_LOG_ERROR("Could not create Vulkan Instance.");
@@ -781,14 +823,65 @@ namespace VansGraphics
             else pipeline.pNext = nullptr;
             if (budget) enabled.push_back(VK_EXT_MEMORY_BUDGET_EXTENSION_NAME);
             if (calibrated) enabled.push_back(calibrated);
+            VkPhysicalDeviceFaultFeaturesEXT fault{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FAULT_FEATURES_EXT};
+            const auto* dump = RenderDiagnosticOption("FORESTENGINE_VK_DEVICE_FAULT_DUMP");
+            const char* diagnostics = RenderDiagnosticOption("FORESTENGINE_VK_DEVICE_FAULT");
+            if (diagnostics && !std::strcmp(diagnostics,"1") && supports(VK_EXT_DEVICE_FAULT_EXTENSION_NAME))
+            {
+                VkPhysicalDeviceFeatures2 probe{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2, &fault};
+                vkGetPhysicalDeviceFeatures2(device, &probe);
+                if (!dump || !*dump) fault.deviceFaultVendorBinary = VK_FALSE;
+            }
             VkDevice logical = VK_NULL_HANDLE;
+            const bool checkpointRequested=VansVKGraphicsCheckpoints::Requested(diagnostics,
+                RenderDiagnosticOption("FORESTENGINE_VK_CHECKPOINTS"));
+            VkPipelineStageFlags checkpointStages=0;
+            if (checkpointRequested && supports(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME))
+                checkpointStages=VansVKGraphicsCheckpoints::Stages(device,graphics,familyCount,
+                    reinterpret_cast<PFN_vkGetPhysicalDeviceQueueFamilyProperties2>(
+                        vkGetInstanceProcAddr(m_VansVKInstance,"vkGetPhysicalDeviceQueueFamilyProperties2")));
+            const auto createLogical = [&](VkDeviceCreateInfo& info) {
+                if (checkpointStages)
+                {
+                    enabled.push_back(VK_NV_DEVICE_DIAGNOSTIC_CHECKPOINTS_EXTENSION_NAME);
+                    info.enabledExtensionCount=static_cast<uint32_t>(enabled.size());
+                    info.ppEnabledExtensionNames=enabled.data();
+                    const auto result=vkCreateDevice(device,&info,nullptr,&logical);
+                    if (result==VK_SUCCESS && logical) return result;
+                    logical=VK_NULL_HANDLE;
+                    checkpointStages=0;
+                    enabled.pop_back();
+                    info.enabledExtensionCount=static_cast<uint32_t>(enabled.size());
+                    info.ppEnabledExtensionNames=enabled.data();
+                    VANS_LOG_WARN("[Vulkan checkpoints] optional extension unavailable result="<<result);
+                }
+                return vkCreateDevice(device,&info,nullptr,&logical);
+            };
             const auto create = [&]() {
                 VkDeviceCreateInfo info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO, &features};
                 info.queueCreateInfoCount = graphics == compute ? 1u : 2u;
                 info.pQueueCreateInfos = queues;
+                // If optional diagnostics fail, retry the identical rendering
+                // feature set before considering any renderer fallback.
+                if (fault.deviceFault)
+                {
+                    auto requested = features;
+                    fault.pNext = requested.pNext;
+                    requested.pNext = &fault;
+                    info.pNext = &requested;
+                    enabled.push_back(VK_EXT_DEVICE_FAULT_EXTENSION_NAME);
+                    info.enabledExtensionCount = static_cast<uint32_t>(enabled.size());
+                    info.ppEnabledExtensionNames = enabled.data();
+                    if (createLogical(info) == VK_SUCCESS && logical) return true;
+                    logical = VK_NULL_HANDLE;
+                    enabled.pop_back();
+                    fault.deviceFault = VK_FALSE;
+                    info.pNext = &features;
+                    VANS_LOG_WARN("[Vulkan] Device fault diagnostics unavailable, retrying without diagnostics");
+                }
                 info.enabledExtensionCount = static_cast<uint32_t>(enabled.size());
                 info.ppEnabledExtensionNames = enabled.data();
-                const auto result = vkCreateDevice(device, &info, nullptr, &logical);
+                const auto result = createLogical(info);
                 if (result == VK_ERROR_EXTENSION_NOT_PRESENT) extensionRejected = true;
                 if (result == VK_SUCCESS && logical) return true;
                 VANS_LOG_WARN("[Vulkan] " << properties.deviceName << " RT=" << trace << " Query=" << query.rayQuery
@@ -796,7 +889,18 @@ namespace VansGraphics
                 logical = VK_NULL_HANDLE;
                 return false;
             };
-            if (!create())
+            const auto baseCount = enabled.size();
+            const char* nrcReason = m_NrcUnavailable;
+            if (!nrcReason)
+            {
+                nrcReason = query.rayQuery ? PTNrc::PrepareDevice(v12, available, enabled) : "NRC requires ray queries";
+                if (!nrcReason && !create())
+                {
+                    enabled.resize(baseCount);
+                    nrcReason = "NRC extensions rejected by the Vulkan device";
+                }
+            }
+            if (!logical && !create())
             {
                 if (enabled.size() == required.size()) continue;
                 enabled = required;
@@ -815,9 +919,37 @@ namespace VansGraphics
 
             // 不保留局部 pNext 链。只发布本次创建且入口装载成功的设备和能力。
             m_VansVKLogicDevice = logical;
+            if (checkpointRequested)
+            {
+                if (checkpointStages)
+                    m_GraphicsCheckpoints.Configure(graphics,checkpointStages,
+                        reinterpret_cast<PFN_vkCmdSetCheckpointNV>(vkGetDeviceProcAddr(logical,"vkCmdSetCheckpointNV")),
+                        reinterpret_cast<PFN_vkGetQueueCheckpointDataNV>(vkGetDeviceProcAddr(logical,"vkGetQueueCheckpointDataNV")));
+                VANS_LOG("[Vulkan checkpoints] graphicsFamily="<<graphics<<" mask="<<checkpointStages
+                    <<" enabled="<<m_GraphicsCheckpoints.Enabled()<<" progress=unknown");
+            }
+            m_ReadDeviceFault = nullptr;
+            m_DeviceFaultDumpPath.clear();
+            if (fault.deviceFault)
+            {
+                m_ReadDeviceFault = reinterpret_cast<PFN_vkGetDeviceFaultInfoEXT>(
+                    vkGetDeviceProcAddr(logical,"vkGetDeviceFaultInfoEXT"));
+                if (m_ReadDeviceFault && fault.deviceFaultVendorBinary && dump) m_DeviceFaultDumpPath = dump;
+                VANS_LOG("[Vulkan] Device fault diagnostics enabled=" << bool(m_ReadDeviceFault)
+                    << " vendorBinary=" << !m_DeviceFaultDumpPath.empty() << " path=" << m_DeviceFaultDumpPath);
+            }
+            m_NrcUnavailable = nrcReason;
+            m_SharcSupported = features.features.shaderInt64 && v11.storageBuffer16BitAccess &&
+                v12.shaderFloat16 && v12.shaderBufferInt64Atomics;
+            m_SharcUnavailable = m_SharcSupported ? nullptr : "SHaRC needs FP16 storage/arithmetic and Int64 buffer atomics";
             m_VansVKPhysicalDevice = device;
             m_DeviceProperties = properties;
             m_EnabledFeatures = features.features;
+            // PT reads packed uint16_t vertices and indices from non-uniform buffer arrays.
+            m_PathShaderUnavailable = !v12.shaderStorageBufferArrayNonUniformIndexing ?
+                "PT requires non-uniform storage buffer indexing" :
+                !v11.storageBuffer16BitAccess ? "PT requires 16-bit storage buffer access" :
+                !features.features.shaderInt16 ? "PT requires shader 16-bit integers" : nullptr;
             m_ShaderTarget = {trace, query.rayQuery == VK_TRUE,
                 m_StartupResources.depthOfField, m_StartupResources.debugPreviews, m_StartupResources.features,
                 m_StartupResources.lightingFeatures};
@@ -960,6 +1092,14 @@ namespace VansGraphics
 
 	void VansVKDevice::ReleaseSceneRenderResourcesAtIdle()
 	{
+		ReleaseFrameGenerationAtIdle();
+        // Scene changes can keep the same DLSS dimensions and viewport. Drop
+        // the RR history at idle before destroying the scene-owned guide images.
+        if (m_PathTracer && m_DLSSEnabled && m_PathTracingConfig.RequestsRR())
+            VansStreamlineRuntime::Get().ReleaseDLSSResources();
+        m_PathTracer.reset();
+        m_EffectiveRenderMode.store(VansRenderMode::Raster, std::memory_order_release);
+        m_PathTracingSampleCounts.store(0, std::memory_order_release);
 		m_SceneRenderResourcesPrepared.store(false, std::memory_order_release);
 		m_ProjectRenderPassRuntime.ShutdownAtIdle();
 		m_RenderTextureCatalog.Clear();
@@ -981,12 +1121,18 @@ namespace VansGraphics
 		VANS_LOG("[VansVKDevice] Shutdown stage: logic-device begin");
 		if (m_VansVKLogicDevice != VK_NULL_HANDLE)
 		{
-			WaitForDevice();
-			VANS_LOG("[VansVKDevice] Shutdown stage: logic-device idle");
+			if (WaitForDevice())
+			{
+				VANS_LOG("[VansVKDevice] Shutdown stage: logic-device idle");
+			}
+			else
+			{
+				VANS_LOG_WARN("[VansVKDevice] Shutdown stage: logic-device wait failed, deviceLost=" << m_DeviceLost);
+			}
 			for (VansFrameContextRingSlot& slot : m_FrameContextRingSlots)
 			{
-				slot.submitGraph.Shutdown();
-				slot.projectPreludeSubmit.Shutdown();
+				slot.submitGraph.Shutdown(&m_DeviceIdle);
+				slot.projectPreludeSubmit.Shutdown(&m_DeviceIdle);
 			}
 			m_MainCameraVisibilityState.ReleaseHiZCullPassAtIdle();
 			ReleaseSceneRenderResourcesAtIdle();
@@ -1030,6 +1176,7 @@ namespace VansGraphics
 		if (m_VansVKLogicDevice)
 		{
 			VansGraphics::vkDestroyDevice(m_VansVKLogicDevice, nullptr);
+            m_GraphicsCheckpoints.ResetAfterDestroy();
 			m_VansVKLogicDevice = VK_NULL_HANDLE;
 		}
 		return true;
@@ -1047,7 +1194,8 @@ namespace VansGraphics
 
 	bool VansVKDevice::PrepareVulkanSurface(bool allowStreamline)
 	{
-		if (!LoadVulkanLibrary(allowStreamline) || !LoadVulkanExportedFunction() || !LoadVulkanGlobalLevelFunctions())
+		if (!LoadVulkanLibrary(allowStreamline, HasWindowPresentation() && m_StartupResources.dlssFrameGeneration) ||
+			!LoadVulkanExportedFunction() || !LoadVulkanGlobalLevelFunctions())
 			return false;
 		std::vector<char const*> desired_instance_extrensions =
 		{
@@ -1219,6 +1367,7 @@ namespace VansGraphics
 	{
 		if (m_VansVKLogicDevice)
 		{
+			ReleaseFrameGenerationAtIdle();
 			DrainDeferredDeletesAfterDeviceIdle();
 	        if (m_TransparencyCapture.GetLayout() || m_TransparencyCapture.GetMeasurementLayout() ||
 	            m_TransparencyResolve.layout || m_TransparencyResolve.backgroundLayout || m_TemporalSurface.HasResources())
@@ -1227,11 +1376,11 @@ namespace VansGraphics
 			// idempotent fallback for construction failures before RenderThread startup.
 			CleanupUpscalerResources();
 		}
-		VansStreamlineRuntime::Get().ShutdownBeforeVulkan();
 		{
 			m_VansVKSurface.DestroyVulkanSwapChain(m_VansVKLogicDevice);
 			m_VansVKSurface.DestroyVulkanPresentSurface(m_VansVKInstance);
 		}
+		VansStreamlineRuntime::Get().ShutdownBeforeVulkan();
 		if (m_VansVKLogicDevice) DestroyVulkanLogicDevice();
 #ifdef _DEBUG
 		DestroyDebugMessenger();

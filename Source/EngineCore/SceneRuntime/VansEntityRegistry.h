@@ -42,7 +42,9 @@ public:
 	VansEntityHandle CreateEntity(const VansEntityCreateDesc& desc);
 	bool DestroyEntity(
 		VansEntityHandle entity,
-		VansDestroyChildrenPolicy childrenPolicy = VansDestroyChildrenPolicy::DestroyChildren);
+		VansDestroyChildrenPolicy childrenPolicy = VansDestroyChildrenPolicy::DestroyChildren,
+		std::vector<VansEntityHandle>* activityChanges = nullptr,
+		std::vector<VansEntityHandle>* destroyedOwners = nullptr);
 	bool IsAlive(VansEntityHandle entity) const;
 
 	VansEntityHandle FindByGuid(const std::string& guid) const;
@@ -50,8 +52,12 @@ public:
 	std::uint64_t GetLookupRevision() const { return m_LookupRevision; }
 
 	bool SetName(VansEntityHandle entity, const std::string& name);
-	bool SetParent(VansEntityHandle child, VansEntityHandle parent);
-	bool SetSelfActive(VansEntityHandle entity, bool active);
+	// Standalone registries have no component pools. A world collects only owners
+	// whose effective activity changed, including descendants and surviving children.
+	bool SetParent(VansEntityHandle child, VansEntityHandle parent,
+		std::vector<VansEntityHandle>* activityChanges = nullptr);
+	bool SetSelfActive(VansEntityHandle entity, bool active,
+		std::vector<VansEntityHandle>* activityChanges = nullptr);
 	bool IsHierarchyActive(VansEntityHandle entity) const;
 
 	const VansEntityRecord* Get(VansEntityHandle entity) const;
@@ -72,9 +78,12 @@ private:
 	};
 
 	void RemoveFromParent(VansEntityHandle entity);
-	void RefreshHierarchyActive(VansEntityHandle entity);
+	void RefreshHierarchyActive(VansEntityHandle entity, std::vector<VansEntityHandle>* activityChanges);
 	void RemoveIndexes(const VansEntityRecord& record);
 
+	// Source observers cannot re-enter the registry. Both walks empty this stack.
+	struct Branch { VansEntityHandle parent; std::size_t nextChild; };
+	std::vector<Branch> m_Branches;
 	std::vector<Slot> m_Slots;
 	std::vector<std::uint32_t> m_FreeSlots;
 	std::unordered_map<std::string, VansEntityHandle> m_GuidIndex;

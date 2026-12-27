@@ -321,7 +321,8 @@ bool VansVKDevice::PrepareTransparencyFrameResources(VansRenderPassManager* pass
         }
     };
 
-    if (!m_TransparencyConfig.enabled || Detail::IsIsolatedDeferredDebugOutput(m_CurrentRenderSceneSnapshot))
+    if (m_PathTracingConfig.mode != VansRenderMode::Raster || !m_TransparencyConfig.enabled ||
+        Detail::IsIsolatedDeferredDebugOutput(m_CurrentRenderSceneSnapshot))
     {
         m_TransparencyCaptureWorkload = {};
         m_TransparencyCaptureRegion.reset();

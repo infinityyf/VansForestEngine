@@ -1,5 +1,6 @@
 #ifndef VANS_LIGHT_COOKIE_GLSL
 #define VANS_LIGHT_COOKIE_GLSL
+#ifndef __HLSL_VERSION
 #extension GL_EXT_nonuniform_qualifier : require
 #include "LightCapacity.h"
 #ifdef VANS_SURFACE_COOKIES
@@ -17,13 +18,18 @@ layout(set=0, binding=39, std430) readonly buffer LightCookieBuffer
 {
     LightCookieData lightCookies[LIGHT_COOKIE_COUNT];
 };
+#endif
 
 // 调用方给出世界空间足迹；离屏 GI 不依赖相机深度或分辨率。
 float SampleLightCookie(int slot, vec3 positionWS, float footprintMeters)
 {
     LightCookieData c = lightCookies[slot];
     if (c.options.x <= 0.0) return 1.0;
+#ifdef __HLSL_VERSION
+    vec3 q = mul(c.worldToLight, float4(positionWS, 1.0)).xyz;
+#else
     vec3 q = (c.worldToLight * vec4(positionWS, 1.0)).xyz;
+#endif
     int kind = int(c.options.y);
     vec2 uv;
     if (kind == 1)

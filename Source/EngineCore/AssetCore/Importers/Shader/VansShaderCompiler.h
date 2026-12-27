@@ -91,6 +91,7 @@ namespace Vans
 		std::string m_CompilerFingerprint;
 		std::wstring m_Options;
 		std::string m_Fingerprint;
+		bool m_Hlsl = false;
 	};
 
 	// Source-to-SPIR-V tooling service. It owns no Vulkan objects and never

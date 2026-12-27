@@ -1,4 +1,6 @@
 #include "VansVKDevice.h"
+#include "../../../Graphics/Vulkan/VansStreamlineRuntime.h"
+#include "../PathTracingCore/VansPathTracer.h"
 #include "VansVKTextureStreaming.h"
 #include "VansVKCrowdDraw.h"
 #include "VansFramePassSelection.h"
@@ -385,6 +387,7 @@ namespace VansGraphics
         if (CurrentFrameSubmitGraph().HasPendingWork() && !CurrentFrameSubmitGraph().WaitForCompletion())
         {
             m_DeviceLost = m_DeviceLost || CurrentFrameSubmitGraph().WasDeviceLost();
+            if (m_DeviceLost) ReportDeviceFault("frameWait", &CurrentFrameSlot());
             return;
         }
         if (CurrentFrameSubmitGraph().HasSubmittedNodes() && !ResetSubmittedAsyncFrameCommands(CurrentAsyncFrameCommands())) return;
@@ -463,6 +466,7 @@ namespace VansGraphics
 		// A failed rebuild must be retried before any later image acquire, even
 		// when the resize began without an outstanding acquire semaphore.
 		m_SwapchainAcquireState = SwapchainAcquireState::RebuildRequired;
+		ReleaseFrameGenerationAtIdle();
 
 		if (!m_VansVKSurface.CreateVulkanSwapChain(m_VansVKPhysicalDevice, m_VansVKLogicDevice, {width, height}))
 		{
@@ -504,7 +508,7 @@ namespace VansGraphics
 
 	bool VansVKDevice::BeforeRendering()
 	{
-		m_DeviceLost = false;
+		if (m_DeviceLost) return false;
 		if (!EnsureFrameContextRingResources() ||
 			!RecreateSwapchainPresentSemaphores())
 		{
@@ -600,6 +604,18 @@ namespace VansGraphics
 		BindFrameSyncResources(CurrentFrameSlot());
 		CurrentFrameContext().frameSubmitSucceeded = true;
 		auto& features = m_CurrentRenderSceneSnapshot.features;
+        if (m_PathTracingConfig.mode != VansRenderMode::Raster &&
+            (!m_PathTracer || !m_PathTracer->MatchesGeometry(*m_Scene)))
+        {
+            std::string error;
+            if (!ApplyPathTracingConfigAtIdle(m_PathTracingConfig, error, &m_CurrentRenderSceneSnapshot))
+                throw std::runtime_error("Path tracing preparation failed: " + error);
+        }
+        features.pathTracing = bool(m_PathTracer);
+        features.pathUpscaling = features.pathTracing && m_DLSSEnabled;
+        features.pathRRBloom = features.pathUpscaling && m_PathTracingConfig.RequestsRR() &&
+            m_CurrentRenderSceneSnapshot.postProcess.enableBloom && !IsIsolatedDeferredDebugOutput(m_CurrentRenderSceneSnapshot);
+        features.hasSurfaceParticles = m_PathTracer && !m_Scene->GetPreparedParticles().DrawItems().empty();
 		features.usesUnifiedTransparency = m_TransparencyFrameActive;
 		features.usesResolvedTemporalSurfaces = UsesTemporalSurfaceOutputs();
         features.usesRayTracingGI = SupportsRayTracing();
@@ -726,7 +742,7 @@ namespace VansGraphics
 
 	bool VansVKDevice::DrainDeferredDeletesAfterDeviceIdle()
 	{
-		if (!WaitForDevice() && !m_DeviceLost)
+		if (!WaitForDevice() && !m_DeviceIdle.DrainedAfterLoss(m_VansVKLogicDevice))
 			return false;
 
 		// Releasing one retired owner can enqueue another retirement. Drain to a
@@ -952,18 +968,20 @@ namespace VansGraphics
 		{
             // 设备丢失时 WaitForDevice 可能未退役提交图；先释放其 fence 引用，
             // 再销毁同步对象。正常帧槽重配仍复用原队列，下一次提交重新绑定 timeline/ledger。
-            slot.submitGraph.Shutdown();
+            slot.submitGraph.Shutdown(&m_DeviceIdle);
             slot.submitGraph.Bind(m_VansVKLogicDevice, m_VansVKGraphicsQueue, m_VansVKComputeQueue);
-            // 此销毁事务已经等待设备空闲，先退役反馈，再销毁它对应的 fence。
-            if (slot.gpuWorkPending)
+            // 设备丢失后映射内存内容未定义。只退役已确认完成的反馈。
+            if (slot.gpuWorkPending && !m_DeviceLost)
             {
                 rayTracingContext.CompleteGIProbeUpdate(slot.submittedWithAsyncCompute
                     ? slot.asyncCommands.giProbeUpdate.m_CommandBufferFinishSubmitFence
                     : slot.graphicsCommandBuffer.m_CommandBufferFinishSubmitFence);
                 RetireGIConsumerWork(slot);
             }
+            slot.giConsumerWork = {};
+            slot.profilerFrameIndex = UINT64_MAX;
 			slot.deferredDeletes.Flush();
-			slot.projectPreludeSubmit.Shutdown();
+			slot.projectPreludeSubmit.Shutdown(&m_DeviceIdle);
 			DestroyVKFence(slot.projectPreludeCommandBuffer.m_CommandBufferFinishSubmitFence);
 			slot.projectPreludeCommandBuffer.DestroyVulkanCommandBuffer(m_VansVKLogicDevice);
 			slot.projectPreludeCompletion = {};
@@ -987,11 +1005,23 @@ namespace VansGraphics
 
 	bool VansVKDevice::WaitForFrameContextRingSlot(VansFrameContextRingSlot& slot)
 	{
+		if (m_DeviceLost) return false;
 		if (slot.projectPreludeSubmit.HasPendingWork())
 		{
-			if (!slot.projectPreludeSubmit.WaitForCompletion()) return false;
+			if (!slot.projectPreludeSubmit.WaitForCompletion())
+			{
+				m_DeviceLost = slot.projectPreludeSubmit.WasDeviceLost();
+				slot.frameContext.frameSubmitSucceeded = false;
+				return false;
+			}
 			const auto fence = slot.projectPreludeCommandBuffer.m_CommandBufferFinishSubmitFence;
-			if (vkResetFences(m_VansVKLogicDevice, 1, &fence) != VK_SUCCESS) return false;
+			const auto result = vkResetFences(m_VansVKLogicDevice, 1, &fence);
+			if (result != VK_SUCCESS)
+			{
+				m_DeviceLost = result == VK_ERROR_DEVICE_LOST;
+				slot.frameContext.frameSubmitSucceeded = false;
+				return false;
+			}
 		}
 		const bool hasPendingGraph = slot.submitGraph.HasPendingWork();
 		if (slot.gpuWorkPending && !hasPendingGraph)
@@ -1003,6 +1033,7 @@ namespace VansGraphics
 		if (hasPendingGraph && !slot.submitGraph.WaitForCompletion())
 		{
 			m_DeviceLost = m_DeviceLost || slot.submitGraph.WasDeviceLost();
+            if (m_DeviceLost) ReportDeviceFault("frameSlotWait", &slot);
 			slot.frameContext.frameSubmitSucceeded = false;
 			return false;
 		}
@@ -1646,6 +1677,14 @@ namespace VansGraphics
             vegetation->PrepareTreeTemporalTarget(
                 renderPassManager->GetOpaqueTemporalHints(GetCurrentGBufferTargetSlot()).GetImageView(),
                 renderPassManager->GetGBufferFrameTargetGeneration(), GetFrameResourceSlot());
+        // A bound image alone does not provide depth history. The PT plan omits the HZB pass.
+        const bool producesHZB = IsFramePassEnabled(m_CurrentFramePlan, VansRenderPassNames::HZB);
+        // PT uses one graphics command here. Keep every marker outside render passes.
+        const auto ptBoundary = [&](VansVKCommandBuffer& command, const char* name)
+        {
+            if (!m_PathTracer || m_AsyncComputeEnabled) return;
+            MarkGraphics(command.GetVKCommandBuffer(), name);
+        };
         const auto recordVegetationSimulation = [&](VansVKCommandBuffer& command)
         {
             if (!vegetation)
@@ -1654,7 +1693,7 @@ namespace VansGraphics
             const auto& lights = snapshot.light.directionalLights;
             vegetation->RecordSimulation(command, GetFrameResourceSlot(), !m_AsyncComputeEnabled,
                 static_cast<float>(GetCurrentRenderTimingSnapshot().renderDeltaSeconds),
-                snapshot.wind, lights.empty() ? nullptr : &lights.front());
+                snapshot.wind, lights.empty() ? nullptr : &lights.front(), producesHZB, m_CameraData);
         };
 
 
@@ -1666,7 +1705,7 @@ namespace VansGraphics
                     m_CurrentRenderView.historyReset != VansRenderViewHistoryReset::None;
                 crowd->RecordPrepare(commandBuffer, GetFrameResourceSlot(),
                     m_Scene->GetGlobalDescriptorSetLayout(), m_Scene->GetGlobalDescriptorSet(),
-                    GetOcclusionDepthPyramid(), static_cast<int>(GetDepthPyramidMipCount()),
+                    GetOcclusionDepthPyramid(), producesHZB ? static_cast<int>(GetDepthPyramidMipCount()) : 0,
                     resetHistory, m_CurrentRenderSceneSnapshot.crowd);
             }
         };
@@ -1688,10 +1727,15 @@ namespace VansGraphics
             }
             PrepareMainOpaqueGpuDraw(renderPassManager,commandBuffer,static_cast<int>(GetCurrentGBufferTargetSlot()));
             auto& submission=m_Scene->GetOpaqueDrawSubmissionScratch();
-            if(!m_MainOpaqueGpuPrepared && !m_Scene->BuildOpaqueDrawSubmission(gbufferState,submission))
+            if(!m_MainOpaqueGpuPrepared && !m_Scene->BuildOpaqueDrawSubmission(gbufferState,submission,false,m_PathTracer ? m_PathTracer->GBuffer() : nullptr))
                 throw std::runtime_error("Published GBuffer instance upload failed");
             auto& hints = renderPassManager->GetOpaqueTemporalHints(GetCurrentGBufferTargetSlot());
-            if (hints.GetImage()) m_OpaqueTemporalHints.Clear(commandBuffer, hints, GetFrameRecordingSerial());
+            if (hints.GetImage())
+            {
+                ptBoundary(commandBuffer,"hints.begin");
+                m_OpaqueTemporalHints.Clear(commandBuffer, hints, GetFrameRecordingSerial());
+            }
+            ptBoundary(commandBuffer,"gbuffer.begin");
 			if (!RecordSceneGBufferParallel(renderPassManager, commandBuffer,
 				static_cast<int>(GetCurrentGBufferTargetSlot()),submission))
 			{
@@ -1764,7 +1808,9 @@ namespace VansGraphics
 			commandBuffer,
 			m_globalRenderStateData,
 			[&]() { DrawSkyMotionVectorPass(commandBuffer); },
-			static_cast<int>(GetCurrentGBufferTargetSlot()));
+            static_cast<int>(GetCurrentGBufferTargetSlot()));
+        if (m_PathTracer && IsFramePassEnabled(m_CurrentFramePlan, VansRenderPassNames::SkyMotionVector))
+            ptBoundary(commandBuffer,"sky.end");
 
 		RecordFrameGpuStep(
 			m_CurrentFramePlan,
@@ -1779,6 +1825,18 @@ namespace VansGraphics
 
 		const auto recordRawOpaque = [&](VansVKCommandBuffer& commandBuffer)
 		{
+        RecordFrameStep(m_CurrentFramePlan, VansRenderPassNames::PathTracing, [&]() {
+            std::string error;
+            MarkGraphics(commandBuffer.GetVKCommandBuffer(),"pt.begin");
+            if (!m_PathTracer || !m_PathTracer->Record(commandBuffer, GetFrameResourceSlot(),
+                m_CurrentRenderSceneSnapshot, m_CameraData, m_DLSSEnabled ? &m_CameraTemporalJitter : nullptr,
+                m_LightCookieDescriptors, renderPassManager->GetColor(),
+                m_CurrentRenderView.historyReset != VansRenderViewHistoryReset::None, error,
+                &renderPassManager->GetGbuffer1(GetCurrentGBufferTargetSlot()),
+                &renderPassManager->GetGbuffer2(GetCurrentGBufferTargetSlot())))
+                throw std::runtime_error("Path tracing recording failed: " + error);
+            MarkGraphics(commandBuffer.GetVKCommandBuffer(),"pt.end");
+        });
 		RecordFrameGraphicsPass(
 			m_CurrentFramePlan,
 			VansRenderPassNames::RawOpaqueLighting,
@@ -1999,6 +2057,7 @@ namespace VansGraphics
                 if (!begin(graphics, "graphics")) return;
             }
             const auto cmd = graphics.GetVKCommandBuffer();
+            ptBoundary(graphics,"graphics.begin");
 #if VANS_PROFILER_ENABLED
             Vans::VansGpuProfiler::Get().BeginQueue(cmd, Vans::VansGpuQueueLane::Graphics);
 #endif
@@ -2017,6 +2076,7 @@ namespace VansGraphics
                 recordShadows(graphics);
             }
             recordGeometry(graphics, VansFrameSubmitNodeNames::GraphicsFrame);
+            ptBoundary(graphics,"gbuffer.end");
             recordSkyMotionAndDecals(graphics);
             recordAO(graphics);
             {
@@ -2157,7 +2217,7 @@ namespace VansGraphics
         // 两种提交方式共享不透明、介质、水面与透明合成路径。
         const bool isolated = IsIsolatedDeferredDebugOutput(m_CurrentRenderSceneSnapshot);
         VansPipelineBuild transparent;
-        if (prewarm && !isolated && !m_CurrentRenderSceneSnapshot.features.usesUnifiedTransparency &&
+        if (prewarm && !isolated && !m_PathTracer && !m_CurrentRenderSceneSnapshot.features.usesUnifiedTransparency &&
             IsFramePassEnabled(m_CurrentFramePlan, VansRenderPassNames::TransparentPostProcess))
             m_Scene->PrewarmTransparentShading(GetLogicDevice(),
                 drawContext(renderPassManager->m_VansTransparentPass), transparent);
@@ -2199,6 +2259,15 @@ namespace VansGraphics
 		// 帧上下文环启用时必须保持绑定当前 slot，不能回退到未开始录制的旧主缓冲。
 		m_pActiveCommandBuffer = &CurrentGraphicsCommandBuffer();
 
+        const bool rrBloom = m_CurrentRenderSceneSnapshot.features.pathRRBloom;
+        const auto recordBloom = [&](VansVKCommandBuffer& command, VansVKImage& source)
+        {
+            const auto& post = m_CurrentRenderSceneSnapshot.postProcess;
+            m_Bloom.Record(command, GetFrameResourceSlot(), source, VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+                m_Scene->GetGlobalDescriptorSetLayout(), m_Scene->GetGlobalDescriptorSet(), post.bloom, post.bloomShape);
+            MarkGraphics(command.GetVKCommandBuffer(), "bloom.end");
+        };
+
 		RecordFrameStep(m_CurrentFramePlan, VansRenderPassNames::ExposureBloom, [&]()
 		{
 			VansVKCommandBuffer& postTransparentCommandBuffer = CurrentGraphicsCommandBuffer();
@@ -2215,14 +2284,12 @@ namespace VansGraphics
 			const auto globalLayout = m_Scene->GetGlobalDescriptorSetLayout();
 			const auto globalSet = m_Scene->GetGlobalDescriptorSet();
 			auto& sceneColor = renderPassManager->GetColor();
+            MarkGraphics(postTransparentCommandBuffer.GetVKCommandBuffer(),"exposure.begin");
 			m_Exposure.Record(postTransparentCommandBuffer, frameSlot, sceneColor, globalLayout, globalSet,
 				postProcess.enableAutoExposure, postProcess.prepared ? &postProcess.exposure : nullptr);
-			if (postProcess.enableBloom && !IsIsolatedDeferredDebugOutput(m_CurrentRenderSceneSnapshot))
-			{
-                m_Bloom.Record(postTransparentCommandBuffer, frameSlot, sceneColor,
-                    VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
-					globalLayout, globalSet, postProcess.bloom, postProcess.bloomShape);
-			}
+            MarkGraphics(postTransparentCommandBuffer.GetVKCommandBuffer(),"exposure.end");
+            if (postProcess.enableBloom && !isolated && !rrBloom)
+                recordBloom(postTransparentCommandBuffer, sceneColor);
 			VkMemoryBarrier postProcessToUpscaler{};
 			postProcessToUpscaler.sType = VK_STRUCTURE_TYPE_MEMORY_BARRIER;
 			postProcessToUpscaler.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -2233,14 +2300,40 @@ namespace VansGraphics
 				{ postProcessToUpscaler });
 		});
 
-        RecordFrameStep(m_CurrentFramePlan, VansRenderPassNames::TemporalUpscale,
-            [&]() { RecordTemporalUpscale(CurrentGraphicsCommandBuffer()); });
+        RecordFrameStep(m_CurrentFramePlan, VansRenderPassNames::TemporalUpscale, [&]()
+        {
+            auto& command = CurrentGraphicsCommandBuffer();
+            RecordTemporalUpscale(command);
+            if (!rrBloom) return;
+
+            // Only consume this frame's successful RR output. A failed dispatch retains
+            // the original scene-colour bloom, including when native copy was needed.
+            const bool reconstructed = m_RecordedTemporalFrameNumber != 0 &&
+                m_RecordedTemporalFrameNumber == CurrentFrameContext().frameNumber &&
+                m_UpscalerManager.GetEffectiveConfig().backend == VansUpscalerBackend::DLSS &&
+                m_PathTracer->GetReconstructionGuides().normalRoughness.GetImage() != VK_NULL_HANDLE;
+            if (reconstructed)
+            {
+                VansRenderGraphVulkanSyncRecorder::RecordImageTransition(command, m_UpscalerOutputImage,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                    VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                    VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT,
+                    m_UpscalerOutputImage.GetImageLayout(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+            }
+            recordBloom(command, reconstructed ? m_UpscalerOutputImage : renderPassManager->GetColor());
+            VkMemoryBarrier bloomReady{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+            bloomReady.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            bloomReady.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+            command.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+                { bloomReady });
+        });
 
 		RecordFrameStep(m_CurrentFramePlan, VansRenderPassNames::DisplayPostProcess, [&]()
 		{
 			VANS_PROFILE_SCOPE("Vulkan::RecordDisplayPostProcess", Vans::ProfileCategory::CommandRecord);
 			VansVKCommandBuffer& frameGraphicsCommandBuffer = CurrentGraphicsCommandBuffer();
 			RecordDisplayPostProcess(frameGraphicsCommandBuffer);
+            MarkGraphics(frameGraphicsCommandBuffer.GetVKCommandBuffer(),"display.end");
 		});
 
 		RecordFrameStep(m_CurrentFramePlan, VansRenderPassNames::RuntimeUI, [&]()
@@ -2249,6 +2342,8 @@ namespace VansGraphics
 			VkCommandBuffer cmd = CurrentGraphicsCommandBuffer().GetVKCommandBuffer();
 			VANS_GPU_SCOPE(cmd, "Runtime UI");
 			VansVKImage& finalDisplay = renderPassManager->GetFinalDisplayColor();
+			if (m_PresentFinalDisplayToSwapchain && VansStreamlineRuntime::Get().HasFrameGenerationInputs())
+				RecordHudlessColor(finalDisplay);
 			if (m_UIFrames.empty())
 			{
 				// 无界面时只退役当前槽并满足最终输出的布局合同，无需开启 LOAD/STORE pass。
@@ -2412,6 +2507,15 @@ namespace VansGraphics
 		}
 		if (m_Scene != nullptr)
 			m_SSGI.history.ResolveRecordedFrame(submitted, graphExecuted);
+        if (m_PathTracer)
+        {
+            const bool graphicsQueued = submitted || (graphExecuted &&
+                CurrentFrameSubmitGraph().GetSubmittedTimelinePoint(VansFrameSubmitNodeNames::GraphicsFrame).has_value());
+            m_PathTracer->ResolveRecordedFrame(submitted, graphExecuted, graphicsQueued);
+            const auto stats = m_PathTracer->Statistics();
+            m_PathTracingSampleCounts.store((std::uint64_t(stats.accumulatedSamples) << 32) | stats.lastFrameSpp,
+                std::memory_order_release);
+        }
 		m_AmbientSkyCache.ResolveRecordedFrame(submitted);
 		if (m_NearMediaFrameRecorded)
 		{
@@ -2459,6 +2563,7 @@ namespace VansGraphics
         if (m_Scene)
             m_Scene->FinishTerrainRvtFrame(submitted);
         m_DeviceLost=m_DeviceLost || CurrentFrameSubmitGraph().WasDeviceLost();
+        if (m_DeviceLost) ReportDeviceFault("frameSubmit", &slot);
         ResolvePreparedFrameHistory(submitted ? FrameHistoryOutcome::Accepted : FrameHistoryOutcome::GraphFailed);
         if (submitted)
         {
@@ -2645,7 +2750,8 @@ namespace VansGraphics
 				if (HasWindowPresentation())
 				{
 					graphics.externalWaits = {
-						{ CurrentFrameContext().imageAcquiredSemaphore, SwapchainAcquireStages(m_PresentFinalDisplayToSwapchain) }
+						{ CurrentFrameContext().imageAcquiredSemaphore, m_StartupResources.dlssFrameGeneration ?
+							VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : SwapchainAcquireStages(m_PresentFinalDisplayToSwapchain) }
 					};
 					graphics.externalSignals = { { CurrentFrameContext().renderFinishedSemaphore, 0, false } };
 				}
@@ -2680,6 +2786,13 @@ namespace VansGraphics
 						VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, true, true, false, false,
 						VansPhysicalResourceIdentity::ForImage(renderPasses->GetColor().GetImage()) });
                     AppendTransparencyFrameResources(graphics);
+                    if (m_PathTracer)
+                    {
+                        // The PT plan uses one graphics queue. Its shared buffers
+                        // and history outlive both frame slots and idle drains.
+                        graphics.waitForPreviousQueueSubmission = m_FrameQueueTimelines.IsReady();
+                        m_PathTracer->AppendFrameResources(graphics, GetFrameResourceSlot());
+                    }
                     AppendOpaqueTemporalResources(graphics, true, true);
 					if (m_UpscalerOutputImage.GetImage()) graphics.resources.push_back({ "UpscalerOutput",
 						VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
@@ -2796,7 +2909,9 @@ namespace VansGraphics
                 graph.AddNode(std::move(graphics));
 				graph.AddExternalPrerequisite(CurrentFrameSlot().projectPreludeCompletion);
                 graph.AddQueueReadResources(VansQueueRole::Graphics,m_ProjectRenderPassRuntime.ExportedReadResources());
-                graph.AddQueueReadResources(VansQueueRole::Graphics,m_Scene->TerrainInteractionReadResources());
+                auto interaction = m_Scene->TerrainInteractionReadResources();
+                if (m_PathTracer) for (auto& read : interaction) read.stages |= VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+                graph.AddQueueReadResources(VansQueueRole::Graphics,interaction);
 				if (!graph.Execute())
 				{
 					VANS_LOG_ERROR("[VansVKDevice] Graphics frame not accepted: "
@@ -3343,7 +3458,8 @@ namespace VansGraphics
 				if (HasWindowPresentation())
 				{
 					graphicsMain.externalWaits = {
-						{ CurrentFrameContext().imageAcquiredSemaphore, SwapchainAcquireStages(m_PresentFinalDisplayToSwapchain) }
+						{ CurrentFrameContext().imageAcquiredSemaphore, m_StartupResources.dlssFrameGeneration ?
+							VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : SwapchainAcquireStages(m_PresentFinalDisplayToSwapchain) }
 					};
 					graphicsMain.externalSignals = { { CurrentFrameContext().renderFinishedSemaphore, 0, false } };
 				}
@@ -3510,8 +3626,10 @@ namespace VansGraphics
 		}
 		if (m_Scene->IsSceneReady())
 		{
+			const bool preserveDepthAndMotion = VansStreamlineRuntime::Get().HasFrameGenerationInputs() &&
+				!UsesTemporalSurfaceOutputs();
 			VansRenderPassManager::GetInstance()->RecordFrameBufferImageLayoutReset(
-				CurrentGraphicsCommandBuffer(), GetCurrentGBufferTargetSlot());
+				CurrentGraphicsCommandBuffer(), GetCurrentGBufferTargetSlot(), preserveDepthAndMotion);
 		}
 
 		{
@@ -3544,10 +3662,13 @@ namespace VansGraphics
 
 			{
 				VANS_PROFILE_SCOPE("Vulkan::PresentImage", Vans::ProfileCategory::VulkanSubmit);
+				auto& streamline = VansStreamlineRuntime::Get();
+				streamline.BeginPresent();
 				const VkResult presentResult = m_VansVKSurface.PresentImage(
 					m_VansVKGraphicsQueue,
 					{ CurrentFrameContext().renderFinishedSemaphore },
 					m_SwapChainImageIndex);
+				streamline.EndPresent(presentResult);
 				if (presentResult == VK_SUCCESS || presentResult == VK_SUBOPTIMAL_KHR)
 				{
 					m_SwapchainAcquireState = SwapchainAcquireState::None;
@@ -3800,7 +3921,7 @@ namespace VansGraphics
         state.currentRenderPass=info.renderPass;state.currentSubpass=info.subpass;
         state.viewport=info.viewport;state.scissor=info.scissor;
         auto& submission=m_Scene->GetOpaqueDrawSubmissionScratch();
-        if(!m_Scene->BuildOpaqueDrawSubmission(state,submission,true))return false;
+        if(!m_Scene->BuildOpaqueDrawSubmission(state,submission,true,m_PathTracer ? m_PathTracer->GBuffer() : nullptr))return false;
         const auto& decisions=m_MainCameraVisibilityState.PrepareGpuDrawDecisions(submission);
         const bool prepared=m_MainOpaqueGpuDraw.Prepare(*this,m_MainCameraVisibilityState.GetActiveFrameSlotIndex(),
             m_Scene->GetObjectDescriptorSetLayout(),m_Scene->GetObjectDescriptorSet(),submission,
@@ -4147,6 +4268,11 @@ namespace VansGraphics
 	// ============================================================
 	void VansVKDevice::DrawSceneTransparentPost(VansRenderPassManager* renderPassManager, VansVKCommandBuffer& commandBuffer)
 	{
+        if (m_PathTracer)
+        {
+            m_PathTracer->RecordParticles(commandBuffer);
+            return;
+        }
 					if (!IsIsolatedDeferredDebugOutput(m_CurrentRenderSceneSnapshot))
 		{
 			if (m_CurrentRenderSceneSnapshot.features.hasHair)

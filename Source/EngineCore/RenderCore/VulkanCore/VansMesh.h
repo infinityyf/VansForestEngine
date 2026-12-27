@@ -16,6 +16,7 @@
 #include "../../AssetCore/Importers/VansMeshMaterialInfo.h"
 #include "../GeometryCore/VansGeometryKey.h"
 #include "../GeometryCore/VansMeshLodSkin.h"
+#include "../RayTracingCore/VansRayTracingBuildRange.h"
 #include <array>
 #include <GLM/glm.hpp>
 #include <string>
@@ -54,6 +55,30 @@ namespace VansGraphics
 	{
 		const VansVKBuffer& vertices;
 		const VansVKBuffer& indices;
+	};
+
+	class VansMesh;
+	struct VansMeshBLAS
+	{
+		VkAccelerationStructureKHR handle = VK_NULL_HANDLE;
+		VansVKBuffer storage, scratch;
+		enum class Mode { Static, Dynamic, Refit };
+		struct Triangles
+		{
+			VkFormat positionFormat;
+			uint32_t stride, vertexCount, indexCount;
+			VkIndexType indexType;
+			const std::string& name;
+		};
+		void Build(VansVKDevice& device, VansVKCommandBuffer& command, Triangles input, VansMeshGpuBuffers buffers, Mode mode);
+		void Build(VansVKDevice& device, VansVKCommandBuffer& command, const VkAccelerationStructureGeometryKHR& geometry,
+			uint32_t primitiveCount, const std::string& name, Mode mode);
+		void Build(VansVKDevice& device, VansVKCommandBuffer& command, const VansMesh& mesh, VansMeshGpuBuffers buffers,
+			Mode mode = Mode::Static);
+		void Destroy(VansVKDevice& device);
+	private:
+		VkDeviceSize m_RequiredScratch = 0;
+		RayBuild::Layout m_BuildLayout{};
 	};
 
 	class VansMesh : public VansAsset
@@ -264,7 +289,7 @@ namespace VansGraphics
 
 		void ReleaseASTempData(VkDevice& logic_device);
 
-		VkAccelerationStructureKHR GetBLAS() { return m_BottomLevelAS; }
+		VkAccelerationStructureKHR GetBLAS() const { return m_Blas.handle; }
 
 		bool m_SupportRayTracing = false;
 
@@ -273,14 +298,7 @@ namespace VansGraphics
 
 	private:
 
-		//光线追踪blas
-		VkAccelerationStructureKHR m_BottomLevelAS = VK_NULL_HANDLE;
-
-		VansVKBuffer m_BottomLevelASBuffer;
-
-		VansVKBuffer m_BLASScratchBuffer;
-
-		//用于记录这个blas在整体中的索引
+		VansMeshBLAS m_Blas;
 
 		void ResetLocalBounds();
 		void PublishLocalOBB(VansMeshLocalOBB bounds);

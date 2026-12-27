@@ -163,15 +163,17 @@ namespace
 	bool CookRuntimeShaders(
 		const fs::path& engineRoot,
 		const fs::path& authoringArtifactRoot,
-		const VansGraphics::VansRenderStartupResources& resources,
+		const Vans::VansProjectRenderSettingsData& settings,
 		const std::vector<VansGraphics::VansShaderEntry>& projectShaders,
 		const fs::path& packageArtifactRoot,
 		std::uint64_t& copiedFiles,
 		std::string& error)
 	{
 		std::vector<Vans::VansShaderArtifactSelection> programs;
+		const auto& resources = settings.startupResources;
 		if (!VansGraphics::PrepareBuiltInShaderArtifacts(engineRoot, authoringArtifactRoot,
-			{resources.rayTracing, resources.rayTracing, resources.depthOfField, resources.debugPreviews, resources.features, resources.lightingFeatures},
+			{resources.rayTracing, resources.rayTracing, resources.depthOfField, resources.debugPreviews, resources.features,
+				resources.lightingFeatures, &settings.pathTracing},
 			programs, error))
 			return false;
 
@@ -352,9 +354,12 @@ namespace
 		nlohmann::ordered_json root;
 		root["format"] = "ForestPackageResourcePlanReport";
 		root["runtimeProfile"] = binaries.profile;
+		if (!binaries.shippingLauncher.empty())
+			root["launcherPath"] = binaries.shippingLauncher.generic_u8string();
 		auto& files = root["runtimeFiles"] = nlohmann::ordered_json::array();
 		for (const auto& file : binaries.files)
-			files.push_back(file.destination.generic_u8string());
+			if (binaries.shippingLauncher.empty() || file.destination != "ForestGameLauncher.exe")
+				files.push_back(file.destination.generic_u8string());
 		root["resourcePlan"] = cookedPlan.planRelativePath.generic_string();
 		root["prewarmErrors"] = nlohmann::ordered_json::array();
 		root["indexedInputCount"] = cookedPlan.inputs.size();
@@ -1136,7 +1141,8 @@ namespace Vans
 
 		VansRuntimePackagePlan binaries;
 		if (!binaries.Resolve(projectConfig.packaging.runtimeProfile, renderSettings.upscalerSettings.backend,
-			cookedPlan.packagePlan, request.includeBinaries ? binarySourceDirectory : fs::path{}, result.message))
+			cookedPlan.packagePlan, request.includeBinaries ? binarySourceDirectory : fs::path{},
+			projectConfig.projectName, result.message, renderSettings.pathTracing))
 			return result;
 		if (request.includeBinaries)
 		{
@@ -1153,7 +1159,7 @@ namespace Vans
 			Vans::VansDerivedArtifactLayout::PackagedShaderArtifacts().path;
 		const Vans::VansDerivedArtifactLocation projectShaderCache =
 			Vans::VansDerivedArtifactLayout::ProjectShaderCache(projectRoot / projectConfig.importedArtifactRoot);
-		if (!CookRuntimeShaders(engineRoot, projectShaderCache.path, renderSettings.startupResources, cookedPlan.projectShaders,
+		if (!CookRuntimeShaders(engineRoot, projectShaderCache.path, renderSettings, cookedPlan.projectShaders,
 			packagedShaderArtifacts, copiedFiles, error))
 			return result;
 
@@ -1309,8 +1315,10 @@ namespace Vans
             CopyFileTo(source, contentRoot / entry, copiedFiles);
         }
 
-		if (request.includeBinaries && !binaries.ValidateImports(binaryRoot, binarySourceDirectory, projectConfig.projectName, result.message))
+		if (request.includeBinaries && !binaries.ValidateImports(binaryRoot, binarySourceDirectory, result.message))
 			return result;
+		if (!binaries.shippingLauncher.empty())
+			fs::rename(binaryRoot / "ForestGameLauncher.exe", stagingDir / binaries.shippingLauncher);
 		if (!WriteCookedResourcePlanReport(contentRoot / cookedPlan.reportRelativePath,
 			cookedPlan, binaries, result.message))
 			return result;

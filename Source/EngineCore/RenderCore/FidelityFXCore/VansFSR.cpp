@@ -14,6 +14,7 @@
 #include <vector>
 
 #if defined(_MSC_VER) && !defined(_DEBUG)
+#include "../../VansWindowsModulePath.h"
 #include <delayimp.h>
 #include <ffx_api/ffx_api_loader.h>
 #endif
@@ -23,9 +24,12 @@ namespace
 	bool HasFSRRuntime()
 	{
 #if defined(_MSC_VER) && !defined(_DEBUG)
-		// 只从应用目录取 SDK。确认入口完整再绑定，缺件时基础渲染仍可启动。
+		// 只从渲染模块所在目录取 SDK。确认入口完整再绑定，缺件时基础渲染仍可启动。
 		static const bool ready = [] {
-			HMODULE sdk = LoadLibraryExW(L"amd_fidelityfx_vk.dll", nullptr, LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
+			const auto directory = Vans::VansCurrentModuleDirectory();
+			if (directory.empty()) return false;
+			const auto path = Vans::VansWindowsModulePath((directory / L"amd_fidelityfx_vk.dll").native());
+			HMODULE sdk = LoadLibraryExW(path.c_str(), nullptr, LOAD_LIBRARY_SEARCH_DLL_LOAD_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32);
 			if (!sdk) return false;
 			ffxFunctions api{};
 			ffxLoadFunctions(&api, sdk);

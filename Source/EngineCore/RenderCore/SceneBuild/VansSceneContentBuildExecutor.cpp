@@ -6,6 +6,7 @@
 #include "../../Util/VansLog.h"
 #include "VansSceneEnvironmentNodeBuilder.h"
 #include "VansSceneAssembly.h"
+#include "VansSceneLoadProfile.h"
 #include "VansSceneMaterialBuilder.h"
 #include "VansSceneRenderNodeBuilder.h"
 #include "../VulkanCore/VansVKDevice.h"
@@ -77,9 +78,11 @@ VansSceneContentBuildResult VansSceneContentBuildExecutor::BuildFromPlan(
     if (!VansSceneMaterialBuilder::LoadMaterials(scene, buildPlan.materials, project, materialError))
         return failure(VansSceneContentBuildFailure::MaterialBuildFailed, materialError);
 
+	const auto objectStart = SceneLoadStart();
 	const VansSceneObjectBuildResult objectBuild =
 		VansSceneAssembly::BuildObjects(
 			scene, nativeDevice, buildPlan.objects, project);
+	LogSceneLoadPhase("scene.objects", objectStart);
 	if (!objectBuild.m_Built)
 	{
 		return failure(

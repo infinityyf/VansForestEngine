@@ -38,7 +38,9 @@ layout(std430, set = 1, binding = 3) readonly buffer TreeSpeciesInfos
     TreeSpeciesCullInfo speciesInfos[];
 };
 
+#ifndef VANS_VEGETATION_NO_HIZ
 layout(set = 1, binding = 4) uniform sampler2D hizDepth;
+#endif
 
 layout(std430, set = 1, binding = 5) buffer TreeLodHistory
 {
@@ -201,8 +203,12 @@ void main()
         vec4 mainSphere = lod == 0u ? inst.boundsSphere : inst.staticBoundsSphere;
         bool cullingEnabled = pc.cullingEnabled != 0u;
         bool inFrustum = !cullingEnabled || sphereInsideFrustum(mainSphere.xyz, mainSphere.w);
+#ifdef VANS_VEGETATION_NO_HIZ
+        if (inFrustum)
+#else
         bool testHiZ = cullingEnabled && pc.hizEnabled != 0 && FrameIndex >= 1.0;
         if (inFrustum && (!testHiZ || !conservativePreviousFrameHiZOccluded(mainSphere.xyz, mainSphere.w)))
+#endif
         {
             TreeSpeciesCullInfo info = speciesInfos[lod];
             uint slot = atomicAdd(visibleCounts[lod], 1u);

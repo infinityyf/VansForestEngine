@@ -20,6 +20,12 @@ namespace Vans
 			config.engineVersion = root.value("engineVersion", "0.1.0");
 			config.createdAt = root.value("createdAt", "");
 			config.defaultScene = root.value("defaultScene", "Scenes/MainScene.json");
+			config.defaultWindowMode = root.value("defaultWindowMode", "windowed");
+			if (config.defaultWindowMode != "windowed" && config.defaultWindowMode != "borderless")
+			{
+				error = "/defaultWindowMode must be windowed or borderless";
+				return false;
+			}
 
 			config.assetsRoot = "Assets";
 			config.importedArtifactRoot = "Library/Artifacts";
@@ -116,6 +122,7 @@ namespace Vans
 		root["engineVersion"] = config.engineVersion;
 		root["createdAt"] = config.createdAt;
 		root["defaultScene"] = config.defaultScene;
+		root["defaultWindowMode"] = config.defaultWindowMode;
 		root["assetDatabase"] = {
 			{ "assetsRoot", config.assetsRoot },
 			{ "importedArtifactRoot", config.importedArtifactRoot }

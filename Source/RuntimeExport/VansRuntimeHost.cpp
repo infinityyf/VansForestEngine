@@ -1,4 +1,5 @@
 #include "VansRuntimeHost.h"
+#include "../Graphics/Vulkan/VansStreamlineRuntime.h"
 #include "../EngineCore/RuntimeCore/VansPackageReadLease.h"
 
 #include "../EngineCore/AssetCore/Importers/Shader/VansShaderArtifactCache.h"
@@ -20,6 +21,7 @@
 #include "../EngineCore/RenderCore/VansShaderManager.h"
 #include "../EngineCore/RenderCore/VulkanCore/VansVKDevice.h"
 #include "../EngineCore/RuntimeCore/VansPackageManifest.h"
+#include "../EngineCore/AudioCore/VansAudioSystem.h"
 #include "../EngineCore/RenderCore/VansSceneRuntimeFramePort.h"
 #include "../EngineCore/RuntimeCore/VansRuntimePhaseGuard.h"
 #include "../EngineCore/RuntimeCore/VansRuntimeWindow.h"
@@ -125,6 +127,10 @@ bool VansRuntimeHost::InitializeCore()
 
 void VansRuntimeHost::ReleaseGraphics(bool closeWindow)
 {
+	m_PauseRequested = false;
+	m_ReloadRequested = false;
+	if (IsSceneReady() && VansGraphics::VansTimer::IsTimePaused())
+		VansEngine::VansAudioSystem::GetInstance().SetPlaybackPaused(false);
 	m_Services.StopSimulation();
 	VansEngine::VansPhysicsSystem::GetInstance().SetPreSimulateCallback(nullptr);
 	VansGraphics::VansTimer::SetTimePaused(true);
@@ -283,8 +289,13 @@ bool VansRuntimeHost::LoadPackage(const char* manifestPath)
 void VansRuntimeHost::ProjectDefaults()
 {
 	m_Requests = {};
+	m_Requests.mode = VansProjectManager::Get().GetConfig().defaultWindowMode;
 	m_RenderSettings = VansProjectManager::Get().GetProjectSettings().GetRenderRuntimeConfig();
-	m_PresentMode = VK_PRESENT_MODE_MAILBOX_KHR;
+	// Mailbox can replace the interpolated frame before scanout. Saved and
+	// explicit presentation requests are applied after these project defaults.
+	m_PresentMode = m_RenderSettings.startupResources.dlssFrameGeneration &&
+		m_RenderSettings.upscaler.backend == VansGraphics::VansUpscalerBackend::DLSS
+		? VK_PRESENT_MODE_IMMEDIATE_KHR : VK_PRESENT_MODE_MAILBOX_KHR;
 	m_RestoredGraphics = false;
 	m_Rendered = false;
 }
@@ -295,6 +306,8 @@ bool VansRuntimeHost::RestoreSettings()
 	VansUserSettings saved;
 	if (!VansProjectSettingsStorage::LoadUserSettings(m_SettingsFile, saved, m_SettingsSnapshot, m_LastError))
 		return false;
+	if (saved.mode.empty())
+		saved.mode = saved.width || saved.height ? "windowed" : m_Requests.mode;
 	if (!VansRuntimeWindow::ValidDisplayRequest(saved.mode, 0, saved.width, saved.height, saved.refresh))
 		return Fail("Invalid stored display request");
 	const auto text = [](const std::string& value) { return value.empty() ? nullptr : value.c_str(); };
@@ -364,9 +377,18 @@ bool VansRuntimeHost::OpenWindow(int width, int height, const char* title)
 	auto& input = VansInputManager::Get();
 	input.Initialize(m_Window->GetGLFWWindow());
 	input.SetCursorContext(VansCursorContext::Standalone);
-	input.SetCursorMode(VansCursorMode::Captured);
+	// Keep the system pointer available until gameplay explicitly takes mouse look.
+	input.SetCursorMode(VansCursorMode::Visible);
 
 	const auto framebuffer = m_Window->GetFramebufferSize();
+	m_RenderSettings.startupResources.prepareNRC = m_RenderSettings.pathTracing.RequestsNRC();
+	// A loaded DLSS-G plugin intercepts Vulkan WSI even in eOff mode. Keep
+	// FIFO launches on the original presentation path, including its semaphores.
+	if (m_RenderSettings.startupResources.dlssFrameGeneration && m_PresentMode == VK_PRESENT_MODE_FIFO_KHR)
+	{
+		m_RenderSettings.startupResources.dlssFrameGeneration = false;
+		VANS_LOG("[DLSS-G] FIFO startup, skipping frame generation until restart");
+	}
 	auto device = std::make_unique<VansGraphics::VansVKDevice>(
 		VkExtent2D{static_cast<uint32_t>(framebuffer.width), static_cast<uint32_t>(framebuffer.height)}, m_Window.get(),
 		VansGraphics::VansPresentationMode::Window, false, m_PresentMode, m_RenderSettings.startupResources);
@@ -582,14 +604,61 @@ bool VansRuntimeHost::LoadCurrentScene()
 	auto* state = m_ScriptContext->GetLuaState();
 	VansSetLuaProjectBinaryRoot(state, m_BinaryRoot);
 	// Standalone only. A resize invalidates the last submission until RenderFrame succeeds.
-	const luaL_Reg settings[] = {
+	// The VM may be in an input callback or gameplay update. Apply requests only
+	// at the next frame boundary, never unload the calling VM on its own stack.
+	const luaL_Reg runtimeBindings[] = {
+		{"set_paused", [](lua_State* L) {
+			auto* host = static_cast<VansRuntimeHost*>(lua_touserdata(L, lua_upvalueindex(1)));
+			luaL_checktype(L, 1, LUA_TBOOLEAN);
+			const bool accepted = host->IsSceneReady() && !host->m_ReloadRequested;
+			if (accepted) host->m_PauseRequested = lua_toboolean(L, 1) != 0;
+			lua_pushboolean(L, accepted);
+			return 1;
+		}},
+		{"reload_scene", [](lua_State* L) {
+			auto* host = static_cast<VansRuntimeHost*>(lua_touserdata(L, lua_upvalueindex(1)));
+			if (host->IsSceneReady()) host->m_ReloadRequested = true;
+			lua_pushboolean(L, host->m_ReloadRequested);
+			return 1;
+		}},
 		{"set_display", [](lua_State* L) {
 			auto* host = static_cast<VansRuntimeHost*>(lua_touserdata(L, lua_upvalueindex(1)));
 			lua_pushboolean(L, host->IsSceneReady() && host->SetDisplay(luaL_checkstring(L, 1),
 				0, int(luaL_optinteger(L, 2, 0)), int(luaL_optinteger(L, 3, 0)), 0));
 			return 1;
 		}},
-		{"set_graphics", [](lua_State* L) {
+		{"set_fixed_view_sampling", [](lua_State* L) {
+            auto* host = static_cast<VansRuntimeHost*>(lua_touserdata(L, lua_upvalueindex(1)));
+            luaL_checktype(L, 1, LUA_TBOOLEAN);
+            host->m_Camera->SetFixedViewSampling(lua_toboolean(L, 1)!=0);
+            return 0;
+        }},
+        {"get_graphics", [](lua_State* L) {
+            auto* host = static_cast<VansRuntimeHost*>(lua_touserdata(L, lua_upvalueindex(1)));
+            const auto& settings = host->m_RenderSettings;
+            const auto extent = host->m_Device->GetUpscalerOutputExtent();
+            const auto framebuffer = host->m_Window->GetFramebufferSize();
+            lua_pushinteger(L, extent.width);
+            lua_pushinteger(L, extent.height);
+            lua_pushinteger(L, host->m_RenderSystem->GetRenderWidth());
+            lua_pushinteger(L, host->m_RenderSystem->GetRenderHeight());
+            lua_pushinteger(L, framebuffer.width);
+            lua_pushinteger(L, framebuffer.height);
+            lua_pushboolean(L, settings.output.UsesWindowExtent());
+            lua_pushboolean(L, settings.upscaler.backend == VansGraphics::VansUpscalerBackend::Off);
+            lua_pushinteger(L, host->m_Requests.fps);
+            return 9;
+        }},
+        {"set_texture_limit", [](lua_State* L) {
+            auto* host = static_cast<VansRuntimeHost*>(lua_touserdata(L, lua_upvalueindex(1)));
+            const auto limit = luaL_checkinteger(L, 1);
+            if (limit < 0 || limit > 16384) return luaL_argerror(L, 1, "Invalid texture size");
+            const auto extent = host->m_Device->GetUpscalerOutputExtent();
+            const float scale = float(extent.width) / (std::max)(1u, host->m_RenderSystem->GetRenderWidth());
+            host->m_Scene->SetTextureDetail(static_cast<uint32_t>(limit), (std::max)(1.f, scale));
+            return 0;
+        }},
+        {"set_graphics", [](lua_State* L) {
 			auto* host = static_cast<VansRuntimeHost*>(lua_touserdata(L, lua_upvalueindex(1)));
 			lua_pushboolean(L, host->IsSceneReady() && host->SetGraphics(luaL_optstring(L, 1, nullptr),
 				luaL_optstring(L, 2, nullptr), int(luaL_optinteger(L, 3, -1)), int(luaL_optinteger(L, 4, -1)),
@@ -606,7 +675,7 @@ bool VansRuntimeHost::LoadCurrentScene()
 	};
 	lua_getglobal(state, "vans");
 	lua_pushlightuserdata(state, this);
-	luaL_setfuncs(state, settings, 1);
+	luaL_setfuncs(state, runtimeBindings, 1);
 	lua_pop(state, 1);
 	VANS_LOG("[ForestRuntime] Runtime script context ready");
 
@@ -684,11 +753,29 @@ bool VansRuntimeHost::Tick()
 	m_LastError.clear();
 	// Tick 未跟随 RenderFrame 时也要结束 CPU-only 帧；这类帧不能成为有效 GPU/FPS 样本。
 	EndProfileFrame();
+	auto& streamline = VansGraphics::VansStreamlineRuntime::Get();
+	if (IsSceneReady() && m_RenderSystem)
+		streamline.BeginSimulation(m_RenderSystem->NextFrameId().Value());
+	VansRuntimePhaseGuard simulation([&streamline] { streamline.EndSimulation(); });
 	if (IsGraphicsReady() && m_Window)
 	{
 		Vans::VansInputManager::Get().Update();
 		m_Window->PollEvents(m_Requests.fps, m_Requests.backgroundFps);
 		if (m_Window->ShouldClose()) return true;
+	}
+	if (m_ReloadRequested)
+	{
+		m_ReloadRequested = false;
+		VANS_LOG("[ForestRuntime] Reloading current scene");
+		if (!LoadCurrentScene()) return false;
+	}
+	if (IsSceneReady() && m_PauseRequested != VansGraphics::VansTimer::IsTimePaused())
+	{
+		if (m_PauseRequested) m_Services.PauseSimulation();
+		else m_Services.StartSimulation();
+		VansEngine::VansAudioSystem::GetInstance().SetPlaybackPaused(m_PauseRequested);
+		VansGraphics::VansTimer::SetTimePaused(m_PauseRequested);
+		VANS_LOG("[ForestRuntime] paused=" << m_PauseRequested << " gameTime=" << VansGraphics::VansTimer::GetFrameTime());
 	}
 	BeginProfileFrame();
 	VANS_PROFILE_SCOPE("Runtime::Tick", Vans::ProfileCategory::Frame);
@@ -704,11 +791,14 @@ bool VansRuntimeHost::Tick()
 	}
 	if (IsSceneReady() && m_Scene && m_Scene->IsSceneReady())
 	{
-		VansSceneRuntimeFramePort framePort(m_Scene.get(), m_ScriptContext.get());
-		const VansRuntimeFramePolicy framePolicy{ true, m_Services.IsSimulationRunning(), true, true };
-		const VansRuntimeFrameContext frameContext{ VansGraphics::VansTimer::GetDeltaTime() };
-		VansRuntimeFrameScheduler::RunGameplay(framePort, nullptr, framePolicy, frameContext);
-		VansRuntime::VansUISystem::Get().Update(static_cast<float>(VansGraphics::VansTimer::GetDeltaTime()));
+		if (!VansGraphics::VansTimer::IsTimePaused())
+		{
+			VansSceneRuntimeFramePort framePort(m_Scene.get(), m_ScriptContext.get());
+			const VansRuntimeFramePolicy framePolicy{ true, m_Services.IsSimulationRunning(), true, true };
+			const VansRuntimeFrameContext frameContext{ VansGraphics::VansTimer::GetDeltaTime() };
+			VansRuntimeFrameScheduler::RunGameplay(framePort, nullptr, framePolicy, frameContext);
+		}
+		VansRuntime::VansUISystem::Get().Update(static_cast<float>(VansGraphics::VansTimer::GetRealDeltaTime()));
 	}
 	return true;
 }
@@ -732,7 +822,18 @@ bool VansRuntimeHost::RenderFrame()
 		if (!m_RenderSystem->RequestSurfaceResize(
 			static_cast<std::uint32_t>(width), static_cast<std::uint32_t>(height)))
 			return Fail("Runtime surface resize failed");
-		const auto output = m_Device->GetUpscalerOutputExtent();
+		// The device stores the resolved extent. Re-evaluate a window-relative
+		// request against the new surface, including the existing budget checks.
+		auto output = m_Device->GetUpscalerOutputExtent();
+		if (m_RenderSettings.output.UsesWindowExtent() &&
+			(output.width != static_cast<uint32_t>(width) || output.height != static_cast<uint32_t>(height)))
+		{
+			const auto resized = VansGraphics::ApplyRenderSettings(*m_Device, m_RenderSystem.get(),
+				VansGraphics::VansUpscalerSettingsChange{m_RenderSettings.upscaler, m_RenderSettings.output});
+			if (!resized.accepted)
+				VANS_LOG_WARN("[Preferences] Retaining previous output after resize: " << resized.error);
+			output = m_Device->GetUpscalerOutputExtent();
+		}
 		VansRuntime::VansUISystem::Get().SetScreenSize(output.width, output.height);
 		UpdateViewport();
 		m_Window->ClearFramebufferResizeRequest();
@@ -760,7 +861,7 @@ void VansRuntimeHost::Shutdown()
 #if VANS_PROFILER_ENABLED
 	if (m_ProfileCapture)
 	{
-		if(m_RenderSystem)m_ProfileCapture->DumpIncomplete(*m_RenderSystem);
+		if (m_RenderSystem) m_ProfileCapture->DumpIncomplete(*m_RenderSystem, m_RenderSystem->GetState());
 		m_ProfileCapture.reset();
 		Vans::VansProfiler::Get().SetCaptureEnabled(false);
 	}

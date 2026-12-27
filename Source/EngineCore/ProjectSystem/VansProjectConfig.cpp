@@ -44,6 +44,7 @@ void VansProjectConfig::SetDefaults(const std::string& name)
 	engineVersion = "0.1.0";
 	createdAt = NowISO8601();
 	defaultScene = "Scenes/MainScene.json";
+	defaultWindowMode = "windowed";
 	assetsRoot = "Assets";
 	importedArtifactRoot = "Library/Artifacts";
 	packaging = {};

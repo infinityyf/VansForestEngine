@@ -98,7 +98,7 @@ void VansParticleRenderSystem::Prepare(VansVKDevice& device, VansScene& scene,
 		return;
 	}
 	const std::uint64_t targetGeneration = passes->GetGBufferFrameTargetGeneration();
-    const bool motion=device.GetTransparencyConfig().enabled;
+    const bool motion=device.GetTransparencyConfig().enabled && device.GetEffectiveRenderMode()==VansRenderMode::Raster;
     if(m_MotionEnabled && (!motion || targetGeneration!=m_GBufferTargetGeneration || m_Uploads.size()>device.GetEffectiveFramesInFlight()))
     {
         if(!device.WaitForDevice()) { m_HistoryError="Cannot retire particle motion readers";return; }

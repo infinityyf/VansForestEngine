@@ -3,6 +3,7 @@
 #include "../VansCamera.h"
 
 #include "../BRDFData/VansLight.h"
+#include "../CloudCore/VansVolumetricCloudTypes.h"
 #include "../VansScene.h"
 #include "../VansShaderManager.h"
 #include "../VulkanCore/VansDescriptorSetLayouts.h"
@@ -237,6 +238,17 @@ bool VansAtmosphereSystem::CreateStaticResources()
 	};
 	if (!neutral(m_White2D, VK_IMAGE_TYPE_2D) || !neutral(m_Black2D, VK_IMAGE_TYPE_2D) ||
 		!neutral(m_Zero3D, VK_IMAGE_TYPE_3D)) return false;
+	if (!m_Scene->GetVolumetricCloudSystem())
+	{
+		// Full editor shaders still read CLOUD_PARAM when the scene has no clouds.
+		// Match VANS_NO_CLOUDS exactly. The default medium has nonzero density.
+		constexpr std::array<std::byte, sizeof(VansVolumetricCloudRuntimeParamsGPU)> noClouds{};
+		m_NeutralCloudShadow = m_White2D.CreateMipArrayView(device, 0);
+		if (!m_NeutralCloudShadow ||
+			!CreateUniformBuffer(m_NeutralCloudParams, m_NeutralCloudParamsCreated, device, noClouds.size()) ||
+			!m_NeutralCloudParams.SetBufferData(noClouds.data(), 0, noClouds.size()))
+			return false;
+	}
 	if (!m_PhysicalSky) return true;
 	const auto& q = m_Quality;
 	return CreateLut(device, m_TransmittanceLut, "Atmosphere/PhysicalSky/Transmittance",
@@ -247,7 +259,7 @@ bool VansAtmosphereSystem::CreateStaticResources()
 
 VkDescriptorImageInfo VansAtmosphereSystem::GetNeutralCloudShadowDescriptor()
 {
-	return Sampled(m_White2D);
+	return { m_White2D.GetSampler(), m_NeutralCloudShadow, VK_IMAGE_LAYOUT_GENERAL };
 }
 
 VkDescriptorImageInfo VansAtmosphereSystem::GetNeutralCloudResultDescriptor()
@@ -353,6 +365,14 @@ void VansAtmosphereSystem::BindGlobalDescriptors(
 	bind(GLOBAL_BINDING_AERIAL_OPTICAL_DEPTH, Sampled(m_PhysicalSky ? m_AerialOpticalDepth : m_Zero3D));
 	bind(GLOBAL_BINDING_CLOUD_SHADOW, cloudShadow);
 	bind(GLOBAL_BINDING_CLOUD_RESULT, cloudResult);
+	if (m_NeutralCloudParamsCreated)
+	{
+		descriptors->WriteBufferDescriptor(globalSet, GLOBAL_BINDING_VOLUMETRIC_CLOUD_UBO,
+			VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
+			{{ m_NeutralCloudParams.GetNativeBuffer(), 0, sizeof(VansVolumetricCloudRuntimeParamsGPU) }});
+		bind(GLOBAL_BINDING_CLOUD_DEPTH, Sampled(m_Black2D));
+		bind(GLOBAL_BINDING_CLOUD_OPTICAL_DEPTH, Sampled(m_Black2D));
+	}
 	bind(GLOBAL_BINDING_LOCAL_MEDIA_SCATTERING, localScattering);
 	bind(GLOBAL_BINDING_LOCAL_MEDIA_OPTICAL_DEPTH, localOpticalDepth);
 	descriptors->CommitDescriptorUpdates();
@@ -699,6 +719,10 @@ void VansAtmosphereSystem::Shutdown()
 	DestroyViewResources();
 	m_TransmittanceLut.DestroyVulkanImage(device);
 	m_MultiScatteringLut.DestroyVulkanImage(device);
+	VansVKImage::DestroyImageView(device, m_NeutralCloudShadow);
+	if (m_NeutralCloudParamsCreated)
+		m_NeutralCloudParams.DestroyVulkanBuffer(device);
+	m_NeutralCloudParamsCreated = false;
 	m_White2D.DestroyVulkanImage(device);
 	m_Black2D.DestroyVulkanImage(device);
 	m_Zero3D.DestroyVulkanImage(device);

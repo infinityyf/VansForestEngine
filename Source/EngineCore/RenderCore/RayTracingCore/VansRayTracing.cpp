@@ -941,34 +941,12 @@ void VansGraphics::VansRayTracing::InitializeSceneResources(VansVKDevice* device
     ), "Failed to allocate GI buffer");
     RequireGIResource(m_State->m_BLASInstanceBuffer.SetBufferData(instanceData.data(), 0, instanceData.size() * sizeof(uint32_t)), "Failed to upload GI instance data");
 
-    // 主 GI、透明裁剪与接收点净空共享实际 BLAS 属性布局，不假定固定顶点步长。
-    struct alignas(16) MeshLayout { glm::uvec4 offsets{0u, ~0u, ~0u, ~0u}; glm::uvec4 formats{0u}; };
-    static_assert(sizeof(MeshLayout) == 32);
-    std::vector<MeshLayout> meshLayouts(blasMeshCount);
-    for (auto* node : scene->GetOpaqueRenderNodes())
-    {
-        auto* mesh = node ? node->m_Mesh : nullptr;
-        const auto resolved=geometry.MeshIndex(node);
-        if (!mesh || resolved<0 || resolved>=blasMeshCount) continue;
-        const auto index=uint32_t(resolved);
-        auto& layout = meshLayouts[index];
-        layout.offsets.x = mesh->GetMeshVertexStride();
-        layout.formats.y = mesh->GetDrawGeometry().indexType == VK_INDEX_TYPE_UINT16 ? 1u : 0u;
-        for (const auto& attribute : mesh->m_VertexInputAttributeDescriptions)
-        {
-            if (attribute.binding != 0u || attribute.location > 2u) continue;
-            bool half = attribute.format == VK_FORMAT_R16G16_SFLOAT || attribute.format == VK_FORMAT_R16G16B16_SFLOAT || attribute.format == VK_FORMAT_R16G16B16A16_SFLOAT;
-            bool full = attribute.format == VK_FORMAT_R32G32_SFLOAT || attribute.format == VK_FORMAT_R32G32B32_SFLOAT || attribute.format == VK_FORMAT_R32G32B32A32_SFLOAT;
-            if (!half && !full) continue;
-            layout.offsets[attribute.location + 1u] = attribute.offset;
-            if (full) layout.formats.x |= 1u << attribute.location;
-        }
-    }
+    const auto& meshLayouts = geometry.meshLayouts;
     RequireGIResource(m_State->m_TraceGeometryData.CreatVulkanBuffer(device->GetLogicDevice(),
-        meshLayouts.size() * sizeof(MeshLayout), VK_FORMAT_UNDEFINED, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+        meshLayouts.size() * sizeof(VansRayTracingMeshLayout), VK_FORMAT_UNDEFINED, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
         VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT), "Failed to allocate receiver mesh layouts");
     RequireGIResource(m_State->m_TraceGeometryData.SetBufferData(meshLayouts.data(), 0,
-        meshLayouts.size() * sizeof(MeshLayout)), "Failed to upload receiver mesh layouts");
+        meshLayouts.size() * sizeof(VansRayTracingMeshLayout)), "Failed to upload receiver mesh layouts");
 
     // 统一上传实例贴图身份与 Alpha Test 阈值。
     if (instanceMaterials.size() != instanceData.size())

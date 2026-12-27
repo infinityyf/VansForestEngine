@@ -242,15 +242,21 @@ try
 	if (!options.noWindow && length >= MAX_PATH)
 		return Failure(6, "Windowed launch requires a shorter installation path (EXE under 260 characters)");
 	const fs::path image = length >= MAX_PATH ? Vans::VansWindowsModulePath(executable) : executable;
+#ifdef FOREST_SHIPPING
+	const auto packageRoot = image.parent_path();
+	const auto binaryRoot = packageRoot / "Binaries" / "Windows";
+#else
 	const auto binaryRoot = image.parent_path();
 	const auto packageRoot = binaryRoot.parent_path().parent_path();
+#endif
 	const auto manifestPath = packageRoot / "Content" / "ForestPackage.json";
 	std::cout << "ForestGameLauncher" << std::endl;
 	Vans::VansPackageReadLease packageLease;
 	std::string packageLeaseError;
 	if (!packageLease.Open(packageRoot, packageLeaseError)) return Failure(3, packageLeaseError);
 	// 限定运行时及其间接依赖来源，避免开发机 PATH 掩盖漏打的 DLL。
-	if (!SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_APPLICATION_DIR | LOAD_LIBRARY_SEARCH_SYSTEM32))
+	if (!SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_USER_DIRS | LOAD_LIBRARY_SEARCH_SYSTEM32) ||
+		!AddDllDirectory(Vans::VansWindowsModulePath(binaryRoot.native()).c_str()))
 		return Failure(3, "Cannot configure DLL search directories, GetLastError=" + std::to_string(GetLastError()));
 	const auto library = Vans::VansWindowsModulePath((binaryRoot / "ForestRuntime.dll").native());
 	std::unique_ptr<std::remove_pointer_t<HMODULE>, decltype(&FreeLibrary)> dll(LoadLibraryExW(library.c_str(), nullptr,

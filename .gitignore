@@ -3,6 +3,9 @@
 .vscode
 x64
 /External/Graphics
+!/External/NRC/Lib/x64/
+/External/NRC/Bin/
+/External/NRC/**/*.download
 /.claude
 /.build
 /.github

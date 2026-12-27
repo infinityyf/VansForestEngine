@@ -13,37 +13,41 @@
 
 layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 
-// Set 0: global camera UBO (same pattern as all other engine compute passes)
+#ifdef VANS_VEGETATION_NO_HIZ
+#define GRASS_CULL_SET 0
+#else
+#define GRASS_CULL_SET 1
 #include "../Common/CameraData.glsl"
+#endif
 #include "../Grass/GrassWorkgroup.glsl"
-layout(std430, set = 1, binding = 6) readonly buffer GrassWorkBuffer
+layout(std430, set = GRASS_CULL_SET, binding = 6) readonly buffer GrassWorkBuffer
 {
     GrassWorkgroup grassWorkgroups[];
 };
 
-// Set 1: culling-specific buffers
+// The no-depth path binds only the local culling buffers.
 // ── Instance data (read only) ───────────────────────────────────────────────
 #include "../Grass/GrassInstance.glsl"
 
-layout(std430, set = 1, binding = 0) readonly buffer InstanceBuffer
+layout(std430, set = GRASS_CULL_SET, binding = 0) readonly buffer InstanceBuffer
 {
     GrassInstance instances[];
 };
 
 // ── Visibility flags (write) — one uint per instance, 1=visible, 0=culled ───
-layout(std430, set = 1, binding = 1) writeonly buffer VisibilityBuffer
+layout(std430, set = GRASS_CULL_SET, binding = 1) writeonly buffer VisibilityBuffer
 {
     uint visibilityFlags[];
 };
 
 // ── Visible count (atomic counter) — reset to 0 before dispatch ─────────────
-layout(std430, set = 1, binding = 2) buffer VisibleCountBuffer
+layout(std430, set = GRASS_CULL_SET, binding = 2) buffer VisibleCountBuffer
 {
     uint counts[];
 };
 
 // ── Visible index list (write) — compact list of visible instance indices ────
-layout(std430, set = 1, binding = 3) writeonly buffer VisibleIndexBuffer
+layout(std430, set = GRASS_CULL_SET, binding = 3) writeonly buffer VisibleIndexBuffer
 {
     uint visibleIndices[];
 };
@@ -52,7 +56,9 @@ layout(std430, set = 1, binding = 3) writeonly buffer VisibleIndexBuffer
 
 // ── Hi-Z depth pyramid — 上一帧的保守遮挡 HZB (max-depth 降采样) ───────────
 // HZB 存储每个 cell 的最远深度；实例只有在其覆盖的全部 cell 前方都有遮挡时才剔除。
+#ifndef VANS_VEGETATION_NO_HIZ
 layout(set = 1, binding = 5) uniform sampler2D hizDepth;
+#endif
 
 // ── Push constants ─────────────────────────────────────────────────────────
 layout(push_constant) uniform CullPushConstants
@@ -75,6 +81,10 @@ layout(push_constant) uniform CullPushConstants
     uint lodCount;
     float lodMidDistance;
     float lodFarDistance;
+#ifdef VANS_VEGETATION_NO_HIZ
+    vec2 eyeXZ;
+    mat4 unjitteredVP;
+#endif
 } pc;
 
 // ── 视锥裁剪: 从 VP 矩阵提取六个平面 ───────────────────────────────────────
@@ -83,6 +93,9 @@ layout(push_constant) uniform CullPushConstants
 
 void main()
 {
+#ifdef VANS_VEGETATION_NO_HIZ
+    mat4 UnjitteredVPMatrix = pc.unjitteredVP;
+#endif
     // 当前帧无 jitter VP 在同一 workgroup 内相同，6 个视锥面只需提取一次。
     if (gl_LocalInvocationIndex < 6u)
     {
@@ -104,7 +117,11 @@ void main()
     GrassInstance inst = instances[instanceID];
 
     vec3 correctedPos = grassRoot(inst);
+#ifdef VANS_VEGETATION_NO_HIZ
+    float dist=distance(correctedPos.xz,pc.eyeXZ);
+#else
     float dist=distance(correctedPos.xz,cameraPosition.xz);
+#endif
     float dither=fract(float(inst.randomSeed)*0.6180339887)*6.0-3.0;
     uint lod=0u;
     if(pc.lodMidDistance>0.0 && dist+dither>pc.lodMidDistance)lod=1u;
@@ -156,6 +173,7 @@ void main()
     // 当前 compute 发生在本帧 GBuffer/HZB 更新之前，因此 HZB 属于上一帧。
     // 使用上一帧 View/Projection 重投影当前世界包围球，使投影与深度处于同一时域。
     // 首帧没有有效历史；max-depth HZB 的全部覆盖 cell 都确认遮挡后才允许剔除。
+#ifndef VANS_VEGETATION_NO_HIZ
     if (pc.hizEnabled != 0 && FrameIndex >= 1.0)
     {
         if (conservativePreviousFrameHiZOccluded(sphereCenter, sphereRadius))
@@ -164,6 +182,7 @@ void main()
             return;
         }
     }
+#endif
 
     // ── 可见: 写入标记并追加到紧凑列表 ────────────────────────────────
     visibilityFlags[instanceID] = 1;

@@ -5,6 +5,7 @@
 #include "../EngineCore/RuntimeUI/Public/VansUIViewport.h"
 #include "../EngineCore/RuntimeUI/Platform/VansUIWic.h"
 
+#include <algorithm>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
@@ -130,37 +131,43 @@ namespace
     {
         VansUIRect box;
         auto button=doc.FindElement("BtnStartGame");
-        Require(button.IsValid() && !button.IsVisible() && button.GetText()=="开始游戏","Start button defaults");
+        auto actions=doc.FindElement("StartActions");
+        auto settings=doc.FindElement("DisplayPanel");
+        Require(button.IsValid() && button.GetText()=="开始游戏" && actions.IsValid() &&
+                !actions.IsVisible() && settings.IsValid() && !settings.IsVisible(),"Start screen defaults");
+        doc.SetSize(1920,1080);
+        doc.Update(0);
         int clicks=0;
         button.BindClick([&]{++clicks;});
         auto click=[&](float x) {
-            doc.Dispatch({Type::Move,{x,908}});
-            doc.Dispatch({Type::Down,{x,908}});
-            doc.Dispatch({Type::Up,{x,908}});
+            doc.Dispatch({Type::Move,{x,784}});
+            doc.Dispatch({Type::Down,{x,784}});
+            doc.Dispatch({Type::Up,{x,784}});
         };
         click(309);
         Require(!clicks,"Collapsed click");
-        button.SetVisible(true);
-        doc.SetSize(1920,1080);
+        doc.FindElement("Black").SetVisible(false);
+        actions.SetVisible(true);
         doc.Update(1);
-        Require(doc.Bounds("BtnStartGame",box) && box.x==144 && box.y==864 && box.w==330 && box.h==88,
+        Require(doc.Bounds("BtnStartGame",box) && box.x==164 && box.y==748 && box.w==256 && box.h==72,
                 "StartGame layout");
         auto original=doc.Frame();
-        Require(original->ranges.size()>=5,"StartGame glyphs missing");
+        Require(std::any_of(original->ranges.begin(),original->ranges.end(),
+            [](const auto& range) { return range.texture && range.count>0; }),"StartGame glyphs missing");
         click(600);
         Require(!clicks,"Outside click");
-        doc.Dispatch({Type::Move,{309,908}});
+        doc.Dispatch({Type::Move,{309,784}});
         doc.Update(2);
         Require(doc.Frame()!=original,"Hover trigger");
         auto color=[&](std::uint32_t rgba) {
             for (auto v:doc.Frame()->vertices) if (v.rgba==rgba) return true;
             return false;
         };
-        Require(color(0xff4a4945),"Hover background");
-        doc.Dispatch({Type::Down,{309,908}});
+        Require(color(0xa1030912) && color(0xff75c5ff),"Menu hover contrast");
+        doc.Dispatch({Type::Down,{309,784}});
         doc.Update(3);
-        Require(doc.Captured() && color(0xff161513) && color(0xffffffff),"Pressed/focus trigger");
-        doc.Dispatch({Type::Up,{600,908}});
+        Require(doc.Captured() && color(0xff123455) && color(0xffffffff),"Pressed/focus trigger");
+        doc.Dispatch({Type::Up,{600,784}});
         Require(!clicks && !doc.Captured(),"Release outside");
         click(309);
         Require(clicks==1 && doc.Focused(),"StartGame Click");
@@ -168,12 +175,22 @@ namespace
         doc.Dispatch({Type::KeyDown,{},Key::Space});
         doc.Dispatch({Type::KeyUp,{},Key::Space});
         Require(clicks==2,"Space repeat");
-        doc.Dispatch({Type::Down,{309,908}});
-        button.SetVisible(false);
-        doc.Dispatch({Type::Up,{309,908}});
+        doc.Dispatch({Type::Down,{309,784}});
+        actions.SetVisible(false);
+        doc.Dispatch({Type::Up,{309,784}});
         doc.Dispatch({Type::KeyDown,{},Key::Enter});
         Require(clicks==2 && !doc.Focused() && !doc.Captured(),"Hidden control accepted input");
-        std::cout<<"START_BUTTON_PASS clicks=0,0,1,2,2 bounds=144,864,330,88\n";
+        settings.SetVisible(true);
+        for(auto size : {std::pair{1280,720},{1920,1080},{3840,2160},{2520,1080},{1024,768}})
+        {
+            doc.SetSize(size.first,size.second);
+            doc.Update(4);
+            CheckFrame(doc.Frame());
+            for(auto id: {"BtnBack","BtnApply","BtnLower","BtnHigher","BtnAuto","BtnSmall","BtnLarge","BtnFull"})
+                Require(doc.Bounds(id,box) && box.w>0 && box.h>0 && box.x>=0 && box.y>=0 &&
+                    box.x+box.w<=size.first && box.y+box.h<=size.second,"Display control outside frame");
+        }
+        std::cout<<"START_BUTTON_PASS clicks=0,0,1,2,2 bounds=164,748,256,72 display=5\n";
     }
 
     void ControlContract(const VansUIEnvironment& env)
@@ -354,7 +371,8 @@ int wmain(int argc, wchar_t** argv)
                 Require(!!local.text,"Font collection");
             }
             local.image=[&](const std::string& name) {
-                auto bytes=Read(root/std::filesystem::u8path(name).relative_path());
+                auto image=std::filesystem::u8path(name);
+                auto bytes=Read((image.has_root_directory()?root:path.parent_path())/image.relative_path());
                 return DecodeVansUIImage(bytes.data(),bytes.size());
             };
             auto doc=Create(bp,local);

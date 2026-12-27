@@ -81,6 +81,7 @@ namespace VansGraphics
         // Camera-owner cut events survive failed preparation/submission. RT acknowledges
         // the serial only with an accepted frame; this is not a pointer or scene schema.
         std::uint64_t cameraCutSerial = 0;
+        bool fixedViewSampling = false;
 		glm::mat4 view{ 1.0f };
 		glm::mat4 projection{ 1.0f };
 		glm::vec3 position{ 0.0f };

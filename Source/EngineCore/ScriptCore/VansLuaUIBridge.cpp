@@ -1375,6 +1375,34 @@ namespace VansRuntime
 		RegisterMeta(L, kSubscriptionMeta, subscriptionMethods, SubscriptionGC);
 
 		const luaL_Reg uiBindings[] = {
+            { "canvas_image", [](lua_State* L) {
+                auto* session=FindSession(L);
+                VansUIVariant arg;
+                std::string error;
+                const bool decoded=session && VansLuaValueConverter::TryToVariant(L,1,arg,error,{2,6,8*1024*1024});
+                const auto* a=decoded ? std::get_if<VansUIVariantArray>(&arg.value) : nullptr;
+                bool ok=false;
+                if (a && a->size()==4) {
+                    const auto* key=std::get_if<std::string>(&(*a)[0].value);
+                    const auto* w=std::get_if<int64_t>(&(*a)[1].value);
+                    const auto* h=std::get_if<int64_t>(&(*a)[2].value);
+                    const auto* data=std::get_if<std::string>(&(*a)[3].value);
+                    ok=key && w && h && data && *w>0 && *w<=8192 && *h>0 && *h<=8192 &&
+                        VansUISystem::Get().CanvasImage(session->generation,*key,uint32_t(*w),uint32_t(*h),*data);
+                }
+                lua_pushboolean(L,ok);
+                return 1;
+            }},
+            { "submit_canvas", [](lua_State* L) {
+                auto* session=FindSession(L);
+                VansUIVariant arg;
+                std::string error;
+                const bool decoded=session && VansLuaValueConverter::TryToVariant(L,1,arg,error,{4,8193,128*1024});
+                const auto* a=decoded ? std::get_if<VansUIVariantArray>(&arg.value) : nullptr;
+                if (session && lua_isnil(L,1)) VansUISystem::Get().RemoveCanvas(session->generation);
+                lua_pushboolean(L,session && (lua_isnil(L,1) || (a && VansUISystem::Get().SubmitCanvas(session->generation,*a))));
+                return 1;
+            }},
 			{ "is_available", UIIsAvailable },
 			{ "open_screen", UIOpenScreen },
 			{ "push_screen", UIPushScreen },
@@ -1414,6 +1442,7 @@ namespace VansRuntime
 		if (found == g_Sessions.end())
 			return;
 		LuaUIBridgeSession& session = found->second;
+        VansUISystem::Get().RemoveCanvas(session.generation);
 		for (const auto& [id, subscription] : session.subscriptions)
 		{
 			(void)id;

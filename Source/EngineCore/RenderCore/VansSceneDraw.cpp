@@ -1,4 +1,5 @@
 #include "VansScene.h"
+#include "PathTracingCore/VansPathPrimary.h"
 #include "Decal/VansTerrainRvtDecals.h"
 #include "VansShaderManager.h"
 
@@ -280,7 +281,7 @@ void VansGraphics::VansScene::PreparePublishedOpaqueFrame(const VansRenderSceneF
 
 bool VansGraphics::VansScene::BuildOpaqueDrawSubmission(
     GlobalStateData globalStateData,
-    VansDrawSubmissionList& submission, bool gpuVisibility)
+    VansDrawSubmissionList& submission, bool gpuVisibility, VansPathGBuffer* primary)
 {
     VANS_ASSERT_FRAME_PHASE(VansFramePhase::GPURecord);
 
@@ -310,6 +311,7 @@ bool VansGraphics::VansScene::BuildOpaqueDrawSubmission(
             packetWriter.Append([&](VansDrawPacket& packet)
             {
                 VansDrawSubmission::BuildPublishedOpaquePacket(input,*slot.native,*slot.sets,slot.geometry,depth,packet);
+                if (primary) primary->Prepare(vkDevice->GetLogicDevice(),globalStateData,input,slot.shader,packet);
                 return true;
             });
         }

@@ -15,6 +15,7 @@ class VansLuaNavigationBridge final
 public:
     static void Register(lua_State* state,const VansLuaNavigationAccess& access);
     static void CancelOwner(const std::string& owner);
+    static bool HasSubscriptions(lua_State* state, const std::string& owner);
     // 在既有脚本组件 source scope 内消费状态，事件回调不建立第二条导航队列。
     static bool DispatchOwner(lua_State* state,const std::string& owner,std::string& error);
 };

@@ -1,5 +1,6 @@
 ﻿#include "../EngineCore/Util/VansInputManager.h"
 #include "../EngineCore/Util/VansInputEvents.h"
+#include "FixtureWorkspace.h"
 #include "../EngineCore/EventCore/VansEventBus.h"
 #include "../EngineCore/RuntimeUI/Public/VansUIViewport.h"
 #include "../EditorBackend/VansEditorInputMethod.h"
@@ -537,19 +538,15 @@ bool RunInputWindowContractTests(bool editorOnly)
 // 在独立 Lua 环境执行已有项目测试，避免测试里的 mock 污染真实绑定。
 bool RunCursorProjectContractTests()
 {
-    auto workspace = std::filesystem::current_path();
-    while (!std::filesystem::is_directory(workspace / "DemoHallProject"))
-    {
-        if (workspace == workspace.root_path()) return Check(false, "Cannot find project workspace");
-        workspace = workspace.parent_path();
-    }
+    const auto workspace = VansTests::FixtureWorkspace("DemoHall2Project");
+    if (workspace.empty()) return Check(false, "Missing DemoHall2Project cursor fixtures");
     const char* fixtures[] = {
-        "DemoHallProject/Tests/camera_controller_contract.lua",
-        "DemoHallProject/Tests/camera_follow_contract.lua",
-        "DemoHallProject/Tests/camera_collision_stability.lua",
-        "DemoHallProject/Tests/vehicle_interaction_contract.lua"
+        "camera_controller_contract.lua",
+        "camera_follow_contract.lua",
+        "camera_collision_stability.lua",
+        "vehicle_interaction_contract.lua"
     };
-    const auto projectRoot = workspace / "DemoHallProject";
+    const auto projectRoot = workspace / "DemoHall2Project";
     Vans::VansProjectConfig projectConfig;
     if (!projectConfig.LoadFromFile((projectRoot / "ForestProject.json").string()))
         return false;
@@ -559,7 +556,7 @@ bool RunCursorProjectContractTests()
         luaL_openlibs(state);
         VansInstallLuaFileReaders(state);
         VansInstallLuaProjectSearchPath(state, projectRoot, projectConfig.scriptSearchPaths);
-        int result = VansLoadLuaFile(state, workspace / fixture);
+        int result = VansLoadLuaFile(state, projectRoot / "Tests" / fixture);
         if (result == LUA_OK)
             result = lua_pcall(state, 0, LUA_MULTRET, 0);
         if (result != LUA_OK) std::cerr << "[CursorProject] " << lua_tostring(state, -1) << '\n';
@@ -567,7 +564,8 @@ bool RunCursorProjectContractTests()
         if (result != LUA_OK) return false;
     }
     unsigned checked = 0;
-    for (const char* project : { "DemoHallProject", "DemoHall2Project", "DustV3Project", "AnimationV2Project", "SponzaProject", "TestV2Project" })
+    for (const char* project : { "DemoHallProject", "DemoHall2Project", "DustV3Project", "AnimationV2Project",
+                                 "LightGoesOnSliceDemoProject", "Mahjong3DProject", "SponzaProject", "TestV2Project" })
     {
         const auto root = workspace / project;
         const auto configPath = root / "ForestProject.json";

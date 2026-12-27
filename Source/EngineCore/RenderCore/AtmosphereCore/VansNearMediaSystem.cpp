@@ -848,6 +848,89 @@ void VansNearMediaSystem::RefreshLocalFogRegistry()
 	m_LocalFogRegistryGeneration = generation;
 }
 
+static bool ReadLocalFog(VansScriptObject* object, VansScriptLocalVolumetricFogComponent* component,
+	Vans::VansSceneLocalVolumetricFogComponentConfig& settings, glm::mat4& localToWorld, VansWorldFogVolume& volume)
+{
+	if (!object || !component || !object->IsActive() ||
+		!component->IsEffectivelyEnabled() ||
+		!Vans::VansTransformStore::IsAllocated(object->m_TransformID))
+		return false;
+	settings = component->m_Settings;
+	Vans::NormalizeLocalVolumetricFogConfig(settings);
+	const Vans::VansTransform& transform =
+		Vans::VansTransformStore::Read(object->m_TransformID);
+	localToWorld =
+		const_cast<Vans::VansTransform&>(transform).GetModelMatrix();
+	const glm::vec3 dimensions = glm::max(glm::vec3(
+		glm::length(glm::vec3(localToWorld[0])),
+		glm::length(glm::vec3(localToWorld[1])),
+		glm::length(glm::vec3(localToWorld[2]))), glm::vec3(0.001f));
+	const glm::mat4 worldToLocal = glm::inverse(localToWorld);
+	volume.worldToLocal = worldToLocal;
+	volume.extinctionAnisotropyCloudPadding = glm::vec4(
+		1.0f / (std::max)(settings.visibilityDistanceMeters, 0.1f),
+		settings.anisotropy,
+		settings.receiveCloudShadows ? 1.0f : 0.0f,
+		0.0f);
+	volume.dimensionsAndEdgeFade = glm::vec4(
+		dimensions, (std::max)(settings.edgeFadeDistanceMeters, 0.0f));
+	volume.scatteringAlbedo = glm::vec4(
+		glm::clamp(ToVec3(settings.singleScatteringAlbedo),
+			glm::vec3(0.0f), glm::vec3(1.0f)), 0.0f);
+	volume.emissivePerMeter = glm::vec4(
+		glm::max(ToVec3(settings.emissivePerMeter), glm::vec3(0.0f)), 0.0f);
+	volume.lightingAndDistanceFade = glm::vec4(
+		settings.directLightingScale,
+		settings.skyLightingScale,
+		settings.distanceFadeStartMeters,
+		settings.distanceFadeEndMeters);
+	return true;
+}
+
+std::shared_ptr<const VansWorldFogFrame> VansNearMediaSystem::CaptureWorldFog()
+{
+	RefreshLocalFogRegistry();
+	auto& next = m_WorldFogScratch;
+	next.volumes.clear();
+	next.unsupported = nullptr;
+	const auto& h = m_Scene->GetEnvironmentSettings().heightFog;
+	if (h.enabled)
+	{
+		auto& v = next.volumes.emplace_back();
+		v.extinctionAnisotropyCloudPadding = {1.f / (std::max)(h.visibilityAtGroundMeters, .001f),
+			h.anisotropy, h.receiveCloudShadows ? 1.f : 0.f, 1.f};
+		v.dimensionsAndEdgeFade = {h.groundHeightWorldMeters, h.densityFalloffHeightMeters,
+			h.startDistanceMeters, h.nearFadeDistanceMeters};
+		v.scatteringAlbedo = glm::vec4(ToVec3(h.singleScatteringAlbedo), 0.f);
+		v.emissivePerMeter = glm::vec4(ToVec3(h.emissivePerMeter), 0.f);
+		v.lightingAndDistanceFade = {h.mainLightVolumetricScale, h.skyLightingScale,
+			h.maximumDistanceMeters, h.farFadeDistanceMeters};
+	}
+	for (const auto& entry : m_LocalFogRegistry)
+	{
+		Vans::VansSceneLocalVolumetricFogComponentConfig settings;
+		glm::mat4 model;
+		VansWorldFogVolume v;
+		if (!ReadLocalFog(entry.object, entry.component, settings, model, v)) continue;
+		if (next.volumes.size() >= MaxLocalFogVolumes + unsigned(h.enabled))
+			next.unsupported = "World fog exceeds 64 local volumes";
+		else if ((settings.shapeMask.enabled && settings.shapeMask.influence > 1.e-6f) ||
+			(settings.detailNoise.enabled && settings.detailNoise.influence > 1.e-6f))
+			next.unsupported = "World fog requires untextured density";
+		else if (!std::isfinite(v.worldToLocal[0][0]))
+			next.unsupported = "World fog has a singular transform";
+		if (next.unsupported) break;
+		next.volumes.push_back(v);
+	}
+	if (next.volumes.empty() && !next.unsupported) return {};
+	if (!m_WorldFog || m_WorldFog->unsupported != next.unsupported ||
+		m_WorldFog->volumes.size() != next.volumes.size() ||
+		(!next.volumes.empty() && std::memcmp(next.volumes.data(), m_WorldFog->volumes.data(),
+			next.volumes.size() * sizeof(VansWorldFogVolume)) != 0))
+		m_WorldFog = std::make_shared<VansWorldFogFrame>(next);
+	return m_WorldFog;
+}
+
 void VansNearMediaSystem::CollectLocalFogVolumes(std::uint32_t slot)
 {
 	m_LocalFogFieldResources.BeginBuild();
@@ -869,24 +952,12 @@ void VansNearMediaSystem::CollectLocalFogVolumes(std::uint32_t slot)
 
 	for (const LocalFogRegistryEntry& entry : m_LocalFogRegistry)
 	{
-		VansScriptObject* object = entry.object;
-		auto* component = entry.component;
-		if (!object || !component || !object->IsActive() ||
-			m_LocalFogVolumeScratch.size() >= MaxLocalFogVolumes ||
-			!component->IsEffectivelyEnabled() ||
-			!Vans::VansTransformStore::IsAllocated(object->m_TransformID))
-			continue;
-		auto settings = component->m_Settings;
-		Vans::NormalizeLocalVolumetricFogConfig(settings);
-		const Vans::VansTransform& transform =
-			Vans::VansTransformStore::Read(object->m_TransformID);
-		glm::mat4 localToWorld =
-			const_cast<Vans::VansTransform&>(transform).GetModelMatrix();
-		const glm::vec3 dimensions = glm::max(glm::vec3(
-			glm::length(glm::vec3(localToWorld[0])),
-			glm::length(glm::vec3(localToWorld[1])),
-			glm::length(glm::vec3(localToWorld[2]))), glm::vec3(0.001f));
-		const glm::mat4 worldToLocal = glm::inverse(localToWorld);
+		VansLocalFogVolumeGPU volume{};
+		glm::mat4 localToWorld;
+		Vans::VansSceneLocalVolumetricFogComponentConfig settings;
+		if (m_LocalFogVolumeScratch.size() >= MaxLocalFogVolumes ||
+			!ReadLocalFog(entry.object, entry.component, settings, localToWorld, volume.medium)) continue;
+		const auto& worldToLocal = volume.medium.worldToLocal;
 
 		std::uint32_t minimumTileX = 0u;
 		std::uint32_t minimumTileY = 0u;
@@ -946,25 +1017,6 @@ void VansNearMediaSystem::CollectLocalFogVolumes(std::uint32_t slot)
 			}
 		}
 
-		VansLocalFogVolumeGPU volume{};
-		volume.worldToLocal = worldToLocal;
-		volume.extinctionAnisotropyCloudPadding = glm::vec4(
-			1.0f / (std::max)(settings.visibilityDistanceMeters, 0.1f),
-			settings.anisotropy,
-			settings.receiveCloudShadows ? 1.0f : 0.0f,
-			0.0f);
-		volume.dimensionsAndEdgeFade = glm::vec4(
-			dimensions, (std::max)(settings.edgeFadeDistanceMeters, 0.0f));
-		volume.scatteringAlbedo = glm::vec4(
-			glm::clamp(ToVec3(settings.singleScatteringAlbedo),
-				glm::vec3(0.0f), glm::vec3(1.0f)), 0.0f);
-		volume.emissivePerMeter = glm::vec4(
-			glm::max(ToVec3(settings.emissivePerMeter), glm::vec3(0.0f)), 0.0f);
-		volume.lightingAndDistanceFade = glm::vec4(
-			settings.directLightingScale,
-			settings.skyLightingScale,
-			settings.distanceFadeStartMeters,
-			settings.distanceFadeEndMeters);
 		std::uint32_t featureFlags = 0u;
 		std::uint32_t shapeHandle = 0u;
 		if (settings.shapeMask.enabled && settings.shapeMask.influence > 1.0e-6f)
@@ -1558,6 +1610,8 @@ void VansNearMediaSystem::Shutdown()
 	m_Device = nullptr;
 	m_Scene = nullptr;
 	m_LocalFogRegistry.clear();
+	m_WorldFog.reset();
+	m_WorldFogScratch = {};
 	m_LocalFogVolumeScratch.clear();
 	m_LocalFogTileMasks.clear();
 	m_LocalFogRegistryGeneration = UINT64_MAX;

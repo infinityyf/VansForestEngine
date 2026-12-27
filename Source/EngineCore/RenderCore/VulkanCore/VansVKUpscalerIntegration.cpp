@@ -1,5 +1,6 @@
 #include "../../../Graphics/Vulkan/VansVKFunctions.h"
 #include "VansVKDevice.h"
+#include "../PathTracingCore/VansPathTracer.h"
 #include "VansVKMemoryAllocator.h"
 #include "VansRenderPass.h"
 #include "VansRenderGraphVulkanSync.h"
@@ -29,7 +30,7 @@ namespace VansGraphics
         if(temporal && !m_TemporalSurface.Published())
             throw std::runtime_error("Temporal surface inputs were not published by this frame");
         const auto frameSlot = GetFrameResourceSlot();
-        m_OpaqueTemporalHints.Resolve(commandBuffer,
+        if (!m_PathTracer) m_OpaqueTemporalHints.Resolve(commandBuffer,
             {renderPassManager->GetOpaqueTemporalHints(gbufferTargetSlot),
                 renderPassManager->GetOpaqueTemporalReactive(gbufferTargetSlot),
                 temporal ? &m_TemporalSurface.Images(frameSlot).reactive : nullptr},
@@ -65,7 +66,7 @@ namespace VansGraphics
 			renderPassManager->GetColor(),
 			VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT |
 				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
-			VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
+			VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
 			VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) ||
 			!synchronizeReadOnlyInput(
 				renderPassManager->GetDepth(gbufferTargetSlot),
@@ -133,9 +134,12 @@ namespace VansGraphics
 			depth.GetImageCreateInfo(), depth.GetImageLayout() };
 		output.motionVectors = { motion.GetImage(), motion.GetImageView(),
 			motion.GetImageCreateInfo(), motion.GetImageLayout() };
-		auto& reactive = renderPassManager->GetOpaqueTemporalReactive(gbufferTargetSlot);
-		output.biasCurrentColorHint = { reactive.GetImage(), reactive.GetImageView(),
-			reactive.GetImageCreateInfo(), reactive.GetImageLayout() };
+		if (!m_PathTracer)
+        {
+            auto& reactive = renderPassManager->GetOpaqueTemporalReactive(gbufferTargetSlot);
+            output.biasCurrentColorHint = { reactive.GetImage(), reactive.GetImageView(),
+                reactive.GetImageCreateInfo(), reactive.GetImageLayout() };
+        }
 
 		output.output = { m_UpscalerOutputImage.GetImage(),
 			m_UpscalerOutputImage.GetImageView(),
@@ -146,7 +150,18 @@ namespace VansGraphics
 		output.outputWidth = outputExtent.width;
 		output.outputHeight = outputExtent.height;
 		output.frameTokenIndex = static_cast<std::uint32_t>(CurrentFrameContext().frameNumber);
-		output.jitterPixels = cameraSnapshot.jitter.samplePixels;
+		if (m_PathTracer && m_PathTracingConfig.RequestsRR())
+        {
+            const auto guides = m_PathTracer->GetReconstructionGuides();
+            const auto tag = [](VansVKImage& image) -> VansStreamlineImageResource {
+                return {image.GetImage(),image.GetImageView(),image.GetImageCreateInfo(),image.GetImageLayout()};
+            };
+            output.diffuseAlbedo = tag(guides.diffuse);
+            output.specularAlbedo = tag(guides.specular);
+            output.normalRoughness = tag(guides.normalRoughness);
+            output.specularHitDistance = tag(guides.hitDistance);
+        }
+        output.jitterPixels = cameraSnapshot.jitter.samplePixels;
 		output.motionVectorScale = { -1.0f, -1.0f };
 		output.view = cameraSnapshot.view;
 		output.projection = cameraSnapshot.projection;
@@ -265,7 +280,13 @@ namespace VansGraphics
 				if (dlss)
 				{
 					VansStreamlineDLSSDispatch input;
-					dispatched = BuildDLSSDispatch(input) && m_DLSSController.Dispatch(input);
+					if (BuildDLSSDispatch(input))
+                    {
+                        const bool rr=input.normalRoughness.image!=VK_NULL_HANDLE;
+                        MarkGraphics(input.commandBuffer,rr ? "rr.begin" : "sr.begin");
+                        dispatched=m_DLSSController.Dispatch(input);
+                        MarkGraphics(input.commandBuffer,rr ? "rr.end" : "sr.end");
+                    }
 					command.InvalidateExternalBindings();
 				}
 				else
@@ -285,7 +306,11 @@ namespace VansGraphics
 				return;
 			}
 			m_UpscalerManager.GetHistory().RequestReset(VansUpscalerResetReason::DispatchFault);
-			if (dlss)
+			if (dlss && m_PathTracer)
+			{
+				VANS_LOG_ERROR("[PT] DLSS dispatch failed. Displaying the unreconstructed frame and resetting history");
+			}
+			else if (dlss)
 			{
 				m_UpscalerManager.ActivateRuntimeFallback(VansUpscalerBackend::FSR, config.quality,
 					VansUpscalerFallbackReason::DispatchFailed, "DLSS dispatch failed; switching to FSR");
@@ -318,9 +343,10 @@ namespace VansGraphics
 		VansRenderGraphVulkanSyncRecorder::RecordImageTransition(
 			commandBuffer,
 			source,
-			VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+			VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
 			VK_PIPELINE_STAGE_TRANSFER_BIT,
-			VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT,
+			VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT,
 			VK_ACCESS_TRANSFER_READ_BIT,
 			sourceLayout,
 			VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
@@ -491,6 +517,98 @@ namespace VansGraphics
 		depth.SetTrackedImageLayout(VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
 	}
 
+	void VansVKDevice::ReleaseFrameGenerationAtIdle()
+	{
+		if (!m_StartupResources.dlssFrameGeneration || !HasWindowPresentation()) return;
+		VansStreamlineRuntime::Get().ReleaseFrameGeneration();
+		if (m_FrameGenerationHudless.GetImage())
+			m_FrameGenerationHudless.DestroyVulkanImage(m_VansVKLogicDevice);
+		if (m_FrameGenerationEncoded.GetImage())
+			m_FrameGenerationEncoded.DestroyVulkanImage(m_VansVKLogicDevice);
+	}
+
+	void VansVKDevice::BlitDisplayColor(VansVKImage& display, VkImage target)
+	{
+		const auto extent = m_VansVKSurface.m_VansVKSwapChainImageExtent;
+		const auto format = m_VansVKSurface.m_VansVKSwapChainImageFormat;
+		const bool encode = format == VK_FORMAT_R8G8B8A8_UNORM || format == VK_FORMAT_B8G8R8A8_UNORM;
+		auto& command = CurrentGraphicsCommandBuffer();
+		auto& encoded = m_FrameGenerationEncoded;
+		using Sync = VansRenderGraphVulkanSyncRecorder;
+		constexpr auto transfer = VK_PIPELINE_STAGE_TRANSFER_BIT;
+		if (encode)
+		{
+			if (!encoded.GetImage())
+			{
+				const auto srgb = format == VK_FORMAT_R8G8B8A8_UNORM ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_B8G8R8A8_SRGB;
+				if (!encoded.CreateVulkanImage(m_VansVKLogicDevice, { extent.width, extent.height, 1 },
+					srgb, 1, 1, VK_IMAGE_TYPE_2D, VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT |
+					VK_IMAGE_USAGE_SAMPLED_BIT, VK_SAMPLE_COUNT_1_BIT))
+					throw std::runtime_error("Cannot allocate sRGB presentation image");
+				encoded.SetAllocationDiagnosticName("RenderTarget/Presentation/DLSSG/Encoded");
+			}
+			Sync::RecordImageTransition(command, encoded, transfer, transfer,
+				encoded.GetImageLayout() == VK_IMAGE_LAYOUT_UNDEFINED ? 0u : VK_ACCESS_TRANSFER_READ_BIT,
+				VK_ACCESS_TRANSFER_WRITE_BIT, encoded.GetImageLayout(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+		}
+		const auto source = display.GetImageDimension();
+		VkImageBlit region{};
+		region.srcSubresource = region.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
+		region.srcOffsets[1] = { int32_t(source.width), int32_t(source.height), 1 };
+		region.dstOffsets[1] = { int32_t(extent.width), int32_t(extent.height), 1 };
+		command.BlitImageRegions(display.GetImage(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+			encode ? encoded.GetImage() : target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, { region }, VK_FILTER_LINEAR);
+		if (encode)
+		{
+			Sync::RecordImageTransition(command, encoded, transfer, transfer, VK_ACCESS_TRANSFER_WRITE_BIT,
+				VK_ACCESS_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+			VkImageCopy copy{};
+			copy.srcSubresource = copy.dstSubresource = region.dstSubresource;
+			copy.extent = { extent.width, extent.height, 1 };
+			vkCmdCopyImage(command.GetVKCommandBuffer(), encoded.GetImage(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+				target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, 1, &copy);
+		}
+	}
+
+	// Use the same filter, format, color transfer and extent as the final blit.
+	// Runtime UI draws into the source image immediately after this copy.
+	void VansVKDevice::RecordHudlessColor(VansVKImage& display)
+	{
+		auto& hudless = m_FrameGenerationHudless;
+		const auto extent = m_VansVKSurface.m_VansVKSwapChainImageExtent;
+		if (!hudless.GetImage())
+		{
+			if (!hudless.CreateVulkanImage(m_VansVKLogicDevice, { extent.width, extent.height, 1 },
+				m_VansVKSurface.m_VansVKSwapChainImageFormat, 1, 1, VK_IMAGE_TYPE_2D,
+				VK_IMAGE_USAGE_TRANSFER_DST_BIT | VK_IMAGE_USAGE_TRANSFER_SRC_BIT | VK_IMAGE_USAGE_SAMPLED_BIT,
+				VK_SAMPLE_COUNT_1_BIT))
+			{
+				VANS_LOG_WARN("[DLSS-G] Cannot allocate HUD-less image");
+				return;
+			}
+			hudless.SetAllocationDiagnosticName("RenderTarget/Presentation/DLSSG/Hudless");
+		}
+		auto& command = CurrentGraphicsCommandBuffer();
+		VANS_GPU_SCOPE(command.GetVKCommandBuffer(), "DLSS-G HUD-less Blit");
+		using Sync = VansRenderGraphVulkanSyncRecorder;
+		constexpr auto color = VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT;
+		constexpr auto transfer = VK_PIPELINE_STAGE_TRANSFER_BIT;
+		Sync::RecordImageTransition(command, display, color, transfer, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+			VK_ACCESS_TRANSFER_READ_BIT, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL, VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
+		Sync::RecordImageTransition(command, hudless, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, transfer,
+			hudless.GetImageLayout() == VK_IMAGE_LAYOUT_UNDEFINED ? 0u : VK_ACCESS_MEMORY_READ_BIT,
+			VK_ACCESS_TRANSFER_WRITE_BIT, hudless.GetImageLayout(), VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+		BlitDisplayColor(display, hudless.GetImage());
+		Sync::RecordImageTransition(command, display, transfer, color, VK_ACCESS_TRANSFER_READ_BIT,
+			VK_ACCESS_COLOR_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
+			VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL);
+		Sync::RecordImageTransition(command, hudless, transfer, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+			VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
+			VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+		VansStreamlineRuntime::Get().TagHudlessColor({ hudless.GetImage(), hudless.GetImageView(),
+			hudless.GetImageCreateInfo(), hudless.GetImageLayout() }, command.GetVKCommandBuffer());
+	}
+
 	void VansVKDevice::RecordFinalDisplayToSwapchain()
 	{
 		VansVKCommandBuffer& frameGraphicsCommandBuffer = CurrentGraphicsCommandBuffer();
@@ -525,27 +643,7 @@ namespace VansGraphics
 				VK_IMAGE_ASPECT_COLOR_BIT
 			});
 
-		const VkExtent2D swapchainExtent = m_VansVKSurface.m_VansVKSwapChainImageExtent;
-		const VkExtent3D displayExtent = finalDisplay.GetImageDimension();
-		VkImageBlit blitRegion{};
-		blitRegion.srcSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
-		blitRegion.srcOffsets[1] = {
-			static_cast<int32_t>(displayExtent.width),
-			static_cast<int32_t>(displayExtent.height),
-			1 };
-		blitRegion.dstSubresource = { VK_IMAGE_ASPECT_COLOR_BIT, 0, 0, 1 };
-		blitRegion.dstOffsets[1] = {
-			static_cast<int32_t>(swapchainExtent.width),
-			static_cast<int32_t>(swapchainExtent.height),
-			1 };
-
-		frameGraphicsCommandBuffer.BlitImageRegions(
-			finalDisplay.GetImage(),
-			VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-			m_VansVKSurface.GetSwapChainImage(m_SwapChainImageIndex),
-			VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,
-			{ blitRegion },
-			VK_FILTER_LINEAR);
+		BlitDisplayColor(finalDisplay, m_VansVKSurface.GetSwapChainImage(m_SwapChainImageIndex));
 
 		m_VansVKSurface.RecordSwapChainImageBarrier(
 			frameGraphicsCommandBuffer,
@@ -850,6 +948,9 @@ namespace VansGraphics
 		}
 		if (renderExtent.width == m_RenderWidth && renderExtent.height == m_RenderHeight)
 			return;
+        m_PathTracer.reset();
+        m_EffectiveRenderMode.store(VansRenderMode::Raster, std::memory_order_release);
+        m_PathTracingSampleCounts.store(0, std::memory_order_release);
 		auto* renderPassManager = VansRenderPassManager::GetInstance();
 		if (renderPassManager == nullptr || m_Scene == nullptr ||
 			m_Scene->GetMaterialManager() == nullptr)
@@ -1016,6 +1117,21 @@ namespace VansGraphics
 	bool VansVKDevice::StageRenderRuntimeConfig(const VansRenderRuntimeConfig& config,
 		VansVKImage* preparedOutput, std::string& error)
 	{
+        if (!ValidatePathTracingConfig(config.pathTracing, error)) return false;
+        if (config.startupResources.rayTracing != m_StartupResources.rayTracing && m_Scene && m_Scene->IsSceneReady())
+        { error = "Unload scene resources before changing the project ray tracing setting"; return false; }
+        if (config.pathTracing.mode != VansRenderMode::Raster)
+        {
+            if (!config.startupResources.rayTracing)
+            { error = "Path tracing requires ray tracing in the project render settings"; return false; }
+            if (!GetPathTracingCapabilities().hardwareSupported)
+            { error = GetPathTracingCapabilities().reason; return false; }
+            if (config.pathTracing.RequestsRR() && config.upscaler.backend != VansUpscalerBackend::DLSS)
+            { error = "Ray reconstruction requires DLSS"; return false; }
+            if (config.upscaler.backend != VansUpscalerBackend::Off &&
+                !(config.pathTracing.mode == VansRenderMode::PathTracing && config.upscaler.backend == VansUpscalerBackend::DLSS))
+            { error = "Only realtime path tracing supports DLSS. Otherwise use native resolution"; return false; }
+        }
 		if (!ValidateTransparencyConfig(config.transparency, error))
 			return false;
 		const auto selection = RequestUpscalerConfig(config.upscaler, config.output, &config);
@@ -1049,6 +1165,8 @@ namespace VansGraphics
 			m_FSRCompositionMasks.ReleaseTransparentDescriptorsAtIdle();
 		}
 		m_TransparencyConfig = config.transparency;
+        StorePathTracingConfig(config.pathTracing);
+        RefreshAsyncComputeState();
 		return true;
 	}
 
@@ -1080,6 +1198,53 @@ namespace VansGraphics
 		return ProcessPendingUpscalerConfig(error);
 	}
 
+    bool VansVKDevice::ApplyPathTracingConfigAtIdle(const VansPathTracingConfig& config, std::string& error,
+            const VansRenderSceneFrameSnapshot* prepared)
+    {
+        if (!ValidatePathTracingConfig(config, error)) return false;
+        if (config.mode == VansRenderMode::Raster && !m_PathTracer)
+        {
+            StorePathTracingConfig(config);
+            return true;
+        }
+        if (config.mode != VansRenderMode::Raster)
+        {
+            const auto capability = GetPathTracingCapabilities();
+            if (!capability.rendererAvailable) { error = capability.reason; return false; }
+            if (config.RequestsNRC() && capability.nrcUnavailable && !m_StartupResources.prepareNRC)
+            { error = capability.nrcUnavailable; return false; }
+            const auto backend = m_UpscalerManager.GetEffectiveConfig().backend;
+            const bool reconstruct = config.mode == VansRenderMode::PathTracing &&
+                backend == VansUpscalerBackend::DLSS && m_DLSSEnabled;
+            if (config.RequestsRR() && (!reconstruct || !VansStreamlineRuntime::Get().IsRRAvailable()))
+            { error = "Ray reconstruction requires DLSS and a supported RR runtime"; return false; }
+            if (backend != VansUpscalerBackend::Off && !reconstruct)
+            { error = "Path tracing requires native resolution or active realtime DLSS"; return false; }
+            const auto output = CalculateUpscalerOutputExtent();
+            if (!reconstruct && (output.width != m_RenderWidth || output.height != m_RenderHeight))
+            { error = "Path tracing requires the full output extent without a scene-resolution cap"; return false; }
+        }
+        if (!WaitForDevice()) { error = "Could not retire work before changing the path tracer"; return false; }
+        const bool wasTracing = bool(m_PathTracer);
+        if (config.mode == VansRenderMode::Raster) m_PathTracer.reset();
+        else
+        {
+            if (!m_Scene) { error = "Path tracing requires a scene"; return false; }
+            if (!VansPathTracer::ConfigureAtIdle(m_PathTracer, *this, *m_Scene, config, error,
+                m_StartupResources.debugPreviews, prepared)) return false;
+            if (SupportsSHaRC()) m_SharcUnavailable.store(m_PathTracer->SHaRCFailure());
+            if (const auto* failure = m_PathTracer->NRCFailure()) m_NrcUnavailable.store(failure);
+        }
+        // Switching integrators invalidates previous-frame lighting and reprojection.
+        // Let normal camera preparation reset every temporal consumer together.
+        if (wasTracing != bool(m_PathTracer)) m_AcceptedCameraIdentity = 0;
+        StorePathTracingConfig(config);
+        m_EffectiveRenderMode.store(config.mode, std::memory_order_release);
+        m_PathTracingSampleCounts.store(0, std::memory_order_release);
+        RefreshAsyncComputeState();
+        error.clear(); return true;
+    }
+
 	VansRenderSettingsResult VansVKDevice::ApplyRenderSettingsAtSafePoint(const VansRenderSettingsChange& change)
 	{
 		const auto result = [&](bool accepted, std::string error = {}) {
@@ -1096,6 +1261,11 @@ namespace VansGraphics
 			return result(true);
 		}
 		std::string error;
+        if (const auto* tracing = std::get_if<VansPathTracingConfig>(&change))
+        {
+            const bool applied = ApplyPathTracingConfigAtIdle(*tracing, error);
+            return result(applied, std::move(error));
+        }
 		if (const auto* transparency = std::get_if<VansTransparencyConfig>(&change))
 		{
 			const bool applied = ApplyTransparencyConfigAtSafePoint(*transparency, error);
@@ -1127,6 +1297,7 @@ namespace VansGraphics
 		const auto previousNearMedia = m_NearMediaQualityConfig;
 		const auto previousCloudShadow = m_CloudShadowQualityConfig;
 		const auto previousTransparency = m_TransparencyConfig;
+        const auto previousPathTracing = m_PathTracingConfig;
 		VansVKImage preparedOutput{};
 		Vans::VansRuntimePhaseGuard releasePrepared([&] {
 			if (preparedOutput.HasResources()) preparedOutput.DestroyVulkanImage(m_VansVKLogicDevice);
@@ -1162,6 +1333,9 @@ namespace VansGraphics
 			CommitPendingUpscalerConfig(preparedOutput);
 			if (project && m_Scene && !m_Scene->ReinitializeEnvironmentRendering(*this))
 				throw std::runtime_error("Environment quality update failed");
+            if ((m_PathTracingConfig.mode == VansRenderMode::Raster || (m_Scene && m_Scene->IsSceneReady())) &&
+                !ApplyPathTracingConfigAtIdle(m_PathTracingConfig, error))
+                throw std::runtime_error(error);
 		}
 		catch (const std::exception& failure)
 		{
@@ -1173,6 +1347,8 @@ namespace VansGraphics
 				m_NearMediaQualityConfig = previousNearMedia;
 				m_CloudShadowQualityConfig = previousCloudShadow;
 				m_TransparencyConfig = previousTransparency;
+                StorePathTracingConfig(previousPathTracing);
+                RefreshAsyncComputeState();
 				if (!HasDeviceLost() && !ApplyCommandRecordingSettings(previousFrames.parallelEnabled,
 					previousFrames.framesInFlight, previousFrames.asyncComputeEnabled))
 					error += ". Previous command-recording resources could not be restored";
@@ -1187,6 +1363,14 @@ namespace VansGraphics
 				error += ". Previous environment resources could not be restored";
 			return result(false, std::move(error));
 		}
+        // 项目设置事务成功后、首批网格上传前生效。失败时保留上一个项目的选择。
+        if (project)
+        {
+            m_StartupResources.rayTracing = project->startupResources.rayTracing;
+            VANS_LOG("[VansVKDevice] Project ray tracing requested=" << m_StartupResources.rayTracing
+                << " supported=" << m_ShaderTarget.rayTracing << " enabled=" << SupportsRayTracing()
+                << " SSGI=" << m_StartupResources.features.ssgi);
+        }
 		return result(true);
 	}
 

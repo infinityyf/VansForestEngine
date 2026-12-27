@@ -5,6 +5,7 @@
 #include "../VulkanCore/VansVKDescriptorManager.h"
 #include "../../Util/VansLog.h"
 #include "../../Util/VansProfiler.h"
+#include "../../Util/VansFileFingerprint.h"
 #include "../../../../EngineAssets/Shaders/Terrain/TerrainWorldGrid.h"
 
 #include <algorithm>
@@ -333,7 +334,9 @@ namespace VansGraphics
 
     void VansTerrain::UpdateInteraction(uint32_t slot, const Vans::VansTerrainInteraction& input)
     {
-        TerrainInteractionParamsGPU params{};
+        auto& frame = m_FrameResources.at(slot);
+        auto& params = frame.interaction;
+        params = {};
         params.worldRect=input.window.worldRect;
         params.response={input.albedoStrength,input.normalStrength,input.maxDisplacementMeters,input.edgeFadeMeters};
         params.heightWeights=input.heightWeights;
@@ -382,7 +385,6 @@ namespace VansGraphics
         if (params.channels.z) m_InteractionHeightPadding=input.maxDisplacementMeters;
         if (!error.empty() && error!=m_InteractionError) VANS_LOG_WARN("[TerrainInteraction] " << error);
         m_InteractionError=std::move(error);
-        auto& frame = m_FrameResources.at(slot);
         if (!frame.interactionParams.SetBufferData(&params,0,sizeof(params)))
             throw std::runtime_error("Terrain interaction upload failed.");
         if (images == frame.interactionImages)
@@ -400,6 +402,23 @@ namespace VansGraphics
         }
         descriptors->CommitDescriptorUpdates();
         frame.interactionImages = images;
+    }
+
+    VansTerrain::InteractionView VansTerrain::GetInteractionView(uint32_t slot) const
+    {
+        const auto& frame = m_FrameResources.at(slot);
+        const auto& params = frame.interaction;
+        InteractionView view{{frame.interactionParams.GetNativeBuffer(),0,sizeof(params)}};
+        for (unsigned i=0; i<3; ++i)
+        {
+            const auto& binding = frame.interactionImages[i];
+            view.textures[i] = binding.descriptor;
+            if (!params.channels[i]) continue;
+            if (!view.identity) view.identity = Vans::ComputeMemoryFnv1a64(&params,sizeof(params));
+            view.identity = Vans::ContinueMemoryFnv1a64(view.identity,&binding.generation,sizeof(binding.generation));
+            view.identity = Vans::ContinueMemoryFnv1a64(view.identity,&binding.descriptor.imageView,sizeof(VkImageView));
+        }
+        return view;
     }
 
     void VansTerrain::BuildPatchMesh()

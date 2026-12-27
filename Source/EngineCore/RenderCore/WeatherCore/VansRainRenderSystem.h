@@ -32,7 +32,8 @@ public:
 		std::uint32_t frameSlot, std::uint32_t gbufferTargetSlot);
 	void Shutdown();
 	void GenerateSurfaceRipple(VansVKCommandBuffer& commandBuffer, const VansSurfaceWeatherFrameData& weather);
-	void Render(VansVKCommandBuffer& commandBuffer, GlobalStateData& globalState);
+	bool Render(VansVKCommandBuffer& commandBuffer, GlobalStateData& globalState,
+		VansGraphicsShader* streak = nullptr, VansGraphicsShader* splash = nullptr);
 	bool RecordSource(VansVKCommandBuffer& commandBuffer, GlobalStateData& globalState,
 		std::uint32_t firstToken, std::uint32_t sourceMode,const VkRect2D& region);
 	VansVKImage* GetSurfaceRippleImage() { return m_SurfaceRippleImage.HasResources() ? &m_SurfaceRippleImage : nullptr; }

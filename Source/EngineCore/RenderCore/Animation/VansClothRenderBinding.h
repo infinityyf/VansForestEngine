@@ -34,6 +34,11 @@ public:
     bool PrepareSlot(std::uint32_t slot, const VansRenderClothFrameData& frame, std::string& error);
     static void RecordUploads(VansVKCommandBuffer& command,const std::vector<VansClothRenderBinding*>& bindings);
     bool ApplyGeometry(VansDrawPacket& packet) const;
+    const VansVKBuffer* PreparedVertices(std::uint32_t slot, bool& changed) const
+    {
+        changed = m_PendingGeometry != m_PreviousGeometry;
+        return m_HasPending && m_ActiveSlot == slot ? &m_Slots[slot].vertices : nullptr;
+    }
     void ResolveRecordedFrame(bool accepted);
     void AppendUploadResources(VansFrameSubmitNode& node) const;
     void AppendDrawResources(VansFrameSubmitNode& node) const;

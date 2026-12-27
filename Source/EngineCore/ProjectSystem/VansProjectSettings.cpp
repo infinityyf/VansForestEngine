@@ -10,6 +10,13 @@
 
 namespace Vans
 {
+    bool VansProjectSettings::SetPathTracingConfig(const VansGraphics::VansPathTracingConfig& config, std::string& error)
+    {
+        if (!VansGraphics::ValidatePathTracingConfig(config, error)) return false;
+        m_Render.pathTracing = config;
+        return true;
+    }
+
 	void VansProjectSettings::SetDefaults()
 	{
 		*this = VansProjectSettings{};
@@ -188,6 +195,7 @@ namespace Vans
 		candidate.m_Render.startupResources = renderSettings.startupResources;
 		candidate.m_Render.cloudShadow = renderSettings.cloudShadowQualitySettings;
 		if (!candidate.SetTransparencySettings(renderSettings.transparencySettings, error)) return false;
+        if (!candidate.SetPathTracingConfig(renderSettings.pathTracing, error)) return false;
 		candidate.SetMainCameraHiZCullSettings(renderSettings.mainCameraHiZCullSettings);
 		if (!candidate.SetCameraLensLimits(renderSettings.cameraLensLimits, error))
 			return false;
@@ -222,6 +230,7 @@ namespace Vans
 		settings.startupResources = m_Render.startupResources;
 		settings.cloudShadowQualitySettings = m_Render.cloudShadow;
 		settings.transparencySettings = m_Render.transparency;
+        settings.pathTracing = m_Render.pathTracing;
 		settings.mainCameraHiZCullSettings = m_MainCameraHiZCullSettings;
 		settings.cameraLensLimits = m_CameraLensLimits;
 		return settings;

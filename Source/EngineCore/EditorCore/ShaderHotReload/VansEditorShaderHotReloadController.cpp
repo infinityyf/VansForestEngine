@@ -2,6 +2,7 @@
 
 #include "../../AssetCore/Importers/Shader/VansShaderArtifactCache.h"
 #include "../../EventCore/VansEventBus.h"
+#include "../../RenderCore/VansShaderPrograms.h"
 #include "../../Util/VansLog.h"
 
 #include <algorithm>
@@ -132,7 +133,7 @@ namespace Vans
 			state.request.sourceFolder = NormalizePath(snapshot.sourceFolder);
 			state.request.artifactRoot = NormalizePath(snapshot.artifactRoot);
 			const std::filesystem::path shaderRoot = FindShaderRoot(state.request.sourceFolder);
-			state.request.includeRoots.push_back(shaderRoot);
+			VansGraphics::AddShaderIncludeRoots(state.request,shaderRoot);
 			for (const auto& stage : snapshot.stages)
 			{
 				VansShaderStageCompileSource source;

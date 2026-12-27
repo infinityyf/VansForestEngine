@@ -8,6 +8,7 @@
 
 #include <array>
 #include <cstdint>
+#include <memory>
 #include <glm/glm.hpp>
 #include <string>
 #include <unordered_set>
@@ -121,7 +122,7 @@ namespace VansGraphics
 	};
 	static_assert(sizeof(VansNearMediaParamsGPU) == 48);
 
-	struct alignas(16) VansLocalFogVolumeGPU final
+	struct alignas(16) VansWorldFogVolume final
 	{
 		glm::mat4 worldToLocal{ 1.0f };
 		// x: extinction，y: anisotropy，z: receive cloud shadow。
@@ -131,6 +132,18 @@ namespace VansGraphics
 		glm::vec4 scatteringAlbedo{ 0.0f };
 		glm::vec4 emissivePerMeter{ 0.0f };
 		glm::vec4 lightingAndDistanceFade{ 0.0f };
+	};
+	static_assert(sizeof(VansWorldFogVolume) == 144);
+
+	struct VansWorldFogFrame final
+	{
+		std::vector<VansWorldFogVolume> volumes;
+		const char* unsupported = nullptr;
+	};
+
+	struct alignas(16) VansLocalFogVolumeGPU final
+	{
+		VansWorldFogVolume medium;
 		glm::uvec4 fieldHandlesAndFlags{ 0u };
 		glm::vec4 shapeTilingOffset{ 0.0f };
 		glm::vec4 shapeRemapInfluenceLod{ 0.0f };
@@ -161,6 +174,8 @@ namespace VansGraphics
 		{
 			return m_Initialized && m_RenderWidth == width && m_RenderHeight == height && m_Quality.Key() == quality.Key();
 		}
+		// Unculled media for rays outside the camera frustum. Publish only at frame preparation or idle.
+		std::shared_ptr<const VansWorldFogFrame> CaptureWorldFog();
 		void Record(VansVKCommandBuffer& commandBuffer);
 		void PrepareVolumetricParticles(
 			const VansRenderViewSnapshot& view,
@@ -253,6 +268,8 @@ namespace VansGraphics
 		std::array<bool, VansCommandRecordingConfig::MaximumFramesInFlight> m_LocalFogFieldDescriptorsDirty{};
 		std::uint64_t m_LocalFogRegistryGeneration = UINT64_MAX;
 		std::vector<LocalFogRegistryEntry> m_LocalFogRegistry;
+		VansWorldFogFrame m_WorldFogScratch;
+		std::shared_ptr<const VansWorldFogFrame> m_WorldFog;
 		// 每帧重写内容但复用容量，避免候选表造成瞬时分配。
 		std::vector<VansLocalFogVolumeGPU> m_LocalFogVolumeScratch;
 		std::vector<glm::uvec2> m_LocalFogTileMasks;

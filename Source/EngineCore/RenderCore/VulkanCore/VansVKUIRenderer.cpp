@@ -20,7 +20,7 @@ namespace VansGraphics
             VkDescriptorSet set=VK_NULL_HANDLE;
             uint32_t width=0,height=0,channels=0;
             uint32_t x=0,y=0,row=0;
-            bool ready=false;
+            bool srgb=false, ready=false;
             std::vector<VkBufferImageCopy> copies;
             bool Place(uint32_t w,uint32_t h,uint32_t& left,uint32_t& top)
             {
@@ -96,16 +96,17 @@ namespace VansGraphics
                 return vkCreateDescriptorPool(device,&info,nullptr,&pool)==VK_SUCCESS;
             }
 
-            VansUIPage* NewPage(uint32_t w,uint32_t h,uint32_t channels,VkDescriptorSetLayout layout,VkSampler sampler)
+            VansUIPage* NewPage(uint32_t w,uint32_t h,uint32_t channels,bool srgb,VkDescriptorSetLayout layout,VkSampler sampler)
             {
                 if (pages.size()>=MaxPages) return nullptr;
                 auto owner=std::make_unique<VansUIPage>();
                 auto& page=*owner;
                 page.channels=channels;
+                page.srgb=srgb;
                 bool jumbo=w>1024 || h>1024;
                 page.width=jumbo ? w : 1024;
                 page.height=jumbo ? h : 1024;
-                auto format=channels==1 ? VK_FORMAT_R8_UNORM : VK_FORMAT_R8G8B8A8_UNORM;
+                auto format=channels==1 ? VK_FORMAT_R8_UNORM : srgb ? VK_FORMAT_R8G8B8A8_SRGB : VK_FORMAT_R8G8B8A8_UNORM;
                 if (!page.image.CreateVulkanImage(device,{page.width,page.height,1},format,1,1,VK_IMAGE_TYPE_2D,
                     VK_IMAGE_USAGE_SAMPLED_BIT|VK_IMAGE_USAGE_TRANSFER_DST_BIT,VK_SAMPLE_COUNT_1_BIT)) return nullptr;
                 pages.push_back(std::move(owner));
@@ -130,11 +131,12 @@ namespace VansGraphics
                 if (cached.page && (!source || !cached.source.expired())) { tile=cached; return true; }
                 const uint32_t w=source ? source->width : 1,h=source ? source->height : 1,c=source ? source->channels : 1;
                 if (source && !source->Valid()) return false;
+                const bool srgb=source && source->srgb;
                 for (auto& page:pages)
-                    if (page->channels==c && page->Place(w+2,h+2,tile.x,tile.y)) { tile.page=page.get(); break; }
+                    if (page->channels==c && page->srgb==srgb && page->Place(w+2,h+2,tile.x,tile.y)) { tile.page=page.get(); break; }
                 if (!tile.page)
                 {
-                    tile.page=NewPage(w+2,h+2,c,layout,sampler);
+                    tile.page=NewPage(w+2,h+2,c,srgb,layout,sampler);
                     if (!tile.page || !tile.page->Place(w+2,h+2,tile.x,tile.y)) return false;
                 }
                 VkBufferImageCopy copy{};
@@ -361,7 +363,7 @@ namespace VansGraphics
         {
             size_t expired=0;
             for (auto& entry:target->tiles) if (entry.first && entry.second.source.expired()) ++expired;
-            if (expired>target->tiles.size()/2) target.reset();
+            if (expired>target->tiles.size()/2 || (expired && target->pages.size()>16)) target.reset();
         }
         if (!target)
         {

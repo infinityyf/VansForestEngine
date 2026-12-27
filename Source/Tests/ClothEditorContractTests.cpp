@@ -1,7 +1,7 @@
 #include "ClothEditorContractTests.h"
 #include "../EngineCore/AssetCore/Importers/VansMultiMeshSource.h"
 #include "ClothRenderReference.h"
-#include "EditorScenePreviewFixture.h"
+#include "ClothEditorFrameSource.h"
 #include "../EngineCore/RenderCore/VansSceneCloth.h"
 #include "../EngineCore/RenderCore/Animation/VansClothRenderBinding.h"
 #include "../EngineCore/SceneRuntime/VansRuntimeComponentTypes.h"
@@ -148,23 +148,7 @@ double CapsuleGap(const glm::vec3& position,const glm::vec4& a,const glm::vec4& 
     return std::min({gap(0),gap(1),gap((left+right)*.5)});
 }
 
-struct ClothEditorFrameSource final : VansGraphics::IVansRenderFrameSource
-{
-    VansGraphics::VansScene* scene=nullptr;
-    double gameplayDelta=0,renderDelta=0;
-    bool rejectPreparedFrame=false;
-    std::optional<VansGraphics::VansRenderFrameSourceOutput> PrepareMainThreadRenderFrame(
-        const VansGraphics::VansRenderFramePreparationContext& context) override
-    {
-        auto input=context;
-        input.timing.deltaSeconds=gameplayDelta;input.timing.renderDeltaSeconds=renderDelta;
-        using Output=std::optional<VansGraphics::VansRenderFrameSourceOutput>;
-        // 直接接收返回值；避免转发实参再次保留整份快照临时。
-        auto output=std::unique_ptr<Output>(new Output(scene->PrepareMainThreadRenderFrame(input)));
-        if(rejectPreparedFrame){rejectPreparedFrame=false;return std::nullopt;}
-        return std::move(*output);
-    }
-};
+using VansTests::ClothEditorFrameSource;
 
 class ClothEditorOverlay final : public VansGraphics::IVansRenderFrameOverlay
 {
@@ -1427,10 +1411,10 @@ void TestClothEditorPlayGpu(VansGraphics::VansVKDevice& device,const std::string
         const auto guid=nodes.front()->m_EntityGuid;
         const auto name=nodes.front()->m_NodeName;
         const auto* retiredNode=nodes.front();
-        const auto previousInstances=fixture.scene.GetRayTracingGeometry().slots[0].instanceData.size();
+        const auto previousInstances=fixture.scene.GetRayTracingGeometry().slots[0].instanceData.Rows().size();
         Check(fixture.scene.DestroyEntity(fixture.scene.FindObjectByGuid(guid)),"Cloth entity destruction failed");
         Check(fixture.scene.GetRayTracingGeometry().MeshIndex(retiredNode)<0 &&
-            fixture.scene.GetRayTracingGeometry().slots[0].instanceData.size()==previousInstances,
+            fixture.scene.GetRayTracingGeometry().slots[0].instanceData.Rows().size()==previousInstances,
             "Destroyed Cloth entity left a static rest-mesh ghost in the actual AS topology");
         nodes.erase(nodes.begin());readbackBindings.erase(guid);acceptedFrames->erase(guid);
         drawNames.erase(std::remove(drawNames.begin(),drawNames.end(),name),drawNames.end());

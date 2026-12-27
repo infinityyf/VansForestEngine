@@ -699,6 +699,8 @@ namespace VansGraphics
 		VansRenderBoundsIndex m_TextureUsageBounds;
 		std::vector<std::uint32_t> m_TextureUsageCandidates;
 		bool m_RenderPublicationHasTextureStreams = false;
+        uint32_t m_TextureDetailLimit = 0;
+        float m_TextureDensityScale = 1.f;
 		VansRenderMutationBatch m_PendingRenderMutations;
 		std::vector<VansRenderTerrainRegionUpload> m_PendingTerrainUploads;
 		Vans::VansAssetGuid m_SplineAssetGuid;
@@ -784,6 +786,13 @@ namespace VansGraphics
 			std::string& error);
 		bool BindVehicleActivation(VansScriptVehicleComponent& facade);
 		std::vector<VansScriptObject*> m_SceneObjects;
+		struct SceneObjectSlot
+		{
+			Vans::VansEntityHandle entity;
+			VansScriptObject* object = nullptr;
+		};
+		std::vector<SceneObjectSlot> m_SceneObjectSlots;
+		void PublishSceneObject(Vans::VansEntityHandle entity, std::unique_ptr<VansScriptObject> object);
 		// 仅在实体集合结构发生变化时递增，供上层空间注册表按需重建。
 		std::uint64_t m_SceneObjectCollectionGeneration = 0;
         std::uint64_t m_SceneComponentMembershipRevision=0;
@@ -1167,6 +1176,9 @@ namespace VansGraphics
 
 		bool AreResourcesLoaded() const { return m_ResourcesLoaded; }
 		bool HasProjectTextureStreams() const;
+        void SetTextureDetail(uint32_t limit, float scale) { m_TextureDetailLimit = limit; m_TextureDensityScale = scale; }
+        uint32_t TextureDetailLimit() const { return m_TextureDetailLimit; }
+        float TextureDensityScale() const { return m_TextureDensityScale; }
 		void CommitResidentTextureAtIdle(VansTexture& texture, VansTexture& candidate);
 
 		VansEngine::VansPhysicsVehicle* GetVehicle() const { return m_Vehicle; }
@@ -1275,6 +1287,7 @@ namespace VansGraphics
 		const std::vector<VansRenderNode*>& GetSceneDrawNodes(VansProjectSceneBucket bucket) const;
 
 		VansScriptObject* FindObjectByGuid(const std::string& guid) const;
+		VansScriptObject* FindObjectByEntity(Vans::VansEntityHandle entity) const;
 
 		VansRenderNode* FindPrimaryRenderNodeByEntityGuid(const std::string& guid) const;
 
@@ -1671,7 +1684,8 @@ namespace VansGraphics
 			for (const auto& entry : m_PreparedOpaqueShaderUsers)
 				visit(*entry.first);
 		}
-		bool BuildOpaqueDrawSubmission(GlobalStateData globalStateData, VansDrawSubmissionList& submission, bool gpuVisibility = false);
+		bool BuildOpaqueDrawSubmission(GlobalStateData globalStateData, VansDrawSubmissionList& submission, bool gpuVisibility = false,
+            class VansPathGBuffer* primary = nullptr);
 
 		void DrawHairNodes(VkDevice& device, VansVKCommandBuffer& command, GlobalStateData state,
 			const char* passName, const struct VansHairLightingBinding& lighting);
@@ -1698,6 +1712,7 @@ namespace VansGraphics
 
 
 		void DrawTransParentNodes();
+        const VansParticleRenderSystem& GetPreparedParticles() const { return m_ParticleRenderSystem; }
 		bool BuildTransparencyCaptureSubmission(GlobalStateData globalState, const VansTransparencyCaptureWorkload& preflight,
 			const struct VansHairLightingBinding& hair, VansTransparencyFrozenFrame& submission, std::string& error);
         void ResolveParticleRenderFrame(bool accepted);

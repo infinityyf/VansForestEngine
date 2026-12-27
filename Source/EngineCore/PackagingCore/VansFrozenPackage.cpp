@@ -27,6 +27,7 @@ constexpr auto Bootstrap = "Content/ForestPackage.json";
 template<class F>
 void VisitInputs(const fs::path& root, F visit)
 {
+    bool hasLauncher = false;
     for (const auto& file : fs::recursive_directory_iterator(root))
     {
         const auto& path = file.path();
@@ -41,8 +42,13 @@ void VisitInputs(const fs::path& root, F visit)
         fs::path entry;
         if (!file.is_regular_file() || VansNormalizeContentEntry(relative, entry) || entry != relative ||
             (*entry.begin() != "Content" && *entry.begin() != "Binaries" &&
-                (entry.has_parent_path() || entry.extension() != ".txt")))
+                (entry.has_parent_path() || (entry.extension() != ".txt" && entry.extension() != ".exe"))))
             throw std::runtime_error("Unexpected frozen input: " + relative.generic_u8string());
+        if ((!entry.has_parent_path() && entry.extension() == ".exe") || entry == "Binaries/Windows/ForestGameLauncher.exe")
+        {
+            if (hasLauncher) throw std::runtime_error("Multiple frozen launchers");
+            hasLauncher = true;
+        }
         visit(entry, path);
     }
 }

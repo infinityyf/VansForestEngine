@@ -9,6 +9,7 @@
 #include "VansMesh.h"
 #include "../VansMaterial.h"
 #include "../VansShaderManager.h"
+#include "../VansShaderPrograms.h"
 
 #include "../../AssetCore/Importers/Shader/VansShaderArtifactCache.h"
 #include "../../Util/VansLog.h"
@@ -231,7 +232,7 @@ bool CompileShaderModuleData(
 	const bool cookedRuntime = Vans::VansShaderArtifactCache::IsCookedOnlyMode();
 	if (!cookedRuntime)
 	{
-		request.includeRoots.push_back(FindShaderRoot(request.sourceFolder));
+		VansGraphics::AddShaderIncludeRoots(request,FindShaderRoot(request.sourceFolder));
 		std::vector<std::filesystem::path> files;
 		files.reserve(explicitStageFiles.size());
 		for (const auto& entry : explicitStageFiles) files.emplace_back(entry.second);

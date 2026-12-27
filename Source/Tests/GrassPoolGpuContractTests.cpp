@@ -165,6 +165,7 @@ bool RunGrassPoolGpuContractTests()
         auto& shaders = VansShaderManager::Get();
         shaders.RegisterComputeShader("GrassBoneSim", "EngineAssets/Shaders/GrassBoneSim", sizeof(GrassSimPushConstants));
         shaders.RegisterComputeShader("GrassCull", "EngineAssets/Shaders/GrassCull", sizeof(GrassCullPushConstants));
+        shaders.RegisterComputeShaderFile("GrassCullNoHiZ", "EngineAssets/Shaders/GrassCull", "GrassCull.comp", sizeof(GrassCullNoHiZPushConstants));
         VansShaderEntry grassShader;
         grassShader.relativePath = "EngineAssets/Shaders/Grass/Deferred";
         grassShader.pushConstantSize = sizeof(GrassDrawPushConstants);

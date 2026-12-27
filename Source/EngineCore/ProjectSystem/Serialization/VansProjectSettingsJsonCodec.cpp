@@ -8,10 +8,107 @@
 #include <cstdint>
 #include <climits>
 #include <string>
+#include <type_traits>
 #include <unordered_set>
 
 namespace VansGraphics
 {
+void to_json(nlohmann::json& document, const VansPathTracingConfig& config)
+{
+    document = {{"mode", RenderModeName(config.mode)}};
+    const auto write = [](nlohmann::json& object) {
+        return [&](const char* name, const char*, auto value, auto, auto) {
+            if constexpr (std::is_same_v<decltype(value),VansPathDenoiser>) object[name] = PathDenoiserName(value);
+            else object[name] = value;
+        };
+    };
+    VisitPathTracingFields(config, write(document));
+    nlohmann::json realtime, defaults;
+    VisitRealtimeFields(config.realtime, write(realtime));
+    const VansPathTracingRealtime initial;
+    VisitRealtimeFields(initial, write(defaults));
+    if (config.realtime.indirect != initial.indirect) realtime["indirect"] = PathIndirectName(config.realtime.indirect);
+    nlohmann::json nrc, baseline;
+    VisitNRCFields(config.realtime, write(nrc));
+    VisitNRCFields(initial, write(baseline));
+    if (nrc != baseline) realtime["nrc"] = std::move(nrc);
+    nlohmann::json sharc, sharcDefaults;
+    VisitSHaRCFields(config.realtime, write(sharc));
+    VisitSHaRCFields(initial, write(sharcDefaults));
+    if (sharc != sharcDefaults) realtime["sharc"] = std::move(sharc);
+    if (realtime != defaults) document["realtime"] = std::move(realtime);
+}
+void from_json(const nlohmann::json& document, VansPathTracingConfig& output)
+{
+    if (!document.is_object()) throw std::runtime_error("pathTracing must be an object");
+    VansPathTracingConfig candidate;
+    const auto mode = document.at("mode").get<std::string>();
+    bool known = false;
+    for (const auto value : {VansRenderMode::Raster, VansRenderMode::PathTracing, VansRenderMode::PathTracingReference})
+        if (mode == RenderModeName(value)) { candidate.mode = value; known = true; break; }
+    if (!known) throw std::runtime_error("Unknown pathTracing.mode: " + mode);
+    const auto read = [](const nlohmann::json& object, std::size_t& consumed) {
+        return [&](const char* name, const char*, auto& value, auto, auto) {
+            const auto& item = object.at(name);
+            using T = std::decay_t<decltype(value)>;
+            if constexpr (std::is_same_v<T,VansPathDenoiser>)
+            {
+                if (item=="Off") value = VansPathDenoiser::Off;
+                else if (item=="NRDRelax") value = VansPathDenoiser::NRDRelax;
+                else if (item=="DLSSRR") value = VansPathDenoiser::DLSSRR;
+                else throw std::runtime_error("Unknown realtime denoiser");
+            }
+            else
+            {
+                if (!item.is_number() || (std::is_integral_v<T> &&
+                    (!item.is_number_integer() || item.get<double>() < 0 || item.get<double>() > UINT32_MAX)))
+                    throw std::runtime_error(std::string("Invalid number for pathTracing.") + name);
+                item.get_to(value);
+            }
+            ++consumed;
+        };
+    };
+    std::size_t fields = 1;
+    VisitPathTracingFields(candidate, read(document, fields));
+    if (const auto it = document.find("realtime"); it != document.end())
+    {
+        std::size_t count = 0;
+        VisitRealtimeFields(candidate.realtime, read(*it, count));
+        if (it->contains("indirect"))
+        {
+            const auto& item = it->at("indirect");
+            if (item=="PathTrace") candidate.realtime.indirect = VansPathIndirect::PathTrace;
+            else if (item=="SHaRC") candidate.realtime.indirect = VansPathIndirect::SHaRC;
+            else if (item=="NRC") candidate.realtime.indirect = VansPathIndirect::NRC;
+            else if (item=="ReSTIRPT") candidate.realtime.indirect = VansPathIndirect::ReSTIRPT;
+            else throw std::runtime_error("Unknown indirect lighting method");
+            ++count;
+        }
+        if (it->contains("sharc"))
+        {
+            std::size_t members=0;
+            const auto& sharc = it->at("sharc");
+            VisitSHaRCFields(candidate.realtime,read(sharc,members));
+            if (sharc.size()!=members) throw std::runtime_error("Unknown pathTracing.realtime.sharc field");
+            ++count;
+        }
+        if (it->contains("nrc"))
+        {
+            std::size_t members=0;
+            const auto& nrc = it->at("nrc");
+            VisitNRCFields(candidate.realtime,read(nrc,members));
+            if (nrc.size()!=members) throw std::runtime_error("Unknown pathTracing.realtime.nrc field");
+            ++count;
+        }
+        if (count != it->size()) throw std::runtime_error("Unknown pathTracing.realtime field");
+        ++fields;
+    }
+    if (fields != document.size()) throw std::runtime_error("Unknown pathTracing field");
+    std::string error;
+    if (!ValidatePathTracingConfig(candidate, error)) throw std::runtime_error(error);
+    output = candidate;
+}
+
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(VansRenderOutputConfig, width, height)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(VansCommandRecordingConfig,
 	parallelEnabled, framesInFlight, asyncComputeEnabled)
@@ -21,7 +118,8 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(VansLightingFeatures,
 	skin, cloth, subsurface, foliageTransmission, rectLight, localReflectionProbe)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(VansRenderStartupResources,
 	cascadeResolution, punctualAtlasResolution, worldShadowResolution, textureStreamingBudgetMiB, textureMipBias, uploadStagingMiB,
-	maxSceneHeight, heapBlockMiB, minimumSwapchainImages, rayTracing, lightingFeatures, depthOfField, debugPreviews, automaticMipBias, features)
+	maxSceneHeight, heapBlockMiB, minimumSwapchainImages, rayTracing, lightingFeatures, depthOfField, debugPreviews, automaticMipBias, features,
+	dlssFrameGeneration)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE(VansAtmosphereQualityConfig,
 	transmittanceWidth, transmittanceHeight, multiScatteringWidth,
 	multiScatteringHeight, skyViewWidth, skyViewHeight,
@@ -247,6 +345,7 @@ bool VansProjectSettingsJsonCodec::DecodeRenderSettings(
 		}
 
 		settings.startupResources = root.value("startupResources", VansGraphics::VansRenderStartupResources{});
+        settings.pathTracing = root.value("pathTracing", VansGraphics::VansPathTracingConfig{});
 		settings.startupResources.features.capture = settings.transparencySettings.enabled;
 #ifdef FOREST_SHIPPING
 		settings.startupResources.debugPreviews = settings.upscalerSettings.fsrDebugView = false;
@@ -307,7 +406,7 @@ bool VansProjectSettingsJsonCodec::DecodeRenderSettings(
 			return false;
 		}
 	}
-	catch (const nlohmann::json::exception& exception)
+	catch (const std::exception& exception)
 	{
 		error = std::string("Render settings JSON parse error: ") + exception.what();
 		return false;
@@ -337,6 +436,7 @@ nlohmann::json VansProjectSettingsJsonCodec::EncodeRenderSettings(
 	root["atmosphereQuality"] = settings.atmosphereQualitySettings;
 	root["nearMediaQuality"] = settings.nearMediaQualitySettings;
 	root["startupResources"] = settings.startupResources;
+    root["pathTracing"] = settings.pathTracing;
 	root["cloudShadowQuality"] = settings.cloudShadowQualitySettings;
 	root["mainCameraHiZCulling"] = settings.mainCameraHiZCullSettings;
 	root["cameraLensLimits"] = settings.cameraLensLimits;

@@ -1,5 +1,6 @@
 ﻿#include "VansVKSurface.h"
 #include "../../../Graphics/Vulkan/VansVKFunctions.h"
+#include "../../../Graphics/Vulkan/VansStreamlineRuntime.h"
 #include "VansVKCommandBuffer.h"
 #include "VansVKMemoryManager.h"
 #include "../../Util/VansLog.h"
@@ -30,8 +31,14 @@ namespace VansGraphics
 
 	VkPresentModeKHR VansVKSurface::SelectPresentMode(const std::vector<VkPresentModeKHR>& modes) const
 	{
-		return std::find(modes.begin(), modes.end(), requestedPresentMode) != modes.end()
-			? requestedPresentMode : VK_PRESENT_MODE_FIFO_KHR;
+		const auto supports = [&modes](VkPresentModeKHR mode) {
+			return std::find(modes.begin(), modes.end(), mode) != modes.end();
+		};
+		if (supports(requestedPresentMode)) return requestedPresentMode;
+		if (requestedPresentMode == VK_PRESENT_MODE_IMMEDIATE_KHR &&
+			VansStreamlineRuntime::Get().IsFrameGenerationAvailable() && supports(VK_PRESENT_MODE_MAILBOX_KHR))
+			return VK_PRESENT_MODE_MAILBOX_KHR;
+		return VK_PRESENT_MODE_FIFO_KHR;
 	}
 
 	VkFormat VansVKSurface::SelectSurfaceFormat(VkPhysicalDevice device) const
@@ -39,20 +46,24 @@ namespace VansGraphics
 		std::vector<VkSurfaceFormatKHR> formats;
 		if (!Enumerate(formats, vkGetPhysicalDeviceSurfaceFormatsKHR, device, m_VansVKPresentSurface))
 			return VK_FORMAT_UNDEFINED;
-		// 最终呈现使用 blit，保持 sRGB 传递函数和原先的格式优先级。
+		// DLSS-G rejects sRGB backbuffers. Encode to sRGB first, then copy
+		// those bytes unchanged to the paired UNORM presentation format.
+		const bool generation = VansStreamlineRuntime::Get().IsFrameGenerationAvailable();
 		for (auto format : { VK_FORMAT_R8G8B8A8_SRGB, VK_FORMAT_B8G8R8A8_SRGB })
 		{
 			VkFormatProperties props{};
 			vkGetPhysicalDeviceFormatProperties(device, format, &props);
 			if (!(props.optimalTilingFeatures & VK_FORMAT_FEATURE_BLIT_DST_BIT)) continue;
+			const auto output = !generation ? format : format == VK_FORMAT_R8G8B8A8_SRGB ?
+				VK_FORMAT_R8G8B8A8_UNORM : VK_FORMAT_B8G8R8A8_UNORM;
 			for (const auto& candidate : formats)
 			{
 				if (candidate.colorSpace == VK_COLOR_SPACE_SRGB_NONLINEAR_KHR &&
-					(candidate.format == format || candidate.format == VK_FORMAT_UNDEFINED))
-					return format;
+					(candidate.format == output || candidate.format == VK_FORMAT_UNDEFINED))
+					return output;
 			}
 		}
-		VANS_LOG_WARN("[Vulkan] No blit-capable sRGB presentation format");
+		VANS_LOG_WARN("[Vulkan] No compatible presentation format, DLSS-G=" << generation);
 		return VK_FORMAT_UNDEFINED;
 	}
 
@@ -254,6 +265,7 @@ namespace VansGraphics
 			return false;
 		}
 		info.presentMode = SelectPresentMode(modes);
+		actualPresentMode = info.presentMode;
 
 		// The caller retired frame work. A create attempt retires oldSwapchain even on failure.
 		info.oldSwapchain = m_VansVKSwapChain;

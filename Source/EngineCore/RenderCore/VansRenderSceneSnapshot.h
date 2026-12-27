@@ -153,6 +153,10 @@ namespace VansGraphics
 		bool usesUnifiedTransparency = false;
         bool usesResolvedTemporalSurfaces=false;
         bool usesRayTracingGI = false;
+        bool pathTracing = false;
+        bool pathUpscaling = false;
+        bool pathRRBloom = false;
+        bool hasSurfaceParticles = false;
         bool usesFixedWorldGI = false;
     bool ssgiEnabled = true;
     bool ssrEnabled = true;
@@ -390,6 +394,7 @@ namespace VansGraphics
 		bool reflectionProbeIsolatedDebugOutput = false;
 		VansRenderLightFrameData light;
 		VansAtmosphereLightingFrame atmosphereLighting{};
+		std::shared_ptr<const struct VansWorldFogFrame> worldFog;
 		VansRenderPublishedArray<VansRenderTransformFrameData> transforms;
 		VansRenderPublishedArray<VansRenderAnimationFrameData, 1> animations;
 		struct DrawLod

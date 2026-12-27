@@ -926,7 +926,6 @@ void VansGraphics::VansScene::UpdateGlobalDescriptorSetFor(VkDescriptorSet globa
 		VANS_LOG_ERROR("[VansScene] Cannot update global descriptors before backend draw-instance resources are ready.");
 		return;
 	}
-	const VansVKBuffer& drawInstanceBuffer = vkDevice->GetDrawInstanceArena().GetBuffer();
     auto descManager = VansVKDescriptorManager::GetInstance();
     descManager->BeginDescriptorUpdate();
 
@@ -947,11 +946,7 @@ void VansGraphics::VansScene::UpdateGlobalDescriptorSetFor(VkDescriptorSet globa
         m_ObjectDescriptorSets.at(slot),
         OBJECT_BINDING_DRAW_INSTANCE_SSBO,
         VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-        {{
-            drawInstanceBuffer.GetNativeBuffer(),
-            0,
-            drawInstanceBuffer.GetBufferSize()
-        }});
+        {vkDevice->GetDrawInstanceArena().InstanceDescriptor()});
 
     WriteSkyLightingDescriptors(globalSet, slot);
 
@@ -1505,6 +1500,7 @@ void VansGraphics::VansScene::UnloadScene(VansVKDevice* device)
 	// ── 2. 清理脚本对象（组件 Destroy 负责自身生命周期收尾）─────────────────
 	VANS_UNLOAD_STEP(2, "Clear script objects and script modules");
     m_LodSelectionComponents.Clear();
+	m_SceneObjectSlots.clear();
 	for (auto* obj : m_SceneObjects)
 	{
 		delete obj;
@@ -2760,9 +2756,8 @@ bool VansGraphics::VansScene::ReplaceRayTracingGeometry(const VansRayTracingGeom
 std::unique_ptr<VansGraphics::VansRayTracingGeometry> VansGraphics::VansScene::PrepareRayTracingGeometry(
     VansVKDevice* vans_device,VansVKCommandBuffer* vans_commandBuffer,const VansRayTracingGeometryEdits& edits)
 {
-    VkDevice device = vans_device->GetLogicDevice();
     std::vector<VkAccelerationStructureInstanceKHR> instances;
-    auto candidate=std::make_unique<VansRayTracingGeometry>(vans_device);
+    auto candidate=std::make_unique<VansRayTracingGeometry>();
     if (!vans_device->SupportsRayTracing()) return candidate;
     const auto excludesCloth=[&](VansRenderNode* node)
     {const auto found=edits.clothExclusions.find(node);return found==edits.clothExclusions.end()?node->m_ClothRenderBinding!=nullptr:found->second;};
@@ -2803,6 +2798,7 @@ std::unique_ptr<VansGraphics::VansRayTracingGeometry> VansGraphics::VansScene::P
 		const auto buffers = mesh->GetGpuBuffers();
 		candidate->vertexBindings.push_back({buffers.vertices.GetNativeBuffer(), 0, buffers.vertices.GetBufferSize()});
 		candidate->indexBindings.push_back({buffers.indices.GetNativeBuffer(), 0, buffers.indices.GetBufferSize()});
+        candidate->meshLayouts.push_back(DescribeRayTracingMesh(*mesh));
 	}
 
 	VANS_LOG("[BuildRayTracingAS] BLAS build complete, collecting TLAS instances (opaqueNodes="
@@ -2858,25 +2854,7 @@ std::unique_ptr<VansGraphics::VansRayTracingGeometry> VansGraphics::VansScene::P
 
         // 创建实例缓冲区
         VkAccelerationStructureInstanceKHR instance{};
-        instance.transform.matrix[0][0] = transformMatrix[0][0];
-        instance.transform.matrix[0][1] = transformMatrix[1][0];
-        instance.transform.matrix[0][2] = transformMatrix[2][0];
-        instance.transform.matrix[0][3] = transformMatrix[3][0]; // translation.x
-
-        instance.transform.matrix[1][0] = transformMatrix[0][1];
-        instance.transform.matrix[1][1] = transformMatrix[1][1];
-        instance.transform.matrix[1][2] = transformMatrix[2][1];
-        instance.transform.matrix[1][3] = transformMatrix[3][1]; // translation.y
-
-        instance.transform.matrix[2][0] = transformMatrix[0][2];
-        instance.transform.matrix[2][1] = transformMatrix[1][2];
-        instance.transform.matrix[2][2] = transformMatrix[2][2];
-        instance.transform.matrix[2][3] = transformMatrix[3][2]; // translation.z
-        //instance.transform = {
-        //    1.0f, 0.0f, 0.0f, 0.0f,
-        //    0.0f, 1.0f, 0.0f, 0.0f,
-        //    0.0f, 0.0f, 1.0f, 0.0f
-        //};
+        instance.transform = VansRayTracingTopLevel::Transform(transformMatrix);
         instance.instanceCustomIndex = 0;
         instance.mask = node->IsEnabled() ? 0xFF : 0;
         instance.instanceShaderBindingTableRecordOffset = 0;
@@ -3024,16 +3002,11 @@ std::unique_ptr<VansGraphics::VansRayTracingGeometry> VansGraphics::VansScene::P
         return candidate;
     }
 
-    for(std::uint32_t index=0;index<candidate->slots.size();++index)
+    for (std::uint32_t index = 0; index < candidate->slots.size(); ++index)
     {
-        auto& slot=candidate->slots[index];slot.instanceData=instances;
-        const VkDeviceSize bytes=sizeof(VkAccelerationStructureInstanceKHR)*countInstance;
-        if(!slot.instances.CreatVulkanBuffer(device,bytes,VK_FORMAT_UNDEFINED,
-            VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR|VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) ||
-            !slot.instances.SetBufferData(slot.instanceData.data(),0,bytes))
-            throw std::runtime_error("Scene frame-slot TLAS instance allocation failed");
-        candidate->RecordTopLevelBuild(*vans_commandBuffer,index,false);
+        auto& slot = candidate->slots[index];
+        slot.instanceData.Assign(instances);
+        slot.Record(*vans_device, *vans_commandBuffer, index);
     }
 
     VANS_LOG("[BuildRayTracingAS] Frame-slot TLAS builds recorded");
@@ -3935,9 +3908,7 @@ Vans::VansEntityHandle VansGraphics::VansScene::SpawnPhysicsInstance(
 	m_RuntimeWorld->CommitCommands(Vans::VansRuntimeCommandCommitPoint::RuntimeFrame);
 	RegistRenderNode(render.get(), render->GetNodeType());
 	m_PhysicsNodes.push_back(body.release());
-	object->BindComponentMembershipRevision(m_SceneComponentMembershipRevision);
-	m_SceneObjects.push_back(object.release());
-	++m_SceneObjectCollectionGeneration;
+	PublishSceneObject(entity, std::move(object));
 	VANS_LOG("[Projectile] Spawned entity=" << guid << " source=" << request.source
 		<< " position=" << pose.m_Position.x << "," << pose.m_Position.y << "," << pose.m_Position.z
 		<< " velocity=" << request.velocity.x << "," << request.velocity.y << "," << request.velocity.z
@@ -4085,6 +4056,7 @@ void VansGraphics::VansScene::DestroyEntityAfterGeometryRetired(
     auto sit = std::find(m_SceneObjects.begin(), m_SceneObjects.end(), obj);
     if (sit != m_SceneObjects.end())
     {
+		m_SceneObjectSlots[runtimeEntity.index] = {};
         m_SceneObjects.erase(sit);
 		++m_SceneObjectCollectionGeneration;
 	}

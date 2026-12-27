@@ -232,11 +232,11 @@ void VansGraphics::VansVKBuffer::FlushMappedRange(VkDeviceSize offset, VkDeviceS
 	VansVKMemoryAllocator::Get().FlushAllocation(m_VansVKBufferAllocation, offset, size);
 }
 
-void VansGraphics::VansVKBuffer::InvalidateMappedRange(VkDeviceSize offset, VkDeviceSize size)
+VkResult VansGraphics::VansVKBuffer::InvalidateMappedRange(VkDeviceSize offset, VkDeviceSize size)
 {
 	if (!m_MappedPtr)
-		return;
-	VansVKMemoryAllocator::Get().InvalidateAllocation(m_VansVKBufferAllocation, offset, size);
+		return VK_ERROR_MEMORY_MAP_FAILED;
+	return VansVKMemoryAllocator::Get().InvalidateAllocation(m_VansVKBufferAllocation, offset, size);
 }
 
 VkDeviceAddress VansGraphics::VansVKBuffer::GetDeviceAddress(VkDevice& logical_device) const

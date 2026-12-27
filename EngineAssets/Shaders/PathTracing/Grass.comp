@@ -1,0 +1,52 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#extension GL_EXT_shader_16bit_storage : require
+
+// PT 仅在几何初始化时展开所有常驻草页。使用原始模型和散布，不读取风动骨骼或相机 LOD。
+#include "../Grass/GrassInstance.glsl"
+#include "../Grass/GrassSurfaceNormal.glsl"
+layout(local_size_x=64) in;
+layout(std430,set=0,binding=0) readonly buffer Remap { uint instanceRemap[]; };
+layout(std140,set=0,binding=1) uniform Scatter { vec4 scatterOffsets[32]; };
+layout(std430,set=0,binding=2) readonly buffer Placements { GrassInstance instances[]; };
+layout(std430,set=0,binding=3) readonly buffer Source { uint src[]; };
+layout(std430,set=0,binding=4) readonly buffer Elements { uint16_t element[]; };
+layout(std430,set=0,binding=5) writeonly buffer Vertices { uint dst[]; };
+layout(std430,set=0,binding=6) writeonly buffer Triangles { uint triangle[]; };
+layout(push_constant) uniform GrassRange {
+    uint vertexCount, indexCount, stride, blades;
+    uint subBlades, flags;
+} pc;
+
+void main()
+{
+    uint id=gl_GlobalInvocationID.x + gl_GlobalInvocationID.y*gl_NumWorkGroups.x*64u;
+    if (id<pc.blades*pc.indexCount) {
+        uint j=id%pc.indexCount;
+        uint idx=(pc.flags&1u)!=0u ? uint(element[j]) : uint(element[2*j]) | (uint(element[2*j+1])<<16u);
+        triangle[id]=(id/pc.indexCount)*pc.vertexCount+idx;
+    }
+    if (id>=pc.blades*pc.vertexCount) return;
+    uint v=id%pc.vertexCount, blade=id/pc.vertexCount;
+    uint instanceIndex=instanceRemap[blade/pc.subBlades], i=v*pc.stride;
+    vec2 uv;
+    vec3 p,n;
+    if ((pc.flags&2u)!=0u) {
+        p=uintBitsToFloat(uvec3(src[i],src[i+1],src[i+2]));
+        uv=uintBitsToFloat(uvec2(src[i+3],src[i+4]));
+        float side=(uv.x*2.-1.)*.6;
+        n=vec3(side,0,sqrt(1.-side*side));
+    } else {
+        vec2 zu=unpackHalf2x16(src[i+1]), vx=unpackHalf2x16(src[i+2]);
+        p=vec3(unpackHalf2x16(src[i]),zu.x);
+        uv=vec2(zu.y,vx.x);
+        n=vec3(vx.y,unpackHalf2x16(src[i+3]));
+    }
+    GrassInstance instance=instances[instanceIndex];
+    mat3 basis=mat3(instance.modelMatrix);
+    n=GrassTransformNormal(basis,n);
+    p=grassRoot(instance)+basis*scatterOffsets[blade%pc.subBlades].xyz+basis*p;
+    uint o=id*6u;
+    dst[o]=floatBitsToUint(p.x); dst[o+1]=floatBitsToUint(p.y); dst[o+2]=floatBitsToUint(p.z);
+    dst[o+3]=packHalf2x16(uv); dst[o+4]=packHalf2x16(n.xy); dst[o+5]=packHalf2x16(vec2(n.z,0));
+}

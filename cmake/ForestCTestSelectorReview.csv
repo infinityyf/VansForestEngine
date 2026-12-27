@@ -163,6 +163,8 @@ selector,classification,reason
 --hanging-cloth-play,gpu-required,Uses a Vulkan cloth scene and explicit playback inputs
 --io-package,workspace-assets,Needs an archive plus an entry and the matching loose file; driven by the packaged runtime fixture
 --light-goes-on-lighting-gpu,gpu-required,Needs explicit scene inputs and device-backed visual evaluation
+--light-goes-on-locomotion-gpu,gpu-required,Requires a Vulkan device plus an explicit LightGoesOn project root and output directory
+--path-tracing-project-gpu,gpu-required,Requires Vulkan ray queries plus an explicit project root and scene and output path
 --light-goes-on-slice-gpu,gpu-required,Needs explicit scene inputs and device-backed visual evaluation
 --main-camera-culling-gpu,gpu-required,Dedicated device test with additional required command line inputs
 --main-camera-visibility,focused-manual,Focused renderer data contract run separately from packaged presentation

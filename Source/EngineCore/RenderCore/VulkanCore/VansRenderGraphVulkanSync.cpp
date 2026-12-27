@@ -109,6 +109,12 @@ namespace VansGraphics
 			state.imageLayout = VK_IMAGE_LAYOUT_UNDEFINED;
 			state.imageLayoutRelevant = false;
 			break;
+        case VansRenderResourceUsage::RayQueryRead:
+            state.stageMask = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+            state.accessMask = VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR;
+            state.imageLayout = VK_IMAGE_LAYOUT_UNDEFINED;
+            state.imageLayoutRelevant = false;
+            break;
 		case VansRenderResourceUsage::AccelerationStructureBuildRead:
 			state.stageMask = VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR
 				| VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR;
@@ -158,6 +164,7 @@ namespace VansGraphics
 		case VansRenderResourceUsage::VertexInputRead:
         case VansRenderResourceUsage::VertexInputStorageRead:
 		case VansRenderResourceUsage::AccelerationStructureBuildRead:
+        case VansRenderResourceUsage::RayQueryRead:
 		case VansRenderResourceUsage::AccelerationStructureBuildWrite:
 		case VansRenderResourceUsage::Present:
 			return 0;
@@ -208,6 +215,7 @@ namespace VansGraphics
 		case VansRenderResourceUsage::VertexInputRead:
         case VansRenderResourceUsage::VertexInputStorageRead:
 		case VansRenderResourceUsage::AccelerationStructureBuildRead:
+        case VansRenderResourceUsage::RayQueryRead:
 		case VansRenderResourceUsage::AccelerationStructureBuildWrite:
 			return false;
 		default:

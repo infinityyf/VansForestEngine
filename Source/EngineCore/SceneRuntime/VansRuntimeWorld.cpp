@@ -67,20 +67,21 @@ void VansRuntimeWorld::SetSourceChangeObserver(VansRuntimeSourceChangeObserver o
 VansEntityHandle VansRuntimeWorld::CreateEntity(const VansEntityCreateDesc& desc)
 {
 	const VansEntityHandle entity = m_Entities.CreateEntity(desc);
-	RequestComponentEffectiveEnabledRecompute();
+	// New entities have no components. AddComponent reads the final parent activity.
+	if (m_CommandCommitInProgress)
+		m_HierarchyActivityChanged = true;
 	return entity;
 }
 
 bool VansRuntimeWorld::DestroyEntity(VansEntityHandle entity, VansDestroyChildrenPolicy childrenPolicy)
 {
 	std::vector<VansEntityHandle> destroyedEntities;
-	CollectEntitiesForDestroy(entity, childrenPolicy, destroyedEntities);
-	const bool destroyed = m_Entities.DestroyEntity(entity, childrenPolicy);
+	const bool destroyed = m_Entities.DestroyEntity(entity, childrenPolicy, &m_ActivityChanges, &destroyedEntities);
 	if (destroyed)
 	{
 		for (VansEntityHandle destroyedEntity : destroyedEntities)
 			RemoveComponentsOwnedBy(destroyedEntity);
-		RequestComponentEffectiveEnabledRecompute();
+		OnHierarchyMutation();
 	}
 	return destroyed;
 }
@@ -92,24 +93,17 @@ bool VansRuntimeWorld::SetEntityName(VansEntityHandle entity, const std::string&
 
 bool VansRuntimeWorld::SetEntityActive(VansEntityHandle entity, bool active)
 {
-	const bool changed = m_Entities.SetSelfActive(entity, active);
+	const bool changed = m_Entities.SetSelfActive(entity, active, &m_ActivityChanges);
 	if (changed)
-		RequestComponentEffectiveEnabledRecompute();
+		OnHierarchyMutation();
 	return changed;
 }
 
 bool VansRuntimeWorld::SetComponentEnabled(VansComponentHandle component, bool enabled)
 {
 	IVansComponentStorage* storage = FindStorage(component.typeId);
-	if (!storage)
-		return false;
-	return storage->SetEnabled(
-		component,
-		enabled,
-		[this](VansEntityHandle entity)
-		{
-			return m_Entities.IsHierarchyActive(entity);
-		});
+	const auto* header = storage ? storage->GetHeaderUntyped(component) : nullptr;
+	return header && storage->SetEnabled(component, enabled, m_Entities.IsHierarchyActive(header->owner));
 }
 
 bool VansRuntimeWorld::RemoveComponent(VansComponentHandle component)
@@ -198,9 +192,9 @@ std::vector<VansComponentHandle> VansRuntimeWorld::CollectComponentsInSubtree(Va
 
 bool VansRuntimeWorld::SetParent(VansEntityHandle entity, VansEntityHandle parent)
 {
-	const bool changed = m_Entities.SetParent(entity, parent);
+	const bool changed = m_Entities.SetParent(entity, parent, &m_ActivityChanges);
 	if (changed)
-		RequestComponentEffectiveEnabledRecompute();
+		OnHierarchyMutation();
 	return changed;
 }
 
@@ -230,41 +224,32 @@ VansRuntimeCommandCommitResult VansRuntimeWorld::CommitCommands(
 	VansRuntimeCommandCommitResult result;
 	result.consumedCommandCount = commands.size();
 	m_CommandCommitInProgress = true;
-	m_ComponentEffectiveEnabledDirty = false;
+	m_HierarchyActivityChanged = false;
 	for (VansEntityCommand& command : commands)
 		command(*this);
 	m_CommandCommitInProgress = false;
-	result.hierarchyActivityChanged = m_ComponentEffectiveEnabledDirty;
-	if (m_ComponentEffectiveEnabledDirty)
-	{
-		m_ComponentEffectiveEnabledDirty = false;
-		RecomputeComponentEffectiveEnabled();
-	}
+	result.hierarchyActivityChanged = m_HierarchyActivityChanged;
+	FlushActivityChanges();
 	if (result.consumedCommandCount != 0 && m_PostCommitObserver)
 		m_PostCommitObserver(*this);
 	return result;
 }
 
-void VansRuntimeWorld::RecomputeComponentEffectiveEnabled()
+void VansRuntimeWorld::FlushActivityChanges()
 {
+	if (m_ActivityChanges.empty())
+		return;
 	for (auto& entry : m_ComponentStorages)
-	{
-		entry.second->RecomputeEffectiveEnabled(
-			[this](VansEntityHandle entity)
-			{
-				return m_Entities.IsHierarchyActive(entity);
-			});
-	}
+		entry.second->RefreshOwnerActivity(m_Entities, m_ActivityChanges);
+	m_ActivityChanges.clear();
 }
 
-void VansRuntimeWorld::RequestComponentEffectiveEnabledRecompute()
+void VansRuntimeWorld::OnHierarchyMutation()
 {
 	if (m_CommandCommitInProgress)
-	{
-		m_ComponentEffectiveEnabledDirty = true;
-		return;
-	}
-	RecomputeComponentEffectiveEnabled();
+		m_HierarchyActivityChanged = true;
+	else
+		FlushActivityChanges();
 }
 
 void VansRuntimeWorld::Clear()
@@ -272,26 +257,11 @@ void VansRuntimeWorld::Clear()
 	m_Commands.Clear();
 	m_PostCommitObserver = {};
 	m_CommandCommitInProgress = false;
-	m_ComponentEffectiveEnabledDirty = false;
+	m_HierarchyActivityChanged = false;
+	m_ActivityChanges.clear();
 	for (auto& entry : m_ComponentStorages)
 		entry.second->Clear();
 	m_Entities.Clear();
-}
-
-void VansRuntimeWorld::CollectEntitiesForDestroy(
-	VansEntityHandle entity,
-	VansDestroyChildrenPolicy childrenPolicy,
-	std::vector<VansEntityHandle>& outEntities) const
-{
-	const VansEntityRecord* record = m_Entities.Get(entity);
-	if (!record)
-		return;
-	outEntities.push_back(entity);
-	if (childrenPolicy != VansDestroyChildrenPolicy::DestroyChildren)
-		return;
-	const std::vector<VansEntityHandle> children = record->children;
-	for (VansEntityHandle child : children)
-		CollectEntitiesForDestroy(child, childrenPolicy, outEntities);
 }
 
 void VansRuntimeWorld::RemoveComponentsOwnedBy(VansEntityHandle entity)

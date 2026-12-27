@@ -88,6 +88,10 @@ if(FOREST_ENABLE_STREAMLINE_DLSS)
     set(FOREST_STREAMLINE_REQUIRED_FILES
         "${FOREST_EXTERNAL_DIR}/Streamline/include/sl.h"
         "${FOREST_EXTERNAL_DIR}/Streamline/include/sl_dlss.h"
+        "${FOREST_EXTERNAL_DIR}/Streamline/include/sl_dlss_d.h"
+        "${FOREST_EXTERNAL_DIR}/Streamline/include/sl_dlss_g.h"
+        "${FOREST_EXTERNAL_DIR}/Streamline/include/sl_reflex.h"
+        "${FOREST_EXTERNAL_DIR}/Streamline/include/sl_pcl.h"
         "${FOREST_EXTERNAL_DIR}/Streamline/include/sl_security.h"
     )
     foreach(streamline_file IN LISTS FOREST_STREAMLINE_REQUIRED_FILES)

@@ -1,4 +1,5 @@
 #include "VansVKDevice.h"
+#include "../../../Graphics/Vulkan/VansStreamlineRuntime.h"
 #include "VansVKMemoryAllocator.h"
 #include "VansVKTextureStreaming.h"
 
@@ -93,6 +94,9 @@ VansGraphics::VansVKDevice::PrepareRenderSubmission(
 	}
 
 	const VansRenderFramePacket& frame = submission.Frame();
+	if (m_PresentFinalDisplayToSwapchain && m_StartupResources.dlssFrameGeneration)
+		VansStreamlineRuntime::Get().BeginRender(frame.FrameId().Value(),
+			m_VansVKSurface.m_VansVKSwapChainImageExtent, m_VansVKSurface.actualPresentMode);
 	VansVKMemoryAllocator::Get().BeginFrame();
 	m_CurrentRenderView = frame.View();
 	m_UIFrames = frame.UI();
@@ -291,10 +295,10 @@ VansGraphics::VansVKDevice::PrepareRenderSubmission(
 	const std::uint32_t sequenceIndex = m_CurrentCameraFrameIndex & 1023u;
 	float jitterPixelX = 0.0f;
 	float jitterPixelY = 0.0f;
-	GetTemporalUpscaleJitterOffset(
-		sequenceIndex,
-		jitterPixelX,
-		jitterPixelY);
+    // A fixed tabletop can trade subpixel accumulation for a stable pixel grid.
+    // Projection and the reconstruction dispatch must receive the same sample.
+    if (!view.fixedViewSampling || m_CameraData.unjitteredViewProjectionMatrix != view.projection * view.view)
+        GetTemporalUpscaleJitterOffset(sequenceIndex, jitterPixelX, jitterPixelY);
 
 	m_CameraTemporalJitter = BuildVulkanTemporalJitter(
 		glm::vec2(jitterPixelX, jitterPixelY),

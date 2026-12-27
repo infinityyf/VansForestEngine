@@ -26,10 +26,10 @@ namespace VansGraphics
 	void* vulkan_library;
 #endif
 
-	bool LoadVulkanLibrary(bool allowStreamline)
+	bool LoadVulkanLibrary(bool allowStreamline, bool requestFrameGeneration)
 	{
 #if defined _WIN32
-		vulkan_library = allowStreamline ? VansStreamlineRuntime::Get().TryInitializeVulkanLoader() : nullptr;
+		vulkan_library = allowStreamline ? VansStreamlineRuntime::Get().TryInitializeVulkanLoader(requestFrameGeneration) : nullptr;
 		if (vulkan_library == nullptr)
 			vulkan_library = LoadLibraryExW(
 				L"vulkan-1.dll", nullptr, LOAD_LIBRARY_SEARCH_SYSTEM32);

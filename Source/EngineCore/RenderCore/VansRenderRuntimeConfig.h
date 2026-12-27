@@ -2,6 +2,7 @@
 
 #include "UpscalingCore/VansUpscalerTypes.h"
 #include "VansRenderBootstrapSettings.h"
+#include "PathTracingCore/VansPathTracingConfig.h"
 
 #include <cstdint>
 #include <tuple>
@@ -21,11 +22,14 @@ namespace VansGraphics
 		std::uint32_t heapBlockMiB = 64;
 		bool minimumSwapchainImages = false;
 		bool rayTracing = true;
+        bool prepareNRC = false; // Derived from the launch render mode, never serialized.
 		VansLightingFeatures lightingFeatures;
 		bool depthOfField = true;
 		bool debugPreviews = true;
 		bool automaticMipBias = true;
 		VansSceneFeatures features;
+		// A standalone swapchain feature. The editor's GUI owns a separate surface.
+		bool dlssFrameGeneration = false;
 
 		bool Valid() const
 		{
@@ -137,6 +141,7 @@ namespace VansGraphics
 		VansNearMediaQualityConfig nearMedia;
 		VansCloudShadowQualityConfig cloudShadow;
 		VansTransparencyConfig transparency;
+		VansPathTracingConfig pathTracing;
 		VansRenderStartupResources startupResources;
 	};
 }

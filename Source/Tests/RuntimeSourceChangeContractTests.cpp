@@ -56,6 +56,97 @@ bool ContainsChange(const std::vector<Change>& changes, Kind kind,
     });
 }
 
+void CheckHierarchyActivityBatch()
+{
+    Vans::VansRuntimeWorld world;
+    const auto parent = world.CreateEntity({"parent", "Parent", {}, false});
+    const auto child = world.CreateEntity({"child", "Child", parent});
+    const auto leaf = world.CreateEntity({"leaf", "Leaf", child});
+    auto add = [&](Vans::VansEntityHandle owner, bool enabled = true) {
+        return world.AddComponent(owner, Vans::VansRuntimeComponentType_Render,
+            Vans::VansRuntimeRenderComponent{}, {}, enabled);
+    };
+    const auto first = add(leaf);
+    const auto second = add(child);
+    const auto off = add(leaf, false);
+    const auto third = add(leaf);
+    RequireSourceChange(!world.IsComponentEffectivelyEnabled(first) &&
+        !world.IsComponentEffectivelyEnabled(second), "creation ignored inactive ancestor");
+    std::vector<Vans::VansComponentHandle> events;
+    world.SetSourceChangeObserver([&](const Change& change) {
+        if (change.kind == Kind::ComponentEnabled) events.push_back(change.component);
+    });
+    auto& commands = world.Commands();
+    const auto point = Vans::VansRuntimeCommandCommitPoint::RuntimeFrame;
+    commands.SetEntityActive(parent, true);
+    commands.SetEntityActive(parent, false);
+    world.CommitCommands(point);
+    RequireSourceChange(events.empty(), "temporary activation escaped command batch");
+    commands.SetEntityActive(parent, true);
+    commands.SetEntityActive(parent, false);
+    commands.DestroyEntity(parent, Vans::VansDestroyChildrenPolicy::ReparentToParent);
+    commands.CreateEntity({"replacement", "New", {}, false});
+    world.CommitCommands(point);
+    const auto replacement = world.Entities().FindByGuid("replacement");
+    RequireSourceChange(replacement.index == parent.index && replacement != parent &&
+        world.IsComponentEffectivelyEnabled(first) && world.IsComponentEffectivelyEnabled(second) &&
+        !world.IsComponentEffectivelyEnabled(off) && world.IsComponentEffectivelyEnabled(third),
+        "surviving children did not inherit activity after deletion");
+    RequireSourceChange(events == std::vector<Vans::VansComponentHandle>{first, second, third},
+        "component activation order or multiplicity changed");
+    events.clear();
+    commands.SetParent(child, replacement);
+    commands.DestroyEntity(leaf);
+    commands.CreateEntity({"reused", "Reused"});
+    world.CommitCommands(point);
+    RequireSourceChange(events == std::vector<Vans::VansComponentHandle>{second} &&
+        !world.GetComponentHeader(first) && !world.IsComponentEffectivelyEnabled(second),
+        "destroyed owners or swap-removes corrupted deferred activity");
+    const auto reused = world.Entities().FindByGuid("reused");
+    const auto fresh = add(reused);
+    RequireSourceChange(reused.index == leaf.index && reused != leaf &&
+        !world.SetEntityActive(leaf, false) && world.IsComponentEffectivelyEnabled(fresh),
+        "stale activity affected a reused entity");
+    world.DestroyEntity(replacement, Vans::VansDestroyChildrenPolicy::ReparentToRoot);
+    RequireSourceChange(world.IsComponentEffectivelyEnabled(second), "direct reparent did not update immediately");
+    world.SetSourceChangeObserver({});
+}
+
+void CheckSubtreeTraversal()
+{
+    using Handle = Vans::VansEntityHandle;
+    Vans::VansRuntimeWorld world;
+    const auto outside = world.CreateEntity({});
+    auto child = [&](Handle parent) { return world.CreateEntity({{}, {}, parent}); };
+    const auto root = child(outside), left = child(root), first = child(left), last = child(left);
+    const auto right = child(root), sibling = child(outside);
+    const std::vector<Handle> preorder{root, left, first, last, right};
+    for (auto owner : preorder)
+        world.AddComponent(owner, Vans::VansRuntimeComponentType_Render, Vans::VansRuntimeRenderComponent{});
+    std::vector<Handle> active, destroyed, removed;
+    world.SetSourceChangeObserver([&](const Change& c) {
+        if (c.kind == Kind::EntityActivity) active.push_back(c.entity);
+        if (c.kind == Kind::EntityDestroyed) destroyed.push_back(c.entity);
+        if (c.kind == Kind::ComponentRemoved) removed.push_back(c.entity);
+    });
+    RequireSourceChange(!world.SetParent(root, last) && !world.SetParent(first, first) &&
+        world.SetEntityActive(root, false) && active == preorder, "hierarchy order or cycle check failed");
+    RequireSourceChange(world.DestroyEntity(root) && removed == preorder &&
+        destroyed == std::vector<Handle>{first, last, left, right, root} &&
+        world.Entities().Get(outside)->children == std::vector<Handle>{sibling},
+        "retirement changed sibling order, slot recycling or component cleanup");
+    world.SetSourceChangeObserver({});
+
+    const auto head = child(outside);
+    RequireSourceChange(head.index == root.index && head != root && !world.SetParent(sibling, root),
+        "retired parent generation accepted");
+    auto tip = head;
+    for (int i = 0; i < 16384; ++i) tip = child(tip);
+    RequireSourceChange(!world.SetParent(head, tip) && world.SetEntityActive(head, false) &&
+        !world.Entities().IsHierarchyActive(tip) && world.DestroyEntity(head) &&
+        !world.IsAlive(tip) && world.Entities().AliveCount() == 2, "deep hierarchy did not fully retire");
+}
+
 void CheckRuntimeOwnerChanges()
 {
     Vans::VansRuntimeWorld world;
@@ -597,6 +688,8 @@ int RunRuntimeSourceChangeContractTests()
 {
     try
     {
+        CheckHierarchyActivityBatch();
+        CheckSubtreeTraversal();
         CheckRuntimeOwnerChanges();
         CheckTransformOwnerChanges();
         CheckPhysicsModeOwnerChanges();

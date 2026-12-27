@@ -22,6 +22,7 @@ class VansVegetationSystem;
 class VansVegetationTileStreaming;
 enum class VansVegetationBufferUse : uint8_t;
 struct VansDirectionalLightGPU;
+struct VansCameraDataGPU;
 struct VansFrameSubmitNode;
 struct GrassInstance;
 struct GrassRenderConfig;
@@ -44,7 +45,8 @@ public:
         std::string& error, std::shared_ptr<const Vans::VansPcgResourcePlan> recipeResources = {});
     // 树按树种全局驻留并分 LOD 绘制；草仍按区块距离驻留。
     bool UpdateResidency(VansScene& scene, VansVKDevice& resourceDevice,
-        const glm::vec3& cameraPosition, const glm::mat4& worldToClip, uint32_t frameSlot, std::string& error);
+        const glm::vec3& cameraPosition, const glm::mat4& worldToClip, uint32_t frameSlot, std::string& error,
+        bool wholeWorld = false);
     using TreeBatchKey=std::pair<std::shared_ptr<const Vans::VansPlantTypeAsset>,std::string>;
     using CellSources=std::map<Vans::VansPcgBatchKey,std::shared_ptr<const Vans::VansPcgBatchSource>>;
     using TreeSources=std::map<TreeBatchKey,std::shared_ptr<const Vans::VansPcgBatchSource>>;
@@ -55,7 +57,8 @@ public:
     void ForEachViewRelevant(const std::function<void(VansVegetationSystem&)>& visit) const;
     void PrepareTreeTemporalTarget(VkImageView hints, uint64_t targetGeneration, uint32_t frameSlot) const;
     void RecordSimulation(VansVKCommandBuffer& command, uint32_t frameSlot, bool sameQueue,
-        float deltaTime, const Vans::VansWindSample& wind, const VansDirectionalLightGPU* shadowLight) const;
+        float deltaTime, const Vans::VansWindSample& wind, const VansDirectionalLightGPU* shadowLight,
+        bool producesHZB, const VansCameraDataGPU& camera) const;
     void ResolveRecordedTransfers(bool submitted) const;
     enum class FrameAccess { SimulationAndDraw, Simulation, Draw };
     class FrameResources
@@ -89,6 +92,9 @@ public:
         std::vector<GIVoxelSource>& sources) const;
     void CollectWorldShadowInput(VansWorldShadowInput& input) const;
     std::size_t BatchCount() const { return m_GrassPools.size()+m_TreeBatches.size(); }
+    std::uint64_t Revision() const { return m_Revision; }
+    bool HasNonresidentGrass() const { return m_ResidentGrassCells.size() != m_GrassCells.size(); }
+    void VisitGrassPools(const std::function<void(const VansVegetationSystem&, const std::vector<GrassInstanceRange>&)>& visit) const;
     std::string LastUpdateError() const { std::lock_guard<std::mutex> lock(m_StatusMutex);return m_LastUpdateError; }
 private:
     std::shared_ptr<const Vans::VansPcgResourcePlan> m_RecipeResources;
@@ -135,6 +141,8 @@ private:
     struct GrassPoolBuild;
     GrassPoolBuild BuildGrassPools(VansScene& scene, VansVKDevice& resourceDevice,
         const std::vector<GrassCell*>& indexedCells, const std::vector<std::uint32_t>& residentCells) const;
+    std::uint64_t m_Revision = 0;
+    bool m_WholeWorld = false;
     GrassCells m_GrassCells;
     // Indexed pointers refer to the current map. PCG publication replaces both together.
     VansRenderBoundsIndex m_GrassBoundsIndex;

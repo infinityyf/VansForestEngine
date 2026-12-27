@@ -1,0 +1,59 @@
+#version 460
+#extension GL_GOOGLE_include_directive : require
+#include "../Terrain/TerrainParameters.glsl"
+
+// Build one acceleration primitive per 8x8 bilinear cells, including both clamped half-texel borders.
+layout(local_size_x=8,local_size_y=8) in;
+layout(set=0,binding=0,std430) writeonly buffer Boxes { float boxes[]; };
+layout(set=0,binding=1,std430) writeonly buffer Heights { float heights[]; };
+layout(set=1,binding=0) uniform sampler2D heightMap;
+layout(push_constant) uniform Params {
+    vec4 cameraPosition;
+    float heightDetailStrength, fadeStart, tessDistance, targetEdgePixels;
+    float interactionPadding;
+} params;
+float TerrainSize() { return terrainParams.heightfieldParams.x; }
+vec2 TerrainWorldXZToHeightUV(vec2 p) { return p / TerrainSize() + 0.5; }
+float TerrainSampleBaseWorldHeight(vec2 p)
+{
+    return textureLod(heightMap,TerrainWorldXZToHeightUV(p),0).r *
+        terrainParams.heightfieldParams.y + terrainParams.heightfieldParams.z;
+}
+#define VANS_NO_PCG
+#define cameraPosition params.cameraPosition
+#define ProjectionMatrix mat2(cameraPosition.w)
+#define ScreenParams vec2(1)
+#define tessParams params
+#define terrainMaterialParams params
+#include "../Terrain/TerrainMaterialHeight.glsl"
+
+shared float low[64], high[64];
+void main()
+{
+    int lane = int(gl_LocalInvocationIndex);
+    ivec2 size = textureSize(heightMap,0);
+    ivec2 base = ivec2(gl_WorkGroupID.xy)*8;
+    float lo=1e30, hi=-1e30;
+    for (int i=lane; i<81; i+=64)
+    {
+        ivec2 coord = base + ivec2(i%9,i/9)-1;
+        ivec2 texel = clamp(coord,ivec2(0),size-1);
+        float h = texelFetch(heightMap,texel,0).r * terrainParams.heightfieldParams.y + terrainParams.heightfieldParams.z;
+        vec2 p = ((vec2(texel)+0.5)/vec2(size)-0.5)*TerrainSize();
+        h += TerrainSampleMaterialDisplacement(p,h);
+        lo=min(lo,h); hi=max(hi,h);
+        if (i%9!=0 && i/9!=0 && all(lessThan(coord,size))) heights[coord.y*size.x+coord.x]=h;
+    }
+    low[lane]=lo; high[lane]=hi;
+    for (int n=32; n>0; n/=2)
+    {
+        barrier();
+        if (lane<n) { low[lane]=min(low[lane],low[lane+n]); high[lane]=max(high[lane],high[lane+n]); }
+    }
+    if (lane!=0) return;
+    uint b=6*(gl_WorkGroupID.y*gl_NumWorkGroups.x+gl_WorkGroupID.x);
+    vec2 a=(max(vec2(base)-0.5,vec2(0))/vec2(size)-0.5)*TerrainSize();
+    vec2 z=(min(vec2(base)+7.5,vec2(size))/vec2(size)-0.5)*TerrainSize();
+    boxes[b]=a.x; boxes[b+1]=low[0]-0.0002-params.interactionPadding; boxes[b+2]=a.y;
+    boxes[b+3]=z.x; boxes[b+4]=high[0]+0.0002+params.interactionPadding; boxes[b+5]=z.y;
+}

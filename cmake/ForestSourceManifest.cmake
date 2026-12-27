@@ -25,6 +25,7 @@ set(FOREST_UI_CORE_SOURCES
 
 set(FOREST_UPSCALER_BACKEND_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/Graphics/Vulkan/VansStreamlineRuntime.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Source/Graphics/Vulkan/VansStreamlineFrameGeneration.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/RenderCore/VulkanCore/VansVKUpscalerIntegration.cpp"
 )
 set(FOREST_MEDIA_FULL_SOURCES
@@ -377,6 +378,11 @@ set(FOREST_RUNTIME_CORE_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/RenderCore/LTC/LTCData.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/RenderCore/RayTracingCore/VansRayTracing.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/RenderCore/RayTracingCore/VansRayTracingGeometry.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/RenderCore/PathTracingCore/VansPathTracer.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/RenderCore/PathTracingCore/VansPathPrimary.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/RenderCore/PathTracingCore/VansPathDenoiser.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/RenderCore/PathTracingCore/VansPathNRC.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/RenderCore/PathTracingCore/VansPathTracingLights.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/RenderCore/GICore/VansGILightingChangeTracker.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/RenderCore/GICore/VansGIProbeQueue.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/RenderCore/RayTracingCore/VansRayTracingGIQueue.cpp"
@@ -871,6 +877,8 @@ set(FOREST_CONTRACT_TEST_SOURCES
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/Tests/DecalGpuContractTests.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/Tests/DescriptorLayoutContractTests.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/Tests/ShaderStageContractTests.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Source/Tests/PathTracingConfigContractTests.cpp"
+    "${CMAKE_CURRENT_SOURCE_DIR}/Source/Tests/PathTracingGpuContractTests.cpp"
 	"${CMAKE_CURRENT_SOURCE_DIR}/Source/Tests/ProjectileSmokeContractTests.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/Tests/ForestContractTests.cpp"
     "${CMAKE_CURRENT_SOURCE_DIR}/Source/Tests/PrefabContractTests.cpp"

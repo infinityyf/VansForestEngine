@@ -28,6 +28,7 @@ struct VansProjectConfig
 	std::string engineVersion;
 	std::string createdAt;      // ISO 8601
 	std::string defaultScene;   // e.g. "Scenes/MainScene.json"
+	std::string defaultWindowMode = "windowed";
 	std::string assetsRoot = "Assets";
 	std::string importedArtifactRoot = "Library/Artifacts";
 	VansPackageSettings packaging;

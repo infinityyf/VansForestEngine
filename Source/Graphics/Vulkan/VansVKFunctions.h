@@ -30,7 +30,7 @@ namespace VansGraphics
 	extern void* vulkan_library;
 #endif
 
-	bool LoadVulkanLibrary(bool allowStreamline);
+	bool LoadVulkanLibrary(bool allowStreamline, bool requestFrameGeneration = false);
 
 	bool UnloadVulkanLibrary();
 

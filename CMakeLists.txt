@@ -27,13 +27,20 @@ include(ForestUI)
 
 add_library(ForestRuntimeCommon STATIC
     ${FOREST_RUNTIME_CORE_SOURCES}
+    External/RTXDI/Source/ReGIR.cpp
+    External/RTXDI/Source/RISBufferSegmentAllocator.cpp
 )
+set_property(SOURCE External/RTXDI/Source/ReGIR.cpp External/RTXDI/Source/RISBufferSegmentAllocator.cpp
+    Source/EngineCore/RenderCore/PathTracingCore/VansPathTracingLights.cpp
+    Source/EngineCore/RenderCore/PathTracingCore/VansPathTracer.cpp Source/Tests/ShaderStageContractTests.cpp
+    APPEND PROPERTY INCLUDE_DIRECTORIES "${CMAKE_CURRENT_SOURCE_DIR}/External/RTXDI/Include")
 
 forest_apply_common_settings(ForestRuntimeCommon)
 forest_apply_source_groups(ForestRuntimeCommon)
 if(MSVC)
     target_link_options(ForestRuntimeCommon INTERFACE "$<$<NOT:$<CONFIG:Debug>>:/DELAYLOAD:amd_fidelityfx_vk.dll>")
-    target_link_libraries(ForestRuntimeCommon INTERFACE "$<$<NOT:$<CONFIG:Debug>>:delayimp>")
+    target_link_libraries(ForestRuntimeCommon INTERFACE delayimp "${FOREST_EXTERNAL_DIR}/NRD/Lib/NRD.lib"
+        "${FOREST_EXTERNAL_DIR}/NRC/Lib/x64/NRC_Vulkan.lib")
 endif()
 
 target_link_libraries(ForestRuntimeCommon
@@ -210,6 +217,10 @@ target_link_libraries(ForestContractTests
 )
 if(MSVC)
     target_compile_options(ForestContractTests PRIVATE /bigobj)
+    # Authoring tools pull renderer objects into the link before dead-code elimination.
+    foreach(target ForestEditor ForestRuntime ForestRuntimeCompact ForestContractTests ForestAssetTool ForestPackageTool)
+        target_link_options(${target} PRIVATE /DELAYLOAD:NRD.dll /DELAYLOAD:NRC_Vulkan.dll)
+    endforeach()
 endif()
 add_dependencies(ForestContractTests ForestRuntimeFiles ForestEngineBuiltInAssets)
 include(cmake/ForestCTestRegistry.cmake)
@@ -241,6 +252,12 @@ set_tests_properties(ForestProfilerDisabledContract PROPERTIES LABELS "contract;
 
 if(FOREST_SHIPPING)
     target_link_options(ForestGameLauncher PRIVATE "$<$<CONFIG:Release>:/SUBSYSTEM:WINDOWS;/ENTRY:mainCRTStartup>")
+    # Shipping starts at the package root, before the app-local CRT directory is available.
+    set_property(TARGET ForestGameLauncher PROPERTY MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+    set(product "ForestGame")
+    set(launcher_filename "ForestGameLauncher.exe")
+    set(engine "0.1.0")
+    set(icon "")
     if(FOREST_PRODUCT_PROJECT)
         set(config "${FOREST_PRODUCT_PROJECT}/ForestProject.json")
         set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${config}")
@@ -249,23 +266,30 @@ if(FOREST_SHIPPING)
         if(product STREQUAL "" OR product MATCHES "[\"\\\\\r\n]")
             message(FATAL_ERROR "Invalid projectName for Windows resources")
         endif()
-        string(JSON engine ERROR_VARIABLE missing GET "${json}" engineVersion)
-        if(missing OR engine MATCHES "[\"\\\\\r\n]")
-            set(engine "")
+        set(launcher_filename "${product}.exe")
+        string(JSON version ERROR_VARIABLE missing GET "${json}" engineVersion)
+        if(NOT missing AND NOT version STREQUAL "" AND NOT version MATCHES "[\"\\\\\r\n]")
+            set(engine "${version}")
         endif()
-        set(icon "")
-        if(FOREST_PRODUCT_ICON)
+    endif()
+    if(FOREST_PRODUCT_ICON)
+        if(FOREST_PRODUCT_PROJECT)
             file(REAL_PATH "${FOREST_PRODUCT_ICON}" path BASE_DIRECTORY "${FOREST_PRODUCT_PROJECT}")
             cmake_path(IS_PREFIX FOREST_PRODUCT_PROJECT "${path}" NORMALIZE inside)
-            if(NOT inside OR NOT EXISTS "${path}" OR NOT path MATCHES "\\.[iI][cC][oO]$")
-                message(FATAL_ERROR "Product icon must be an existing project .ico")
+            if(NOT inside)
+                message(FATAL_ERROR "Product icon must be inside the project")
             endif()
-            set(icon "GLFW_ICON ICON \"${path}\"")
-            set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${path}")
+        else()
+            file(REAL_PATH "${FOREST_PRODUCT_ICON}" path)
         endif()
-        configure_file(Source/Application/ForestGameLauncher.rc.in ForestGameLauncher.rc @ONLY)
-        target_sources(ForestGameLauncher PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/ForestGameLauncher.rc")
+        if(NOT EXISTS "${path}" OR IS_DIRECTORY "${path}" OR NOT path MATCHES "\\.[iI][cC][oO]$")
+            message(FATAL_ERROR "Product icon must be an existing .ico file")
+        endif()
+        set(icon "GLFW_ICON ICON \"${path}\"")
+        set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS "${path}")
     endif()
+    configure_file(Source/Application/ForestGameLauncher.rc.in ForestGameLauncher.rc @ONLY)
+    target_sources(ForestGameLauncher PRIVATE "${CMAKE_CURRENT_BINARY_DIR}/ForestGameLauncher.rc")
     foreach(player ForestGameLauncher ForestRuntime ForestRuntimeCompact ForestRuntimeCommon ForestRuntimeCore ForestPackagingCore)
         target_compile_definitions(${player} PRIVATE "$<$<CONFIG:Release>:FOREST_SHIPPING;VANS_PROFILER_ENABLED=0>")
     endforeach()

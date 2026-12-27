@@ -515,6 +515,14 @@ bool VansProjectManager::SetProjectTransparencySettings(const VansProjectTranspa
     return true;
 }
 
+bool VansProjectManager::SetProjectPathTracingConfig(const VansGraphics::VansPathTracingConfig& config, std::string& error)
+{
+    if (!m_Loaded) { error = "No project is loaded"; return false; }
+    if (!m_ProjectSettings.SetPathTracingConfig(config, error)) return false;
+    MarkProjectDocumentsDirty(ProjectDocumentMask(VansProjectDocumentDomain::RenderSettings));
+    return true;
+}
+
 bool VansProjectManager::SetRenderResourceSettings(
     VansTextureStreamingMode mode, std::vector<VansAssetGuid> passes, std::string& error)
 {

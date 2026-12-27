@@ -49,7 +49,8 @@ vec3 EvaluateHairSurfaceRadiance(vec2 fragUV, vec3 normalWS, vec3 tangentWS,
     hair.longitudinalRoughness=clamp(hairParams.scattering.x*texture(hairRoughness,fragUV).r,0.035,1.0);
     hair.azimuthalRoughness=hairParams.scattering.y;
     hair.cuticleTilt=hairParams.scattering.z;
-    float ao=hairParams.occlusion.x>0.0?mix(1.0,texture(hairAO,fragUV).r,hairParams.occlusion.x):1.0;
+    hair.cardNormalWS=N;
+    hair.cardVisibility=hairParams.occlusion.x>0.0?mix(1.0,texture(hairAO,fragUV).r,hairParams.occlusion.x):1.0;
     PrepareHairScattering(hair);
     vec3 L=HairSafeNormalize(uDirectionLight.direction.xyz,N);
     float viewDepth=abs((ViewMatrix*vec4(positionWS,1.0)).z);
@@ -106,7 +107,9 @@ vec3 EvaluateHairSurfaceRadiance(vec2 fragUV, vec3 normalWS, vec3 tangentWS,
             float cone=1.0;
             if(lightType==1)
             {
-                cone=smoothstep(cos(coneAngles.y),cos(coneAngles.x),dot(normalize(iesDirection),L));
+                // 与皮肤、布料使用同一余弦域线性衰减，避免发际线两侧的光锥不一致。
+                float outerCos=cos(coneAngles.y);
+                cone=clamp((dot(normalize(iesDirection),L)-outerCos)/max(cos(coneAngles.x)-outerCos,1e-4),0.0,1.0);
                 if(cone<=0.0) continue;
             }
             // Rect PCSS already filters the full emitter. Keep four scattering directions.
@@ -142,7 +145,7 @@ vec3 EvaluateHairSurfaceRadiance(vec2 fragUV, vec3 normalWS, vec3 tangentWS,
             }
         }
     }
-    return max(direct+EvaluateHairEnvironment(hair,positionWS,N)*ao,vec3(0.0));
+    return max(direct+EvaluateHairEnvironment(hair,positionWS,N)*hair.cardVisibility,vec3(0.0));
 }
 
 #endif

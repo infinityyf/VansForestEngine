@@ -31,6 +31,7 @@
 namespace VansGraphics
 {
 	class VansVKDevice;
+	struct VansCameraDataGPU;
 	struct VansDirectionalLightGPU;
 	// ========================================================================
 	// GPU-driven vegetation rendering system.
@@ -177,6 +178,18 @@ namespace VansGraphics
 		float lodFarDistance;
 	};
 	static_assert(sizeof(GrassCullPushConstants) == 52);
+	// The no-depth kernel needs only the eye on the ground plane and six
+	// frustum planes. Pass the original matrix so extraction stays on the GPU.
+	struct alignas(16) GrassCullNoHiZPushConstants
+	{
+		GrassCullPushConstants cull;
+		uint32_t padding;
+		glm::vec2 eyeXZ;
+		glm::mat4 unjitteredVP;
+	};
+	static_assert(offsetof(GrassCullNoHiZPushConstants, eyeXZ) == 56);
+	static_assert(offsetof(GrassCullNoHiZPushConstants, unjitteredVP) == 64);
+	static_assert(sizeof(GrassCullNoHiZPushConstants) == 128);
 
 	// 程序化草叶模板使用的轻量顶点，语义顺序与标准导入 Mesh 保持一致：
 	// vec3 position (loc 0)、vec2 uv (loc 1)、vec3 normal (loc 2)。
@@ -362,7 +375,7 @@ namespace VansGraphics
         std::array<uint64_t,VansCommandRecordingConfig::MaximumFramesInFlight> temporalHintGenerations{};
 	};
 
-	enum class VansVegetationBufferUse : uint8_t { ComputeOnly, Draw, ReadOnlyDraw, TransferRead, TransferWrite };
+	enum class VansVegetationBufferUse : uint8_t { ComputeOnly, Draw, ReadOnlyDraw, ComputeRead, VertexRead, ScatterUniform, TransferRead, TransferWrite };
 
 	class VansVegetationSystem
 	{
@@ -417,7 +430,8 @@ namespace VansGraphics
 
 		// 植被批次按清零、剔除、间接命令生成三个阶段提交；阶段间同步由调用方统一执行。
 		bool PrepareGrassCull(VansVKCommandBuffer& computeCmd);
-		void DispatchGrassCull(VansVKCommandBuffer& computeCmd, uint32_t frameSlot);
+		void DispatchGrassCull(VansVKCommandBuffer& computeCmd, uint32_t frameSlot, bool producesHZB,
+			const VansCameraDataGPU& camera);
 		void CopyGrassCullCounts(VansVKCommandBuffer& computeCmd);
 		// 调用方须在该帧槽 fence 退役后上传；实例和绘制输出仍由物理资源依赖保护。
 		void SetGrassWorkRanges(uint32_t frameSlot, const std::vector<GrassInstanceRange>& ranges);
@@ -449,7 +463,7 @@ namespace VansGraphics
 		void ResolveGrassStateTransfer(bool submitted);
 		void RetireGrassStateTransfer(VansVKDevice& device);
 		bool PrepareTreeCull(VansVKCommandBuffer& computeCmd, uint32_t frameSlot);
-		void DispatchTreeCull(VansVKCommandBuffer& computeCmd, const VansDirectionalLightGPU* light, uint32_t frameSlot,float renderDeltaSeconds);
+		void DispatchTreeCull(VansVKCommandBuffer& computeCmd, const VansDirectionalLightGPU* light, uint32_t frameSlot, float renderDeltaSeconds, bool producesHZB);
 		void CopyTreeCullCounts(VansVKCommandBuffer& computeCmd, uint32_t frameSlot);
 
 		// ── Draw: issues one indirect indexed draw per render config ───
@@ -553,6 +567,11 @@ namespace VansGraphics
 					visit(handle, consumer);
 			};
 			emit(m_InstanceBuffer, VansVegetationBufferUse::ReadOnlyDraw);
+			// 工作表由当前已退休槽上传，剔除和模拟都读取这一槽。
+			emit(m_GrassWorkBuffers.at(frameSlot), VansVegetationBufferUse::ComputeRead);
+			emit(m_ScatterOffsetUBO, VansVegetationBufferUse::ScatterUniform);
+			emit(m_TreeInstanceBuffer, VansVegetationBufferUse::ReadOnlyDraw);
+			emit(m_TreeSpeciesInfoBuffer, VansVegetationBufferUse::ComputeRead);
 			emit(m_BoneBuffer, VansVegetationBufferUse::ComputeOnly);
 			emit(m_BoneMatrixBuffer, VansVegetationBufferUse::Draw);
 			emit(m_LodFactorsBuffer, VansVegetationBufferUse::Draw);
@@ -571,6 +590,7 @@ namespace VansGraphics
 			emit(m_TreeFrames.at(frameSlot).visibleIndices, VansVegetationBufferUse::Draw);
 			for (const GrassRenderConfigGPU& config : m_RenderConfigsGPU)
 			{
+				emit(config.boneWeightBuffer, VansVegetationBufferUse::VertexRead);
 				emit(config.indirectDrawBuffer, VansVegetationBufferUse::Draw);
 				emit(config.shadowIndirectDrawBuffer, VansVegetationBufferUse::Draw);
 			}
@@ -589,7 +609,23 @@ namespace VansGraphics
 
 		// ── Per-config GPU data (for render node to iterate) ──────────
 		const std::vector<GrassRenderConfigGPU>& GetRenderConfigsGPU() const { return m_RenderConfigsGPU; }
+        struct GrassView { const VansVKBuffer &instances, &poses, &scatter; const VansMesh* blade; };
+        GrassView GetGrassView() const { return {m_InstanceBuffer, m_BoneMatrixBuffer, m_ScatterOffsetUBO, m_TemplateMesh}; }
 		const std::vector<TreeDrawConfigGPU>& GetTreeDrawConfigsGPU() const { return m_TreeDrawConfigsGPU; }
+        const std::vector<TreeInstanceGPU>& GetTreeInstances() const { return m_TreeInstancesCPU; }
+        struct TreeWindView
+        {
+            const std::vector<glm::uvec2>& entries;
+            const VansVKBuffer &poses, &slots, &owners;
+            uint32_t capacity, bones;
+            float fullDistance, exitDistance;
+        };
+        TreeWindView GetTreeWindView(uint32_t slot) const
+        {
+            const auto& lod = m_TreeLodSettings.value();
+            return {m_TreeWindEntries, m_TreeWindPoseBuffer, m_TreeWindFrames.at(slot).slotMap, m_TreeWindOwnerBuffer,
+                m_TreeWindCapacity, m_TreeWindBoneCount, lod.midDistance*(1.f-lod.hysteresis), lod.midDistance*(1.f+lod.hysteresis)};
+        }
         const VansRenderAABB& WorldShadowBounds() const { return m_WorldShadowBounds; }
         void DrawWorldShadow(VansVKCommandBuffer& cmd,GlobalStateData state,VansGraphicsShader& shader,
             std::vector<VkDescriptorSetLayout> layouts,std::vector<VkDescriptorSet> sets,uint32_t frameSlot);
@@ -766,6 +802,7 @@ namespace VansGraphics
 		VansGraphicsShader* m_TreeShadowShader = nullptr;
         VansGraphicsShader* m_TreeBillboardShadowShader = nullptr;
 		VansComputeShader* m_TreeCullShader = nullptr;
+		VansComputeShader* m_TreeCullNoHiZShader = nullptr;
 
 		// ── GPU Buffers ─────────────────────────────────────────────────
 		VansVKBuffer m_InstanceBuffer;
@@ -787,6 +824,7 @@ namespace VansGraphics
 		// ── Compute Shaders ─────────────────────────────────────────────
 		VansComputeShader* m_BoneSimShader = nullptr;
 		VansComputeShader* m_CullShader    = nullptr;
+		VansComputeShader* m_CullNoHiZShader = nullptr;
 
 		// ── P0: GPU Cull Buffers ───────────────────────────────────────
 		VansVKBuffer m_VisibilityBuffer;      // uint per instance: 1=visible 0=culled

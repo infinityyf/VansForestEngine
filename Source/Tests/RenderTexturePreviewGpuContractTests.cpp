@@ -332,6 +332,19 @@ bool RunRenderTexturePreviewGpuContractTests()
         } shaderCleanup{ shaderArtifacts };
         VansRenderTexturePreviewSession session(*device, system, registry,
             fs::current_path()/"EngineAssets/Editor/Shaders/RenderTexturePreview", shaderArtifacts);
+        const auto checkPT = [&](const char* key, float rgb, float alpha, int expected, unsigned id) {
+            auto spec = VansDefaultTexturePreview(key);
+            spec.layer = spec.mipLevel = 1;
+            VkClearColorValue signal{};
+            for (unsigned i=0;i<3;++i) signal.float32[i] = rgb;
+            signal.float32[3] = alpha;
+            Verify(fixture,gui,session,registry,VK_FORMAT_R32G32B32A32_SFLOAT,VK_SAMPLE_COUNT_1_BIT,true,
+                spec,signal,expected,id);
+        };
+        checkPT("pt.normalDepth",-.5f,25.f,64,31);
+        checkPT("pt.distance",-.5f,25.f,128,32);
+        checkPT("pt.roughness",.25f,.75f,191,33);
+        checkPT("pt.indirect",.25f,.0f,136,34);
         RenderTexturePreviewViewSpec view;view.layer=view.mipLevel=1;view.channel=RenderTexturePreviewChannel::R;
         VkClearColorValue clear{};for(auto& value:clear.float32)value=.25f;
         Verify(fixture,gui,session,registry,VK_FORMAT_R32G32B32A32_SFLOAT,VK_SAMPLE_COUNT_1_BIT,true,view,clear,64,1);

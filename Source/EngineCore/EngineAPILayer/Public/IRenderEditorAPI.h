@@ -27,6 +27,8 @@ namespace Vans::EditorAPI
 		virtual CommandRecordingSettingsSnapshot GetCommandRecordingSettings() const = 0;
 		virtual TransparencySettingsSnapshot GetTransparencySettings() const = 0;
 		virtual ApplyTransparencySettingsResult ApplyTransparencySettings(const TransparencySettingsSnapshot& settings) = 0;
+        virtual PathTracingSettingsSnapshot GetPathTracingSettings() const = 0;
+        virtual ApplyPathTracingSettingsResult ApplyPathTracingSettings(const VansGraphics::VansPathTracingConfig& settings) = 0;
         virtual ProjectRenderResourceSettingsSnapshot GetProjectRenderResourceSettings() const = 0;
         virtual void ApplyProjectRenderPassSettings(const std::vector<std::string>& assetGuids) = 0;
         virtual void ApplyTextureStreamingMode(VansTextureStreamingMode mode) = 0;

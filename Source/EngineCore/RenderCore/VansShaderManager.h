@@ -112,6 +112,7 @@ namespace VansGraphics
         VansComputeShader* FindComputeShader(const std::string& shaderName) const;
         VansRayTracingShader* FindRayTracingShader(const std::string& shaderName) const;
         // Private instances are owned by their caller and never publish a registry record.
+        std::unique_ptr<VansGraphicsShader> LoadBuiltInGraphicsInstance(VansShaderEntry entry, VkDevice& device);
         std::unique_ptr<VansComputeShader> LoadBuiltInComputeInstance(VansShaderEntry entry, VkDevice& device);
         std::unique_ptr<VansComputeShader> LoadComputeInstance(VansShaderEntry entry, const std::string& sourcePrefix,
             const std::filesystem::path& artifactRoot, VkDevice& device);

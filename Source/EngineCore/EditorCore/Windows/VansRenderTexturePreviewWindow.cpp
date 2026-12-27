@@ -12,7 +12,7 @@ namespace VansGraphics
 void VansRenderTexturePreviewWindow::SelectTextureSource(const Vans::EditorAPI::RenderTextureSourceInfo& source)
 {
     m_SelectedTexture = source.resourceKey;
-    m_TextureView = {};
+    m_TextureView = VansDefaultTexturePreview(source.resourceKey);
     m_TexturePreviewError.clear();
     if (source.format.find("D32") != std::string::npos)
         m_TextureView.channel = Vans::EditorAPI::RenderTexturePreviewChannel::R;

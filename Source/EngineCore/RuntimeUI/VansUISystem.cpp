@@ -13,6 +13,8 @@
 #include "../Util/VansLog.h"
 #include "../Util/VansProfiler.h"
 #include <cassert>
+#include <map>
+#include "Core/VansUIText.h"
 
 namespace VansRuntime
 {
@@ -35,6 +37,14 @@ struct VansUISystem::Impl
     std::vector<std::weak_ptr<VansUIRetainedDocument>> previews;
     double time=0;
     std::string lastDocumentError;
+    struct Canvas {
+        struct Image { VansUITexturePtr texture; uint64_t used = 0; };
+        std::unordered_map<std::string,Image> images;
+        size_t bytes = 0;
+        uint64_t serial = 0;
+        VansUIFramePtr frame;
+    };
+    std::map<VansUIHandleId,Canvas> canvases;
 };
 
 VansUISystem& VansUISystem::Get()
@@ -242,10 +252,108 @@ bool VansUISystem::WantsKeyboard() const { return m_Impl && m_Impl->input->keybo
 bool VansUISystem::WantsTextInput() const { return m_Impl && m_Impl->input->WantsTextInput(); }
 bool VansUISystem::IsInitialized() const { return !!m_Impl; }
 
+bool VansUISystem::CanvasImage(VansUIHandleId owner, const std::string& key,
+    uint32_t width, uint32_t height, const std::string& encoded)
+{
+    if (!m_Impl || !owner || key.empty() || key.size()>256 || !width || !height ||
+        width>8192 || height>8192) return false;
+    auto& canvas=m_Impl->canvases[owner];
+    auto existing=canvas.images.find(key);
+    if (existing!=canvas.images.end()) return true;
+    if (encoded.empty() || canvas.images.size()>=2048) return false;
+    auto texture=DecodeVansUIImage(encoded.data(),encoded.size(),width,height);
+    if (!texture || canvas.bytes+texture->pixels.size()>192u*1024*1024) return false;
+    canvas.bytes+=texture->pixels.size();
+    canvas.images.emplace(key, Impl::Canvas::Image{std::move(texture),canvas.serial});
+    return true;
+}
+
+void VansUISystem::RemoveCanvas(VansUIHandleId owner)
+{
+    if (m_Impl) m_Impl->canvases.erase(owner);
+}
+
+bool VansUISystem::SubmitCanvas(VansUIHandleId owner, const VansUIVariantArray& items)
+{
+    if (!m_Impl || !owner || items.size()>1024) return false;
+    auto& canvas=m_Impl->canvases[owner];
+    auto frame=std::make_shared<VansUIDrawFrame>();
+    frame->width=m_Impl->input->viewport.Width();
+    frame->height=m_Impl->input->viewport.Height();
+    if (!frame->width || !frame->height) return false;
+    ++canvas.serial;
+    const auto quad=[&](const VansUITexturePtr& image, float x,float y,float w,float h,uint32_t color) {
+        const auto first=uint32_t(frame->vertices.size());
+        const float l=std::round(x),t=std::round(y),r=l+std::round(w),b=t+std::round(h);
+        const VansUIVertex a{l,t,0,0,color},c{r,b,1,1,color};
+        frame->vertices.insert(frame->vertices.end(),{a,{r,t,1,0,color},c,a,c,{l,b,0,1,color}});
+        frame->ranges.push_back({image,first,6});
+    };
+    for (const auto& item : items)
+    {
+        // {image-key or label, left, top, width, height [, font-px, ABGR]}
+        const auto* fields=std::get_if<VansUIVariantArray>(&item.value);
+        if (!fields || (fields->size()!=5 && fields->size()!=7)) return false;
+        const auto* value=std::get_if<std::string>(&fields->front().value);
+        if (!value || value->size()>512) return false;
+        int64_t n[6]{};
+        for (size_t i=1;i<fields->size();++i)
+        {
+            const auto* v=std::get_if<int64_t>(&(*fields)[i].value);
+            if (!v || (i<6 && (*v < -65536 || *v>65536))) return false;
+            n[i-1]=*v;
+        }
+        const float x=float(n[0]),y=float(n[1]),w=float(n[2]),h=float(n[3]);
+        if (w<=0 || h<=0) return false;
+        if (fields->size()==5)
+        {
+            auto it=canvas.images.find(*value);
+            if (it==canvas.images.end()) return false;
+            it->second.used=canvas.serial;
+            quad(it->second.texture,x,y,w,h,0xffffffffu);
+            continue;
+        }
+        if (n[4]<1 || n[4]>256) return false;
+        auto& text=m_Impl->environment.text;
+        if (!text) text=CreateVansUITextService();
+        if (!text) return false;
+        VansUIFont font;
+        font.family="Microsoft YaHei UI,Microsoft YaHei";
+        font.weight=700;
+        font.size=float(n[4]);
+        auto layout=text->Shape(font,*value,w,1.f,false);
+        if (!layout) return false;
+        if (layout->size.x>w) {
+            font.size*=w/layout->size.x;
+            layout=text->Shape(font,*value,w,1.f,false);
+            if (!layout) return false;
+        }
+        for (const auto& glyph : layout->glyphs)
+        {
+            if (frame->ranges.size()>=8192) return false;
+            const auto& b=glyph.box;
+            quad(glyph.mask,x+(w-layout->size.x)*.5f+b.x,y+(h-layout->size.y)*.5f+b.y,b.w,b.h,uint32_t(n[5]));
+        }
+    }
+    canvas.frame=frame->ranges.empty() ? VansUIFramePtr{} : std::move(frame);
+    for (auto it=canvas.images.begin();it!=canvas.images.end();)
+    {
+        auto& image=it->second;
+        if (image.used==canvas.serial || (image.used+12>=canvas.serial && canvas.bytes<=48u*1024*1024))
+        { ++it; continue; }
+        canvas.bytes-=image.texture->pixels.size();
+        it=canvas.images.erase(it);
+    }
+    return true;
+}
+
 void VansUISystem::CollectFrames(VansUIFrameList& output) const
 {
     output.clear();
-    if (!m_Impl || m_Impl->input->documents.empty()) return;
+    if (!m_Impl) return;
+    for (const auto& entry : m_Impl->canvases)
+        if (entry.second.frame) output.push_back(entry.second.frame);
+    if (m_Impl->input->documents.empty()) return;
     VANS_PROFILE_SCOPE("RuntimeUI::CollectFrames", Vans::ProfileCategory::RuntimeUI);
     auto modal=m_Impl->m_ScreenManager->ModalDocument();
     for (auto& surface:m_Impl->input->documents)

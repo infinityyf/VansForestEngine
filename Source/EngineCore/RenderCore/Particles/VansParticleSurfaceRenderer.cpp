@@ -134,10 +134,10 @@ bool VansParticleSurfaceRenderer::BindCaptureHistory(VkBuffer buffer,VkDeviceSiz
     descriptors->WriteBufferDescriptor(m_OwnedSets[slot],4,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,{{buffer,offset,range}});
     descriptors->CommitDescriptorUpdates();return true;
 }
-void VansParticleSurfaceRenderer::Draw(VansVKCommandBuffer& cmd, GlobalStateData& state,
-    VkBuffer buffer, const VansParticleDrawItem& item) const
+bool VansParticleSurfaceRenderer::Draw(VansVKCommandBuffer& cmd, GlobalStateData& state,
+    VkBuffer buffer, const VansParticleDrawItem& item, VansGraphicsShader* variant) const
 {
-    Record(cmd, state, buffer, item, false, 0u);
+    return Record(cmd, state, buffer, item, variant ? variant : m_Shader, 0u);
 }
 bool VansParticleSurfaceRenderer::SupportsTransparencyCapture() const
 {
@@ -149,12 +149,12 @@ VansRenderOBB VansParticleSurfaceRenderer::CaptureBillboardBounds(const void* in
 bool VansParticleSurfaceRenderer::DrawCapture(VansVKCommandBuffer& cmd, GlobalStateData& state,
     VkBuffer buffer, const VansParticleDrawItem& item, std::uint32_t firstToken) const
 {
-    return Record(cmd, state, buffer, item, true, firstToken);
+    return Record(cmd, state, buffer, item, m_CaptureShader, firstToken);
 }
 bool VansParticleSurfaceRenderer::Record(VansVKCommandBuffer& cmd, GlobalStateData& state,
-    VkBuffer buffer, const VansParticleDrawItem& item, bool capture, std::uint32_t firstToken) const
+    VkBuffer buffer, const VansParticleDrawItem& item, VansGraphicsShader* shader, std::uint32_t firstToken) const
 {
-    auto* shader = capture ? m_CaptureShader : m_Shader;
+    const bool capture = shader == m_CaptureShader;
     if (!shader || !buffer || !item.indexCount || !item.instanceCount ||
 		m_Sets.size() != 2 || m_Sets[1] == VK_NULL_HANDLE) return false;
     static std::vector<VkVertexInputBindingDescription> billboardBindings = {

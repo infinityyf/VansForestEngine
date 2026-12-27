@@ -3,8 +3,10 @@
 #include "../../EngineCore/Util/VansLog.h"
 
 #if defined(VANS_HAS_STREAMLINE)
+#include "../../EngineCore/VansWindowsModulePath.h"
 #include <sl.h>
 #include <sl_dlss.h>
+#include <sl_dlss_d.h>
 #include <sl_security.h>
 #include "VansStreamlineMatrix.h"
 #endif
@@ -55,14 +57,6 @@ namespace
 			// hooks still come from the interposer dispatch table.
 			VANS_LOG("[Streamline] Optional command-state hook is disabled by the "
 				"manual Vulkan integration");
-			return;
-		}
-		if (std::strstr(message, "NvLowLatencyVk.dll") != nullptr)
-		{
-			// NvLowLatencyVk is a Reflex dependency. ForestEngine requests DLSS SR
-			// only, so its absence must not be reported as a DLSS runtime failure.
-			VANS_LOG_WARN("[Streamline] Optional Reflex Vulkan runtime is absent; "
-				"DLSS Super Resolution is unaffected");
 			return;
 		}
 		switch (type)
@@ -171,7 +165,7 @@ namespace VansGraphics
 #endif
 	}
 
-	HMODULE VansStreamlineRuntime::TryInitializeVulkanLoader()
+	HMODULE VansStreamlineRuntime::TryInitializeVulkanLoader(bool requestFrameGeneration)
 	{
 #if !defined(VANS_HAS_STREAMLINE)
 		m_DLSSAvailability = VansStreamlineDLSSAvailability::NotInitialized;
@@ -181,17 +175,13 @@ namespace VansGraphics
 		if (m_Initialized && m_Module != nullptr)
 			return m_Module;
 
-		std::array<wchar_t, 32768> executablePath{};
-		const DWORD length = GetModuleFileNameW(
-			nullptr, executablePath.data(), static_cast<DWORD>(executablePath.size()));
-		if (length == 0 || length >= executablePath.size())
+		const auto runtimeDirectory = Vans::VansCurrentModuleDirectory();
+		if (runtimeDirectory.empty())
 		{
 			m_DLSSAvailability = VansStreamlineDLSSAvailability::RuntimeUnavailable;
-			m_UnavailableReason = "Cannot resolve executable directory for Streamline";
+			m_UnavailableReason = "Cannot resolve module directory for Streamline";
 			return nullptr;
 		}
-		const std::filesystem::path runtimeDirectory =
-			std::filesystem::path(executablePath.data()).parent_path();
 		const std::array<const wchar_t*, 4> requiredModules =
 		{
 			L"sl.interposer.dll", L"sl.common.dll", L"sl.dlss.dll", L"nvngx_dlss.dll"
@@ -242,12 +232,33 @@ namespace VansGraphics
 		}
 
 		const wchar_t* pluginPath = runtimeDirectory.c_str();
-		const sl::Feature features[] = { sl::kFeatureDLSS };
+		const bool haveRR = std::filesystem::is_regular_file(runtimeDirectory / L"sl.dlss_d.dll") &&
+            std::filesystem::is_regular_file(runtimeDirectory / L"nvngx_dlssd.dll") &&
+            sl::security::verifyEmbeddedSignature((runtimeDirectory / L"sl.dlss_d.dll").c_str());
+		std::vector<sl::Feature> features{ sl::kFeatureDLSS };
+		if (haveRR) features.push_back(sl::kFeatureDLSS_RR);
+		if (requestFrameGeneration)
+		{
+			bool complete = std::filesystem::is_regular_file(runtimeDirectory / L"nvngx_dlssg.dll") &&
+				std::filesystem::is_regular_file(runtimeDirectory / L"NvLowLatencyVk.dll");
+			for (const auto* name : { L"sl.dlss_g.dll", L"sl.pcl.dll", L"sl.reflex.dll" })
+			{
+				const auto module = runtimeDirectory / name;
+				complete = complete && std::filesystem::is_regular_file(module) &&
+					sl::security::verifyEmbeddedSignature(module.c_str());
+			}
+			if (complete)
+			{
+				features.insert(features.end(), { sl::kFeaturePCL, sl::kFeatureReflex, sl::kFeatureDLSS_G });
+				m_Generation.requested = true;
+			}
+			else VANS_LOG_WARN("[DLSS-G] Runtime incomplete or signature rejected, continuing without generation");
+		}
 		sl::Preferences preferences{};
 		preferences.pathsToPlugins = &pluginPath;
 		preferences.numPathsToPlugins = 1;
-		preferences.featuresToLoad = features;
-		preferences.numFeaturesToLoad = 1;
+		preferences.featuresToLoad = features.data();
+		preferences.numFeaturesToLoad = static_cast<std::uint32_t>(features.size());
 		preferences.flags =
 			sl::PreferenceFlags::eDisableCLStateTracking |
 			sl::PreferenceFlags::eDisableDebugText |
@@ -341,7 +352,17 @@ namespace VansGraphics
 			VANS_LOG_WARN("[Streamline] " << m_UnavailableReason);
 			return;
 		}
-		sl::FeatureVersion version{};
+		m_RRSetOptions = m_RRGetOptimalSettings = nullptr;
+        auto* getFunction = reinterpret_cast<PFun_slGetFeatureFunction*>(m_GetFeatureFunction);
+        if (isLoaded(sl::kFeatureDLSS_RR,loaded)==sl::Result::eOk && loaded &&
+            isSupported(sl::kFeatureDLSS_RR,adapter)==sl::Result::eOk &&
+            getFunction(sl::kFeatureDLSS_RR,"slDLSSDGetOptimalSettings",m_RRGetOptimalSettings)==sl::Result::eOk &&
+            getFunction(sl::kFeatureDLSS_RR,"slDLSSDSetOptions",m_RRSetOptions)==sl::Result::eOk &&
+            m_RRSetOptions && m_RRGetOptimalSettings)
+        { VANS_LOG("[Streamline] DLSS Ray Reconstruction available"); }
+        else m_RRSetOptions = m_RRGetOptimalSettings = nullptr;
+		if (m_Generation.requested) ResolveFrameGeneration(physicalDevice);
+        sl::FeatureVersion version{};
 		auto* getVersion = reinterpret_cast<PFun_slGetFeatureVersion*>(m_GetFeatureVersion);
 		if (getVersion(sl::kFeatureDLSS, version) == sl::Result::eOk)
 		{
@@ -391,7 +412,10 @@ namespace VansGraphics
 		settings.minRenderHeight = native.renderHeightMin;
 		settings.maxRenderWidth = native.renderWidthMax;
 		settings.maxRenderHeight = native.renderHeightMax;
-		return settings.renderWidth > 0 && settings.renderHeight > 0;
+		VANS_LOG("[DLSS] input=" << settings.renderWidth << "x" << settings.renderHeight
+            << " range=" << settings.minRenderWidth << "x" << settings.minRenderHeight << ".."
+            << settings.maxRenderWidth << "x" << settings.maxRenderHeight);
+        return settings.renderWidth > 0 && settings.renderHeight > 0;
 #endif
 	}
 
@@ -420,7 +444,9 @@ namespace VansGraphics
 		options.performancePreset = sl::DLSSPreset::ePresetM;
 		options.ultraPerformancePreset = sl::DLSSPreset::ePresetL;
 		auto* setOptions = reinterpret_cast<PFun_slDLSSSetOptions*>(m_DLSSSetOptions);
-		return setOptions(sl::ViewportHandle(0u), options) == sl::Result::eOk;
+		if (setOptions(sl::ViewportHandle(0u), options) != sl::Result::eOk) return false;
+        m_Mode = mode;
+        return true;
 #endif
 	}
 
@@ -439,13 +465,37 @@ namespace VansGraphics
 			return false;
 		}
 		auto* getFrameToken = reinterpret_cast<PFun_slGetNewFrameToken*>(m_GetNewFrameToken);
-		sl::FrameToken* frameToken = nullptr;
-		if (getFrameToken(frameToken, &dispatch.frameTokenIndex) != sl::Result::eOk ||
+		auto* frameToken = static_cast<sl::FrameToken*>(m_Generation.render);
+		if ((!frameToken && getFrameToken(frameToken, &dispatch.frameTokenIndex) != sl::Result::eOk) ||
 			frameToken == nullptr)
 		{
 			return false;
 		}
 		const sl::ViewportHandle viewport(0u);
+        const bool rr = dispatch.normalRoughness.image != VK_NULL_HANDLE;
+        if (rr)
+        {
+            if (!IsRRAvailable() || !dispatch.diffuseAlbedo.image || !dispatch.specularAlbedo.image ||
+                !dispatch.specularHitDistance.image) return false;
+            sl::DLSSDOptions options{};
+            options.mode = ToNativeMode(m_Mode);
+            options.outputWidth = dispatch.outputWidth;
+            options.outputHeight = dispatch.outputHeight;
+            options.normalRoughnessMode = sl::DLSSDNormalRoughnessMode::ePacked;
+            options.worldToCameraView = ToStreamlineRowVectorMatrix(dispatch.view);
+            options.cameraViewToWorld = ToStreamlineRowVectorMatrix(glm::inverse(dispatch.view));
+            if (!m_UsingRR)
+            {
+                sl::DLSSDOptimalSettings info{};
+                auto query = reinterpret_cast<PFun_slDLSSDGetOptimalSettings*>(m_RRGetOptimalSettings);
+                if (query(options,info)!=sl::Result::eOk) return false;
+                VANS_LOG("[DLSS RR] input=" << dispatch.renderWidth << "x" << dispatch.renderHeight <<
+                    " recommended=" << info.optimalRenderWidth << "x" << info.optimalRenderHeight <<
+                    " min=" << info.renderWidthMin << "x" << info.renderHeightMin);
+            }
+            auto set = reinterpret_cast<PFun_slDLSSDSetOptions*>(m_RRSetOptions);
+            if (set(viewport,options)!=sl::Result::eOk) return false;
+        }
 
 		sl::Resource color = ToResource(dispatch.color);
 		sl::Resource depth = ToResource(dispatch.depth);
@@ -453,6 +503,8 @@ namespace VansGraphics
 		sl::Resource output = ToResource(dispatch.output);
 		sl::Resource exposure = ToResource(dispatch.exposure);
         sl::Resource biasCurrentColorHint=ToResource(dispatch.biasCurrentColorHint);
+        sl::Resource diffuse=ToResource(dispatch.diffuseAlbedo), specular=ToResource(dispatch.specularAlbedo);
+        sl::Resource normal=ToResource(dispatch.normalRoughness), hit=ToResource(dispatch.specularHitDistance);
 		const sl::Extent renderExtent{ 0, 0, dispatch.renderWidth, dispatch.renderHeight };
 		const sl::Extent outputExtent{ 0, 0, dispatch.outputWidth, dispatch.outputHeight };
 		const sl::Extent exposureExtent{ 0, 0, 1, 1 };
@@ -465,10 +517,10 @@ namespace VansGraphics
 			tagLifetime, &renderExtent);
 		tags.emplace_back(&output, sl::kBufferTypeScalingOutputColor,
 			tagLifetime, &outputExtent);
-		tags.emplace_back(&depth, sl::kBufferTypeDepth,
-			tagLifetime, &renderExtent);
-		tags.emplace_back(&motion, sl::kBufferTypeMotionVectors,
-			tagLifetime, &renderExtent);
+		// Present preserves the tagged depth and motion layouts until DLSS-G consumes them.
+		const auto sharedLifetime = m_Generation.eligible ? sl::ResourceLifecycle::eValidUntilPresent : tagLifetime;
+		tags.emplace_back(&depth, sl::kBufferTypeDepth, sharedLifetime, &renderExtent);
+		tags.emplace_back(&motion, sl::kBufferTypeMotionVectors, sharedLifetime, &renderExtent);
 		if (dispatch.exposure.image != VK_NULL_HANDLE)
 		{
 			tags.emplace_back(&exposure, sl::kBufferTypeExposure,
@@ -477,6 +529,13 @@ namespace VansGraphics
         // This public tag preserves the supplied Vulkan state in the SDK.
         // TransparencyHint drops that state; do not publish a tag with an
         // unenforceable resource-lifetime/layout contract.
+        if (rr)
+        {
+            tags.emplace_back(&diffuse,sl::kBufferTypeAlbedo,tagLifetime,&renderExtent);
+            tags.emplace_back(&specular,sl::kBufferTypeSpecularAlbedo,tagLifetime,&renderExtent);
+            tags.emplace_back(&normal,sl::kBufferTypeNormalRoughness,tagLifetime,&renderExtent);
+            tags.emplace_back(&hit,sl::kBufferTypeSpecularHitDistance,tagLifetime,&renderExtent);
+        }
         if(dispatch.biasCurrentColorHint.image!=VK_NULL_HANDLE)
             tags.emplace_back(&biasCurrentColorHint,sl::kBufferTypeBiasCurrentColorHint,tagLifetime,&renderExtent);
 		auto* commandBuffer = reinterpret_cast<sl::CommandBuffer*>(dispatch.commandBuffer);
@@ -515,36 +574,62 @@ namespace VansGraphics
 		constants.cameraNear = dispatch.cameraNear;
 		constants.cameraFar = dispatch.cameraFar;
 		constants.cameraFOV = dispatch.cameraFovRadians;
-		constants.cameraAspectRatio = static_cast<float>(dispatch.renderWidth) /
-			static_cast<float>(dispatch.renderHeight);
+		// The view frustum survives render resolution changes. Use the same unjittered
+		// perspective projection supplied above, including when viewport and lens aspects differ.
+		constants.cameraAspectRatio = glm::abs(dispatch.projection[1][1] / dispatch.projection[0][0]);
 		constants.depthInverted = sl::Boolean::eFalse;
 		constants.cameraMotionIncluded = sl::Boolean::eTrue;
 		constants.motionVectors3D = sl::Boolean::eFalse;
 		constants.motionVectorsDilated = sl::Boolean::eFalse;
 		constants.motionVectorsJittered = sl::Boolean::eFalse;
-		constants.reset = dispatch.reset ? sl::Boolean::eTrue : sl::Boolean::eFalse;
+		constants.reset = (dispatch.reset || rr != m_UsingRR) ? sl::Boolean::eTrue : sl::Boolean::eFalse;
 		auto* setConstants = reinterpret_cast<PFun_slSetConstants*>(m_SetConstants);
 		if (setConstants(constants, *frameToken, viewport) != sl::Result::eOk)
 			return false;
 
 		const sl::BaseStructure* inputs[] = { &viewport };
 		auto* evaluate = reinterpret_cast<PFun_slEvaluateFeature*>(m_EvaluateFeature);
-		const sl::Result result = evaluate(sl::kFeatureDLSS, *frameToken, inputs, 1, commandBuffer);
+		const sl::Result result = evaluate(rr ? sl::kFeatureDLSS_RR : sl::kFeatureDLSS, *frameToken, inputs, 1, commandBuffer);
 		// Streamline 2.11 reports this budget warning only after evaluation succeeds.
 		if (result == sl::Result::eOk || result == sl::Result::eWarnOutOfVRAM)
-			return true;
+        {
+            if (rr != m_UsingRR) VANS_LOG("[DLSS] Ray Reconstruction active=" << rr);
+            m_UsingRR = rr;
+			m_Generation.inputsReady = m_Generation.eligible;
+            return true;
+        }
 		VANS_LOG_WARN("[DLSS] slEvaluateFeature returned " << static_cast<int>(result));
 		return false;
 #endif
 	}
 
+	void VansStreamlineRuntime::TagHudlessColor(const VansStreamlineImageResource& image, VkCommandBuffer command)
+	{
+#if defined(VANS_HAS_STREAMLINE)
+		if (!HasFrameGenerationInputs()) return;
+		auto resource = ToResource(image);
+		const sl::Extent extent{ 0, 0, resource.width, resource.height };
+		sl::ResourceTag tags[]{
+			{ &resource, sl::kBufferTypeHUDLessColor, sl::ResourceLifecycle::eValidUntilPresent, &extent },
+			{ nullptr, sl::kBufferTypeBackbuffer, sl::ResourceLifecycle{}, &extent }
+		};
+		auto* set = reinterpret_cast<PFun_slSetTagForFrame*>(m_SetTagForFrame);
+		m_Generation.tagged = set(*static_cast<sl::FrameToken*>(m_Generation.render), sl::ViewportHandle(0u),
+			tags, 2, reinterpret_cast<sl::CommandBuffer*>(command)) == sl::Result::eOk;
+		if (!m_Generation.tagged) VANS_LOG_WARN("[DLSS-G] HUD-less color rejected");
+#endif
+	}
+
 	void VansStreamlineRuntime::ReleaseDLSSResources()
 	{
+		ReleaseFrameGeneration();
 #if defined(VANS_HAS_STREAMLINE)
 		if (m_DLSSAvailable && m_FreeResources != nullptr)
 		{
 			auto* freeResources = reinterpret_cast<PFun_slFreeResources*>(m_FreeResources);
-			freeResources(sl::kFeatureDLSS, sl::ViewportHandle(0u));
+			if (IsRRAvailable()) freeResources(sl::kFeatureDLSS_RR, sl::ViewportHandle(0u));
+            m_UsingRR = false;
+            freeResources(sl::kFeatureDLSS, sl::ViewportHandle(0u));
 		}
 #endif
 	}
@@ -569,9 +654,12 @@ namespace VansGraphics
 		}
 #endif
 		m_Initialized = false;
+		m_Generation = {};
+		m_UsingRR = false;
 		m_DLSSAvailable = false;
 		m_DLSSAvailability = VansStreamlineDLSSAvailability::NotInitialized;
-		m_DLSSGetOptimalSettings = nullptr;
+		m_RRSetOptions = m_RRGetOptimalSettings = nullptr;
+        m_DLSSGetOptimalSettings = nullptr;
 		m_DLSSSetOptions = nullptr;
 		m_Init = nullptr;
 		m_Shutdown = nullptr;

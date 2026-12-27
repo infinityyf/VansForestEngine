@@ -386,7 +386,7 @@ namespace VansGraphics
 		void DestroySceneResolutionRenderPasses();
 
 		void RecordFrameBufferImageLayoutReset(VansVKCommandBuffer& command_buffer,
-			std::uint32_t gbufferTargetSlot);
+			std::uint32_t gbufferTargetSlot, bool preserveDepthAndMotion);
 
 		VansVKRenderPass& GetVansGBufferPass() { return m_VansGBufferPass; }
 		VansVKRenderPass& GetVansUIRenderPass() { return m_VansUIPass; }

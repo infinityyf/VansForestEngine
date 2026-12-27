@@ -115,7 +115,7 @@ namespace
 		return previews;
 	}
 
-	void DrawBufferSelector(int& groupIndex, std::string& selectedKey)
+	void DrawBufferSelector(int& groupIndex, std::string& selectedKey, bool pathTracing)
 	{
 		const char* labels[] = {"GBuffer", u8"水体 GBuffer", u8"渲染中间缓冲", u8"毛发", u8"水体", u8"样条"};
 		static_assert(IM_ARRAYSIZE(labels) == IM_ARRAYSIZE(BufferGroups));
@@ -123,7 +123,17 @@ namespace
 		ImGui::TextUnformatted(u8"缓冲组");
 		ImGui::SameLine();
 		ImGui::SetNextItemWidth(std::min(ImGui::GetContentRegionAvail().x, ImGui::GetFontSize() * 13.0f));
-		if (ImGui::Combo("##DiagnosticBufferGroup", &groupIndex, labels, IM_ARRAYSIZE(labels)))
+		if (pathTracing)
+		{
+			const char* ptLabels[] = {u8"PT 表面与运动", u8"PT 光照与重建"};
+			int selected = groupIndex == 0 ? 0 : 1;
+			if (ImGui::Combo("##PTBufferGroup", &selected, ptLabels, IM_ARRAYSIZE(ptLabels)))
+			{
+				groupIndex = selected == 0 ? 0 : 2;
+				selectedKey.clear();
+			}
+		}
+		else if (ImGui::Combo("##DiagnosticBufferGroup", &groupIndex, labels, IM_ARRAYSIZE(labels)))
 			selectedKey.clear();
 	}
 
@@ -472,6 +482,9 @@ void VansGraphics::VansRenderDebugWindow::ShowWindow(Vans::EditorAPI::IRenderEdi
 {
 	using Window = VansEditorWindowId;
 	const bool diagnosticsWorkspace = m_Workspaces.Active() == VansEditorWorkspace::RenderDiagnostics;
+	const bool pathTracing = renderAPI.GetPathTracingSettings().effectiveMode != VansRenderMode::Raster;
+	if (pathTracing && m_BufferGroup != 0 && m_BufferGroup != 2)
+		m_BufferGroup = 2;
 	std::optional<std::vector<RenderTexturePreview>> previews;
 	const auto queryBuffers = [&]() -> const std::vector<RenderTexturePreview>& {
 		if (!previews)
@@ -487,7 +500,7 @@ void VansGraphics::VansRenderDebugWindow::ShowWindow(Vans::EditorAPI::IRenderEdi
 			{
 				if (ImGui::BeginTabItem(u8"缓冲预览"))
 				{
-					DrawBufferSelector(m_BufferGroup, m_SelectedResourceKey);
+					DrawBufferSelector(m_BufferGroup, m_SelectedResourceKey, pathTracing);
 					if (ImGui::BeginChild("DiagnosticGrid"))
 						DrawDiagnosticTextureGrid("DiagnosticTextures", queryBuffers(), &m_SelectedResourceKey);
 					ImGui::EndChild();
@@ -511,7 +524,7 @@ void VansGraphics::VansRenderDebugWindow::ShowWindow(Vans::EditorAPI::IRenderEdi
 					}
 					if (ImGui::BeginTabItem(u8"资源属性"))
 					{
-						DrawBufferSelector(m_BufferGroup, m_SelectedResourceKey);
+						DrawBufferSelector(m_BufferGroup, m_SelectedResourceKey, pathTracing);
 						DrawDiagnosticResources(renderAPI, queryBuffers(), m_SelectedResourceKey);
 						ImGui::EndTabItem();
 					}

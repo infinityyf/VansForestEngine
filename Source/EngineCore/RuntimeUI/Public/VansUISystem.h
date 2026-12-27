@@ -5,6 +5,7 @@
 #include "VansUIRuntimeHandles.h"
 
 #include "VansUIDrawFrame.h"
+#include "VansUIVariant.h"
 
 namespace VansRuntime
 {
@@ -98,6 +99,11 @@ namespace VansRuntime
 
         // 主线程在提交场景帧时复制共享引用。渲染线程只读绘制数据。
         void CollectFrames(VansUIFrameList& output) const;
+        // Retained screen-space draw list. The owner is the script session generation.
+        bool CanvasImage(VansUIHandleId owner, const std::string& key, uint32_t width, uint32_t height,
+            const std::string& encoded);
+        bool SubmitCanvas(VansUIHandleId owner, const VansUIVariantArray& items);
+        void RemoveCanvas(VansUIHandleId owner);
         static VansUIFramePtr PreparePreview(const std::shared_ptr<VansUIDocument>& document,
                                              uint32_t width, uint32_t height, double time);
 

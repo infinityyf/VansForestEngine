@@ -10,4 +10,5 @@ void TestAnimationDependencyPlanGpu(VansGraphics::VansVKDevice& device, const st
 void TestSplineIKSceneGpu(VansGraphics::VansVKDevice& device, const std::string& projectRoot, const std::string& outputRoot);
 void TestGameFiberSceneGpu(VansGraphics::VansVKDevice& device, const std::string& projectRoot, const std::string& outputRoot);
 void TestLightGoesOnSliceGpu(VansGraphics::VansVKDevice& device, const std::string& projectRoot, const std::string& outputRoot);
+void TestLightGoesOnLocomotionGpu(VansGraphics::VansVKDevice& device, const std::string& projectRoot, const std::string& outputRoot);
 void TestLightGoesOnLightingGpu(VansGraphics::VansVKDevice& device, const std::string& projectRoot, const std::string& outputRoot);

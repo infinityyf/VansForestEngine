@@ -58,6 +58,7 @@ bool sphereIntersectsClipFrustum(mat4 worldToClip, vec3 center, float radius)
     return true;
 }
 
+#ifndef VANS_VEGETATION_NO_HIZ
 float sampleHiZCell(ivec2 cell, int mipLevel, int mipMaxIndex)
 {
     int   lod      = clamp(mipLevel, 0, mipMaxIndex);
@@ -180,4 +181,5 @@ bool conservativePreviousFrameHiZOccluded(vec3 sphereCenter, float sphereRadius)
     return true;
 }
 
-#endif
+#endif // VANS_VEGETATION_NO_HIZ
+#endif // VANS_VEGETATION_CULLING_GLSL

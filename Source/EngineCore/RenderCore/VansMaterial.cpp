@@ -1280,11 +1280,11 @@ void VansGraphics::VansMaterialManager::OnTextureViewChanged(VansTexture& textur
 {
     {
         std::lock_guard<std::mutex> lock(m_GlobalPBRTexturesMutex);
-        m_GlobalBindlessTable.MarkImageChanged(texture);
+        m_GlobalBindlessTable.MarkImageChanged(texture,contentChanged);
         m_MaterialTextureBindingsChanged |= contentChanged;
         for (const auto& weak : m_OtherBindlessTables)
             if (const auto table = weak.lock())
-                table->MarkImageChanged(texture);
+                table->MarkImageChanged(texture,contentChanged);
     }
     if (contentChanged)
         texture.NotifySampledContentChanged();
@@ -1303,10 +1303,11 @@ VansGraphics::VansMaterialManager::CreateBindlessTextureTable(const std::vector<
 }
 
 bool VansGraphics::VansMaterialManager::ApplyBindlessTextureView(VansVKBindlessTextureTable& view,
-	VkDevice device, VkDescriptorSet set, std::shared_ptr<VansVKBindlessTextureTable::Replica>& replica)
+	VkDevice device, VkDescriptorSet set, std::shared_ptr<VansVKBindlessTextureTable::Replica>& replica,
+    std::uint32_t imageBinding, std::uint32_t samplerBinding)
 {
 	std::lock_guard<std::mutex> lock(m_GlobalPBRTexturesMutex);
-	return view.Apply(device, set, replica);
+	return view.Apply(device, set, replica, imageBinding, samplerBinding);
 }
 
 void VansGraphics::VansMaterialManager::ReuseBindlessTextureViewReplicas(

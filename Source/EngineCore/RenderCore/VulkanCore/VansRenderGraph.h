@@ -37,6 +37,7 @@ namespace VansGraphics
 		TransferDst,
 		IndirectArgumentRead,
 		AccelerationStructureBuildRead,
+        RayQueryRead,
 		AccelerationStructureBuildWrite,
 		Present,
 		VertexInputRead,
@@ -645,6 +646,7 @@ namespace VansGraphics
 			case VansRenderResourceUsage::IndirectArgumentRead: return "IndirectArgumentRead";
 			case VansRenderResourceUsage::VertexInputRead: return "VertexInputRead";
 			case VansRenderResourceUsage::AccelerationStructureBuildRead: return "AccelerationStructureBuildRead";
+            case VansRenderResourceUsage::RayQueryRead: return "RayQueryRead";
 			case VansRenderResourceUsage::AccelerationStructureBuildWrite: return "AccelerationStructureBuildWrite";
 			case VansRenderResourceUsage::Present: return "Present";
 			default: return "UnknownUsage";

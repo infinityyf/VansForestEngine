@@ -86,6 +86,7 @@ namespace VansGraphics
 		VansRenderSystemState GetState() const { return m_State; }
 		bool IsFrameOpen() const { return m_OpenSubmission.has_value(); }
 		VansRenderFrameId GetCurrentFrameId() const { return m_CurrentFrameId; }
+		VansRenderFrameId NextFrameId() const { return VansRenderFrameId(m_NextRenderFrameValue); }
 		VansSurfaceEpoch GetSurfaceEpoch() const { return m_SurfaceEpoch; }
 		std::uint32_t GetRenderWidth() const
 		{

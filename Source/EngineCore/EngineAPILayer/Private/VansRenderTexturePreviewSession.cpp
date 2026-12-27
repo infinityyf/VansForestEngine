@@ -155,7 +155,7 @@ std::vector<RenderTexturePreview> VansRenderTexturePreviewSession::DiagnosticPre
     result.reserve(selected.size());
     for (const auto* source : selected)
     {
-        RenderTexturePreviewViewSpec view;
+        auto view = VansGraphics::VansDefaultTexturePreview(source->key);
         view.layer = source->layers ? std::min(source->layers - 1, key.empty() ? source->displayLayer : layer) : 0;
         view.mipLevel = source->mips ? std::min(source->mips - 1, mip) : 0;
         view.opaque = source->displayOpaque;

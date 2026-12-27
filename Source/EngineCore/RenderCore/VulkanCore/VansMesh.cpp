@@ -8,6 +8,8 @@
 #include <atomic>
 #include "VansVKCommandBuffer.h"
 #include "VansVKDevice.h"
+#include "../RayTracingCore/VansRayTracingBuild.h"
+#include "../GeometryCore/VansTriangleUpload.h"
 #include "../../IOCore/VansReadFile.h"
 #include "../../Util/VansFileFingerprint.h"
 #include "../../Util/VansGeometryAxes.h"
@@ -460,23 +462,13 @@ bool VansGraphics::VansMesh::UploadRawMeshToGpu(
 	// 源数据和缓存仍保持 32 位，只压缩 GPU 上传，避免影响 CPU 物理数据。
 	// 光追命中着色器把索引缓冲声明为 uint[]，所以光追网格不参与压缩。
 	std::vector<uint16_t> compactIndexData;
-	const bool vertexCountFitsUint16 =
-		m_VertexCount > 0 && static_cast<uint32_t>(m_VertexCount) <= 65536u;
-	bool canUseUint16 = !m_SupportRayTracing && vertexCountFitsUint16;
-	if (canUseUint16)
+	if (const char* reason = PrepareTriangleUpload(m_VertexCount, m_VertexDataSize,
+		m_MeshRawData.size(), m_IndexCount, m_MeshTriangleIndex, !m_SupportRayTracing, compactIndexData))
 	{
-		compactIndexData.reserve(m_MeshTriangleIndex.size());
-		for (const int index : m_MeshTriangleIndex)
-		{
-			if (index < 0 || index >= m_VertexCount || static_cast<uint32_t>(index) > UINT16_MAX)
-			{
-				canUseUint16 = false;
-				compactIndexData.clear();
-				break;
-			}
-			compactIndexData.push_back(static_cast<uint16_t>(index));
-		}
+		VANS_LOG_ERROR("[" << label << "] Rejected mesh " << m_AssetName << " before upload: " << reason);
+		return false;
 	}
+	const bool canUseUint16 = !compactIndexData.empty();
 
 	const VkIndexType uploadIndexType = canUseUint16 ? VK_INDEX_TYPE_UINT16 : VK_INDEX_TYPE_UINT32;
 	const VkFormat uploadIndexFormat = canUseUint16 ? VK_FORMAT_R16_UINT : VK_FORMAT_R32_UINT;
@@ -934,105 +926,117 @@ void VansGraphics::VansMesh::LoadMesh(VkDevice& logic_device, VkQueue& queue,
 
 void VansGraphics::VansMesh::BuildBLAS(VansVKDevice& device, VansVKCommandBuffer& commandBuffer)
 {
+	m_Blas.Build(device, commandBuffer, *this, GetGpuBuffers());
+}
+
+void VansGraphics::VansMesh::DestroyBLAS(VansVKDevice& device)
+{
+	m_Blas.Destroy(device);
+}
+
+void VansGraphics::VansMesh::ReleaseASTempData(VkDevice& logic_device)
+{
+	m_Blas.scratch.DestroyVulkanBuffer(logic_device);
+}
+
+void VansGraphics::VansMeshBLAS::Build(VansVKDevice& device, VansVKCommandBuffer& commandBuffer,
+	const VansMesh& mesh, VansMeshGpuBuffers buffers, Mode mode)
+{
+	Build(device, commandBuffer, RayBuild::Mesh(mesh), buffers, mode);
+}
+
+void VansGraphics::VansMeshBLAS::Build(VansVKDevice& device, VansVKCommandBuffer& commandBuffer,
+	Triangles input, VansMeshGpuBuffers buffers, Mode mode)
+{
+	const auto elementBytes = input.indexType == VK_INDEX_TYPE_UINT16 ? 2u :
+		input.indexType == VK_INDEX_TYPE_UINT32 ? 4u : 0u;
+	if (!TriangleBuffersFit(input.vertexCount, input.stride, buffers.vertices.GetBufferSize(),
+		input.indexCount, elementBytes, buffers.indices.GetBufferSize()) ||
+		!buffers.vertices.GetNativeBuffer() || !buffers.indices.GetNativeBuffer())
+		throw std::runtime_error("BLAS triangle buffers do not cover the geometry for " + input.name);
 	VkDevice logic_device = device.GetLogicDevice();
-	// Get the vertex buffer address.
-	VkDeviceAddress vertexBufferAddress = m_VertexBuffer.GetDeviceAddress(logic_device);
-	VkDeviceAddress indexBufferAddress = m_IndexBuffer.GetDeviceAddress(logic_device);
+	auto geometry = RayBuild::Triangles(input);
+	geometry.geometry.triangles.vertexData.deviceAddress = buffers.vertices.GetDeviceAddress(logic_device);
+	geometry.geometry.triangles.indexData.deviceAddress = buffers.indices.GetDeviceAddress(logic_device);
+	const auto component = input.positionFormat == VK_FORMAT_R16G16B16A16_SFLOAT ? 2u : 4u;
+	if (input.stride % component || input.stride < 3 * component ||
+		!RayBuild::AddressRange(geometry.geometry.triangles.vertexData.deviceAddress,
+			VkDeviceSize(input.vertexCount) * input.stride, component) ||
+		!RayBuild::AddressRange(geometry.geometry.triangles.indexData.deviceAddress,
+			VkDeviceSize(input.indexCount) * elementBytes, elementBytes))
+		throw std::runtime_error("Invalid BLAS triangle address, stride or range for " + input.name);
+	Build(device, commandBuffer, geometry, input.indexCount / 3, input.name, mode);
+}
 
-	// 瀹氫箟鍑犱綍鏁版嵁
-	VkAccelerationStructureGeometryTrianglesDataKHR triangles{};
-	triangles.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_TRIANGLES_DATA_KHR;
-	// Packed position starts at byte zero. The AS format with a fourth half is mandatory, RGB16 is optional.
-	triangles.vertexFormat = VK_FORMAT_R16G16B16A16_SFLOAT;
-	triangles.vertexData.deviceAddress = vertexBufferAddress;
-	triangles.vertexStride = m_VertexDataSize;
-	triangles.maxVertex = GetMeshVertexCount() - 1;
-	triangles.indexType = m_IndexType;
-	triangles.indexData.deviceAddress = indexBufferAddress;
-	triangles.transformData.deviceAddress = 0;
-
-	VkAccelerationStructureGeometryKHR geometry{};
-	geometry.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR;
-	geometry.geometryType = VK_GEOMETRY_TYPE_TRIANGLES_KHR;
-	geometry.geometry.triangles = triangles;
-	geometry.flags = VK_GEOMETRY_OPAQUE_BIT_KHR;
-
-
-
-	// Compute build size.
-	VkAccelerationStructureBuildGeometryInfoKHR buildGeometryInfo{};
-	buildGeometryInfo.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR;
-	buildGeometryInfo.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
-	buildGeometryInfo.flags = VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR;
-	buildGeometryInfo.geometryCount = 1;
-	buildGeometryInfo.pGeometries = &geometry;
+void VansGraphics::VansMeshBLAS::Build(VansVKDevice& device, VansVKCommandBuffer& commandBuffer,
+	const VkAccelerationStructureGeometryKHR& geometry, uint32_t primitiveCount, const std::string& name, Mode mode)
+{
+	VkDevice logic_device = device.GetLogicDevice();
+	auto buildGeometryInfo = RayBuild::Describe(geometry, mode != Mode::Static);
+	const auto layout = RayBuild::DescribeLayout(geometry, primitiveCount, buildGeometryInfo.flags);
+	if (!primitiveCount || (mode == Mode::Refit && !handle) || (handle && !(layout == m_BuildLayout)))
+		throw std::runtime_error("BLAS build is incompatible with its allocated geometry for " + name);
+	if (mode == Mode::Refit)
+	{
+		buildGeometryInfo.mode = VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR;
+		buildGeometryInfo.srcAccelerationStructure = handle;
+	}
 
 	VkAccelerationStructureBuildRangeInfoKHR buildRangeInfo{};
 	buildRangeInfo.firstVertex = 0;
-	buildRangeInfo.primitiveCount = GetIndexCount() / 3;
+	buildRangeInfo.primitiveCount = primitiveCount;
 	buildRangeInfo.primitiveOffset = 0;
 	buildRangeInfo.transformOffset = 0;
 
-	// primitive counts array: number of primitives (triangles)
-	uint32_t primCount = GetIndexCount() / 3; // indexed triangles
-	uint32_t primitiveCounts[1] = { primCount };
+	if (!handle)
+	{
+		const auto sizes = RayBuild::Measure(device, buildGeometryInfo, primitiveCount);
+		m_RequiredScratch = sizes.requiredScratch;
+		m_BuildLayout = layout;
 
-	VkAccelerationStructureBuildSizesInfoKHR buildSizesInfo{};
-	buildSizesInfo.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR;
-	device.GetAccelerationStructureBuildSizes(&buildGeometryInfo, primitiveCounts, &buildSizesInfo);
+		if (!storage.CreatVulkanBuffer(
+			logic_device,
+			sizes.storage,
+			VK_FORMAT_R32_SFLOAT,
+			VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR,
+			VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) throw std::runtime_error("BLAS buffer allocation failed");
 
-	//缁檅las鍒涘缓buffer
-	m_BottomLevelASBuffer.CreatVulkanBuffer(
-		logic_device,
-		buildSizesInfo.accelerationStructureSize,
-		VK_FORMAT_R32_SFLOAT,
-		VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT | VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR,
-		VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+		VkAccelerationStructureCreateInfoKHR accelCreateInfo = {};
+		accelCreateInfo.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR;
+		accelCreateInfo.buffer = storage.GetNativeBuffer();
+		accelCreateInfo.size = sizes.storage;
+		accelCreateInfo.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
 
-	VkAccelerationStructureCreateInfoKHR accelCreateInfo = {};
-	accelCreateInfo.sType = VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR;
-	accelCreateInfo.buffer = m_BottomLevelASBuffer.GetNativeBuffer();
-	accelCreateInfo.size = buildSizesInfo.accelerationStructureSize;
-	accelCreateInfo.type = VK_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL_KHR;
+		device.CreateAccelerationStructure(&accelCreateInfo, &handle);
+		if (!handle) throw std::runtime_error("BLAS creation failed");
 
-	device.CreateAccelerationStructure(&accelCreateInfo, &m_BottomLevelAS);
-
-	buildGeometryInfo.dstAccelerationStructure = m_BottomLevelAS;
-
-	m_BLASScratchBuffer.CreatVulkanBuffer(
-		logic_device,
-		buildSizesInfo.buildScratchSize + device.GetAccelerationStructureScratchAlignment() - 1,
-		VK_FORMAT_R32_SFLOAT,
-		VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
-		VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
-
-	const VkDeviceSize scratchAlignment = device.GetAccelerationStructureScratchAlignment();
-	const VkDeviceAddress scratchBaseAddress = m_BLASScratchBuffer.GetDeviceAddress(logic_device);
-    m_BottomLevelASBuffer.SetAllocationDiagnosticName(("AS/BLAS/Storage/"+m_AssetName).c_str());
-    m_BLASScratchBuffer.SetAllocationDiagnosticName(("AS/BLAS/BuildScratch/"+m_AssetName).c_str());
-	buildGeometryInfo.scratchData.deviceAddress =
-		(scratchBaseAddress + scratchAlignment - 1) & ~(scratchAlignment - 1);
+		if (!scratch.CreatVulkanBuffer(
+			logic_device,
+			sizes.scratch,
+			VK_FORMAT_R32_SFLOAT,
+			VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+			VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) throw std::runtime_error("BLAS buffer allocation failed");
+		storage.SetAllocationDiagnosticName(("AS/BLAS/Storage/"+name).c_str());
+		scratch.SetAllocationDiagnosticName(("AS/BLAS/BuildScratch/"+name).c_str());
+	}
+	buildGeometryInfo.dstAccelerationStructure = handle;
+	buildGeometryInfo.scratchData.deviceAddress = RayBuild::CheckedScratch(device, scratch, m_RequiredScratch);
 
 	// Create acceleration structure.
 	const VkAccelerationStructureBuildRangeInfoKHR* pRangeInfo = &buildRangeInfo;
 	commandBuffer.BuildAccelerationStructures(&buildGeometryInfo, pRangeInfo);
 }
 
-void VansGraphics::VansMesh::DestroyBLAS(VansVKDevice& device)
+void VansGraphics::VansMeshBLAS::Destroy(VansVKDevice& device)
 {
 	VkDevice logic_device = device.GetLogicDevice();
-	if (m_BottomLevelAS != VK_NULL_HANDLE)
+	if (handle != VK_NULL_HANDLE)
 	{
-		device.DestroyAccelerationStructure(m_BottomLevelAS);
-		m_BottomLevelAS = VK_NULL_HANDLE;
+		device.DestroyAccelerationStructure(handle);
+		handle = VK_NULL_HANDLE;
 	}
-	m_BottomLevelASBuffer.DestroyVulkanBuffer(logic_device);
-	m_BLASScratchBuffer.DestroyVulkanBuffer(logic_device);
-}
-
-void VansGraphics::VansMesh::ReleaseASTempData(VkDevice& logic_device)
-{
-	m_BLASScratchBuffer.DestroyVulkanBuffer(logic_device);
+	storage.DestroyVulkanBuffer(logic_device);
+	scratch.DestroyVulkanBuffer(logic_device);
 }
 
 // ============================================================================

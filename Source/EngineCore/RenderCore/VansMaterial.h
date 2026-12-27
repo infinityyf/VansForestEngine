@@ -360,7 +360,8 @@ namespace VansGraphics
 		std::shared_ptr<VansVKBindlessTextureTable> CreateBindlessTextureTable(
 			const std::vector<VansMaterialTextureBinding>& bindings);
 		bool ApplyBindlessTextureView(VansVKBindlessTextureTable& view, VkDevice device, VkDescriptorSet set,
-			std::shared_ptr<VansVKBindlessTextureTable::Replica>& replica);
+			std::shared_ptr<VansVKBindlessTextureTable::Replica>& replica,
+            std::uint32_t imageBinding = GLOBAL_BINDING_BINDLESS_TEXTURES, std::uint32_t samplerBinding = UINT32_MAX);
 		void ReuseBindlessTextureViewReplicas(VansVKBindlessTextureTable& next, const VansVKBindlessTextureTable& previous);
 		void RefreshBindlessTextureView(VansVKBindlessTextureTable& view,
 			const std::vector<VansMaterialTextureBinding>& bindings);

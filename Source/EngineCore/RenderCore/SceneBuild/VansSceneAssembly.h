@@ -28,7 +28,6 @@ private:
 	explicit VansSceneAssembly(VansScene& scene)
 		: m_Scene(scene),
 		  m_SceneObjects(scene.m_SceneObjects),
-		  m_SceneObjectCollectionGeneration(scene.m_SceneObjectCollectionGeneration),
 		  m_RuntimeWorld(scene.m_RuntimeWorld),
 		  m_GameplayRuntime(scene.m_GameplayRuntime),
 		  m_AIWorld(scene.m_AIWorld),
@@ -52,8 +51,6 @@ private:
 
 	VansScene& m_Scene;
 	decltype(VansScene::m_SceneObjects)& m_SceneObjects;
-	decltype(VansScene::m_SceneObjectCollectionGeneration)&
-		m_SceneObjectCollectionGeneration;
 	decltype(VansScene::m_RuntimeWorld)& m_RuntimeWorld;
 	decltype(VansScene::m_GameplayRuntime)& m_GameplayRuntime;
 	decltype(VansScene::m_AIWorld)& m_AIWorld;

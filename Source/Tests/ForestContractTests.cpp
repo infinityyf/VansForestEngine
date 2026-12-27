@@ -4,6 +4,7 @@
 #include "../EngineCore/SceneCore/VansSceneLightComponentReader.h"
 #include "CascadeShadowGpuContractTests.h"
 #include "FrameSubmitContractTests.h"
+#include "FixtureWorkspace.h"
 int RunRuntimeSourceChangeContractTests();
 bool RunPublishedGBufferContractTests();
 bool RunOwnerDrivenRenderPrepGpuContractTests(const char* projectPath);
@@ -42,6 +43,10 @@ bool RunOfficeMaleLocalAnimatorProjectContract(const std::string&, const std::st
 #include "../EngineCore/RuntimeCore/VansRuntimePhaseGuard.h"
 #if defined(VANS_HAS_STREAMLINE)
 #include "../Graphics/Vulkan/VansStreamlineMatrix.h"
+#include "../Graphics/Vulkan/VansStreamlineRuntime.h"
+#include <sl.h>
+#include <sl_dlss.h>
+#include <sl_dlss_d.h>
 #include <sl_matrix_helpers.h>
 #endif
 #include "../EngineCore/AssetCore/VansAssetResolver.h"
@@ -146,6 +151,7 @@ bool RunOfficeMaleLocalAnimatorProjectContract(const std::string&, const std::st
 #include "../EngineCore/RenderCore/SceneBuild/VansSceneAssembly.h"
 #include "../EngineCore/RenderCore/SceneBuild/VansSceneResourceArtifactPrewarmer.h"
 #include "../EngineCore/RenderCore/VansTemporalProjection.h"
+#include "../EngineCore/RenderCore/PathTracingCore/VansPathFrameGeometry.h"
 #include "../EngineCore/RenderCore/ShadowCore/VansPunctualShadowManager.h"
 #include "../EngineCore/RenderCore/ShadowCore/VansPunctualShadowFrameState.h"
 #include "../EngineCore/RenderCore/GeometryCore/VansRenderBoundsIndex.h"
@@ -272,6 +278,7 @@ bool RunOfficeMaleLocalAnimatorProjectContract(const std::string&, const std::st
 #include "../EngineCore/ScriptCore/VansLuaValueConverter.h"
 #include "../EngineCore/ScriptCore/VansScriptComponentReader.h"
 #include "../EngineCore/ScriptCore/VansScriptContext.h"
+#include "../EngineCore/ScriptCore/VansLuaFileReader.h"
 #include "../EngineCore/ScriptCore/VansLuaScriptInspectorService.h"
 #include "../EngineCore/SceneRuntime/Transform/VansTransformStore.h"
 
@@ -319,6 +326,103 @@ extern "C"
 
 namespace VansGraphics
 {
+#if defined(VANS_HAS_STREAMLINE)
+    // Only the public SDK calls are replaced. Never touch the singleton or initialize a loader.
+    struct VansStreamlineContractAccess
+    {
+        static bool Check(VansCamera& camera)
+        {
+            struct Token final : sl::FrameToken
+            {
+                uint32_t id = 0;
+                operator uint32_t() const override { return id; }
+            };
+            static Token token;
+            static sl::Constants captured;
+            static sl::CommandBuffer* command;
+            static std::string calls;
+            VansStreamlineRuntime runtime;
+            runtime.m_DLSSAvailable = true;
+            runtime.m_Mode = VansStreamlineDLSSMode::UltraPerformance;
+            runtime.m_GetNewFrameToken = reinterpret_cast<void*>(+[](sl::FrameToken*& out, const uint32_t* id) {
+                token.id = *id; out = &token; calls += 'T'; return sl::Result::eOk;
+            });
+            runtime.m_RRGetOptimalSettings = reinterpret_cast<void*>(+[](const sl::DLSSDOptions&, sl::DLSSDOptimalSettings& info) {
+                info.optimalRenderWidth = 1280; info.optimalRenderHeight = 720;
+                calls += 'Q'; return sl::Result::eOk;
+            });
+            runtime.m_RRSetOptions = reinterpret_cast<void*>(+[](const sl::ViewportHandle& viewport, const sl::DLSSDOptions& options) {
+                if (uint32_t(viewport)==0 && options.normalRoughnessMode==sl::DLSSDNormalRoughnessMode::ePacked &&
+                    options.outputWidth==3840 && options.outputHeight==2160) calls += 'O';
+                return sl::Result::eOk;
+            });
+            runtime.m_SetTagForFrame = reinterpret_cast<void*>(+[](const sl::FrameToken& frame, const sl::ViewportHandle& viewport,
+                const sl::ResourceTag* tags, uint32_t count, sl::CommandBuffer* cmd) {
+                if (&frame==&token && uint32_t(viewport)==0 && cmd==command && count==9 &&
+                    std::all_of(tags,tags+count,[](const auto& t) {
+                        return t.lifecycle==sl::eValidUntilEvaluate && t.resource && t.resource->native && t.resource->view &&
+                            t.extent.width==t.resource->width && t.extent.height==t.resource->height &&
+                            !t.extent.left && !t.extent.top;
+                    })) calls += 'R';
+                return sl::Result::eOk;
+            });
+            runtime.m_SetConstants = reinterpret_cast<void*>(+[](const sl::Constants& c, const sl::FrameToken& frame,
+                const sl::ViewportHandle& viewport) {
+                if (&frame==&token && uint32_t(viewport)==0) calls += 'C';
+                captured = c; return sl::Result::eOk;
+            });
+            runtime.m_EvaluateFeature = reinterpret_cast<void*>(+[](sl::Feature feature, const sl::FrameToken& frame,
+                const sl::BaseStructure** inputs, uint32_t count, sl::CommandBuffer* cmd) {
+                if (feature==sl::kFeatureDLSS_RR && &frame==&token && count==1 && cmd==command &&
+                    uint32_t(*static_cast<const sl::ViewportHandle*>(inputs[0]))==0) calls += 'E';
+                return sl::Result::eOk;
+            });
+            VansStreamlineDLSSDispatch d;
+            d.renderWidth=1280; d.renderHeight=720; d.outputWidth=3840; d.outputHeight=2160;
+            uintptr_t handle=10;
+            auto image=[&](VansStreamlineImageResource& r, VkFormat fmt, VkImageLayout layout, uint32_t w=1280, uint32_t h=720) {
+                r.image=reinterpret_cast<VkImage>(handle++); r.view=reinterpret_cast<VkImageView>(handle++);
+                r.createInfo.extent={w,h,1}; r.createInfo.format=fmt; r.createInfo.mipLevels=r.createInfo.arrayLayers=1;
+                r.createInfo.usage=VK_IMAGE_USAGE_SAMPLED_BIT | (layout==VK_IMAGE_LAYOUT_GENERAL ? VK_IMAGE_USAGE_STORAGE_BIT : 0u);
+                r.layout=layout;
+            };
+            constexpr auto read=VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+            for (auto* r : {&d.color,&d.diffuseAlbedo,&d.specularAlbedo,&d.normalRoughness}) image(*r,VK_FORMAT_R16G16B16A16_SFLOAT,read);
+            image(d.output,VK_FORMAT_R16G16B16A16_SFLOAT,VK_IMAGE_LAYOUT_GENERAL,3840,2160);
+            image(d.exposure,VK_FORMAT_R32_SFLOAT,VK_IMAGE_LAYOUT_GENERAL,1,1);
+            image(d.specularHitDistance,VK_FORMAT_R32_SFLOAT,read);
+            VansStreamlineImageResource depth[2], motion[2];
+            for (auto& r : depth) image(r,VK_FORMAT_D32_SFLOAT_S8_UINT,VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL);
+            for (auto& r : motion) image(r,VK_FORMAT_R16G16_SFLOAT,read);
+            const glm::vec2 samples[]={{0,-1.f/6},{-.25f,1.f/6},{.25f,-7.f/18},{-.375f,-1.f/18}};
+            for (uint32_t i=0; i<4; ++i)
+            {
+                if (i==3) { camera.SetAspectRatio(4.f/3); camera.NotifyCameraCut(); }
+                const auto view=camera.BuildRenderViewSnapshot(d.renderWidth,d.renderHeight);
+                d.view=view.view; d.projection=view.projection; d.cameraFovRadians=view.fieldOfViewRadians;
+                d.cameraNear=view.nearClip; d.cameraFar=view.farClip; d.cameraPosition=view.position;
+                d.cameraRight=view.right; d.cameraUp=view.up; d.cameraForward=view.forward;
+                d.previousViewProjection=d.projection*d.view; d.jitterPixels=samples[i]; d.reset=i==3;
+                d.depth=depth[i%2]; d.motionVectors=motion[i%2]; d.frameTokenIndex=i+1;
+                d.commandBuffer=reinterpret_cast<VkCommandBuffer>(uintptr_t(1+i%2));
+                command=reinterpret_cast<sl::CommandBuffer*>(d.commandBuffer);
+                calls.clear();
+                if (!runtime.EvaluateDLSS(d)) return false;
+                std::cout<<"STREAMLINE_RR_CPU frame="<<i+1<<" calls="<<calls<<" camera="<<view.aspectRatio
+                    <<" constant="<<captured.cameraAspectRatio<<" reset="<<(captured.reset==sl::Boolean::eTrue)<<"\n";
+                if (calls!=(i ? "TORCE" : "TQORCE") || token.id!=i+1 ||
+                    captured.reset!=((!i || d.reset) ? sl::Boolean::eTrue : sl::Boolean::eFalse) ||
+                    captured.jitterOffset.x!=samples[i].x || captured.jitterOffset.y!=samples[i].y ||
+                    captured.mvecScale.x!=-1 || captured.mvecScale.y!=-1 ||
+                    captured.depthInverted!=sl::Boolean::eFalse || captured.cameraMotionIncluded!=sl::Boolean::eTrue ||
+                    captured.motionVectorsJittered!=sl::Boolean::eFalse ||
+                    !(std::abs(captured.cameraAspectRatio-view.aspectRatio)<1.e-5f)) return false;
+            }
+            return true;
+        }
+    };
+#endif
+
 	struct VansMainCameraVisibilityTestAccess
 	{
 		static void PublishRetiredOcclusion(VansMainCameraVisibilityState& state,
@@ -409,6 +513,7 @@ public:
 			++(*destructionCount);
 	}
 
+
 	bool BeforeRendering() override
 	{
 		beforeThread = std::this_thread::get_id();
@@ -473,6 +578,8 @@ public:
 	{
 		waitThread = std::this_thread::get_id();
 		++waitCount;
+		if (loseDuringIdle)
+			deviceLost = true;
 		if (!idleSucceeded)
 			return false;
 		for (auto& destroy : deferredFrameRetirements)
@@ -514,6 +621,7 @@ public:
 	std::uint32_t resizeCount = 0;
 	bool resizeSucceeded = true;
 	bool idleSucceeded = true;
+	bool loseDuringIdle = false;
 	bool throwOnResize = false;
 	bool failAcquireSurface = false;
 	bool failPresentSurface = false;
@@ -601,9 +709,10 @@ public:
 	TestRenderThreadTransaction(
 		std::thread::id& executedThread,
 		std::uint32_t& executeCount,
-		bool canExecuteAfterFatal = false)
+		bool canExecuteAfterFatal = false,
+		bool requiresIdle = true)
 		: m_ExecutedThread(executedThread), m_ExecuteCount(executeCount),
-		  m_CanExecuteAfterFatal(canExecuteAfterFatal)
+		  m_CanExecuteAfterFatal(canExecuteAfterFatal), m_RequiresIdle(requiresIdle)
 	{
 	}
 
@@ -614,11 +723,13 @@ public:
 		return true;
 	}
 	bool CanExecuteAfterFatal() const override { return m_CanExecuteAfterFatal; }
+	bool RequiresIdle() const override { return m_RequiresIdle; }
 
 private:
 	std::thread::id& m_ExecutedThread;
 	std::uint32_t& m_ExecuteCount;
 	bool m_CanExecuteAfterFatal = false;
+	bool m_RequiresIdle = true;
 };
 
 // Editor 帧后消费者使用真实 RenderSystem 队列；验证成功/失败/异常时的调用顺序。
@@ -1380,6 +1491,59 @@ bool TestRenderSystemCameraCutContract()
 bool TestRenderSystemDeviceLostContract()
 {
 	using namespace VansGraphics;
+	// A queued diagnostic can be the first observer of loss after a successful
+	// frame. Exercise both control paths without constructing a graphics device.
+	bool controlsPassed = true;
+	for (const bool diagnostic : { false, true })
+	for (const bool loss : { false, true })
+	{
+		TestRenderSystemDevice device;
+		TestRenderFrameSource source;
+		std::uint32_t retired = 0, executed = 0;
+		std::thread::id retirementThread, transactionThread;
+		VansRenderSystem system(device, source);
+		VansCamera camera(&device);
+		if (!system.InitializeFrameExecution() || !system.BeginFrame(camera) || !system.SubmitFrame() ||
+			!system.QueueFrameRetirement([&] { retirementThread = std::this_thread::get_id(); ++retired; }))
+			return false;
+		device.loseDuringIdle = loss;
+		device.idleSucceeded = false;
+		const auto transact = [&](bool cleanup, bool idle)
+		{
+			return system.ExecuteRenderThreadTransaction(
+				std::make_unique<TestRenderThreadTransaction>(transactionThread, executed, cleanup, idle));
+		};
+		const bool succeeded = diagnostic ? transact(false, true) : system.WaitForIdle();
+		const bool fatal = system.GetState() == VansRenderSystemState::Fatal;
+		const auto immediatelyRetired = retired;
+		const auto waits = device.waitCount;
+		bool ok = !succeeded && !executed && fatal == loss && retired == static_cast<unsigned>(loss);
+		if (loss)
+		{
+			const bool ordinary = transact(false, false);
+			const bool readback = transact(false, true);
+			const bool cleanup = transact(true, true);
+			ok &= !ordinary && !readback && cleanup && executed == 1 && transactionThread == device.beforeThread &&
+				!system.WaitForIdle() && !system.Quiesce() &&
+				device.waitCount == waits && system.GetState() == VansRenderSystemState::Fatal &&
+				!system.BeginFrame(camera);
+		}
+		else
+		{
+			device.idleSucceeded = true;
+			ok &= system.GetState() == VansRenderSystemState::Running && system.Quiesce() &&
+				system.GetState() == VansRenderSystemState::Quiesced;
+		}
+		system.ShutdownFrameExecution();
+		ok &= system.GetState() == VansRenderSystemState::Stopped && device.afterCount == 1 &&
+			retired == 1 && retirementThread == device.beforeThread;
+		std::cout << "CONTROL_IDLE diagnostic=" << diagnostic << " loss=" << loss << " fatal=" << fatal
+			<< " retiredAtFailure=" << immediatelyRetired << " retired=" << retired << " executed=" << executed
+			<< " extraWaits=" << device.waitCount - waits << " pass=" << ok << '\n';
+		controlsPassed &= ok;
+	}
+	if (!controlsPassed)
+		return false;
 	for (const bool failAtPresent : { false, true })
 	{
 		TestRenderSystemDevice device;
@@ -2895,8 +3059,119 @@ bool ExpectNear(float actual, float expected, float tolerance, const char* messa
     return Expect(std::fabs(actual - expected) <= tolerance, message);
 }
 
+bool TestDiagnosticReadbackRetirement()
+{
+    using namespace VansGraphics;
+    struct Probe
+    {
+        VkResult submit=VK_SUCCESS, wait=VK_SUCCESS, idle=VK_SUCCESS, invalidate=VK_SUCCESS, reset=VK_SUCCESS;
+        unsigned submissions{}, waits{}, resets{}, cmdResets{}, maps{}, reads{}, retired{}, idles{};
+        bool valid=true;
+        std::shared_ptr<VansVKResourceLifetime> owner;
+        std::array<uint8_t,4> bytes{1,2,3,4};
+        VkDeviceSize GetBufferSize() const { return bytes.size(); }
+        auto RetainNativeResources() { return VansVKResourceLifetime::Retain(owner); }
+        VkResult InvalidateMappedRange(VkDeviceSize start,VkDeviceSize size)
+        {
+            valid &= !start && size==bytes.size() && cmdResets==1 && retired==0;
+            ++maps;
+            return invalidate;
+        }
+        const void* GetMappedPtr() { ++reads;return bytes.data(); }
+    };
+    static Probe* state=nullptr;
+    struct Restore
+    {
+        decltype(VansGraphics::vkQueueSubmit) submit=VansGraphics::vkQueueSubmit;
+        decltype(VansGraphics::vkEndCommandBuffer) end=VansGraphics::vkEndCommandBuffer;
+        decltype(VansGraphics::vkWaitForFences) wait=VansGraphics::vkWaitForFences;
+        decltype(VansGraphics::vkResetFences) reset=VansGraphics::vkResetFences;
+        decltype(VansGraphics::vkResetCommandBuffer) resetCmd=VansGraphics::vkResetCommandBuffer;
+        decltype(VansGraphics::vkDeviceWaitIdle) idle=VansGraphics::vkDeviceWaitIdle;
+        ~Restore()
+        {
+            VansGraphics::vkQueueSubmit=submit; VansGraphics::vkEndCommandBuffer=end;
+            VansGraphics::vkWaitForFences=wait; VansGraphics::vkResetFences=reset;
+            VansGraphics::vkResetCommandBuffer=resetCmd; VansGraphics::vkDeviceWaitIdle=idle;
+            state=nullptr;
+        }
+    } restore;
+    VansGraphics::vkEndCommandBuffer=[](VkCommandBuffer){return VK_SUCCESS;};
+    VansGraphics::vkQueueSubmit=[](VkQueue,uint32_t n,const VkSubmitInfo* info,VkFence fence){
+        ++state->submissions;
+        state->valid &= n==1 && info && info->commandBufferCount==1 && fence && state->owner.use_count()==2;
+        return state->submit;
+    };
+    VansGraphics::vkWaitForFences=[](VkDevice,uint32_t n,const VkFence* f,VkBool32 all,uint64_t timeout){
+        ++state->waits;
+        state->valid &= n==1 && f && *f && all && timeout==UINT64_MAX && !state->retired && state->owner.use_count()==2;
+        return state->wait;
+    };
+    VansGraphics::vkResetFences=[](VkDevice,uint32_t,const VkFence*){
+        ++state->resets;state->valid &= !state->retired;return state->reset;
+    };
+    VansGraphics::vkResetCommandBuffer=[](VkCommandBuffer,VkCommandBufferResetFlags){
+        ++state->cmdResets;state->valid &= !state->retired;return VK_SUCCESS;
+    };
+    VansGraphics::vkDeviceWaitIdle=[](VkDevice){++state->idles;return state->idle;};
+    const auto device=reinterpret_cast<VkDevice>(uintptr_t(32));
+    const auto queue=reinterpret_cast<VkQueue>(uintptr_t(33));
+    enum Case { Good, Rejected, LaterIdle, LostAtDrain, LostAtWait, BadMapping, ResetFailed };
+    for (auto scenario:{Good,Rejected,LaterIdle,LostAtDrain,LostAtWait,BadMapping,ResetFailed})
+    {
+        Probe probe;
+        state=&probe;
+        VansVKCommandBuffer cmd;
+        cmd.GetVKCommandBuffer()=reinterpret_cast<VkCommandBuffer>(uintptr_t(34));
+        cmd.m_CommandBufferFinishSubmitFence=reinterpret_cast<VkFence>(uintptr_t(35));
+        VansVKReadbackRetirement retirement;
+        std::shared_ptr<VansVKResourceLifetime> owner;
+        auto lease = VansVKResourceLifetime::Retain(owner);
+        if (scenario==Rejected) probe.submit=VK_ERROR_OUT_OF_HOST_MEMORY;
+        if (scenario==LaterIdle || scenario==LostAtDrain) probe.wait=VK_TIMEOUT;
+        if (scenario==LostAtWait) probe.wait=VK_ERROR_DEVICE_LOST;
+        if (scenario==BadMapping) probe.invalidate=VK_ERROR_MEMORY_MAP_FAILED;
+        if (scenario==ResetFailed) probe.reset=VK_ERROR_OUT_OF_HOST_MEMORY;
+        const bool late=scenario==LaterIdle || scenario==LostAtDrain || scenario==LostAtWait || scenario==ResetFailed;
+        std::vector<uint8_t> output{99};
+        const auto result=retirement.Complete(device,queue,retirement.Borrow(cmd,false),std::move(lease),probe,4,output);
+        VansVKResourceLifetime::Retire(owner,[&probe]{++probe.retired;});
+        VansVKResourceLifetime::Retire(probe.owner,[&probe]{++probe.retired;});
+        if (!Expect(probe.valid && probe.submissions==1 && probe.waits==(scenario!=Rejected) && !probe.idles &&
+            (result==VK_SUCCESS)==(scenario==Good) && (scenario!=BadMapping || result==VK_ERROR_MEMORY_MAP_FAILED) &&
+            (scenario==Good ? output==std::vector<uint8_t>({1,2,3,4}) : output.empty()) &&
+            probe.maps==(scenario==Good || scenario==BadMapping) && probe.reads==(scenario==Good) &&
+            retirement.Pending()==late && probe.retired==(late ? 0u : 2u),"Diagnostic copy release or publication mismatch")) return false;
+        if (!late) continue;
+        bool blocked=false;
+        try {(void)retirement.Borrow(cmd,false);} catch (const std::runtime_error&) {blocked=true;}
+        VansDeviceIdleState drain;
+        probe.idle=VK_ERROR_OUT_OF_HOST_MEMORY;
+        const auto first=drain.Wait(device,scenario==LostAtWait);
+        if (!Expect(blocked && retirement.Retire(device,cmd,first)==probe.idle && retirement.Pending() &&
+            !probe.retired && !probe.cmdResets && probe.resets==(scenario==ResetFailed),
+            "A failed idle permitted immediate command reuse or early release")) return false;
+        const bool lost=scenario==LostAtDrain || scenario==LostAtWait;
+        probe.reset=VK_SUCCESS;
+        probe.idle=scenario==LostAtDrain ? VK_ERROR_DEVICE_LOST : VK_SUCCESS;
+        const auto last=drain.Wait(device,scenario==LostAtWait);
+        retirement.Retire(device,cmd,last);
+        retirement.Retire(device,cmd,last);
+        bool available=true;
+        try {(void)retirement.Borrow(cmd,lost);} catch (const std::runtime_error&) {available=false;}
+        if (!Expect(drain.DrainedAfterLoss(device)==lost && available!=lost && probe.valid && !retirement.Pending() &&
+            probe.retired==2 && probe.cmdResets==!lost && probe.resets==unsigned(!lost)+unsigned(scenario==ResetFailed) &&
+            output.empty() && !probe.maps && !probe.reads,"Late retirement reused or republished failed readback")) return false;
+    }
+    VansVKBuffer unmapped;
+    if (!Expect(unmapped.InvalidateMappedRange(0,4)==VK_ERROR_MEMORY_MAP_FAILED,
+        "Unmapped diagnostic buffer returned valid pixels")) return false;
+    return true;
+}
+
 bool TestRenderProfileCaptureContract()
 {
+    if (!TestDiagnosticReadbackRetirement()) return false;
 	VansGraphics::VansEditorAutomationCameraRoute route;
 	const glm::vec3 position(495.233529f, 29.114668f, 94.98344f);
 	const glm::vec3 rotation(-9.73179f, 30.245326f, 0.0f);
@@ -2955,7 +3230,7 @@ bool TestRenderProfileCaptureContract()
 				"Automation bypassed the minimum 30 second warmup after a scene reset")) return false;
 		if (!Expect(session.PrepareFrame(true, start + std::chrono::seconds(90)),
 			"Automation failed to resume after fresh warmup")) return false;
-		session.DumpIncomplete(transactions);
+		session.DumpIncomplete(transactions, VansRenderSystemState::Running);
 		std::ifstream file(temporary.path / "profile_capture.json");
 		if (!Expect(bool(file), "Incomplete profile report missing")) return false;
 		const auto report = nlohmann::ordered_json::parse(file);
@@ -2964,6 +3239,26 @@ bool TestRenderProfileCaptureContract()
 			"Incomplete report was accepted or performed a GPU memory read")) return false;
 	}
 	if (!Expect(!profiler.GetStableCapture().IsActive(), "Automation teardown retained capture state")) return false;
+	for (const bool active : {false, true})
+	{
+		TemporaryDirectory failed;
+		bool queriedHost = false;
+		VansRenderProfileCaptureOptions options;
+		options.outputDirectory = failed.path.string();
+		options.captureDisplay = options.captureGIViews = options.capturePathTracing = true;
+		options.collectMetadata = [&]() { queriedHost = true; return nlohmann::json::object(); };
+		VansRenderProfileCapture session(options);
+		if (!Expect(!session.PrepareFrame(true, start), "Expected warmup on the first ready frame")) return false;
+		if (active) profiler.StartStableCapture(Vans::VansProfileCapture::Settings{});
+		session.DumpIncomplete(transactions, VansRenderSystemState::Fatal);
+		std::ifstream status(failed.path / "profile_failure.json");
+		if (!Expect(bool(status), "Missing fatal profiling status")) return false;
+		const auto failure = nlohmann::ordered_json::parse(status);
+		if (!Expect(!failure.at("accepted").get<bool>() && failure.at("readyFrames") == 1 &&
+			failure.at("captureActive") == active && transactions.calls == 0 && !queriedHost &&
+			fs::exists(failed.path / "profile_capture.json") == active && !session.IsFinished(),
+			"Fatal exit retried a diagnostic read or lost CPU evidence")) return false;
+	}
     const auto verifyArtifact = [&](const char* name, const std::string& bytes, bool newline) {
         const auto path = temporary.path / name;
         std::string saved, error;
@@ -3129,9 +3424,15 @@ bool TestRuntimePackageProfiles()
     VansProjectConfig config;
     using Codec = VansProjectConfigJsonCodec;
     auto settings = Codec::EncodeProjectConfig(config);
+    if (!Expect(!settings["packaging"].contains("rootLauncher"),
+        "Launcher layout must not be serialized as a project setting")) return false;
+    settings["packaging"]["rootLauncher"] = false;
+    if (!Expect(!Codec::DecodeProjectConfig(settings, config, error), "Retired launcher option accepted")) return false;
+    settings["packaging"].erase("rootLauncher");
     settings["packaging"].erase("runtimeProfile");
     if (!Expect(Codec::DecodeProjectConfig(settings, config, error) &&
-        config.packaging.runtimeProfile == VansRuntimeProfile::Full, "Missing profile must preserve full player")) return false;
+        config.packaging.runtimeProfile == VansRuntimeProfile::Full,
+        "Missing profile must preserve the full player")) return false;
     settings["packaging"]["runtimeProfile"] = "compact";
     if (!Expect(Codec::DecodeProjectConfig(settings, config, error) &&
         Codec::EncodeProjectConfig(config)["packaging"]["runtimeProfile"] == "compact",
@@ -3142,7 +3443,7 @@ bool TestRuntimePackageProfiles()
     VansRuntimePackagePlan result;
     VansPackagedResourcePlan content;
     const auto compact = [&] {
-        return result.Resolve(VansRuntimeProfile::Compact, Backend::FSR, content, {}, error);
+        return result.Resolve(VansRuntimeProfile::Compact, Backend::FSR, content, {}, config.projectName, error);
     };
     auto& audio = content.resourcePlan.audios.emplace_back();
     audio.assetGuid = "music";
@@ -3152,7 +3453,7 @@ bool TestRuntimePackageProfiles()
     asset.artifactPath = "Audio/music.flac";
     asset.artifactFormat = "imported";
     if (!Expect(compact(), "Cooked FLAC rejected")) return false;
-    if (!Expect(!result.Resolve(VansRuntimeProfile::Compact, Backend::DLSS, content, {}, error),
+    if (!Expect(!result.Resolve(VansRuntimeProfile::Compact, Backend::DLSS, content, {}, config.projectName, error),
         "Compact DLSS conflict accepted")) return false;
     audio.playMode = "streaming";
     if (!Expect(!compact(), "Compact streaming accepted")) return false;
@@ -3162,7 +3463,7 @@ bool TestRuntimePackageProfiles()
     asset.artifactFormat = "imported";
     content.resourcePlan.videos.emplace_back();
     return Expect(!compact(), "Compact video accepted") &&
-        Expect(result.Resolve(VansRuntimeProfile::Full, Backend::DLSS, content, {}, error),
+        Expect(result.Resolve(VansRuntimeProfile::Full, Backend::DLSS, content, {}, config.projectName, error),
             "Full runtime restricted by compact policy");
 }
 
@@ -4316,8 +4617,9 @@ bool TestAssetPolicies()
         }
 
         StreamResult Publish(VansGraphics::VansTextureStreamHandle texture, std::uint32_t logicalTopMip,
-            std::unique_ptr<VansGraphics::VansTextureStreamImage>& image, bool) override
+            std::unique_ptr<VansGraphics::VansTextureStreamImage>& image, bool changed) override
         {
+            contentChanged = changed;
             if (logicalTopMip != 4 - static_cast<Image&>(*image).desc.mipLevels)
                 return StreamResult::Failed;
             ++published;
@@ -4326,6 +4628,7 @@ bool TestAssetPolicies()
             return StreamResult::Accepted;
         }
 
+        bool contentChanged = false;
         int released = 0, recorded = 0, published = 0;
         std::size_t sliceBytesLimit = 16;
         std::optional<int> retryAtRecord;
@@ -4468,6 +4771,28 @@ bool TestAssetPolicies()
         Vans::VansReadFileLease residentFile;
         if (!Expect(!cookedMount.OpenRead(streamArtifact.lexically_relative(artifactRoot), residentFile),
             "Open the existing tail's immutable file identity")) return false;
+        for (unsigned source = 0; source < 3; ++source)
+        {
+            Vans::VansAsyncIO io;
+            TestStreamGpu gpu;
+            VansGraphics::VansTextureStreaming streams(io, io.CreateQuota({2,2,1024}), gpu, {1,16,2});
+            VansGraphics::VansTextureStreamResident tail{2,2,2,residentFile.Metadata(),16};
+            if (source == 1) ++tail.file->inode;
+            if (source == 2) tail.file.reset();
+            const auto id = streams.Register({streamLocation->locator, streamLocation->artifactPath},tail);
+            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+            double seconds = 0;
+            while (!gpu.published && std::chrono::steady_clock::now() < deadline)
+            {
+                streams.PrepareFrame({{id,8}}, seconds += .5, 4096);
+                streams.RecordUploads(0); streams.ResolveUploads(0,true); streams.RetireFrameSlot(0);
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            }
+            std::cout << "PT_TAIL source=" << source << " published=" << gpu.published
+                << " changed=" << gpu.contentChanged << '\n';
+            if (!Expect(gpu.published == 1 && gpu.contentChanged == (source != 0),
+                "Only a verified same-file tail can publish a residency-only change")) return false;
+        }
         Vans::VansAsyncIO deferredIO;
         TestStreamGpu deferredGpu;
         auto existingTail = std::make_unique<TestStreamGpu::Image>(deferredGpu.released,
@@ -8099,6 +8424,28 @@ bool TestCharacterTrajectoryGeneratorContract()
 		"Hybrid Motion Matching frame retained two locomotion authorities"))
 		return false;
 
+	// 混合权重跨过零时，接地求解路径不能随动画片段一起切换。
+	for (float weight : { 0.0f, 0.5f, 1.0f })
+	{
+		Vans::VansCharacterLocomotionResolver blend;
+		blend.Clear(glm::vec3(0), 0);
+		Vans::VansCharacterMotionIntent drive;
+		drive.moveInputLocal = glm::vec2(0, 1);
+		drive.desiredSpeed = 3.0f;
+		drive.accelerationModel.emplace().grounded.maxAcceleration = 10.0f;
+		blend.SetIntent(drive);
+		blend.Prepare(dt, hybridSettings, glm::vec3(0), 0, true, false);
+		const auto plan = blend.Resolve(glm::vec3(0.08f, 1.0f, 0.02f), glm::quat(1, 0, 0, 0), true,
+			{ Vans::VansLocomotionAuthorityMode::Blend, weight }, hybridSettings, glm::vec3(1), 0);
+		Vans::VansCharacterMotionStep step;
+		if (!Expect(plan.substepped && blend.NextMotionStep(step) && step.grounded &&
+			step.animationRootMotion == (weight > 0) && step.displacement.y == 0 &&
+			std::abs(step.displacement.x - plan.displacementWorld.x) < 1.e-5f &&
+			std::abs(step.displacement.z - plan.displacementWorld.z) < 1.e-5f,
+			"Hybrid locomotion changed floor solver or integrated its planar displacement twice"))
+			return false;
+	}
+
 	Vans::VansCharacterLocomotionResolver locomotion;
 	locomotion.Clear(glm::vec3(0.0f), 0.0f);
 	Vans::VansCharacterMotionIntent jumpIntent;
@@ -10281,12 +10628,147 @@ bool TestAnimationGraphSharedSubgraphCacheContract()
         "Animation graph evaluation cache was not reset for the next frame");
 }
 
-fs::path FixtureWorkspace(const char* project = "AnimationV2Project")
+using VansTests::FixtureWorkspace;
+
+bool TestLuaScriptLifecycleContract()
 {
-    auto path = fs::current_path();
-    while (!fs::is_directory(path / project) && path != path.root_path())
-        path = path.parent_path();
-    return path;
+    TemporaryDirectory temp;
+    const auto path = temp.path / "lifecycle.lua";
+    {
+        std::ofstream file(path);
+        file << R"lua(
+trace = trace or ""
+local starts = 0
+return {
+    Receiver = {
+        on_start = function(self)
+            starts = starts + 1
+            assert(starts == 1)
+            trace = trace .. "S"
+            owner = self:get_object()
+            cached = self:get_transform()
+            receiver = owner:get_component_by_index(0)
+            driver = owner:get_component_by_index(2)
+        end,
+        on_enable = function() trace = trace .. "E" end,
+        on_disable = function() trace = trace .. "D" end,
+        on_jump = function() trace = trace .. "J" end
+    },
+    Starter = {
+        on_update = function()
+            if arm then arm = false driver:set_enabled(true) end
+        end
+    },
+    Driver = {
+        on_start = function() starts = starts + 1 assert(starts == 1) trace = trace .. "A" end,
+        on_update = function() trace = trace .. "U" driver:set_enabled(false) end
+    }
+})lua";
+    }
+    Vans::VansGAFProjectConfiguration configuration;
+    std::string error;
+    const auto engine = fs::path(__FILE__).parent_path().parent_path().parent_path();
+    if (!Vans::VansGAFProjectConfiguration::Load(engine / "EngineAssets/GAF/ProjectSettings", configuration, error))
+        return Expect(false, error.c_str());
+    auto project = Vans::VansProjectManager::Get().CaptureSceneProjectContext();
+    project.gameplayConfiguration = &configuration;
+    auto scene = std::make_unique<VansGraphics::VansScene>();
+    VansScriptContext scripts;
+    scripts.VansScriptSetup();
+    scripts.AttachSceneWithoutRebuild(scene.get());
+    struct Unload
+    {
+        VansGraphics::VansScene& scene;
+        VansScriptContext& scripts;
+        ~Unload() { scene.UnloadScene(nullptr); scripts.AttachSceneWithoutRebuild(nullptr); }
+    } unload{*scene, scripts};
+
+    Vans::VansSceneObjectBuildPlan plan;
+    auto& object = plan.objects.emplace_back();
+    object.entityGuid = "lifecycle";
+    object.name = "Lifecycle";
+    object.transform.emplace();
+    object.componentGuids["transform"] = "pose";
+    for (const char* entry : {"Receiver", "Starter", "Driver"})
+    {
+        auto& script = object.scriptComponents.emplace_back();
+        script.componentGuid = entry;
+        script.entryName = entry;
+        script.scriptPath = path.string();
+        script.enabled = script.entryName != "Driver";
+    }
+    VkDevice device = VK_NULL_HANDLE;
+    const auto result = VansGraphics::VansSceneAssembly::BuildObjects(
+        *scene, device, plan, project);
+    if (!Expect(result.m_Built, result.m_Error.c_str())) return false;
+    auto* owner = scene->FindObjectByGuid(object.entityGuid);
+    if (!Expect(owner != nullptr, "Missing published script owner")) return false;
+    auto* world = scene->GetRuntimeWorld();
+    const auto entity = world->Entities().FindByGuid(object.entityGuid);
+    auto* storage = world->FindStorage<Vans::VansRuntimeScriptComponent>(Vans::VansRuntimeComponentType_Script);
+    const auto* driver = storage ? storage->Get(storage->FindByStableGuid("Driver")) : nullptr;
+    auto check = [&](const char* code) {
+        auto* lua = scripts.GetLuaState();
+        if (luaL_dostring(lua, code) == LUA_OK) return true;
+        std::cerr << lua_tostring(lua, -1) << '\n';
+        lua_pop(lua, 1);
+        return false;
+    };
+    auto jump = [&]() { Vans::VansEventBus::Get().PublishNow(VansEngine::VansCharacterJumpEvent{owner->m_TransformID}); };
+    scripts.VansScriptUpdate();
+    jump();
+    if (!check("assert(trace == 'SEJ', trace) assert(cached:get_position()) arm = true")) return false;
+    scripts.VansScriptUpdate();
+    if (!check("assert(trace == 'SEJAU', trace)")) return false;
+    scripts.VansScriptUpdate();
+    if (!Expect(driver && !driver->enableRequested && driver->hasStarted &&
+        driver->state == Vans::VansRuntimeScriptState::Disabled, "Self-disable not mirrored")) return false;
+    owner->SetActive(true, false);
+    jump();
+    owner->SetActive(true, true);
+    jump();
+    if (!check("assert(trace == 'SEJAUDEJ', trace)")) return false;
+
+    const auto oldPose = world->FindComponentByGuid("pose", Vans::VansRuntimeComponentType_Transform);
+    if (!world->RemoveComponent(oldPose)) return false;
+    world->Commands().AddTransformComponent(entity, "pose", owner->m_TransformID, true);
+    world->CommitCommands(Vans::VansRuntimeCommandCommitPoint::RuntimeFrame);
+    if (!check("assert(cached:get_position() == nil and owner:get_transform():get_position())")) return false;
+    scripts.ReloadAllLuaScripts();
+    scripts.VansScriptUpdate();
+    jump();
+    if (!check("assert(trace == 'SEJAUDEJDSEJ', trace)")) return false;
+    scripts.ClearTrackedModules();
+    jump();
+    if (!check("assert(trace == 'SEJAUDEJDSEJD', trace)")) return false;
+    if (!scene->QueueDestroyEntity(owner)) return false;
+    scripts.VansScriptUpdate();
+    const auto replacement = world->CreateEntity({object.entityGuid, object.name});
+    if (!Expect(replacement.index == entity.index && replacement != entity &&
+        !scene->FindObjectByEntity(entity) && !scene->FindObjectByEntity(replacement),
+        "Unpublished slot reuse exposed a retired object")) return false;
+    if (!check("assert(not owner:is_valid() and not receiver:is_valid() and not cached:get_position())")) return false;
+
+    // Same path and length, different source. Each load must create a fresh _ENV upvalue.
+    auto* lua = scripts.GetLuaState();
+    VansLuaEntryChunk previous;
+    auto loadValue = [&](int expected) {
+        if (VansLoadLuaFile(lua, path, &previous) != LUA_OK || lua_pcall(lua, 0, 1, 0) != LUA_OK)
+            return false;
+        const bool ok = lua_tointeger(lua, -1) == expected;
+        lua_pop(lua, 1);
+        return ok;
+    };
+    std::ofstream(path) << "local n = math.abs(-1) _ENV = {} return n";
+    if (!Expect(loadValue(1) && loadValue(1), "Shared environment between script loads")) return false;
+    std::ofstream(path) << "local n = math.abs(-2) _ENV = {} return n";
+    if (!Expect(loadValue(2), "Same-size edit used stale Lua code")) return false;
+    std::ofstream(path) << "local a = 1\nlocal =";
+    if (!Expect(VansLoadLuaFile(lua, path, &previous) == LUA_ERRSYNTAX &&
+        std::string(lua_tostring(lua, -1)).find("lifecycle.lua:2:") != std::string::npos,
+        "Syntax error lost file/line or executed a previous chunk")) return false;
+    lua_pop(lua, 1);
+    return true;
 }
 
 bool TestCurrentProjectTimelineAssetsContract()
@@ -10655,10 +11137,10 @@ bool TestAnimationV2RetargetSceneContract()
 {
 	using namespace VansGraphics;
 	const auto workspace = FixtureWorkspace();
-	const auto demo = workspace / "DemoHallProject";
+	const auto demo = workspace / "DemoHall2Project";
 	const auto als = workspace / "AnimationV2Project";
 	nlohmann::json scene;
-	for (const auto& path : {als / "Scenes/MainScene.json", demo / "Scenes/DemoHall.json"})
+	for (const auto& path : {als / "Scenes/MainScene.json", demo / "Scenes/DemoHall2.json"})
 	{
 		std::ifstream input(path);
 		scene = nlohmann::json::parse(input, nullptr, false);
@@ -26743,10 +27225,62 @@ bool TestSSRShaderDependencyContract()
     return true;
 }
 
+bool TestPathCameraRays()
+{
+    using namespace VansGraphics;
+    TestRenderSystemDevice device;
+    VansCamera camera(&device);
+    auto pose=camera.CaptureView();
+    pose.lens.fieldOfView=60;
+    pose.lens.nearClip=.1f;
+    pose.lens.farClip=1000;
+    const glm::vec2 size(1280,720);
+    double maximum=0;
+    for (unsigned frame=0; frame<6; ++frame)
+    {
+        pose.pose.position=glm::vec3(496.f+.125f*frame,66.8f,381.2f);
+        pose.pose.rotationDegrees=glm::vec3(0,-90.f+(frame>3 ? 17.f : 0.f),0);
+        camera.ApplyView(pose);
+        const auto v=camera.BuildRenderViewSnapshot(1280,720);
+        const auto vp=v.projection*v.view;
+        const auto farPlane=VansPathFarPlane(vp);
+        const auto inverse=glm::inverse(glm::dmat4(vp));
+        for (int axis=0; axis<2; ++axis)
+            if (!Expect(glm::length(glm::dvec3(farPlane[axis])-glm::dvec3(inverse[axis]))<1.e-5,
+                "PT primary texture gradient basis changed")) return false;
+        double error=0;
+        for (auto jitter : {glm::vec2(0,-1.f/6),glm::vec2(-.25f,1.f/6),glm::vec2(.25f,-7.f/18)})
+        for (auto pixel : {glm::vec2(0),glm::vec2(640,360),glm::vec2(986,279),glm::vec2(1279,719)})
+        {
+            auto sample=BuildVulkanTemporalJitter(jitter,size);
+            const auto uv=(pixel+(.5f-sample.framebufferPixels))/size;
+            const auto ndc=uv*glm::vec2(2,-2)+glm::vec2(-1,1);
+            // The same homogeneous far point and divide as Reference, Front and CameraVolume.
+            auto world=farPlane*glm::vec4(ndc,1,1);
+            auto ray=glm::normalize(glm::vec3(world)/world.w-v.position);
+            // Independent reprojection: only the rotation acts on a direction.
+            auto clip=glm::dmat4(v.projection)*glm::dmat4(v.view)*glm::dvec4(ray,0.);
+            auto raster=glm::dvec2(clip)/clip.w*glm::dvec2(640,-360)+glm::dvec2(640,360)+glm::dvec2(jitter);
+            auto delta=raster-glm::dvec2(pixel)-.5;
+            if (!Expect(std::isfinite(glm::length(delta)) && clip.w>0,"Invalid PT ray")) return false;
+            if (frame==0 && pixel.x==640 && jitter.x==0)
+                std::cout<<"PT_CAMERA_CENTER delta="<<delta.x<<","<<delta.y<<"\n";
+            error=(std::max)(error,glm::length(delta));
+        }
+        maximum=(std::max)(maximum,error);
+        std::cout<<"PT_CAMERA_RAYS frame="<<frame<<" maxPixelError="<<error<<"\n";
+    }
+    return Expect(maximum<.001,"PT ray and jittered raster projection diverge");
+}
+
 bool TestStreamlineMatrixConventionContract()
 {
 #if defined(VANS_HAS_STREAMLINE)
     using namespace VansGraphics;
+    TestRenderSystemDevice device;
+    VansCamera camera(&device);
+    camera.SetFov(60.f);
+    if (!Expect(VansStreamlineContractAccess::Check(camera),"Streamline RR public inputs disagree with camera or frame")) return false;
     glm::mat4 projection(0.0f);
     const float nearPlane=.1f,farPlane=800.0f,focal=1.0f/std::tan(.55f);
     projection[0][0]=focal/(16.0f/9.0f);projection[1][1]=focal;
@@ -26789,7 +27323,7 @@ bool TestStreamlineMatrixConventionContract()
 
 bool TestUnifiedUpscalerHistoryContract()
 {
-    if(!TestStreamlineMatrixConventionContract())return false;
+    if (!TestPathCameraRays() || !TestStreamlineMatrixConventionContract()) return false;
 	using namespace VansGraphics;
 	VansUpscalerHistoryState history;
 	const auto contains = [](VansUpscalerResetReason value, VansUpscalerResetReason flag)
@@ -29351,6 +29885,9 @@ bool TestAtmosphereMathAndDataContract()
 					programs.count("TerrainRvtDecalResolve") == (enabled.terrain && enabled.pcg && enabled.decals) &&
 					programs.count("TreeWorldShadow") == enabled.vegetation &&
 					programs.count("GrassCull") == enabled.vegetation &&
+					programs.count("GrassCullNoHiZ") == enabled.vegetation &&
+					programs.count("TreeCull") == enabled.vegetation &&
+					programs.count("TreeCullNoHiZ") == enabled.vegetation &&
 					programs.count("SplineDecal") == (enabled.pcg && enabled.decals) &&
                     programs.count("Decal") == enabled.decals && programs.count("HairVisibility") == enabled.hair &&
                     programs.count("HairComposite") == enabled.hair && programs.count("CloudHairLightingPrefix") == enabled.hair &&
@@ -29564,6 +30101,25 @@ bool TestProjectSettingsExplicitSaveContract()
 
 	Vans::VansProjectConfig config;
 	config.SetDefaults("ProjectDocumentContract");
+	{
+		auto document = Vans::VansProjectConfigJsonCodec::EncodeProjectConfig(config);
+		Vans::VansProjectConfig decoded;
+		auto readWindowMode = [&] {
+			return Vans::VansProjectConfigJsonCodec::DecodeProjectConfig(document, decoded, preferenceError);
+		};
+		document["defaultWindowMode"] = "borderless";
+		if (!Expect(readWindowMode() && decoded.defaultWindowMode == "borderless" &&
+			Vans::VansProjectConfigJsonCodec::EncodeProjectConfig(decoded).at("defaultWindowMode") == "borderless",
+			"Borderless project default must round trip")) return false;
+		document.erase("defaultWindowMode");
+		if (!Expect(readWindowMode() && decoded.defaultWindowMode == "windowed",
+			"Omitted window mode must not inherit another project's preference")) return false;
+		document["defaultWindowMode"] = "invalid";
+		if (!Expect(!readWindowMode() && decode("{}") && requests.mode.empty() &&
+			decode(R"({"mode":"windowed"})") && requests.mode == "windowed" &&
+			Vans::VansProjectSettingsJsonCodec::EncodeUserSettings(requests).at("mode") == "windowed",
+			"An explicit window preference must remain distinct from the project default")) return false;
+	}
 	if (!Expect(config.SaveToFile((projectRoot / "ForestProject.json").string()),
 		"Could not create the project config fixture"))
 		return false;
@@ -34810,6 +35366,10 @@ bool TestGrassLightingGpuContract();
 bool TestParticleCoreContract();
 bool TestDescriptorLayoutSharingContract();
 bool TestShaderStageSharingContract();
+bool TestPathTracingCompilerContract();
+bool RunPathTracingConfigContractTests();
+void TestPathTracingSceneGpu(VansGraphics::VansVKDevice& device, bool glass);
+void TestPathTracingProjectGpu(VansGraphics::VansVKDevice&, const char*, const char*, const char*);
 bool TestEditorHierarchyScaleContract();
 bool TestEditorTimelineScaleContract();
 bool TestEditorBrowserScaleContract(const char* projectPath);
@@ -35182,6 +35742,8 @@ int main(int argc, char** argv)
         return TestParticleCoreContract() ? 0 : 170;
 	VANS_INIT_MAIN_THREAD();
 	if (argc == 2 && std::string(argv[1]) == "--shader-stage-sharing") return TestShaderStageSharingContract() ? 0 : 212;
+	if (argc == 2 && std::string(argv[1]) == "--path-tracing-compiler") return TestPathTracingCompilerContract() ? 0 : 1;
+    if (argc == 2 && std::string(argv[1]) == "--path-tracing-config") return RunPathTracingConfigContractTests() ? 0 : 1;
 	if (argc == 2 && std::string(argv[1]) == "--vehicle-ground") return TestVehicleRoadSupport() ? 0 : 1;
 	if(argc==2&&std::string(argv[1])=="--physics-capsule-query")return TestPhysicsCapsuleQueryContract()?0:1;
     if(argc==2&&std::string(argv[1])=="--physics-hinge-door")return TestPhysicsHingeDoorContract()?0:1;
@@ -35274,6 +35836,12 @@ int main(int argc, char** argv)
 		return TestReflectionProbePlacementContract() ? 0 : 186;
 	if (argc == 3 && std::string(argv[1]) == "--probe-scene-defaults")
 		return TestProbeSceneDefaultsContract(argv[2]) ? 0 : 187;
+    if (argc == 5 && std::string(argv[1]) == "--path-tracing-project-gpu")
+        return TestMeshGeometryGpuContract(true, [&](auto& device) { TestPathTracingProjectGpu(device,argv[2],argv[3],argv[4]); },
+            320, VansGraphics::VansPresentationMode::Offscreen) ? 0 : 185;
+    if (argc == 2 && (std::string(argv[1]) == "--path-tracing-gpu" || std::string(argv[1]) == "--path-tracing-glass-gpu"))
+        return TestMeshGeometryGpuContract(true, [&](auto& device) { TestPathTracingSceneGpu(device,
+            std::string(argv[1]) == "--path-tracing-glass-gpu"); }, 320, VansGraphics::VansPresentationMode::Offscreen) ? 0 : 185;
 	if (argc == 2 && std::string(argv[1]) == "--mesh-geometry-gpu")
 		return TestMeshGeometryGpuContract(false, {}) ? 0 : 185;
 	if (argc == 2 && std::string(argv[1]) == "--mesh-geometry-gpu-device")
@@ -35294,6 +35862,8 @@ int main(int argc, char** argv)
 		return TestMeshGeometryGpuContract(true, [&](auto& device) { TestGameFiberSceneGpu(device, argv[2], argv[3]); }, 1024, VansGraphics::VansPresentationMode::Offscreen) ? 0 : 185;
 	if (argc == 4 && std::string(argv[1]) == "--light-goes-on-lighting-gpu")
 		return TestMeshGeometryGpuContract(true, [&](auto& device) { TestLightGoesOnLightingGpu(device, argv[2], argv[3]); }, 1024, VansGraphics::VansPresentationMode::Offscreen) ? 0 : 186;
+	if (argc == 4 && std::string(argv[1]) == "--light-goes-on-locomotion-gpu")
+		return TestMeshGeometryGpuContract(true, [&](auto& device) { TestLightGoesOnLocomotionGpu(device, argv[2], argv[3]); }, 1024, VansGraphics::VansPresentationMode::Offscreen) ? 0 : 185;
 	if (argc == 4 && std::string(argv[1]) == "--light-goes-on-slice-gpu")
 		return TestMeshGeometryGpuContract(true, [&](auto& device) { TestLightGoesOnSliceGpu(device, argv[2], argv[3]); }, 1024, VansGraphics::VansPresentationMode::Offscreen) ? 0 : 185;
 	if (argc == 3 && std::string(argv[1]) == "--animation-scene-preview-gpu")
@@ -35379,6 +35949,8 @@ int main(int argc, char** argv)
 		return TestUIActionEventContract() && TestLuaUIActionEventContract() ? 0 : 210;
 	if (argc == 2 && std::string(argv[1]) == "--ui-element-properties")
 		return TestUIElementPropertyContract() ? 0 : 210;
+	if (argc == 2 && std::string(argv[1]) == "--lua-script-lifecycle")
+		return TestLuaScriptLifecycleContract() ? 0 : 211;
 	if (argc == 2 && std::string(argv[1]) == "--lua-runtime-ui")
 		return TestLuaUIActionEventContract() &&
 			TestLuaUIValueCodecContract() &&

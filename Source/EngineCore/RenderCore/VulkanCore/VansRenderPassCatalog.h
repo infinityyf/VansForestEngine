@@ -19,7 +19,8 @@ namespace VansGraphics
 		HasRainPrecipitation,
 		UsesDirectTransparency,
 		UsesUnifiedTransparency,
-		PhysicalSky
+		PhysicalSky,
+        HasSurfaceParticles
 	};
 
 	namespace VansRenderPassNames
@@ -42,6 +43,7 @@ namespace VansGraphics
 		constexpr const char* HZB = "HZB";
 		constexpr const char* PunctualShadowDebug = "Punctual Shadow Debug Preview";
         constexpr const char* WorldShadowCache = "World Shadow Cache";
+        constexpr const char* PathTracing = "Path Tracing";
 		constexpr const char* ScreenSpaceShadow = "Screen Space Shadow";
 		constexpr const char* GTAODepth = "GTAO Depth";
         constexpr const char* GTAOMain = "GTAO Main";

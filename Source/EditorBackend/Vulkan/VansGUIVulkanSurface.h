@@ -3,6 +3,7 @@
 #include "../../EngineCore/RenderCore/VulkanCore/VansVKImage.h"
 #include <array>
 #include <vector>
+#include "../../EngineCore/RenderCore/VulkanCore/VansVKGraphicsCheckpoints.h"
 
 struct ImDrawData;
 
@@ -37,6 +38,7 @@ namespace VansGraphics
             VkCommandPool pool = VK_NULL_HANDLE;
             VkCommandBuffer command = VK_NULL_HANDLE;
             VkFence complete = VK_NULL_HANDLE;
+            VansVKGraphicsCheckpoints::Frame checkpointFrame;
             uint64_t profilerFrameIndex = UINT64_MAX;
             VkSemaphore acquired = VK_NULL_HANDLE;
             unsigned width = 0, height = 0;

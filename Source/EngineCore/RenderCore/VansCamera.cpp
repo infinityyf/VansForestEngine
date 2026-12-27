@@ -286,6 +286,7 @@ VansGraphics::VansCamera::BuildRenderViewSnapshot(
 	snapshot.cameraIdentity = static_cast<std::uint64_t>(
 		reinterpret_cast<std::uintptr_t>(this));
     snapshot.cameraCutSerial = m_CameraCutSerial;
+    snapshot.fixedViewSampling = m_FixedViewSampling;
 	snapshot.view = GetViewMatrix();
 	snapshot.projection = GetProjectiveMatrix();
 	snapshot.position = m_Position;

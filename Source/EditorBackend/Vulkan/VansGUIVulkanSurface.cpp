@@ -33,6 +33,7 @@ VansGUIVulkanSurface::VansGUIVulkanSurface(VansVKDevice& device, VkSurfaceKHR su
 void VansGUIVulkanSurface::Require(VkResult result, const char* operation)
 {
     if (result == VK_SUCCESS) return;
+    m_Backend.ReportGraphicsProgress(result,operation);
     m_Failed = true;
     throw std::runtime_error(std::string("Editor presentation ") + operation + ": " + std::to_string(result));
 }
@@ -136,6 +137,11 @@ void VansGUIVulkanSurface::Record(ImDrawData& drawData)
     auto& frame = m_Frames[m_FrameIndex];
     PrepareComposition(frame, width, height);
     auto command = m_Backend.GetCommandBuffer().GetVKCommandBuffer();
+    if (m_Backend.GraphicsCheckpoints().Enabled())
+    {
+        frame.checkpointFrame={m_Backend.GetFrameRecordingSerial(),m_Backend.GetFrameResourceSlot()};
+        m_Backend.GraphicsCheckpoints().Mark(command,frame.checkpointFrame,"compose.begin",m_Surface,m_FrameIndex);
+    }
     const auto before = frame.composition.GetImageLayout();
     ImageBarrier(command, frame.composition.GetImage(), before, VK_IMAGE_LAYOUT_COLOR_ATTACHMENT_OPTIMAL,
         before == VK_IMAGE_LAYOUT_UNDEFINED ? 0 : VK_ACCESS_TRANSFER_READ_BIT, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT,
@@ -149,6 +155,7 @@ void VansGUIVulkanSurface::Record(ImDrawData& drawData)
     vkCmdBeginRenderPass(command, &begin, VK_SUBPASS_CONTENTS_INLINE);
     ImGui_ImplVulkan_RenderDrawData(&drawData, command);
     vkCmdEndRenderPass(command);
+    m_Backend.GraphicsCheckpoints().Mark(command,frame.checkpointFrame,"compose.end",m_Surface,m_FrameIndex);
     frame.composition.SetTrackedImageLayout(VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL);
     m_Recorded = true;
 }
@@ -251,6 +258,7 @@ bool VansGUIVulkanSurface::AfterSubmit(bool submitted)
     if (acquired)
     {
         VANS_GPU_SCOPE(frame.command, "Editor WSI Transfer");
+        m_Backend.GraphicsCheckpoints().Mark(frame.command,frame.checkpointFrame,"window.begin",m_Surface,m_FrameIndex);
         // 同一 graphics queue 上的 barrier 覆盖先前场景提交中的 GUI 合成写入。
         ImageBarrier(frame.command, frame.composition.GetImage(), VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
             VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL, VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT,
@@ -275,6 +283,7 @@ bool VansGUIVulkanSurface::AfterSubmit(bool submitted)
         }
         ImageBarrier(frame.command, m_Images[image], VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL, VK_IMAGE_LAYOUT_PRESENT_SRC_KHR,
             VK_ACCESS_TRANSFER_WRITE_BIT, 0, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT);
+        m_Backend.GraphicsCheckpoints().Mark(frame.command,frame.checkpointFrame,"window.end",m_Surface,m_FrameIndex);
     }
     Require(vkEndCommandBuffer(frame.command), "command end");
     VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO};
@@ -324,6 +333,15 @@ bool VansGUIVulkanSurface::AfterSubmit(bool submitted)
     else Require(result, "present");
     if (!m_ReportedFirstPresent && result == VK_SUCCESS)
     {
+        // 新窗口第一次呈现时，交换链复制和呈现排在引擎帧栅栏之后。
+        // 只在首次 PT 呈现等待，呈现栅栏仍由图像复用路径重置。
+        if (m_Backend.NeedsPathTracingScene())
+        {
+            VANS_PROFILE_WAIT("EditorWSI::FirstPTPresent");
+            const VkFence startup[] = {frame.complete, m_PresentComplete[image]};
+            Require(vkWaitForFences(m_Device, 2, startup, VK_TRUE, UINT64_MAX), "PT present handoff");
+            VANS_LOG("[EditorPresentation] First PT transfer and present fences signaled");
+        }
         VANS_LOG("[EditorPresentation] First GUI-owned present; coreWindowPresentation=" << m_Backend.HasWindowPresentation());
         m_ReportedFirstPresent = true;
     }

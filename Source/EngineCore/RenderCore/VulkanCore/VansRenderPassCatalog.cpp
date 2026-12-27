@@ -114,6 +114,7 @@ namespace VansGraphics
 			desc.writes = entry.writes;
             const auto disabled = [&features](const auto& access) {
                 return (!features.vegetationEnabled && (access.name == "TreeLocalVisibility" || access.name == "VegetationDrawData")) ||
+                    (features.pathTracing && access.name == "OcclusionHZB") ||
                     (!features.ssgiEnabled && access.name == "GIData") ||
                     (!features.ssrEnabled && access.name == "SSR") ||
                     (!features.physicalSkyEnabled && access.name.rfind("Atmosphere", 0) == 0) ||
@@ -134,7 +135,11 @@ namespace VansGraphics
             }
             if(features.usesFixedWorldGI && std::strcmp(entry.name,VansRenderPassNames::GIData)==0)
                 desc.reads.push_back({"GIReceiverVisibilityBias",VansRenderResourceUsage::StorageRead});
-            if (features.hasHair && (std::strcmp(entry.name, VansRenderPassNames::TransparentPostProcess) == 0 ||
+            if (features.pathTracing && features.hasRainPrecipitation &&
+                std::strcmp(entry.name, VansRenderPassNames::TransparentPostProcess) == 0)
+                for (const char* name : {"GBuffer","PreConvolvedSpecularEnvironment","ReflectionProbeSpecular"})
+                    desc.reads.push_back({name,VansRenderResourceUsage::SampledRead});
+            if (!features.pathTracing && features.hasHair && (std::strcmp(entry.name, VansRenderPassNames::TransparentPostProcess) == 0 ||
                 std::strcmp(entry.name, VansRenderPassNames::TransparencyResolve) == 0))
             {
                 desc.reads.push_back({ "HairLighting", VansRenderResourceUsage::SampledRead });
@@ -642,6 +647,88 @@ namespace VansGraphics
 		}
 	}
 
+    namespace
+    {
+        const std::vector<VansRenderPassCatalogEntry>& ActiveCatalog(const VansRenderFeatureFrameFlags& features)
+        {
+            if (!features.pathTracing) return GetCompatibilityCatalog();
+            const auto build = [](bool upscale, bool rrBloom) {
+                std::vector<VansRenderPassCatalogEntry> result;
+                for (const auto& entry : GetCompatibilityCatalog())
+                {
+                    const std::string name = entry.name;
+                    if (rrBloom && name == VansRenderPassNames::ExposureBloom)
+                    {
+                        // Keep exposure ahead of RR. The same graphics step that reconstructs HDR
+                        // now also produces Bloom for the display pass.
+                        result.push_back({entry.name, entry.queue, entry.resizeDependent, entry.allowAsyncCompute,
+                            entry.condition, entry.reads, {{"Exposure", VansRenderResourceUsage::StorageWrite},
+                            {"UpscalerExposure", VansRenderResourceUsage::StorageWrite}}, {"Exposure"}});
+                        continue;
+                    }
+                    if (upscale && name == VansRenderPassNames::TemporalUpscale)
+                    {
+                        // PT produces linear SceneColor directly. Raster's pre-transparency
+                        // snapshot and FSR masks do not exist on this path.
+                        result.push_back({VansRenderPassNames::TemporalUpscale, VansRenderQueueClass::Graphics, true, false,
+                            VansRenderPassCondition::Always,
+                            {{"SceneColor", VansRenderResourceUsage::SampledRead},
+                             {"Depth", VansRenderResourceUsage::SampledRead},
+                             {"MotionVector", VansRenderResourceUsage::SampledRead},
+                             {"UpscalerExposure", VansRenderResourceUsage::SampledRead}},
+                            {{"UpscalerHDRColor", VansRenderResourceUsage::StorageWrite}}, {"Path tracing reconstruction"}});
+                        if (rrBloom)
+                        {
+                            result.back().writes.push_back({"Bloom", VansRenderResourceUsage::StorageWrite});
+                            result.back().preservedFeatures.emplace_back("Bloom");
+                        }
+                        continue;
+                    }
+                    if (upscale && name == VansRenderPassNames::SkyMotionVector) result.push_back(entry);
+                    if (name != VansRenderPassNames::VideoTextureUpload && name != VansRenderPassNames::ClothVertexUpload &&
+                        name != VansRenderPassNames::VegetationCompute && name != VansRenderPassNames::SurfaceWeatherRipple &&
+                        name != VansRenderPassNames::GBuffer && name != VansRenderPassNames::ExposureBloom &&
+                        name != VansRenderPassNames::DisplayPostProcess && name != VansRenderPassNames::RuntimeUI) continue;
+                    result.push_back(entry);
+                    if (!upscale && name == VansRenderPassNames::DisplayPostProcess)
+                        for (auto& read : result.back().reads) if (read.name == "UpscalerHDRColor") read.name = "SceneColor";
+                    if (name == VansRenderPassNames::GBuffer)
+                    {
+                        result.push_back({VansRenderPassNames::PathTracing, VansRenderQueueClass::Graphics, true, false,
+                            VansRenderPassCondition::Always,
+                            {{"PathTracingAS", VansRenderResourceUsage::RayQueryRead},
+                             {"GBuffer1", VansRenderResourceUsage::SampledRead},
+                             {"GBuffer2", VansRenderResourceUsage::SampledRead},
+                             {"SurfaceWeatherRippleNormal", VansRenderResourceUsage::SampledRead},
+                             {"PathTracingScene", VansRenderResourceUsage::StorageRead},
+                             {"ClothVertexBuffers", VansRenderResourceUsage::TransferSrc},
+                             {"VegetationBoneMatrices", VansRenderResourceUsage::StorageRead},
+                             {"VideoTextures", VansRenderResourceUsage::SampledRead},
+                             {"PathTracingLightCDF", VansRenderResourceUsage::StorageRead},
+                             {"SkyRadiance", VansRenderResourceUsage::SampledRead},
+                             {"PathTracingAccumulation", VansRenderResourceUsage::StorageRead}},
+                            {{"SceneColor", VansRenderResourceUsage::StorageWrite},
+                             {"PathTracingAccumulation", VansRenderResourceUsage::StorageWrite},
+                             {"PathTracingLightCDF", VansRenderResourceUsage::StorageWrite},
+                             {"PathTracingNormalDepth", VansRenderResourceUsage::StorageWrite},
+                             {"PathTracingAlbedoRoughness", VansRenderResourceUsage::StorageWrite}},
+                            {"Path traced radiance"}});
+                        result.push_back({VansRenderPassNames::TransparentPostProcess, VansRenderQueueClass::Graphics, true, false,
+                            VansRenderPassCondition::HasSurfaceParticles,
+                            {{"SceneColor", VansRenderResourceUsage::SampledRead},
+                             {"Depth", VansRenderResourceUsage::DepthStencilAttachmentSampledRead},
+                             {"TransparencyParticleUpload", VansRenderResourceUsage::VertexInputStorageRead}},
+                            {{"SceneColor", VansRenderResourceUsage::ColorAttachmentWrite}}, {"Particle rendering"}});
+                    }
+                }
+                return result;
+            };
+            static const auto native = build(false, false), reconstructed = build(true, false), rr = build(true, true);
+            if (!features.pathUpscaling) return native;
+            return features.pathRRBloom ? rr : reconstructed;
+        }
+    }
+
 	bool VansRenderPassCatalog::IsPassEnabled(
 		VansRenderPassCondition condition,
 		const VansRenderFeatureFrameFlags& features)
@@ -670,6 +757,8 @@ namespace VansGraphics
 			return features.hasForwardOpaquePreAtmosphere;
 		case VansRenderPassCondition::HasRainPrecipitation:
 			return features.hasRainPrecipitation;
+        case VansRenderPassCondition::HasSurfaceParticles:
+            return features.hasSurfaceParticles || features.hasRainPrecipitation;
 		case VansRenderPassCondition::UsesDirectTransparency:
 			return !features.usesUnifiedTransparency;
 		case VansRenderPassCondition::UsesUnifiedTransparency:
@@ -681,6 +770,7 @@ namespace VansGraphics
 
 	bool VansRenderPassCatalog::IsKnownPassName(const char* passName)
 	{
+		if (passName && std::strcmp(passName, VansRenderPassNames::PathTracing) == 0) return true;
 		if (passName == nullptr)
 		{
 			return false;
@@ -875,7 +965,7 @@ namespace VansGraphics
 		outRequiredFeatures.clear();
 		outConditionallyDisabledFeatures.clear();
 
-		const auto& catalog = GetCompatibilityCatalog();
+		const auto& catalog = ActiveCatalog(features);
 		for (const auto& entry : catalog)
 		{
 			const bool passEnabled = IsPassEnabled(entry.condition, features);
@@ -901,7 +991,7 @@ namespace VansGraphics
 	{
 		outPlan.Begin(frameNumber);
 
-		const auto& catalog = GetCompatibilityCatalog();
+		const auto& catalog = ActiveCatalog(features);
 
 		for (const auto& entry : catalog)
 		{

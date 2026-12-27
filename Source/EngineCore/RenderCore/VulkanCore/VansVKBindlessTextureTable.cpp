@@ -18,8 +18,11 @@ std::size_t WritableCount(const std::vector<VansTexture*>& textures)
 
 void VansVKBindlessTextureTable::Reset(std::vector<VansTexture*> textures)
 {
+    ++m_Revision;
+    ++m_ContentRevision;
     m_Textures = std::move(textures);
     m_Indices.clear();
+    m_MipSignals.clear();
     m_LinkedSlots.clear();
     const auto count = WritableCount(m_Textures);
     for (std::uint32_t i = 0; i < count; ++i)
@@ -108,15 +111,18 @@ void VansVKBindlessTextureTable::ReplaceAlias(std::uint32_t index, VansTexture* 
     MarkAliases(&index, 1);
 }
 
-void VansVKBindlessTextureTable::MarkImageChanged(const VansTexture& texture)
+void VansVKBindlessTextureTable::MarkImageChanged(const VansTexture& texture, bool contentChanged)
 {
     const auto indices = m_Indices.find(&texture);
     if (indices != m_Indices.end())
-        MarkAliases(indices->second.data(), indices->second.size());
+        MarkAliases(indices->second.data(), indices->second.size(), contentChanged);
 }
 
-void VansVKBindlessTextureTable::MarkAliases(const std::uint32_t* indices, std::size_t count)
+void VansVKBindlessTextureTable::MarkAliases(const std::uint32_t* indices, std::size_t count, bool contentChanged)
 {
+    ++m_Revision;
+    if (contentChanged || (!m_MipSignals.empty() && std::any_of(indices, indices + count,
+        [&](std::uint32_t index) { return m_MipSignals[index]; }))) ++m_ContentRevision;
     for (const auto& weak : m_Replicas)
         if (const auto replica = weak.lock(); replica && replica->m_Set)
             for (std::size_t i = 0; i < count; ++i)
@@ -130,7 +136,7 @@ void VansVKBindlessTextureTable::MarkAliases(const std::uint32_t* indices, std::
 }
 
 bool VansVKBindlessTextureTable::Apply(VkDevice device, VkDescriptorSet set,
-    std::shared_ptr<Replica>& replica)
+    std::shared_ptr<Replica>& replica, std::uint32_t imageBinding, std::uint32_t samplerBinding)
 {
     if (!set)
         return false;
@@ -143,7 +149,11 @@ bool VansVKBindlessTextureTable::Apply(VkDevice device, VkDescriptorSet set,
         m_Replicas.push_back(replica);
     }
 
-    const bool full = replica->m_Set != set;
+    replica->m_Revision = m_Revision;
+    replica->m_ContentRevision = m_ContentRevision;
+    const bool separate = samplerBinding != UINT32_MAX;
+    const bool full = replica->m_Set != set || replica->m_ImageBinding != imageBinding ||
+        replica->m_SamplerBinding != samplerBinding;
     auto& dirty = replica->m_Dirty;
     if (!full && dirty.empty())
         return true;
@@ -171,18 +181,31 @@ bool VansVKBindlessTextureTable::Apply(VkDevice device, VkDescriptorSet set,
             {
                 VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
                 write.dstSet = set;
-                write.dstBinding = GLOBAL_BINDING_BINDLESS_TEXTURES;
+                write.dstBinding = imageBinding;
                 write.dstArrayElement = index;
-                write.descriptorType = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
+                write.descriptorType = separate ? VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE : VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
                 write.pImageInfo = &infos.back();
                 writes.push_back(write);
             }
             ++writes.back().descriptorCount;
         }
+        if (separate)
+        {
+            const auto imageWrites = writes.size();
+            for (std::size_t i = 0; i < imageWrites; ++i)
+            {
+                auto sampler = writes[i];
+                sampler.dstBinding = samplerBinding;
+                sampler.descriptorType = VK_DESCRIPTOR_TYPE_SAMPLER;
+                writes.push_back(sampler);
+            }
+        }
         vkUpdateDescriptorSets(device, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
     }
 
     replica->m_Set = set;
+    replica->m_ImageBinding = imageBinding;
+    replica->m_SamplerBinding = samplerBinding;
     dirty.clear();
     replica->m_Marked.reset();
     return true;

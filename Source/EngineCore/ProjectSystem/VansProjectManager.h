@@ -198,6 +198,7 @@ class VansProjectManager
 											std::uint32_t framesInFlight, bool asyncComputeEnabled);
 	bool SetRenderResourceSettings(VansTextureStreamingMode mode, std::vector<VansAssetGuid> passes, std::string& error);
 	bool SetProjectTransparencySettings(const VansProjectTransparencySettings& settings, std::string& error);
+    bool SetProjectPathTracingConfig(const VansGraphics::VansPathTracingConfig& config, std::string& error);
 	bool SetNavigationSettings(const VansNavigationSettings& settings, std::string& error);
 	VansProjectConfigDiagnostics GetProjectConfigDiagnostics() const;
 	bool SetProjectDefaultScene(const std::string& sceneRelativePath, std::string& error);

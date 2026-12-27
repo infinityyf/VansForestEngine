@@ -1,5 +1,6 @@
 #pragma once
 #include "../../RenderCore/VansRenderTexturePreviewView.h"
+#include "../../RenderCore/PathTracingCore/VansPathTracingConfig.h"
 
 #include "AnimationAuthoringDTOs.h"
 #include "RuntimeTransformDTOs.h"
@@ -764,6 +765,20 @@ namespace Vans::EditorAPI
 		bool accepted = false;
 		std::string message;
 	};
+
+    struct PathTracingSettingsSnapshot
+    {
+        bool available = false;
+        VansGraphics::VansPathTracingConfig settings;
+        VansGraphics::VansPathTracingCapabilities capabilities;
+        VansGraphics::VansRenderMode effectiveMode = VansGraphics::VansRenderMode::Raster;
+        VansGraphics::VansPathTracingSamplingStatus sampling;
+    };
+    struct ApplyPathTracingSettingsResult
+    {
+        bool accepted = false;
+        std::string message;
+    };
 
 	enum class GIRegionPlacementMode { Uniform, Adaptive };
 

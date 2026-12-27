@@ -125,6 +125,9 @@ void main()
 
     vec3 radiance = RainSampleEnvironment(positionWS, normalWS, viewWS) +
         RainEvaluateDirectLighting(positionWS, normalWS, viewWS);
+#ifdef VANS_PT_PARTICLE
+    radiance = CompositeAtmosphereSurfaceRadiance(vec2(0),positionWS,radiance);
+#endif
 #ifdef VANS_RAIN_SOURCE
     RainStoreStreakSource(sourceKey,max(radiance,vec3(0.0))*alpha,1.0-alpha);
 #else

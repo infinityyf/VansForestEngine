@@ -75,6 +75,7 @@ namespace VansGraphics
         const std::vector<VansVideoFrameUpload>& RecordPendingUploads(VansVKCommandBuffer& cmd, uint32_t frameSlot,
             VansTexture* rectArray, const std::vector<VansRenderRectLightVideoFrameData>& bindings);
         void ResolveRecordedUploads(bool submitted);
+        const std::vector<VansVideoFrameUpload>& RecordedUploads() const { return m_RecordedFrameUploads; }
         // 声明本帧视频实际写入及采样资源，让帧图维护跨帧的读写依赖。
         void AppendFrameResources(VansFrameSubmitNode& node, VansTexture* rectArray,
             VkPipelineStageFlags stages, bool includeUploads) const;

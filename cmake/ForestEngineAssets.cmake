@@ -21,6 +21,10 @@ set(FOREST_EDITOR_ASSETS
     EngineAssets/Models/plane.obj.meta
     EngineAssets/Models/plane.mtl
     EngineAssets/Shaders
+    External/RTXDI/Include
+    External/NRD/Shaders
+    External/NRC/Include
+    External/SHARC/Include
     EngineAssets/Textures/Default
     EngineAssets/Textures/Water
     EngineAssets/Textures/Weather

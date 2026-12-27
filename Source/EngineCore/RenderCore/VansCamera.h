@@ -48,6 +48,7 @@ namespace VansGraphics
 
         glm::vec4 GetUp();
 
+        void SetFixedViewSampling(bool fixed) { m_FixedViewSampling = fixed; }
         void SetAspectRatio(float aspect) { m_AspectRatio = aspect; }
 
         // ── 相机参数 Getter / Setter ─────────────────────────────────────────
@@ -93,6 +94,7 @@ namespace VansGraphics
         //support perspective projection
         float m_Fov = 45.0f;
         float m_AspectRatio = 1.0f;
+        bool m_FixedViewSampling = false;
         float m_NearClip = 0.1f;
         float m_FarClip = 10000.0f;
 		Vans::VansCameraLensLimits m_LensLimits;

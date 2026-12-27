@@ -1,4 +1,5 @@
 #include "../EngineCore/RenderCore/GeometryCore/VansTriangleGeometryQuery.h"
+#include "../EngineCore/RenderCore/GeometryCore/VansTriangleUpload.h"
 #include <cmath>
 #include <iostream>
 #include <limits>
@@ -11,6 +12,33 @@ namespace
     void Check(bool condition, const char* message)
     {
         if (!condition) throw std::runtime_error(message);
+    }
+    void CheckTriangleUpload()
+    {
+        std::vector<std::uint16_t> compact;
+        for (bool allowCompact : {false,true})
+        {
+            const auto prepare = [&](int vertices, std::size_t words, int count, std::vector<int> indices) {
+                return PrepareTriangleUpload(vertices, 24, words, count, indices, allowCompact, compact);
+            };
+            Check(!prepare(65536,65536*12,3,{0,1,65535}), "last legal 16-bit vertex");
+            Check(allowCompact ? compact == std::vector<std::uint16_t>{0,1,65535} : compact.empty(),
+                "RT index width and raster compaction");
+            Check(prepare(3,36,3,{0,1,3}) && compact.empty(), "one-past-end index");
+            Check(prepare(3,36,3,{0,-1,2}) && compact.empty(), "negative triangle index");
+            Check(prepare(3,35,3,{0,1,2}), "short packed vertex payload");
+            Check(prepare(3,36,6,{0,1,2}), "short index payload");
+            Check(prepare(3,36,2,{0,1}), "incomplete triangle");
+            Check(!prepare(65537,65537*12,3,{0,1,65536}) && compact.empty(), "preserve 32-bit indices");
+            Check(prepare(65537,65537*12,3,{0,1,65537}), "invalid 32-bit index");
+        }
+        static_assert(TriangleBuffersFit(3,24,72,3,4,12));
+        static_assert(TriangleBuffersFit(3,16,48,3,2,6));
+        static_assert(!TriangleBuffersFit(3,24,71,3,4,12));
+        static_assert(!TriangleBuffersFit(3,24,72,3,4,11));
+        static_assert(!TriangleBuffersFit(3,24,72,3,0,12));
+        static_assert(!TriangleBuffersFit(0x10000001u,16,16,3,2,6));
+        static_assert(!TriangleBuffersFit(3,24,72,0x80000001u,2,2));
     }
     void Near(float value, float expected, const char* message)
     {
@@ -31,6 +59,7 @@ bool TestTriangleGeometryQueryContract()
 {
     try
     {
+        CheckTriangleUpload();
         // 场景和 GI 的值变化检测必须逐分量比较，不能仅比较 x。
         const auto checkComponents=[](auto value)
         {

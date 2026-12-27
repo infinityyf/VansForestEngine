@@ -286,12 +286,12 @@ void VansRainRenderSystem::GenerateSurfaceRipple(VansVKCommandBuffer& commandBuf
 		{ toSurfaceReaders });
 }
 
-void VansRainRenderSystem::Render(
-	VansVKCommandBuffer& commandBuffer,
-	GlobalStateData& globalState)
+bool VansRainRenderSystem::Render(VansVKCommandBuffer& commandBuffer,
+	GlobalStateData& globalState, VansGraphicsShader* streak, VansGraphicsShader* splash)
 {
-	if (!m_StreakShader || !m_SplashShader || m_Sets.size() != 2)
-		return;
+	if (!streak) streak = m_StreakShader;
+	if (!splash) splash = m_SplashShader;
+	if (!streak || !splash || m_Sets.size() != 2) return false;
 	globalState.vertexInputBindingDescriptions = nullptr;
 	globalState.vertexInputAttributeDescriptions = nullptr;
 
@@ -299,15 +299,15 @@ void VansRainRenderSystem::Render(
 		std::uint32_t vertexCount, std::uint32_t instanceCount)
 	{
 		auto* pipeline = commandBuffer.EnsureGraphicsShader(shader, globalState, m_Layouts);
-		if (!pipeline)
-			return;
+		if (!pipeline) return false;
 		commandBuffer.BindGraphicsPipeline(*pipeline);
 		commandBuffer.BindDescriptorSets(
 			VK_PIPELINE_BIND_POINT_GRAPHICS, *pipeline, 0, m_Sets, {});
 		commandBuffer.Draw(vertexCount, instanceCount, 0, 0);
+		return true;
 	};
-	drawInstances(*m_StreakShader, DoubleConeSegments * 6u, 1u);
-	drawInstances(*m_SplashShader, 6u, MaximumSplashCount);
+	const bool streaksDrawn = drawInstances(*streak, DoubleConeSegments * 6u, 1u);
+	return drawInstances(*splash, 6u, MaximumSplashCount) && streaksDrawn;
 }
 
 bool VansRainRenderSystem::RecordSource(VansVKCommandBuffer& commandBuffer,

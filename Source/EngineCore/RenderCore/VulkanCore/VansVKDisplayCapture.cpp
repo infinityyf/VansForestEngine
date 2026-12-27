@@ -1,13 +1,18 @@
 #include "../../../Graphics/Vulkan/VansVKFunctions.h"
 #include "../VansRenderDiagnostics.h"
+#include "../../Util/VansProfiler.h"
 #include "VansVKDevice.h"
+#include "../PathTracingCore/VansPathTracer.h"
+#include "../../../../EngineAssets/Shaders/PathTracing/PathTracingDI.h"
 #include "VansRenderPass.h"
 #include "VansVKSSGI.h"
 #include "VansShader.h"
 #include "../VansScene.h"
 #include "../VansMaterial.h"
 #include <glm/gtc/packing.hpp>
+#include <glm/packing.hpp>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstring>
 #include <filesystem>
@@ -17,8 +22,87 @@
 
 namespace VansGraphics
 {
+VkResult VansVKReadbackRetirement::Retire(VkDevice device, VansVKCommandBuffer& command, VkResult completion)
+{
+    if (!Pending()) return completion;
+    if (completion == VK_SUCCESS)
+    {
+        const auto reset = vkResetFences(device, 1, &command.m_CommandBufferFinishSubmitFence);
+        if (reset != VK_SUCCESS) return reset;
+        if (!command.ResetCommandBuffer(false)) return VK_ERROR_UNKNOWN;
+    }
+    else if (completion != VK_ERROR_DEVICE_LOST)
+        return completion;
+
+    m_Source = {};
+    m_Destination.reset();
+    return completion;
+}
+
+VkResult VansVKReadbackRetirement::SubmitAndWait(VkDevice device, VkQueue queue, VansVKCommandBuffer& command,
+    VansVKResourceLifetime::Lease source, VansVKResourceLifetime::Lease destination)
+{
+    VkResult status = VK_SUCCESS;
+    const VkFence fence = command.m_CommandBufferFinishSubmitFence;
+    const bool submitted = VansVKCommandBuffer::SubmitCommands(queue, device,
+        {command.GetVKCommandBuffer()}, {}, {}, fence, false, &status);
+    if (!submitted && status != VK_ERROR_DEVICE_LOST)
+        return status == VK_SUCCESS ? VK_ERROR_INITIALIZATION_FAILED : status;
+
+    // No allocation between submission and installing the leases. Loss during
+    // submission is also held until the device-level drain.
+    m_Source = std::move(source);
+    m_Destination = std::move(destination);
+    if (submitted)
+    {
+        VANS_PROFILE_WAIT("Vulkan::WaitFence.Submission");
+        status = vkWaitForFences(device, 1, &fence, VK_TRUE, UINT64_MAX);
+    }
+    return status == VK_SUCCESS ? Retire(device, command, status) : status;
+}
+
+std::vector<uint8_t> VansVKDevice::CompleteDiagnosticReadback(VansVKCommandBuffer& command,
+    VansVKResourceLifetime::Lease source, VansVKBuffer& buffer, VkDeviceSize bytes)
+{
+    if (&command != &GetImmediateGraphicsCommandBuffer())
+        throw std::runtime_error("Diagnostic readback used an unexpected command");
+    std::vector<uint8_t> output;
+    const auto result = m_ReadbackRetirement.Complete(GetLogicDevice(), GetGraphicsQueue(),
+        command, std::move(source), buffer, bytes, output);
+    if (result != VK_SUCCESS)
+    {
+        if (result == VK_ERROR_DEVICE_LOST && !m_DeviceLost)
+        {
+            m_DeviceLost = true;
+            ReportDeviceFault("diagnosticReadback");
+        }
+        throw std::runtime_error("Diagnostic readback failed, VkResult=" + std::to_string(int(result)));
+    }
+    return output;
+}
+
 namespace
 {
+void RecordDiagnosticImageCopy(VansVKCommandBuffer& command,VkImage image,const VkImageCreateInfo& info,
+    VkImageLayout layout,VkBuffer destination,VkDeviceSize offset,uint32_t mip)
+{
+    VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
+    barrier.srcAccessMask=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT;
+    barrier.oldLayout=layout;barrier.newLayout=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
+    barrier.srcQueueFamilyIndex=barrier.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;
+    barrier.image=image;barrier.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,mip,1,0,info.arrayLayers};
+    command.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,{},{},{barrier});
+    VkBufferImageCopy copy{};copy.bufferOffset=offset;copy.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,mip,0,info.arrayLayers};
+    copy.imageExtent={(std::max)(1u,info.extent.width>>mip),(std::max)(1u,info.extent.height>>mip),
+        (std::max)(1u,info.extent.depth>>mip)};
+    vkCmdCopyImageToBuffer(command.GetVKCommandBuffer(),image,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
+        destination,1,&copy);
+    barrier.srcAccessMask=VK_ACCESS_TRANSFER_READ_BIT;barrier.dstAccessMask=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;
+    barrier.oldLayout=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;barrier.newLayout=layout;
+    VkMemoryBarrier host{VK_STRUCTURE_TYPE_MEMORY_BARRIER};host.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;host.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
+    command.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT|VK_PIPELINE_STAGE_HOST_BIT,{host},{},{barrier});
+}
+
 struct DiagnosticReadback
 {
     VansVKDevice& device;VansVKBuffer buffer;VkDeviceSize bytes;
@@ -34,14 +118,10 @@ struct DiagnosticReadback
         }
     }
     ~DiagnosticReadback(){buffer.DestroyVulkanBuffer(device.GetLogicDevice());}
+    VansVKResourceLifetime::Lease source{};
     std::vector<uint8_t> Complete(VansVKCommandBuffer& command)
     {
-        if(!command.EndCommandBufferRecord() || !VansVKCommandBuffer::SubmitCommands(device.GetGraphicsQueue(),device.GetLogicDevice(),
-            {command.GetVKCommandBuffer()},{},{},command.m_CommandBufferFinishSubmitFence) || !command.ResetCommandBuffer(false))
-            throw std::runtime_error("Diagnostic readback submission failed");
-        buffer.InvalidateMappedRange(0,bytes);
-        const auto* begin=static_cast<const uint8_t*>(buffer.GetMappedPtr());
-        return {begin,begin+size_t(bytes)};
+        return device.CompleteDiagnosticReadback(command,std::move(source),buffer,bytes);
     }
 };
 std::vector<uint8_t> ReadDiagnosticImage(VansVKDevice& device,VansVKImage& image,VkDeviceSize bytes,uint32_t mip=0)
@@ -51,22 +131,9 @@ std::vector<uint8_t> ReadDiagnosticImage(VansVKDevice& device,VansVKImage& image
         throw std::runtime_error("Diagnostic source image or mip cannot be read");
     DiagnosticReadback readback(device,bytes);auto& command=device.GetImmediateGraphicsCommandBuffer();
     if(!command.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT))throw std::runtime_error("Diagnostic command begin failed");
-    const auto layout=image.GetImageLayout();
-    VkImageMemoryBarrier barrier{VK_STRUCTURE_TYPE_IMAGE_MEMORY_BARRIER};
-    barrier.srcAccessMask=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT;
-    barrier.oldLayout=layout;barrier.newLayout=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;
-    barrier.srcQueueFamilyIndex=barrier.dstQueueFamilyIndex=VK_QUEUE_FAMILY_IGNORED;
-    barrier.image=image.GetImage();barrier.subresourceRange={VK_IMAGE_ASPECT_COLOR_BIT,mip,1,0,info.arrayLayers};
-    command.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,{},{},{barrier});
-    VkBufferImageCopy copy{};copy.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,mip,0,info.arrayLayers};
-    copy.imageExtent={(std::max)(1u,info.extent.width>>mip),(std::max)(1u,info.extent.height>>mip),
-        (std::max)(1u,info.extent.depth>>mip)};
-    vkCmdCopyImageToBuffer(command.GetVKCommandBuffer(),image.GetImage(),VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,
-        readback.buffer.GetNativeBuffer(),1,&copy);
-    barrier.srcAccessMask=VK_ACCESS_TRANSFER_READ_BIT;barrier.dstAccessMask=VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;
-    barrier.oldLayout=VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL;barrier.newLayout=layout;
-    VkMemoryBarrier host{VK_STRUCTURE_TYPE_MEMORY_BARRIER};host.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;host.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
-    command.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT|VK_PIPELINE_STAGE_HOST_BIT,{host},{},{barrier});
+    readback.source=image.RetainNativeResources();
+    RecordDiagnosticImageCopy(command,image.GetImage(),info,image.GetImageLayout(),
+        readback.buffer.GetNativeBuffer(),0,mip);
     return readback.Complete(command);
 }
 std::vector<uint8_t> ReadDiagnosticBufferRange(VansVKDevice& device,const VansVKBuffer& source,
@@ -80,6 +147,7 @@ std::vector<uint8_t> ReadDiagnosticBufferRange(VansVKDevice& device,const VansVK
     VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};barrier.srcAccessMask=VK_ACCESS_MEMORY_WRITE_BIT;
     barrier.dstAccessMask=VK_ACCESS_TRANSFER_READ_BIT;
     command.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,{barrier});
+    readback.source=source.RetainNativeResources();
     command.CopyBuffer(source.GetNativeBuffer(),readback.buffer.GetNativeBuffer(),offset,0,bytes);
     barrier.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;barrier.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
     command.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,{barrier});
@@ -90,6 +158,74 @@ std::vector<uint8_t> ReadDiagnosticBuffer(VansVKDevice& device,const VansVKBuffe
     return ReadDiagnosticBufferRange(device,source,0u,source.GetBufferSize());
 }
 }
+bool VansVKDevice::CapturePathTracing(const std::string& directory, std::string& error)
+{
+    if (!kRenderDiagnostics || !m_PathTracer)
+    { error = "Path tracing diagnostic resources are unavailable"; return false; }
+    if (!WaitForIdle()) { error = "Path tracing readback could not retire GPU work"; return false; }
+    try
+    {
+        const auto views = m_PathTracer->GetDiagnosticViews();
+        const auto samples = m_PathTracer->Statistics();
+        const auto extent = views.normalDepth.GetImageDimension();
+        const auto bytes = VkDeviceSize(extent.width) * extent.height * sizeof(glm::vec4);
+        const auto output = std::filesystem::u8path(directory);
+        std::filesystem::create_directories(output);
+        const auto write = [&](const char* name, const std::vector<uint8_t>& data) {
+            std::ofstream file(output / name, std::ios::binary);
+            file.write(reinterpret_cast<const char*>(data.data()), std::streamsize(data.size()));
+            if (!file) throw std::runtime_error("Path tracing diagnostic output failed");
+        };
+        write("accumulation.rgba32f", ReadDiagnosticBuffer(*this, views.accumulation));
+        write("normal_depth.rgba32f", ReadDiagnosticImage(*this, views.normalDepth, bytes));
+        write("albedo_roughness.rgba32f", ReadDiagnosticImage(*this, views.albedoRoughness, bytes));
+        if (views.motion) write("motion.rg16f", ReadDiagnosticImage(*this, *views.motion, bytes / 4));
+        if (views.direct && views.indirect)
+        {
+            write("surface_direct.rgba16f", ReadDiagnosticImage(*this, *views.direct, bytes / 2));
+            write("surface_indirect.rgba16f", ReadDiagnosticImage(*this, *views.indirect, bytes / 2));
+        }
+        if (views.cameraFog) write("camera_fog.rgba16f", ReadDiagnosticImage(*this, *views.cameraFog, bytes / 2));
+        // One byte per pixel, preserving the actual reservoir M of the last path.
+        // Read in blocks so a 4K capture never stages a second full DI history.
+        const auto historyMap = [&](const VansVKBuffer* buffer, const char* name, size_t stride, size_t field) {
+            if (!buffer) return nlohmann::json(nullptr);
+            std::ofstream image(output / name, std::ios::binary);
+            image << "P5\n" << extent.width << ' ' << extent.height << '\n'
+                  << 1u + m_PathTracingConfig.realtime.maxHistoryFrames << '\n';
+            const size_t pixels = size_t(extent.width) * extent.height;
+            for (size_t first = 0; first < pixels; )
+            {
+                const size_t count = std::min<size_t>(pixels - first, 256 * 1024);
+                auto data = ReadDiagnosticBufferRange(*this, *buffer, first * stride, count * stride);
+                for (size_t i = 0; i < count; ++i) data[i] = data[i * stride + field];
+                image.write(reinterpret_cast<const char*>(data.data()), count);
+                first += count;
+            }
+            if (!image) throw std::runtime_error("Path tracing reservoir map output failed");
+            return nlohmann::json(name);
+        };
+        std::ofstream metadata(output / "capture.json");
+        metadata << nlohmann::json{{"width", extent.width}, {"height", extent.height},
+            {"directM", historyMap(views.directHistory, "di_m.pgm", sizeof(PTDIPixel), offsetof(PTDIPixel, tag) + 3)},
+            {"indirectM", historyMap(views.indirectHistory, "replay_m.pgm", 12, 8)},
+            {"format", "RGBA32F_LE"}, {"colorSpace", "scene-linear"},
+            {"accumulation", {{"rgb", "radiance sum"}, {"a", "actual path count"}}},
+            {"normalDepth", {{"rgb", "world shading normal"}, {"a", "primary ray distance"}}},
+            {"motion", views.motion ? nlohmann::json("motion.rg16f, previous UV minus current UV") : nlohmann::json(nullptr)},
+            {"surfaceLighting", views.direct ? nlohmann::json("surface_direct/indirect.rgba16f, before denoising, opaque first hit, per-pixel average") : nlohmann::json(nullptr)},
+            {"cameraFog", views.cameraFog ? nlohmann::json("camera_fog.rgba16f, filtered RGB, history count A") : nlohmann::json(nullptr)},
+            {"acceptedSamples", samples.accumulatedSamples}, {"lastFrameSpp", samples.lastFrameSpp},
+            {"seed", m_PathTracingConfig.seed}, {"maxBounces", m_PathTracingConfig.maxBounces},
+            {"rrStartBounce", m_PathTracingConfig.rrStartBounce}, {"denoising", false},
+            {"mode",RenderModeName(m_PathTracingConfig.mode)},
+            {"displayDenoiser",m_PathTracingConfig.RequestsRR() ? "DLSSRR" : views.split[0] ? "NRDRelax" : "Off"}}.dump(2) << '\n';
+        if (!metadata) throw std::runtime_error("Path tracing capture metadata output failed");
+        error.clear(); return true;
+    }
+    catch (const std::exception& failure) { error = failure.what(); return false; }
+}
+
 bool VansVKDevice::CaptureFinalDisplay(VansDisplayCapture& capture,std::string& error)
 {
     if (!kRenderDiagnostics) return false;
@@ -356,7 +492,9 @@ bool VansVKDevice::CaptureGIViews(const std::string& directory,std::string& erro
                 std::array<uint32_t,VansVKSSGI::DirectionalStatisticsWordCount> values{};
                 if(buffer.GetBufferSize()!=sizeof(values) || !buffer.GetMappedPtr())
                     throw std::runtime_error("Split SSGI capture statistics unavailable");
-                buffer.InvalidateMappedRange(0,sizeof(values));std::memcpy(values.data(),buffer.GetMappedPtr(),sizeof(values));
+                if (buffer.InvalidateMappedRange(0,sizeof(values))!=VK_SUCCESS)
+                    throw std::runtime_error("Capture statistics invalidation failed");
+                std::memcpy(values.data(),buffer.GetMappedPtr(),sizeof(values));
                 if((uint64_t(values[0])|(uint64_t(values[1])<<32u))!=sourceFrame || values[2]!=31u || !values[12])
                     throw std::runtime_error("Split SSGI capture statistics serial/completion mismatch");
                 return values;
@@ -369,7 +507,9 @@ bool VansVKDevice::CaptureGIViews(const std::string& directory,std::string& erro
                 std::array<uint32_t,VansVKSSGI::ComparisonWordCount> comparison{};
                 if(buffer.GetBufferSize()!=sizeof(comparison) || !buffer.GetMappedPtr())
                     throw std::runtime_error("Split SSGI capture comparison buffer unavailable");
-                buffer.InvalidateMappedRange(0,sizeof(comparison));std::memcpy(comparison.data(),buffer.GetMappedPtr(),sizeof(comparison));
+                if (buffer.InvalidateMappedRange(0,sizeof(comparison))!=VK_SUCCESS)
+                    throw std::runtime_error("Capture statistics invalidation failed");
+                std::memcpy(comparison.data(),buffer.GetMappedPtr(),sizeof(comparison));
                 if((uint64_t(comparison[0])|(uint64_t(comparison[1])<<32u))!=sourceFrame)
                     throw std::runtime_error("Split SSGI capture comparison serial mismatch");
                 metadata["splitReconstruction"]["comparisonStatistics"]=comparison;

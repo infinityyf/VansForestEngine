@@ -177,9 +177,10 @@ void VansTextureStreaming::UpdateDemand(const std::vector<VansTextureStreamDeman
             texture.observedImportance = 0.0f;
         }
         const auto& initial = texture.initialResident;
-        const auto required = observation.LongEdge(
+        const auto projected = observation.LongEdge(
             texture.levels || !initial ? texture.width : initial->width,
             texture.levels || !initial ? texture.height : initial->height);
+        const auto required = observation.detailLimit ? (std::min)(projected, observation.detailLimit) : projected;
         texture.observedDimension = (std::max)(texture.observedDimension, required);
         texture.observedImportance = (std::max)(texture.observedImportance, observation.importance);
         if (texture.dormant)
@@ -395,7 +396,9 @@ bool VansTextureStreaming::Advance(VansTextureStreamHandle id, Texture& texture)
             Finish(id, texture, VansTextureStreamResult::Accepted);
             return false;
         }
-        const auto result = m_GPU.Publish(id, work.top, work.image, texture.refreshPending);
+        // An adopted tail is cleared at header validation only after file identity
+        // and the mip chain match. A remaining tail may belong to a different asset.
+        const auto result = m_GPU.Publish(id, work.top, work.image, texture.refreshPending || texture.initialResident.has_value());
         if (result == VansTextureStreamResult::Retry)
             return true;
         if (result == VansTextureStreamResult::Accepted)

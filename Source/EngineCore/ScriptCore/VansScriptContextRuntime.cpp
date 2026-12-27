@@ -28,7 +28,6 @@
 #include <glm/gtc/matrix_inverse.hpp>
 #include "../AICore/VansAIEvents.h"
 #include "../NavigationCore/VansNavigationWorld.h"
-#include "../RuntimeCore/VansRuntimePhaseGuard.h"
 #include "../AnimationCore/VansAnimationController.h"
 #include "../AnimationCore/VansAnimationNode.h"
 #include "../AnimationCore/VansPoseMath.h"
@@ -89,6 +88,7 @@ using VansRuntime::Detail::ReadVec3;
 
 struct LuaTransformUserdata
 {
+	VansGraphics::VansScene* scene = nullptr;
 	std::uint32_t transformID = 0;
 	Vans::VansEntityHandle runtimeEntity;
 	Vans::VansComponentHandle runtimeComponent;
@@ -96,12 +96,15 @@ struct LuaTransformUserdata
 
 struct LuaObjectUserdata
 {
+	VansGraphics::VansScene* scene = nullptr;
 	VansScriptObject* object = nullptr;
 	Vans::VansEntityHandle runtimeEntity;
 };
 
 struct LuaComponentUserdata
 {
+	VansGraphics::VansScene* scene = nullptr;
+	Vans::VansEntityHandle runtimeEntity;
 	VansScriptComponent* component = nullptr;
 	Vans::VansComponentHandle runtimeComponent;
 };
@@ -157,11 +160,6 @@ Vans::VansComponentHandle ResolveRuntimeComponentHandle(
 	const VansScriptObject* object,
 	const VansScriptComponent* component);
 Vans::VansEntityHandle ResolveRuntimeEntityHandle(const VansScriptObject* object);
-Vans::VansComponentHandle ResolveRuntimeTransformComponentHandle(
-	const VansScriptObject* object,
-	std::uint32_t transformID);
-VansScriptObject* FindObjectByTransformID(std::uint32_t transformID);
-
 void InvalidateTransformHandle(LuaTransformUserdata* handle)
 {
 	if (!handle)
@@ -173,52 +171,24 @@ void InvalidateTransformHandle(LuaTransformUserdata* handle)
 
 LuaTransformUserdata* CheckTransform(lua_State* L, int index)
 {
-	auto* handle = static_cast<LuaTransformUserdata*>(
-		luaL_checkudata(L, index, "Vans.Transform"));
-	if (!handle || handle->transformID == UINT32_MAX)
-		return handle;
+	auto* handle = static_cast<LuaTransformUserdata*>(luaL_checkudata(L, index, "Vans.Transform"));
 	auto* scene = Scene();
-	auto* runtimeWorld = scene ? scene->GetRuntimeWorld() : nullptr;
-	if (!runtimeWorld)
-	{
+	auto* world = scene && handle->scene == scene ? scene->GetRuntimeWorld() : nullptr;
+	const auto* storage = world ? world->FindStorage<Vans::VansRuntimeTransformComponent>(
+		Vans::VansRuntimeComponentType_Transform) : nullptr;
+	const auto* header = storage ? storage->GetHeader(handle->runtimeComponent) : nullptr;
+	const auto* transform = header ? storage->Get(handle->runtimeComponent) : nullptr;
+	if (!transform || transform->transformStoreId != handle->transformID ||
+		header->owner != handle->runtimeEntity || !world->IsAlive(handle->runtimeEntity))
 		InvalidateTransformHandle(handle);
-		return handle;
-	}
-	if (!handle->runtimeEntity.IsValid() || !runtimeWorld->IsAlive(handle->runtimeEntity) ||
-		!handle->runtimeComponent.IsValid() || !runtimeWorld->GetComponentHeader(handle->runtimeComponent))
-	{
-		VansScriptObject* object = FindObjectByTransformID(handle->transformID);
-		handle->runtimeEntity = ResolveRuntimeEntityHandle(object);
-		handle->runtimeComponent = ResolveRuntimeTransformComponentHandle(object, handle->transformID);
-	}
-	const Vans::VansComponentHeader* header = runtimeWorld->GetComponentHeader(handle->runtimeComponent);
-	if (!handle->runtimeEntity.IsValid() ||
-		!runtimeWorld->IsAlive(handle->runtimeEntity) ||
-		!header ||
-		header->owner != handle->runtimeEntity)
-	{
-		InvalidateTransformHandle(handle);
-	}
 	return handle;
 }
 
 LuaObjectUserdata* CheckObject(lua_State* L, int index)
 {
-	auto* handle = static_cast<LuaObjectUserdata*>(
-		luaL_checkudata(L, index, "Vans.Object"));
-	if (!handle || !handle->object)
-		return handle;
+	auto* handle = static_cast<LuaObjectUserdata*>(luaL_checkudata(L, index, "Vans.Object"));
 	auto* scene = Scene();
-	auto* runtimeWorld = scene ? scene->GetRuntimeWorld() : nullptr;
-	if (!runtimeWorld)
-	{
-		handle->object = nullptr;
-		handle->runtimeEntity = {};
-		return handle;
-	}
-	if (!handle->runtimeEntity.IsValid())
-		handle->runtimeEntity = ResolveRuntimeEntityHandle(handle->object);
-	if (!handle->runtimeEntity.IsValid() || !runtimeWorld->IsAlive(handle->runtimeEntity))
+	if (!scene || handle->scene != scene || scene->FindObjectByEntity(handle->runtimeEntity) != handle->object)
 	{
 		handle->object = nullptr;
 		handle->runtimeEntity = {};
@@ -228,71 +198,15 @@ LuaObjectUserdata* CheckObject(lua_State* L, int index)
 
 LuaComponentUserdata* CheckComponent(lua_State* L, int index)
 {
-	auto* handle = static_cast<LuaComponentUserdata*>(
-		luaL_checkudata(L, index, "Vans.Component"));
-	if (!handle || !handle->component)
-		return handle;
+	auto* handle = static_cast<LuaComponentUserdata*>(luaL_checkudata(L, index, "Vans.Component"));
 	auto* scene = Scene();
-	auto* runtimeWorld = scene ? scene->GetRuntimeWorld() : nullptr;
-	if (!runtimeWorld)
-	{
+	auto* owner = scene && handle->scene == scene ? scene->FindObjectByEntity(handle->runtimeEntity) : nullptr;
+	const auto* header = owner ? scene->GetRuntimeWorld()->GetComponentHeader(handle->runtimeComponent) : nullptr;
+	if (!header || header->owner != handle->runtimeEntity ||
+		std::find(owner->GetComponents().begin(), owner->GetComponents().end(), handle->component) ==
+			owner->GetComponents().end())
 		handle->component = nullptr;
-		return handle;
-	}
-	if (!handle->runtimeComponent.IsValid())
-	{
-		for (auto* object : scene->GetSceneObjects())
-		{
-			if (!object)
-				continue;
-			const auto found = std::find(object->GetComponents().begin(), object->GetComponents().end(), handle->component);
-			if (found != object->GetComponents().end())
-			{
-				handle->runtimeComponent = ResolveRuntimeComponentHandle(object, handle->component);
-				break;
-			}
-		}
-	}
-	if (!handle->runtimeComponent.IsValid() ||
-		!runtimeWorld->GetComponentHeader(handle->runtimeComponent))
-	{
-		handle->component = nullptr;
-	}
 	return handle;
-}
-
-VansScriptObject* ResolveObject(LuaObjectUserdata* handle)
-{
-	if (!handle || !handle->object)
-		return nullptr;
-	auto* scene = Scene();
-	auto* runtimeWorld = scene ? scene->GetRuntimeWorld() : nullptr;
-	if (!runtimeWorld)
-	{
-		handle->object = nullptr;
-		handle->runtimeEntity = {};
-		return nullptr;
-	}
-	if (!handle->runtimeEntity.IsValid())
-		handle->runtimeEntity = ResolveRuntimeEntityHandle(handle->object);
-	if (!handle->runtimeEntity.IsValid() || !runtimeWorld->IsAlive(handle->runtimeEntity))
-	{
-		handle->object = nullptr;
-		handle->runtimeEntity = {};
-		return nullptr;
-	}
-	for (auto* object : scene->GetSceneObjects())
-	{
-		if (object != handle->object)
-			continue;
-		const Vans::VansEntityHandle entity = ResolveRuntimeEntityHandle(object);
-		if (entity == handle->runtimeEntity)
-			return object;
-		break;
-	}
-	handle->object = nullptr;
-	handle->runtimeEntity = {};
-	return nullptr;
 }
 
 Vans::VansEntityHandle ResolveRuntimeEntityHandle(const VansScriptObject* object)
@@ -305,35 +219,6 @@ Vans::VansEntityHandle ResolveRuntimeEntityHandle(const VansScriptObject* object
 		return Vans::VansEntityHandle{};
 	const Vans::VansEntityHandle entity = runtimeWorld->Entities().FindByGuid(object->m_EntityGuid);
 	return runtimeWorld->IsAlive(entity) ? entity : Vans::VansEntityHandle{};
-}
-
-Vans::VansComponentHandle ResolveRuntimeTransformComponentHandle(
-	const VansScriptObject* object,
-	std::uint32_t transformID)
-{
-	auto* scene = Scene();
-	auto* runtimeWorld = scene ? scene->GetRuntimeWorld() : nullptr;
-	if (!runtimeWorld)
-		return Vans::VansComponentHandle{};
-	const Vans::VansEntityHandle entity = ResolveRuntimeEntityHandle(object);
-	if (!entity.IsValid())
-		return Vans::VansComponentHandle{};
-	const auto* storage = runtimeWorld->FindStorage<Vans::VansRuntimeTransformComponent>(
-		Vans::VansRuntimeComponentType_Transform);
-	if (!storage)
-		return Vans::VansComponentHandle{};
-	const auto& headers = storage->Headers();
-	for (const Vans::VansComponentHeader& header : headers)
-	{
-		if (header.owner != entity)
-			continue;
-		const Vans::VansRuntimeTransformComponent* transform = storage->Get(header.self);
-		if (!transform)
-			continue;
-		if (transformID == UINT32_MAX || transform->transformStoreId == transformID)
-			return header.self;
-	}
-	return Vans::VansComponentHandle{};
 }
 
 Vans::VansComponentHandle ResolveRuntimeComponentHandle(
@@ -440,22 +325,24 @@ VansScriptObject* FindObjectByTransformID(std::uint32_t transformID)
 	return nullptr;
 }
 
-void PushTransform(lua_State* L, std::uint32_t transformID)
+void PushTransform(lua_State* L, const VansScriptObject& object, Vans::VansEntityHandle entity)
 {
-	VansScriptObject* object = FindObjectByTransformID(transformID);
-	const Vans::VansEntityHandle runtimeEntity = ResolveRuntimeEntityHandle(object);
-	const Vans::VansComponentHandle runtimeComponent =
-		ResolveRuntimeTransformComponentHandle(object, transformID);
-	if (!runtimeEntity.IsValid() || !runtimeComponent.IsValid())
+	auto* scene = Scene();
+	auto* world = scene ? scene->GetRuntimeWorld() : nullptr;
+	const auto* storage = world ? world->FindStorage<Vans::VansRuntimeTransformComponent>(
+		Vans::VansRuntimeComponentType_Transform) : nullptr;
+	const auto component = storage ? storage->FindFirstOwnedBy(entity) : Vans::VansComponentHandle{};
+	const auto* transform = storage ? storage->Get(component) : nullptr;
+	if (!transform || transform->transformStoreId != object.m_TransformID)
 	{
 		lua_pushnil(L);
 		return;
 	}
-	auto* userdata = static_cast<LuaTransformUserdata*>(
-		lua_newuserdatauv(L, sizeof(LuaTransformUserdata), 0));
-	userdata->transformID = transformID;
-	userdata->runtimeEntity = runtimeEntity;
-	userdata->runtimeComponent = runtimeComponent;
+	auto* userdata = static_cast<LuaTransformUserdata*>(lua_newuserdatauv(L, sizeof(LuaTransformUserdata), 0));
+	userdata->scene = scene;
+	userdata->transformID = object.m_TransformID;
+	userdata->runtimeEntity = entity;
+	userdata->runtimeComponent = component;
 	luaL_getmetatable(L, "Vans.Transform");
 	lua_setmetatable(L, -2);
 }
@@ -469,6 +356,7 @@ void PushObject(lua_State* L, VansScriptObject* object)
 	}
 	auto* userdata = static_cast<LuaObjectUserdata*>(
 		lua_newuserdatauv(L, sizeof(LuaObjectUserdata), 0));
+	userdata->scene = Scene();
 	userdata->object = object;
 	userdata->runtimeEntity = ResolveRuntimeEntityHandle(object);
 	if (!userdata->runtimeEntity.IsValid())
@@ -481,28 +369,10 @@ void PushObject(lua_State* L, VansScriptObject* object)
 	lua_setmetatable(L, -2);
 }
 
-void PushComponent(lua_State* L, VansScriptComponent* component)
+void PushComponent(lua_State* L, const VansScriptObject* owner, VansScriptComponent* component)
 {
-	if (!component)
-	{
-		lua_pushnil(L);
-		return;
-	}
-	Vans::VansComponentHandle runtimeComponent;
-	if (auto* scene = Scene())
-	{
-		for (auto* object : scene->GetSceneObjects())
-		{
-			if (!object)
-				continue;
-			const auto found = std::find(object->GetComponents().begin(), object->GetComponents().end(), component);
-			if (found != object->GetComponents().end())
-			{
-				runtimeComponent = ResolveRuntimeComponentHandle(object, component);
-				break;
-			}
-		}
-	}
+	const auto runtimeComponent = ResolveRuntimeComponentHandle(owner, component);
+
 	if (!runtimeComponent.IsValid())
 	{
 		lua_pushnil(L);
@@ -510,6 +380,8 @@ void PushComponent(lua_State* L, VansScriptComponent* component)
 	}
 	auto* userdata = static_cast<LuaComponentUserdata*>(
 		lua_newuserdatauv(L, sizeof(LuaComponentUserdata), 0));
+	userdata->scene = Scene();
+	userdata->runtimeEntity = Scene()->GetRuntimeWorld()->GetComponentHeader(runtimeComponent)->owner;
 	userdata->component = component;
 	userdata->runtimeComponent = runtimeComponent;
 	luaL_getmetatable(L, "Vans.Component");
@@ -622,39 +494,40 @@ int LuaTransformTranslate(lua_State* L)
 
 int LuaObjectIsValid(lua_State* L)
 {
-	auto* object = ResolveObject(CheckObject(L, 1));
+	auto* object = CheckObject(L, 1)->object;
 	lua_pushboolean(L, object != nullptr);
 	return 1;
 }
 
 int LuaObjectGetName(lua_State* L)
 {
-	auto* object = ResolveObject(CheckObject(L, 1));
+	auto* object = CheckObject(L, 1)->object;
 	lua_pushstring(L, object ? object->m_ObjectName.c_str() : "");
 	return 1;
 }
 
 int LuaObjectGetTransform(lua_State* L)
 {
-	auto* object = ResolveObject(CheckObject(L, 1));
-	if (!object)
-		lua_pushnil(L);
+	auto* handle = CheckObject(L, 1);
+	if (handle->object)
+		PushTransform(L, *handle->object, handle->runtimeEntity);
 	else
-		PushTransform(L, object->m_TransformID);
+		lua_pushnil(L);
+
 	return 1;
 }
 
 int LuaObjectGetTransformID(lua_State* L)
 {
-	auto* object = ResolveObject(CheckObject(L, 1));
+	auto* object = CheckObject(L, 1)->object;
 	lua_pushinteger(L, object ? static_cast<lua_Integer>(object->m_TransformID) : -1);
 	return 1;
 }
 
 int LuaObjectReparentToSocket(lua_State* L)
 {
-	auto* child = ResolveObject(CheckObject(L, 1));
-	auto* owner = ResolveObject(CheckObject(L, 2));
+	auto* child = CheckObject(L, 1)->object;
+	auto* owner = CheckObject(L, 2)->object;
 	const char* animationComponentGuid = luaL_checkstring(L, 3);
 	const char* socketGuid = luaL_checkstring(L, 4);
 	const char* modeText = luaL_checkstring(L, 5);
@@ -686,7 +559,7 @@ int LuaObjectReparentToSocket(lua_State* L)
 
 int LuaObjectDetachFromParent(lua_State* L)
 {
-	auto* child = ResolveObject(CheckObject(L, 1));
+	auto* child = CheckObject(L, 1)->object;
 	auto* scene = Scene();
 	lua_pushboolean(L, child && scene && scene->SetEntityParentReferenceByGuid(
 		child->m_EntityGuid, nullptr, Vans::VansTransformReparentMode::KeepWorld));
@@ -695,8 +568,8 @@ int LuaObjectDetachFromParent(lua_State* L)
 
 int LuaObjectReparentToEntity(lua_State* L)
 {
-	auto* child = ResolveObject(CheckObject(L, 1));
-	auto* owner = ResolveObject(CheckObject(L, 2));
+	auto* child = CheckObject(L, 1)->object;
+	auto* owner = CheckObject(L, 2)->object;
 	auto* scene = Scene();
 	Vans::VansSceneParentReference parent;
 	parent.kind = Vans::VansSceneParentKind::Entity;
@@ -708,8 +581,8 @@ int LuaObjectReparentToEntity(lua_State* L)
 
 int LuaObjectBindToSocketProfile(lua_State* L)
 {
-	auto* child = ResolveObject(CheckObject(L, 1));
-	auto* owner = ResolveObject(CheckObject(L, 2));
+	auto* child = CheckObject(L, 1)->object;
+	auto* owner = CheckObject(L, 2)->object;
 	const char* animationComponentGuid = luaL_checkstring(L, 3);
 	const char* socketGuid = luaL_checkstring(L, 4);
 
@@ -730,14 +603,14 @@ int LuaObjectBindToSocketProfile(lua_State* L)
 
 int LuaObjectGetGuid(lua_State* L)
 {
-	auto* object = ResolveObject(CheckObject(L, 1));
+	auto* object = CheckObject(L, 1)->object;
 	lua_pushstring(L, object ? object->m_EntityGuid.c_str() : "");
 	return 1;
 }
 
 int LuaObjectGetLocalRotation(lua_State* L)
 {
-	auto* object = ResolveObject(CheckObject(L, 1));
+	auto* object = CheckObject(L, 1)->object;
 	auto* scene = Scene();
 	Vans::VansLocalTransform local;
 	if (!object || !scene || !scene->TryGetEntityLocalTransformByGuid(object->m_EntityGuid, local))
@@ -755,7 +628,7 @@ int LuaObjectGetLocalRotation(lua_State* L)
 
 int LuaObjectSetLocalRotation(lua_State* L)
 {
-	auto* object = ResolveObject(CheckObject(L, 1));
+	auto* object = CheckObject(L, 1)->object;
 	const float x = static_cast<float>(luaL_checknumber(L, 2));
 	const float y = static_cast<float>(luaL_checknumber(L, 3));
 	const float z = static_cast<float>(luaL_checknumber(L, 4));
@@ -775,7 +648,7 @@ int LuaObjectSetLocalRotation(lua_State* L)
 
 int LuaObjectGetParent(lua_State* L)
 {
-	auto* object = ResolveObject(CheckObject(L, 1));
+	auto* object = CheckObject(L, 1)->object;
 	auto* scene = Scene();
 	auto* world = scene ? scene->GetRuntimeWorld() : nullptr;
 	const auto* record = object && world ? world->Entities().Get(world->Entities().FindByGuid(object->m_EntityGuid)) : nullptr;
@@ -797,36 +670,36 @@ int LuaFindEntity(lua_State* L)
 
 int LuaObjectGetComponentCount(lua_State* L)
 {
-	auto* object = ResolveObject(CheckObject(L, 1));
+	auto* object = CheckObject(L, 1)->object;
 	lua_pushinteger(L, static_cast<lua_Integer>(CountRuntimeBackedComponents(object)));
 	return 1;
 }
 
 int LuaObjectGetComponentByIndex(lua_State* L)
 {
-	auto* object = ResolveObject(CheckObject(L, 1));
+	auto* object = CheckObject(L, 1)->object;
 	const lua_Integer index = luaL_checkinteger(L, 2);
 	if (!object || index < 0)
 	{
 		lua_pushnil(L);
 		return 1;
 	}
-	PushComponent(L, GetRuntimeBackedComponentByIndex(object, static_cast<std::size_t>(index)));
+	PushComponent(L, object, GetRuntimeBackedComponentByIndex(object, static_cast<std::size_t>(index)));
 	return 1;
 }
 
 template<typename T>
 int PushObjectComponent(lua_State* L)
 {
-	auto* object = ResolveObject(CheckObject(L, 1));
-	PushComponent(L, FindRuntimeBackedComponent<T>(object));
+	auto* object = CheckObject(L, 1)->object;
+	PushComponent(L, object, FindRuntimeBackedComponent<T>(object));
 	return 1;
 }
 
 int LuaObjectDestroy(lua_State* L)
 {
 	auto* handle = CheckObject(L, 1);
-	auto* object = ResolveObject(handle);
+	auto* object = handle->object;
 	auto* scene = Scene();
 	const bool queued = scene && object && scene->QueueDestroyEntity(object);
 	if (queued)
@@ -841,14 +714,8 @@ int LuaObjectDestroy(lua_State* L)
 int LuaComponentIsValid(lua_State* L)
 {
 	auto* handle = CheckComponent(L, 1);
-	bool valid = handle && handle->component != nullptr;
-	if (valid && handle->runtimeComponent.IsValid())
-	{
-		auto* scene = Scene();
-		auto* runtimeWorld = scene ? scene->GetRuntimeWorld() : nullptr;
-		valid = runtimeWorld && runtimeWorld->GetComponentHeader(handle->runtimeComponent) != nullptr;
-	}
-	lua_pushboolean(L, valid);
+	lua_pushboolean(L, handle->component != nullptr);
+
 	return 1;
 }
 
@@ -890,13 +757,6 @@ int LuaComponentSetEnabled(lua_State* L)
 	else
 	{
 		component->SetEnabled(enabled);
-		if (scene &&
-			handle->runtimeComponent.IsValid() &&
-			handle->runtimeComponent.typeId == Vans::VansRuntimeComponentType_Script)
-		{
-			if (auto* luaComponent = dynamic_cast<VansLuaScriptComponent*>(component))
-				scene->SyncRuntimeScriptComponentFromFacade(component->m_ComponentGuid, *luaComponent);
-		}
 	}
 	return 0;
 }
@@ -3361,12 +3221,12 @@ int LuaSelfGetTransform(lua_State* L)
 	lua_getfield(L, 1, "__owner");
 	if (!lua_isuserdata(L, -1))
 		return 1;
-	auto* object = ResolveObject(CheckObject(L, -1));
-	lua_pop(L, 1);
-	if (!object)
-		lua_pushnil(L);
+	auto* owner = CheckObject(L, -1);
+	if (owner->object)
+		PushTransform(L, *owner->object, owner->runtimeEntity);
 	else
-		PushTransform(L, object->m_TransformID);
+		lua_pushnil(L);
+
 	return 1;
 }
 
@@ -3380,9 +3240,9 @@ int LuaSelfGetOwnerComponent(lua_State* L)
 		lua_pushnil(L);
 		return 1;
 	}
-	auto* object = ResolveObject(CheckObject(L, -1));
+	auto* object = CheckObject(L, -1)->object;
 	lua_pop(L, 1);
-	PushComponent(L, FindRuntimeBackedComponent<T>(object));
+	PushComponent(L, object, FindRuntimeBackedComponent<T>(object));
 	return 1;
 }
 
@@ -4134,7 +3994,7 @@ bool PushResolvedObjectReference(lua_State* L, const VansScriptSerializedObjectR
 		return true;
 	}
 
-	PushComponent(L, FindComponentByReference(object, reference));
+	PushComponent(L, object, FindComponentByReference(object, reference));
 	return true;
 }
 
@@ -4613,8 +4473,8 @@ bool VansScriptParticleComponent::LoadAssetGuid(const std::string& assetGuidText
 
 VansLuaScriptComponent::~VansLuaScriptComponent()
 {
-	Teardown();
-	m_State = VansLuaScriptState::Destroyed;
+	if (m_State != VansLuaScriptState::Destroyed)
+		Teardown();
 }
 
 void VansLuaScriptComponent::CacheCallback(lua_State* L, const char* name, int& ref)
@@ -4650,15 +4510,16 @@ void VansLuaScriptComponent::EnterFaultedState(const char* phase, const std::str
 {
 	VansRuntime::VansLuaNavigationBridge::CancelOwner(m_ComponentGuid);
 	m_IsValid = false;
-	m_Enabled = false;
+	MirrorRuntimeEnabledState(false, false);
 	m_State = VansLuaScriptState::Faulted;
+	PublishState();
 	VANS_LOG_ERROR("[LuaScript] Faulted " << m_ScriptPath << "::" << m_EntryName << " during " << phase << ": " << error);
 }
 
-bool VansLuaScriptComponent::Instantiate()
+bool VansLuaScriptComponent::Instantiate(VansLuaEntryChunk* previous)
 {
-	if (m_State == VansLuaScriptState::Destroyed)
-		return false;
+	if (m_State != VansLuaScriptState::Unloaded)
+		return m_IsValid;
 
 	auto* context = VansScriptContext::GetInstance();
 	lua_State* L = context ? context->GetLuaState() : nullptr;
@@ -4671,7 +4532,7 @@ bool VansLuaScriptComponent::Instantiate()
 	m_State = VansLuaScriptState::Loading;
 	m_IsValid = false;
 	std::filesystem::path absPath = ResolveScriptPath(m_ScriptPath);
-	if (VansLoadLuaFile(L, absPath) != LUA_OK)
+	if (VansLoadLuaFile(L, absPath, previous) != LUA_OK)
 	{
 		std::string error = lua_tostring(L, -1) ? lua_tostring(L, -1) : "load failed";
 		lua_pop(L, 1);
@@ -4750,24 +4611,43 @@ bool VansLuaScriptComponent::Instantiate()
 	m_IsValid = true;
 	m_State = VansLuaScriptState::Disabled;
 	if (m_EnableRequested)
-		SetEnabled(true);
-	return true;
+		VansScriptComponent::SetEnabled(true);
+	if (m_State == VansLuaScriptState::Disabled)
+		PublishState();
+	return m_IsValid;
+}
+
+void VansLuaScriptComponent::PublishState()
+{
+	auto* context = VansScriptContext::GetInstance();
+	if (!context || !context->m_ScriptIndices.count(this))
+		return;
+	context->m_FrameScriptsDirty = true;
+	if (auto* scene = context->GetScene())
+		scene->SyncRuntimeScriptComponentFromFacade(m_ComponentGuid, *this);
+}
+
+void VansLuaScriptComponent::SetEnabled(bool enabled)
+{
+	if (m_State == VansLuaScriptState::Destroyed || m_EnableRequested == enabled)
+		return;
+	m_EnableRequested = enabled;
+	const bool wasActive = IsEffectivelyEnabled();
+	if (m_IsValid)
+		VansScriptComponent::SetEnabled(enabled);
+	// An inactive parent masks changes to the requested state.
+	if (wasActive == IsEffectivelyEnabled())
+		PublishState();
 }
 
 void VansLuaScriptComponent::Enable()
 {
-	m_EnableRequested = true;
-	if (m_IsValid && m_State != VansLuaScriptState::Faulted && !m_Enabled)
-		SetEnabled(true);
+	SetEnabled(true);
 }
 
 void VansLuaScriptComponent::Disable()
 {
-	m_EnableRequested = false;
-	if (m_Enabled)
-		SetEnabled(false);
-	else if (m_State != VansLuaScriptState::Faulted && m_State != VansLuaScriptState::Destroyed)
-		m_State = VansLuaScriptState::Disabled;
+	SetEnabled(false);
 }
 
 template<class... Push>
@@ -4789,17 +4669,29 @@ void VansLuaScriptComponent::OnEnable()
 {
 	if (!m_IsValid) return;
 	m_State = VansLuaScriptState::Active;
-	if (!m_HasStarted && !InvokeCallback(m_OnStartRef, "on_start")) return;
-	m_HasStarted = true;
-	if (m_OnEnableRef != LUA_NOREF && InvokeCallback(m_OnEnableRef, "on_enable"))
-		m_State = VansLuaScriptState::Active;
+	if (!m_HasStarted)
+	{
+		m_HasStarted = true;
+		if (!InvokeCallback(m_OnStartRef, "on_start"))
+		{
+			m_HasStarted = false;
+			PublishState();
+			return;
+		}
+	}
+	if (IsEffectivelyEnabled() && InvokeCallback(m_OnEnableRef, "on_enable") && IsEffectivelyEnabled())
+		PublishState();
 }
 
 void VansLuaScriptComponent::OnDisable()
 {
-	Vans::VansRuntimePhaseGuard navigationCleanup([this]() { VansRuntime::VansLuaNavigationBridge::CancelOwner(m_ComponentGuid); });
-	if (m_IsValid && InvokeCallback(m_OnDisableRef, "on_disable"))
-		m_State = VansLuaScriptState::Disabled;
+	if (!m_IsValid) return;
+	m_State = VansLuaScriptState::Disabled;
+	if (InvokeCallback(m_OnDisableRef, "on_disable") && m_State == VansLuaScriptState::Disabled)
+	{
+		VansRuntime::VansLuaNavigationBridge::CancelOwner(m_ComponentGuid);
+		PublishState();
+	}
 }
 
 void VansLuaScriptComponent::CallUpdate(float deltaTime)
@@ -4819,32 +4711,36 @@ void VansLuaScriptComponent::CallUpdate(float deltaTime)
 		EnterFaultedState("update", error);
 }
 
-void VansLuaScriptComponent::Teardown()
+void VansLuaScriptComponent::ReleaseInstance()
 {
-	VansRuntime::VansLuaNavigationBridge::CancelOwner(m_ComponentGuid);
-	if (m_State == VansLuaScriptState::Destroyed)
+	if (m_State == VansLuaScriptState::Unloaded || m_State == VansLuaScriptState::Destroyed)
 		return;
-	// Teardown is the last point at which the Lua VM is guaranteed to exist.
-	// Drive the normal effective-disable transition before releasing callback
-	// references so later scene-object destruction cannot call into a closed VM.
-	if (IsEffectivelyEnabled())
-		SetEnabled(false);
+	// Disable while the old VM and its plugins are still live. Reload keeps the
+	// requested flag and the registration, but never retains a Lua reference.
+	// Publish the terminal move before on_disable can unsubscribe the traversal.
+	// Ordinary disable still cancels any work left by the callback.
+	VansRuntime::VansLuaNavigationBridge::CancelOwner(m_ComponentGuid);
+	VansScriptComponent::SetEnabled(false);
 	if (auto* context = VansScriptContext::GetInstance())
-	{
-		context->UnregisterScriptComponent(this);
 		if (auto* L = context->GetLuaState())
 			ReleaseLuaRefs(L);
-	}
 	m_IsValid = false;
-	m_EnableRequested = false;
-	m_Enabled = false;
 	m_HasStarted = false;
+	MirrorRuntimeEnabledState(false, false);
 	m_State = VansLuaScriptState::Unloaded;
+}
+
+void VansLuaScriptComponent::Teardown()
+{
+	if (auto* context = VansScriptContext::GetInstance())
+		context->UnregisterScriptComponent(this);
+	ReleaseInstance();
 }
 
 void VansLuaScriptComponent::OnDestroy()
 {
 	Teardown();
+	m_State = VansLuaScriptState::Destroyed;
 }
 
 void VansLuaScriptComponent::CallOnMovementUpdated(const VansEngine::VansCharacterMovementUpdatedEvent& event)
@@ -5439,14 +5335,15 @@ void VansScriptContext::ShutdownLua()
 
 void VansScriptContext::ClearTrackedModules()
 {
-	std::vector<VansLuaScriptComponent*> components;
-	components.reserve(m_ScheduledScripts.size());
-	for (const auto& scheduled : m_ScheduledScripts)
-		if (scheduled.component) components.push_back(scheduled.component);
-	for (auto* component : components)
-		component->Teardown();
+	// Teardown leaves a vacant slot, so callbacks cannot invalidate later entries.
+	for (std::size_t i = 0; i < m_ScheduledScripts.size(); ++i)
+		if (auto* component = m_ScheduledScripts[i].component)
+			component->Teardown();
 	m_ScheduledScripts.clear();
+	m_ScriptIndices.clear();
+	m_FrameScripts.clear();
 	m_EventSubscribers.clear();
+
 	StopRuntimePlugins();
 	// 全部脚本退出后释放光标，不依赖用户回调成功执行。
 	Vans::VansInputManager::Get().SetCursorMode(Vans::VansCursorMode::Visible);
@@ -5454,31 +5351,25 @@ void VansScriptContext::ClearTrackedModules()
 
 void VansScriptContext::ReloadAllLuaScripts()
 {
-	// Teardown unregisters each component, invalidating the live schedule.
-	const auto previous = m_ScheduledScripts;
-	for (const auto& scheduled : previous)
-		if (scheduled.component) scheduled.component->Teardown();
+	const auto count = m_ScheduledScripts.size();
+	for (std::size_t i = 0; i < count; ++i)
+		if (auto* component = m_ScheduledScripts[i].component)
+			component->ReleaseInstance();
 
 	const bool restartPlugins = m_Plugins.Active();
 	StopRuntimePlugins();
 	RefreshActiveProjectRoot();
 	InstallLuaSearchPath(true);
-	for (const auto& scheduled : previous)
-		RegisterScriptComponent(scheduled.owner, scheduled.component);
 	std::string pluginError;
 	if (restartPlugins && !StartRuntimePlugins(pluginError))
 	{
 		VANS_LOG_ERROR("[Plugins] " << pluginError);
 		return;
 	}
-	for (const auto& scheduled : previous)
-	{
-		if (!scheduled.component) continue;
-		scheduled.component->Instantiate();
-		scheduled.component->Enable();
-		if (m_Scene && !scheduled.componentGuid.empty())
-			m_Scene->SyncRuntimeScriptComponentFromFacade(scheduled.componentGuid, *scheduled.component);
-	}
+	VansLuaEntryChunk previous;
+	for (std::size_t i = 0; i < count; ++i)
+		if (auto* component = m_ScheduledScripts[i].component)
+			component->Instantiate(count > 1 ? &previous : nullptr);
 }
 
 void VansScriptContext::SetScene(VansGraphics::VansScene* scene)
@@ -5496,50 +5387,46 @@ void VansScriptContext::AttachSceneWithoutRebuild(VansGraphics::VansScene* scene
 bool VansScriptContext::RegisterScriptComponent(VansScriptObject* owner, VansLuaScriptComponent* component)
 {
 	if (!owner || !component) return false;
-	auto existing = std::find_if(m_ScheduledScripts.begin(), m_ScheduledScripts.end(),
-		[component](const ScheduledScript& scheduled) { return scheduled.component == component; });
-	if (existing != m_ScheduledScripts.end())
+	if (!m_ScriptIndices.emplace(component, m_ScheduledScripts.size()).second)
 		return true;
-	const bool cameraScript = owner->GetComponent<VansScriptCameraComponent>() != nullptr;
-	ScheduledScript scheduled;
+	component->m_OwnerObject = owner;
+	auto& scheduled = m_ScheduledScripts.emplace_back();
 	scheduled.owner = owner;
 	scheduled.component = component;
-	scheduled.entityGuid = owner->m_EntityGuid;
-	scheduled.componentGuid = component->m_ComponentGuid;
-	scheduled.cameraScript = cameraScript;
-	// Late-bound scripts can register before their runtime entity is published.
+	scheduled.transformID = owner->m_TransformID;
+	scheduled.cameraScript = owner->GetComponent<VansScriptCameraComponent>() != nullptr;
 	ResolveRuntimeHandles(scheduled);
-	m_ScheduledScripts.push_back(std::move(scheduled));
-	m_EventSubscribers[owner->m_TransformID].push_back(m_ScheduledScripts.back());
+	m_EventSubscribers[scheduled.transformID].push_back(component);
+	m_FrameScriptsDirty = true;
+	if (component->m_State != VansLuaScriptState::Unloaded)
+		component->PublishState();
 	return true;
 }
 
 void VansScriptContext::UnregisterScriptComponent(VansLuaScriptComponent* component)
 {
-	if (!component) return;
-	m_ScheduledScripts.erase(
-		std::remove_if(m_ScheduledScripts.begin(), m_ScheduledScripts.end(),
-			[component](const ScheduledScript& scheduled) { return scheduled.component == component; }),
-		m_ScheduledScripts.end());
-	for (auto it = m_EventSubscribers.begin(); it != m_EventSubscribers.end();)
+	const auto found = m_ScriptIndices.find(component);
+	if (found == m_ScriptIndices.end()) return;
+	auto& scheduled = m_ScheduledScripts[found->second];
+	auto it = m_EventSubscribers.find(scheduled.transformID);
+	if (it != m_EventSubscribers.end())
 	{
 		auto& subscribers = it->second;
-		subscribers.erase(
-			std::remove_if(subscribers.begin(), subscribers.end(),
-				[component](const ScriptBinding& subscriber)
-				{
-					return subscriber.component == component;
-				}),
-			subscribers.end());
-		if (subscribers.empty()) it = m_EventSubscribers.erase(it);
-		else ++it;
+		subscribers.erase(std::remove(subscribers.begin(), subscribers.end(), component), subscribers.end());
+		if (subscribers.empty()) m_EventSubscribers.erase(it);
 	}
+	scheduled = {};
+	m_ScriptIndices.erase(found);
+	m_FrameScriptsDirty = true;
 }
 
 void VansScriptContext::RebuildScriptSchedule()
 {
 	m_ScheduledScripts.clear();
+	m_ScriptIndices.clear();
+	m_FrameScripts.clear();
 	m_EventSubscribers.clear();
+
 	if (!m_Scene) return;
 	for (auto* owner : m_Scene->GetSceneObjects())
 	{
@@ -5550,32 +5437,49 @@ void VansScriptContext::RebuildScriptSchedule()
 	}
 }
 
-bool VansScriptContext::ResolveRuntimeHandles(ScriptBinding& subscriber) const
+bool VansScriptContext::ResolveRuntimeHandles(ScheduledScript& script) const
 {
-	if (!m_Scene)
-		return true;
-	auto* runtimeWorld = m_Scene->GetRuntimeWorld();
-	if (!runtimeWorld)
-		return true;
-
-	if ((!subscriber.runtimeEntity.IsValid() || !runtimeWorld->IsAlive(subscriber.runtimeEntity)) &&
-		!subscriber.entityGuid.empty())
-	{
-		subscriber.runtimeEntity = runtimeWorld->Entities().FindByGuid(subscriber.entityGuid);
-	}
-	if (!subscriber.runtimeEntity.IsValid() || !runtimeWorld->IsAlive(subscriber.runtimeEntity))
+	auto* world = m_Scene ? m_Scene->GetRuntimeWorld() : nullptr;
+	if (!world) return true;
+	// A script can register during assembly before publication. Once bound, a
+	// stale handle must never acquire another instance with the same GUID.
+	if (!script.runtimeEntity.IsValid())
+		script.runtimeEntity = world->Entities().FindByGuid(script.owner->m_EntityGuid);
+	if (!world->IsAlive(script.runtimeEntity))
 		return false;
+	if (!script.runtimeComponent.IsValid())
+		script.runtimeComponent = world->FindComponentByGuid(
+			script.component->m_ComponentGuid, Vans::VansRuntimeComponentType_Script);
+	const auto* header = world->GetComponentHeader(script.runtimeComponent);
+	return header && header->owner == script.runtimeEntity;
+}
 
-	if ((!subscriber.runtimeComponent.IsValid() ||
-		!runtimeWorld->GetComponentHeader(subscriber.runtimeComponent)) &&
-		!subscriber.componentGuid.empty())
+void VansScriptContext::RebuildFrameScripts()
+{
+	// Registration order is also callback order. Compact only between phases.
+	m_FrameScriptsDirty = false;
+	m_FrameScripts.clear();
+	std::size_t next = 0;
+	for (auto& script : m_ScheduledScripts)
 	{
-		subscriber.runtimeComponent = runtimeWorld->FindComponentByGuid(
-			subscriber.componentGuid,
-			Vans::VansRuntimeComponentType_Script);
+		auto* component = script.component;
+		if (!component) continue;
+		if (&script != &m_ScheduledScripts[next])
+		{
+			m_ScheduledScripts[next] = script;
+			m_ScriptIndices.at(component) = next;
+		}
+		const auto state = component->m_State;
+		const bool pending = state == VansLuaScriptState::Unloaded &&
+			!component->m_ScriptPath.empty() && !component->m_EntryName.empty();
+		// Earlier callbacks can enable an existing Update later in this same phase.
+		if (pending || (component->m_IsValid &&
+			(component->m_UpdateRef != LUA_NOREF ||
+			 VansRuntime::VansLuaNavigationBridge::HasSubscriptions(m_LuaState, component->m_ComponentGuid))))
+			m_FrameScripts.push_back(next);
+		++next;
 	}
-	return subscriber.runtimeComponent.IsValid() &&
-		runtimeWorld->GetComponentHeader(subscriber.runtimeComponent) != nullptr;
+	m_ScheduledScripts.resize(next);
 }
 
 void VansScriptContext::VansScriptUpdate()
@@ -5610,27 +5514,24 @@ void VansScriptContext::UpdateScriptComponents(bool cameraScriptsOnly, bool skip
 {
 	if (!m_Scene) return;
 	const float deltaTime = static_cast<float>(VansGraphics::VansTimer::GetDeltaTime());
-	for (ScheduledScript& scheduled : m_ScheduledScripts)
+	if (m_FrameScriptsDirty) RebuildFrameScripts();
+	VansLuaEntryChunk previous;
+	for (std::size_t index : m_FrameScripts)
 	{
+		auto& scheduled = m_ScheduledScripts[index];
 		if (cameraScriptsOnly && !scheduled.cameraScript) continue;
 		if (skipCameraScripts && scheduled.cameraScript) continue;
 		auto* component = scheduled.component;
-		if (!component) continue;
-		if (!ResolveRuntimeHandles(scheduled))
+		if (!component || (component->m_State != VansLuaScriptState::Unloaded &&
+			component->m_State != VansLuaScriptState::Active) || !ResolveRuntimeHandles(scheduled))
 			continue;
-		if (component->m_State == VansLuaScriptState::Unloaded &&
-			!component->m_ScriptPath.empty() &&
-			!component->m_EntryName.empty())
+		if (component->m_State == VansLuaScriptState::Unloaded)
 		{
-			component->m_OwnerObject = scheduled.owner;
-			component->Instantiate();
-			component->Enable();
-			if (!scheduled.componentGuid.empty())
-				m_Scene->SyncRuntimeScriptComponentFromFacade(scheduled.componentGuid, *component);
+			component->Instantiate(m_FrameScripts.size() > 1 ? &previous : nullptr);
+			// Loading can append or unregister scripts. Reacquire by slot.
+			if (m_ScheduledScripts[index].component != component) continue;
 		}
 		component->CallUpdate(deltaTime);
-		if (!scheduled.componentGuid.empty())
-			m_Scene->SyncRuntimeScriptComponentFromFacade(scheduled.componentGuid, *component);
 	}
 }
 
@@ -5669,15 +5570,14 @@ void VansScriptContext::DispatchToEntityScripts(std::uint32_t transformID,
 	auto it = m_EventSubscribers.find(transformID);
 	if (it == m_EventSubscribers.end()) return;
 	// Callbacks may register scripts and invalidate the source vector.
-	auto subscribers = it->second;
-	for (auto& subscriber : subscribers)
+	const auto subscribers = it->second;
+	for (auto* component : subscribers)
 	{
-		const auto current = m_EventSubscribers.find(transformID);
-		if (current == m_EventSubscribers.end()) break;
-		const bool registered = std::any_of(current->second.begin(), current->second.end(),
-			[&](const ScriptBinding& value) { return value.component == subscriber.component; });
-		if (registered && subscriber.component && ResolveRuntimeHandles(subscriber))
-			callback(*subscriber.component);
+		const auto current = m_ScriptIndices.find(component);
+		if (current == m_ScriptIndices.end()) continue;
+		auto& script = m_ScheduledScripts[current->second];
+		if (script.transformID == transformID && ResolveRuntimeHandles(script))
+			callback(*component);
 	}
 }
 

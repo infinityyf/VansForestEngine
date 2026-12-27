@@ -1,7 +1,7 @@
 
 #include "../Common/CameraData.glsl"
 #include "../Atmosphere/AtmosphereCommon.glsl"
-#include "../Atmosphere/AtmosphereMediaComposition.glsl"
+#include "../Particle/ParticleMedia.glsl"
 
 // ── 从顶点着色器接收 ─────────────────────────────────────────────────────
 layout(location = 0) in vec4 fragColor;

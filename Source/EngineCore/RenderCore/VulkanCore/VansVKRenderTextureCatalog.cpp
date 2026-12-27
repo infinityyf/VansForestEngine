@@ -1,4 +1,5 @@
 #include "VansVKDevice.h"
+#include "../PathTracingCore/VansPathTracer.h"
 #include "../VansScene.h"
 #include "../VansRenderNode.h"
 #include "../VansMaterial.h"
@@ -58,7 +59,51 @@ void VansVKDevice::RefreshRuntimeRenderTextureCatalog(bool publishBrowserMetadat
     }
 #ifndef FOREST_SHIPPING
     using Group = VansRenderTextureDiagnosticGroup;
-    if (diagnosticGroups)
+    if (m_PathTracer && m_PathTracer->Statistics().accumulatedSamples)
+    {
+        const auto views = m_PathTracer->GetDiagnosticViews();
+        const auto addPT = [&](const char* key, const char* name, VansVKImage* image, Group group = Group::RenderDebug) {
+            if (!image || !image->GetImage()) return;
+            Source source{key,name,"path_tracing","Path Tracing",{image}};
+            source.diagnosticGroup = group;
+            source.displayOpaque = true;
+            source.displayOrder = static_cast<std::uint32_t>(sources.size());
+            sources.push_back(std::move(source));
+        };
+        addPT("pt.normalDepth",u8"世界法线",&views.normalDepth,Group::GBuffer);
+        addPT("pt.distance",u8"主射线距离 · 0–50 m",&views.normalDepth,Group::GBuffer);
+        addPT("pt.albedoRoughness",u8"表面底色",&views.albedoRoughness,Group::GBuffer);
+        addPT("pt.roughness",u8"粗糙度",&views.albedoRoughness,Group::GBuffer);
+        addPT("pt.motion",u8"RELAX 运动 · 上帧 UV − 本帧 UV",views.motion,Group::GBuffer);
+        addPT("pt.direct",u8"表面直接光 · 降噪前",views.direct);
+        addPT("pt.indirect",u8"表面间接光 · 降噪前",views.indirect);
+        addPT("pt.fog",u8"相机段体积光 · 滤波后",views.cameraFog);
+        addPT("pt.diffuse",u8"RELAX 输入 · 漫反射（去材质）",views.split[0]);
+        addPT("pt.specular",u8"RELAX 输入 · 镜面（去材质）",views.split[1]);
+        addPT("pt.relaxDiffuse",u8"RELAX 输出 · 漫反射（去材质）",views.split[2]);
+        addPT("pt.relaxSpecular",u8"RELAX 输出 · 镜面（去材质）",views.split[3]);
+        if (m_PathTracingConfig.RequestsRR())
+        {
+            const auto rr = m_PathTracer->GetReconstructionGuides();
+            addPT("pt.rrDiffuse",u8"RR 漫反射反照率",&rr.diffuse);
+            addPT("pt.rrSpecular",u8"RR 镜面反照率",&rr.specular);
+            addPT("pt.rrNormal",u8"RR 世界法线",&rr.normalRoughness);
+            addPT("pt.rrHit",u8"RR 反射命中距离 · 0–50 m",&rr.hitDistance);
+        }
+        if (auto* passes = VansRenderPassManager::GetInstance())
+            addPT("pt.color",u8"PT 场景色 · 内部分辨率",&passes->GetColor());
+        if (m_DLSSEnabled)
+            addPT("pt.reconstructed",m_PathTracingConfig.RequestsRR() ? u8"DLSS RR 重建" : u8"DLSS SR 重建",&m_UpscalerOutputImage);
+        if (Detail::IsFramePassEnabled(m_CurrentFramePlan, VansRenderPassNames::ExposureBloom))
+        {
+            const auto& post = m_CurrentRenderSceneSnapshot.postProcess;
+            if (post.enableAutoExposure)
+                addPT("pt.luminance",u8"自动曝光 · 亮度",m_Exposure.Images().luminance);
+            if (post.enableBloom)
+                addPT("pt.bloom",u8"泛光",m_Bloom.Images()[static_cast<std::size_t>(VansVKBloom::Target::Result)].image);
+        }
+    }
+    if (diagnosticGroups && !m_PathTracer)
     {
         const auto requested = [diagnosticGroups](Group group)
         {

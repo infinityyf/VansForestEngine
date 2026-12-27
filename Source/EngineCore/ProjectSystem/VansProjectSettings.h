@@ -85,6 +85,8 @@ namespace Vans
 		const VansProjectCloudShadowQualitySettings& GetCloudShadowQualitySettings() const { return m_Render.cloudShadow; }
 		const VansProjectTransparencySettings& GetTransparencySettings() const { return m_Render.transparency; }
 		bool SetTransparencySettings(const VansProjectTransparencySettings& settings, std::string& error);
+        const VansGraphics::VansPathTracingConfig& GetPathTracingConfig() const { return m_Render.pathTracing; }
+        bool SetPathTracingConfig(const VansGraphics::VansPathTracingConfig& config, std::string& error);
 		bool SetRenderOutputSettings(
 			const VansProjectRenderOutputSettings& settings,
 			std::string* error = nullptr);

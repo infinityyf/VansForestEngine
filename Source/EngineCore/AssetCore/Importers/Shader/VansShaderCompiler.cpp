@@ -78,6 +78,19 @@ namespace Vans
 			return std::find(ProgramStages.begin(), ProgramStages.end(), stage) != ProgramStages.end();
 		}
 
+		std::string SourceStage(const std::filesystem::path& path)
+		{
+			return LowerExtension(path) == "hlsl" ? LowerExtension(path.stem()) : LowerExtension(path);
+		}
+
+		std::wstring HlslProfile(std::string_view stage)
+		{
+			const auto prefix = stage == "comp" ? L"cs" : stage == "vert" ? L"vs" :
+				stage == "frag" ? L"ps" : stage == "geom" ? L"gs" :
+				stage == "tesc" ? L"hs" : stage == "tese" ? L"ds" : L"lib";
+			return std::wstring(prefix) + L"_6_6";
+		}
+
 		std::wstring QuoteArgument(const std::filesystem::path& path)
 		{
 			return L"\"" + path.wstring() + L"\"";
@@ -143,7 +156,7 @@ namespace Vans
 			if (!created)
 			{
 				CloseHandle(logHandle);
-				diagnostic = "Failed to start glslangValidator (Win32 error " + std::to_string(GetLastError()) + ")";
+				diagnostic = "Failed to start shader compiler (Win32 error " + std::to_string(GetLastError()) + ")";
 				return false;
 			}
 
@@ -152,7 +165,7 @@ namespace Vans
 			{
 				TerminateProcess(process.hProcess, ERROR_TIMEOUT);
 				WaitForSingleObject(process.hProcess, INFINITE);
-				diagnostic = "glslangValidator timed out";
+				diagnostic = "Shader compiler timed out";
 			}
 
 			exitCode = ERROR_GEN_FAILURE;
@@ -297,27 +310,54 @@ namespace Vans
 			return true;
 		}
 
-		std::shared_ptr<const VansShaderCompilerExecutable> BindCompiler(std::string& diagnostic)
+		std::shared_ptr<const VansShaderCompilerExecutable> BindCompiler(bool hlsl, std::string& diagnostic)
 		{
 			static std::mutex mutex;
-			static std::wstring lastPathEnvironment;
-			static std::filesystem::path compilerPath;
-			static VansFileFingerprint verified;
+			struct Binding
+			{
+				std::wstring environment;
+				std::wstring vulkanSdk;
+				std::filesystem::path path;
+				VansFileFingerprint verified;
+			};
+			static std::array<Binding, 2> bindings;
 			std::lock_guard<std::mutex> lock(mutex);
+			auto& binding = bindings[hlsl ? 1 : 0];
+			auto& lastPathEnvironment = binding.environment;
+			auto& compilerPath = binding.path;
+			auto& verified = binding.verified;
+			const wchar_t* compilerName = hlsl ? L"dxc.exe" : L"glslangValidator.exe";
 			const wchar_t* environment = _wgetenv(L"PATH");
 			const std::wstring_view pathEnvironment = environment ? environment : L"";
-			if (compilerPath.empty() || pathEnvironment != lastPathEnvironment)
+			const wchar_t* sdk = hlsl ? _wgetenv(L"VULKAN_SDK") : nullptr;
+			const std::wstring_view sdkRoot = sdk ? sdk : L"";
+			if (compilerPath.empty() || pathEnvironment != lastPathEnvironment || sdkRoot != binding.vulkanSdk)
 			{
-				std::array<wchar_t, 32768> resolved{};
-				const DWORD length = SearchPathW(nullptr, L"glslangValidator.exe", nullptr,
-					static_cast<DWORD>(resolved.size()), resolved.data(), nullptr);
-				if (length == 0 || length >= resolved.size())
+				// The Windows SDK's DXC can advertise -spirv without a SPIR-V backend.
+				// Prefer the Vulkan SDK for HLSL even inside a Visual Studio developer shell.
+				std::filesystem::path candidate;
+				if (!sdkRoot.empty())
 				{
-					diagnostic = "Cannot resolve glslangValidator.exe";
-					return {};
+					const auto bundled = std::filesystem::path(sdkRoot) / L"Bin" / compilerName;
+					std::error_code ec;
+					if (bundled.is_absolute() && std::filesystem::is_regular_file(bundled, ec))
+						candidate = bundled;
 				}
-				compilerPath = NormalizePath(std::filesystem::path(resolved.data()));
+				if (candidate.empty())
+				{
+					std::array<wchar_t, 32768> resolved{};
+					const DWORD length = SearchPathW(nullptr, compilerName, nullptr,
+						static_cast<DWORD>(resolved.size()), resolved.data(), nullptr);
+					if (length == 0 || length >= resolved.size())
+					{
+						diagnostic = hlsl ? "Cannot resolve dxc.exe" : "Cannot resolve glslangValidator.exe";
+						return {};
+					}
+					candidate = resolved.data();
+				}
+				compilerPath = NormalizePath(candidate);
 				lastPathEnvironment.assign(pathEnvironment);
+				binding.vulkanSdk.assign(sdkRoot);
 				verified = {};
 			}
 
@@ -328,7 +368,7 @@ namespace Vans
 				nullptr, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, nullptr);
 			if (executable->lease == INVALID_HANDLE_VALUE)
 			{
-				diagnostic = "Cannot open glslangValidator.exe: " + compilerPath.u8string();
+				diagnostic = "Cannot open shader compiler: " + compilerPath.u8string();
 				compilerPath.clear();
 				return {};
 			}
@@ -365,7 +405,7 @@ namespace Vans
 			for (fs::directory_iterator it(folder, ec), end; !ec && it != end; it.increment(ec))
 			{
 				if (!it->is_regular_file(ec)) continue;
-				const auto stage = LowerExtension(it->path());
+				const auto stage = SourceStage(it->path());
 				if (IsSupportedStage(stage)) candidates[stage].push_back(it->path());
 			}
 			if (ec)
@@ -378,7 +418,7 @@ namespace Vans
 		{
 			for (const auto& file : explicitFiles)
 			{
-				const auto stage = LowerExtension(file);
+				const auto stage = SourceStage(file);
 				if (!IsSupportedStage(stage))
 				{
 					error = "Unsupported explicit shader stage '" + file.string() + "'";
@@ -405,7 +445,7 @@ namespace Vans
 			{
 				const auto canonical = [&](const fs::path& file)
 				{
-					const auto stem = file.stem().string();
+					const auto stem = (LowerExtension(file) == "hlsl" ? file.stem().stem() : file.stem()).string();
 					return std::equal(stem.begin(), stem.end(), folderName.begin(), folderName.end(),
 						[](unsigned char a, unsigned char b) { return std::tolower(a) == std::tolower(b); });
 				};
@@ -427,7 +467,7 @@ namespace Vans
 	bool VansShaderCompiler::IsShaderSourceExtension(const std::filesystem::path& path)
 	{
 		const std::string extension = LowerExtension(path);
-		return IsSupportedStage(extension) || extension == "glsl";
+		return IsSupportedStage(extension) || extension == "glsl" || extension == "hlsl" || extension == "hlsli";
 	}
 
 
@@ -492,7 +532,7 @@ namespace Vans
 		{
 			const auto index = capture(capture, source.sourcePath);
 			if (index != missing)
-				snapshot.m_Stages.push_back({source.stage.empty() ? LowerExtension(source.sourcePath) :
+				snapshot.m_Stages.push_back({source.stage.empty() ? SourceStage(source.sourcePath) :
 					source.stage, source.entryPoint, index});
 		}
 		return snapshot;
@@ -516,9 +556,11 @@ namespace Vans
 			return snapshot;
 		}
 		std::unordered_set<std::string> stageNames;
+		snapshot.m_Hlsl = LowerExtension(request.stages.front().sourcePath) == "hlsl";
 		for (const auto& stage : snapshot.m_Stages)
 		{
 			if (!IsSupportedStage(stage.name) || !stageNames.insert(stage.name).second ||
+				(LowerExtension(snapshot.m_Files[stage.fileIndex].path) == "hlsl") != snapshot.m_Hlsl ||
 				stage.entryPoint.empty() ||
 				!std::all_of(stage.entryPoint.begin(), stage.entryPoint.end(),
 					[](unsigned char c) { return std::isalnum(c) || c == '_'; }))
@@ -529,14 +571,16 @@ namespace Vans
 			}
 		}
 		std::string error;
-		snapshot.m_Executable = BindCompiler(error);
+		snapshot.m_Executable = BindCompiler(snapshot.m_Hlsl, error);
 		if (!snapshot.m_Executable)
 		{
 			snapshot.m_Dependencies.diagnostics.push_back(std::move(error));
 			return snapshot;
 		}
 		auto& options = snapshot.m_Options;
-		options = std::wstring(SpirvArgument) + L" " + std::wstring(TargetArguments);
+		options = snapshot.m_Hlsl
+			? L"-spirv -fspv-target-env=vulkan1.2 -fvk-use-dx-layout -enable-16bit-types -HV 2021 -O3"
+			: std::wstring(SpirvArgument) + L" " + std::wstring(TargetArguments);
 		for (const auto& define : request.featureDefines)
 		{
 			if (define.empty() || std::isdigit(static_cast<unsigned char>(define.front())) ||
@@ -625,12 +669,19 @@ namespace Vans
 
 			const auto outputPath = directory / (std::to_string(index) + ".spv");
 			const auto logPath = directory / (std::to_string(index) + ".log");
-			std::wstring command = QuoteArgument(snapshot.m_Executable->path) + L" " +
-				snapshot.m_Options + L" -S " + std::wstring(stage.name.begin(), stage.name.end()) + L" -o " +
-				QuoteArgument(outputPath) + L" " + QuoteArgument(directory / SnapshotFileName(stage.fileIndex));
-			if (stage.entryPoint != "main")
+			const std::wstring entry(stage.entryPoint.begin(), stage.entryPoint.end());
+			std::wstring command = QuoteArgument(snapshot.m_Executable->path) + L" " + snapshot.m_Options;
+			if (snapshot.m_Hlsl)
 			{
-				const std::wstring entry(stage.entryPoint.begin(), stage.entryPoint.end());
+				const auto profile = HlslProfile(stage.name);
+				command += L" -T " + profile + (profile == L"lib_6_6" ? L" -exports " : L" -E ") + entry +
+					L" -Fo " + QuoteArgument(outputPath);
+			}
+			else command += L" -S " + std::wstring(stage.name.begin(), stage.name.end()) +
+				L" -o " + QuoteArgument(outputPath);
+			command += L" " + QuoteArgument(directory / SnapshotFileName(stage.fileIndex));
+			if (!snapshot.m_Hlsl && stage.entryPoint != "main")
+			{
 				command += L" --source-entrypoint " + entry + L" -e " + entry;
 			}
 

@@ -104,6 +104,13 @@ namespace VansGraphics
             const std::vector<std::uint8_t>& bytes);
         void UpdateInteraction(uint32_t frameSlot, const Vans::VansTerrainInteraction& input);
         const std::vector<VansSubmitResourceAccess>& InteractionReadResources() const { return m_InteractionReads; }
+        struct InteractionView
+        {
+            VkDescriptorBufferInfo parameters;
+            VkDescriptorImageInfo textures[3];
+            std::uint64_t identity;
+        };
+        InteractionView GetInteractionView(uint32_t slot) const;
 
         void Draw(VansVKCommandBuffer& cmd, GlobalStateData& globalState,
             std::vector<VkDescriptorSetLayout>& layouts, std::vector<VkDescriptorSet>& sets);
@@ -161,6 +168,7 @@ namespace VansGraphics
         float GetHeightDetailFadeStart() const { return m_HeightDetailFadeStart; }
 
         void SetAmbientOcclusionFloor(float value);
+        float GetAmbientOcclusionFloor() const { return m_AmbientOcclusionFloor; }
         void SetHeightDetailEnabled(bool value);
         void SetHeightDetailStrength(float value);
         void SetHeightDetailFadeStart(float value);
@@ -194,6 +202,7 @@ namespace VansGraphics
             VansVKBuffer tessellationParams;
             VansVKBuffer materialParams;
             VansVKBuffer interactionParams;
+            TerrainInteractionParamsGPU interaction;
             std::array<InteractionImageBinding, 3> interactionImages;
             uint32_t instanceCapacity = 0;
             uint32_t farCount = 0;

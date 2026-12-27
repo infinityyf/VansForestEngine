@@ -513,6 +513,8 @@ VansGraphics::VansScene::PrepareMainThreadRenderFrame(
         }
         auto directionalLighting = m_LightManager.PrepareDirectionalLighting();
         snapshot.atmosphereLighting = BuildAtmosphereLightingFrame(directionalLighting);
+        if (m_NearMediaSystem && static_cast<VansVKDevice*>(m_GraphicsDevice)->NeedsPathTracingScene())
+            snapshot.worldFog = m_NearMediaSystem->CaptureWorldFog();
         {
             VANS_PROFILE_SCOPE("Light::ComputeShadowMatrices", Vans::ProfileCategory::RenderPrepare);
             auto& shadowCamera = snapshot.punctualShadow.camera;
@@ -1498,7 +1500,8 @@ void VansGraphics::VansScene::PrepareRenderBackendData(
 		}
 		std::string error;
 		if (!m_VegetationCollection->UpdateResidency(*this,*vkDevice,
-            view.position,view.projection*view.view,vkDevice->GetFrameResourceSlot(),error))
+            view.position,view.projection*view.view,vkDevice->GetFrameResourceSlot(),error,
+            vkDevice->NeedsPathTracingScene()))
 			VANS_LOG_ERROR("[PCG] Vegetation residency update failed: " << error);
         m_VegetationCollection->ForEach([&](VansVegetationSystem& system) {
             system.PrepareWindFrame(sceneSnapshot.treeWind);

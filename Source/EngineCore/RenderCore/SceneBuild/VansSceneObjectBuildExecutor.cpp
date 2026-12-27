@@ -1445,9 +1445,7 @@ VansGraphics::VansSceneAssembly::BuildObjectsInternal(
 				"Runtime entity '" + objectConfig.name +
 					"': " + runtimePublish.error);
 		}
-		pendingObject->BindComponentMembershipRevision(m_Scene.m_SceneComponentMembershipRevision);
-		m_SceneObjects.push_back(pendingObject.release());
-		++m_SceneObjectCollectionGeneration;
+		m_Scene.PublishSceneObject(runtimePublish.entity, std::move(pendingObject));
 	}
 
 	// === Pass 2: vehicle reference resolution ===

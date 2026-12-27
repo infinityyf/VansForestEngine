@@ -20,6 +20,8 @@ namespace VansGraphics
 
     private:
         const VansRenderViewSnapshot& m_View;
+        const uint32_t m_TextureLimit;
+        const float m_DensityScale;
         std::vector<VansTextureStreamDemand>& m_Output;
         std::optional<VansRenderClipFrustum> m_Frustum;
     };

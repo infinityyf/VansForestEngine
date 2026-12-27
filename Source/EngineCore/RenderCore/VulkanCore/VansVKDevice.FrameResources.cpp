@@ -291,22 +291,28 @@ namespace VansGraphics
 		if (!m_Scene || !m_Scene->IsSceneReady())
 			return;
         const bool isolatedDebug = IsIsolatedDeferredDebugOutput(m_CurrentRenderSceneSnapshot);
-        if(display && IsFramePassEnabled(m_CurrentFramePlan,VansRenderPassNames::DisplayPostProcess))
+        const bool post = display && IsFramePassEnabled(m_CurrentFramePlan, VansRenderPassNames::DisplayPostProcess);
+        const bool upscale = display && IsFramePassEnabled(m_CurrentFramePlan, VansRenderPassNames::TemporalUpscale);
+        constexpr auto compute = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+        const VkPipelineStageFlags fragment = post ? VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT : 0u;
+        if (post || upscale)
         {
-            auto* passes=VansRenderPassManager::GetInstance();
-            auto* temporal=m_TemporalSurface.Published()?&m_TemporalSurface.Images(GetFrameResourceSlot()):nullptr;
-            auto& depth=temporal?temporal->depth:passes->GetDepth(GetCurrentGBufferTargetSlot());
-            auto& motion=temporal?temporal->motion:passes->GetMotionVector(GetCurrentGBufferTargetSlot());
-            AppendPhysicalImage(node,temporal?"TemporalSurfaceDepth":"Depth",depth.GetImage(),
-                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,VK_ACCESS_SHADER_READ_BIT,false);
-            AppendPhysicalImage(node,"Normal",passes->GetNormal(GetCurrentGBufferTargetSlot()).GetImage(),
-                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,VK_ACCESS_SHADER_READ_BIT,false);
-            AppendPhysicalImage(node,temporal?"TemporalSurfaceMotion":"MotionVector",motion.GetImage(),
-                VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,VK_ACCESS_SHADER_READ_BIT,false);
-            if(m_CurrentRenderSceneSnapshot.postProcess.exposure.m_EnableLocalExposure)
-                if(auto* luminance=m_Exposure.Images().luminance)
-                    AppendPhysicalImage(node,"Runtime.PostProcess.Exposure.Luminance",luminance->GetImage(),
-                        VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,VK_ACCESS_SHADER_READ_BIT,false);
+            auto* passes = VansRenderPassManager::GetInstance();
+            auto* temporal = m_TemporalSurface.Published() ? &m_TemporalSurface.Images(GetFrameResourceSlot()) : nullptr;
+            const auto target = GetCurrentGBufferTargetSlot();
+            const auto sampled = [&](const char* name, VansVKImage& image, VkImageLayout layout, VkPipelineStageFlags stages)
+            {
+                if (image.GetImage() && stages)
+                    node.resources.push_back({name, stages, VK_ACCESS_SHADER_READ_BIT, layout, true, false, true, false,
+                        VansPhysicalResourceIdentity::ForImage(image.GetImage())});
+            };
+            // Match the actual sampled inputs used by the upscaler and the later display pass.
+            const auto stages = fragment | (upscale ? compute : 0u);
+            sampled(temporal ? "TemporalSurfaceDepth" : "Depth", temporal ? temporal->depth : passes->GetDepth(target),
+                temporal ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL, stages);
+            sampled("Normal", passes->GetNormal(target), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, fragment);
+            sampled(temporal ? "TemporalSurfaceMotion" : "MotionVector", temporal ? temporal->motion : passes->GetMotionVector(target),
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, stages);
         }
         if (scene && IsFramePassEnabled(m_CurrentFramePlan, VansRenderPassNames::DepthOfFieldPrepare) &&
 			!isolatedDebug && m_CurrentRenderSceneSnapshot.postProcess.enableDepthOfField)
@@ -317,25 +323,29 @@ namespace VansGraphics
 		}
 		if (!display || !IsFramePassEnabled(m_CurrentFramePlan, VansRenderPassNames::ExposureBloom))
 			return;
-		const auto exposure = m_Exposure.Images();
-		if ((m_CurrentRenderSceneSnapshot.postProcess.enableAutoExposure ||
-            m_CurrentRenderSceneSnapshot.postProcess.exposure.m_EnableLocalExposure) && exposure.luminance)
-			AppendPhysicalImage(node, "Runtime.PostProcess.Exposure.Luminance", exposure.luminance->GetImage(),
-				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, true);
-		if (exposure.currentEV)
-			AppendPhysicalImage(node, "Runtime.PostProcess.Exposure.Current", exposure.currentEV->GetImage(),
-				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, true);
-		if (exposure.multiplier)
-			AppendPhysicalImage(node, "Runtime.Upscaler.ExposureMultiplier", exposure.multiplier->GetImage(),
-				VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, true);
-		if (isolatedDebug || !m_CurrentRenderSceneSnapshot.postProcess.enableBloom)
-			return;
-		for (const auto& [name, image] : m_Bloom.Images())
-		{
-			if (image)
-				AppendPhysicalImage(node, name, image->GetImage(),
-					VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_ACCESS_SHADER_WRITE_BIT, true);
-		}
+        const auto exposure = m_Exposure.Images();
+        constexpr auto readWrite = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+        const auto& settings = m_CurrentRenderSceneSnapshot.postProcess;
+        const bool local = settings.exposure.m_EnableLocalExposure;
+        if ((settings.enableAutoExposure || local) && exposure.luminance)
+            AppendPhysicalImage(node, "Runtime.PostProcess.Exposure.Luminance", exposure.luminance->GetImage(),
+                compute | (local ? fragment : 0u), readWrite, true);
+        if (exposure.currentEV)
+            AppendPhysicalImage(node, "Runtime.PostProcess.Exposure.Current", exposure.currentEV->GetImage(),
+                compute | (settings.enableAutoExposure ? fragment : 0u),
+                settings.enableAutoExposure ? readWrite : VK_ACCESS_SHADER_WRITE_BIT, true);
+        if (exposure.multiplier)
+            AppendPhysicalImage(node, "Runtime.Upscaler.ExposureMultiplier", exposure.multiplier->GetImage(),
+                compute, upscale ? readWrite : VK_ACCESS_SHADER_WRITE_BIT, true);
+        if (isolatedDebug || !settings.enableBloom)
+            return;
+        const auto* result = GetBloomResult();
+        for (const auto& [name, image] : m_Bloom.Images())
+        {
+            if (image)
+                AppendPhysicalImage(node, name, image->GetImage(),
+                    compute | (image == result ? fragment : 0u), readWrite, true);
+        }
 	}
 
 	void VansVKDevice::AppendFSRMaskWrites(VansFrameSubmitNode& node)

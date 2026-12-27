@@ -8911,12 +8911,6 @@ namespace Vans::EditorAPI
 				else
 				{
 					comp->SetEnabled(enabled);
-					if (runtimeComponent.IsValid() &&
-						runtimeComponent.typeId == Vans::VansRuntimeComponentType_Script)
-					{
-						if (auto* luaComponent = dynamic_cast<VansLuaScriptComponent*>(comp))
-							scene->SyncRuntimeScriptComponentFromFacade(componentGuid, *luaComponent);
-					}
 				}
 				return true;
 			}

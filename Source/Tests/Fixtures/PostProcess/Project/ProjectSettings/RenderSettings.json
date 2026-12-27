@@ -73,5 +73,14 @@
   "transparency": {
     "enabled": true,
     "captureBudgetMiB": 32
+  },
+  "pathTracing": {
+    "mode": "Raster",
+    "samplesPerPixel": 1,
+    "maxBounces": 8,
+    "rrStartBounce": 3,
+    "targetSamples": 1024,
+    "seed": 0,
+    "memoryBudgetMiB": 512
   }
 }

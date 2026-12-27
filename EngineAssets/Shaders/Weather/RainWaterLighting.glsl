@@ -6,6 +6,9 @@
 #include "../Common/TileLightData.glsl"
 #define VANS_WORLD_SHADOW_RECEIVER
 #include "../Lights/LightsData.glsl"
+#ifdef VANS_PT_PARTICLE
+#include "../Particle/ParticleMedia.glsl"
+#endif
 
 layout(set = 1, binding = 4) uniform sampler2DArray cascadeShadowMap;
 layout(set = 1, binding = 5) uniform sampler2DShadow punctualShadowMap[PUNCTUAL_SHADOW_ATLAS_COUNT];
@@ -88,14 +91,20 @@ vec3 RainEvaluateDirectLighting(vec3 positionWS, vec3 normalWS, vec3 viewWS)
     vec3 direct = vec3(0.0);
     float viewDepth = abs((ViewMatrix * vec4(positionWS, 1.0)).z);
     vec3 directionalL = normalize(uDirectionLight.direction.xyz);
+#ifdef VANS_PT_PARTICLE
+    // PT does not build cascade shadows or tiled light lists.
+    float directionalVisibility = 1.0;
+#else
     float directionalVisibility = SampleCascadeShadow(
         positionWS, normalWS, cascadeShadowMap, viewDepth);
+#endif
     direct += RainDirectSpecular(
         positionWS, normalWS, viewWS, directionalL,
         uDirectionLight.color.rgb * uDirectionLight.intensity *
             SampleSurfaceLightCookie(0, positionWS),
         directionalVisibility);
 
+#ifndef VANS_PT_PARTICLE
     TileLightHeader tileHeader = GetFragTileLightHeader();
     for (TileLightIterator tileIndex = GetTilePointLights(tileHeader); AdvanceTileLight(tileIndex);)
     {
@@ -145,6 +154,7 @@ vec3 RainEvaluateDirectLighting(vec3 positionWS, vec3 normalWS, vec3 viewWS)
         direct += RainDirectSpecular(
             positionWS, normalWS, viewWS, L, radiance, visibility);
     }
+#endif
     return direct;
 }
 

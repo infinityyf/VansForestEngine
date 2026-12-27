@@ -161,9 +161,22 @@ void VansGraphics::VansFrameSubmitOrchestrator::Bind(
 	m_ComputeQueue = computeQueue;
 }
 
-void VansGraphics::VansFrameSubmitOrchestrator::Shutdown()
+VkResult VansGraphics::VansDeviceIdleState::Wait(VkDevice device, bool alreadyLost)
 {
-	if (!WaitForCompletion() && m_Device != VK_NULL_HANDLE)
+	if (DrainedAfterLoss(device)) return VK_ERROR_DEVICE_LOST;
+	const auto result = VansGraphics::vkDeviceWaitIdle(device);
+	if (result == VK_ERROR_DEVICE_LOST || (alreadyLost && result == VK_SUCCESS))
+	{
+		m_Drained = device;
+		return VK_ERROR_DEVICE_LOST;
+	}
+	return result;
+}
+
+void VansGraphics::VansFrameSubmitOrchestrator::Shutdown(const VansDeviceIdleState* idle)
+{
+	if (!(idle && idle->DrainedAfterLoss(m_Device)) &&
+		!m_DeviceLost && !WaitForCompletion() && m_Device != VK_NULL_HANDLE)
 		VansGraphics::vkDeviceWaitIdle(m_Device);
 	DestroySemaphorePool();
 	m_PendingFences.clear();
@@ -274,6 +287,8 @@ bool VansGraphics::VansFrameSubmitOrchestrator::ValidateRecordedNodes(bool final
 			return setError("frame submit node has no bound queue: " + node.name);
 		if (node.commandBuffers.empty())
 			return setError("frame submit node has no command buffer: " + node.name);
+		if (node.waitForPreviousQueueSubmission && (!m_QueueTimelines || !m_QueueTimelines->IsReady()))
+			return setError("ordered frame submission requires a queue timeline: " + node.name);
 		for (VkCommandBuffer commandBuffer : node.commandBuffers)
 		{
 			if (commandBuffer == VK_NULL_HANDLE)
@@ -522,17 +537,20 @@ bool VansGraphics::VansFrameSubmitOrchestrator::ExecuteRecordedNodes(bool final)
         if (m_SubmittedNodeCount != 0)
         {
             const auto idle = VansGraphics::vkDeviceWaitIdle(m_Device);
-            m_DeviceLost = m_DeviceLost || idle == VK_ERROR_DEVICE_LOST;
+            ObserveDeviceResult(idle);
+            // A successful drain cannot undo an earlier lost queue submit.
+            // Sibling slots use the same ledger and must not see a clean device.
+            const bool reusable = idle == VK_SUCCESS && !m_DeviceLost;
             if (m_CrossFrameResourceLedger)
             {
-                if (idle == VK_SUCCESS) m_CrossFrameResourceLedger->Clear();
+                if (reusable) m_CrossFrameResourceLedger->Clear();
                 else m_CrossFrameResourceLedger->Poison();
             }
-            if (idle == VK_SUCCESS && !m_PendingFences.empty())
+            if (reusable && !m_PendingFences.empty())
             {
                 const auto reset = VansGraphics::vkResetFences(m_Device,
                     static_cast<uint32_t>(m_PendingFences.size()), m_PendingFences.data());
-                m_DeviceLost = m_DeviceLost || reset == VK_ERROR_DEVICE_LOST;
+                ObserveDeviceResult(reset);
             }
         }
         m_PendingFences.clear();
@@ -581,11 +599,17 @@ bool VansGraphics::VansFrameSubmitOrchestrator::ExecuteRecordedNodes(bool final)
         auto queue = ResolveQueue(node.queue);
         const auto point = timelines ? m_QueueTimelines->NextSignal(queue) : VansQueueTimelinePoint{};
         if (timelines && !point) return abort("frame phase has no queue timeline: " + node.name);
+        if (node.waitForPreviousQueueSubmission && point.value > 1)
+        {
+            // NextSignal is advanced only after a successful vkQueueSubmit.
+            // Merge with the existing wait. Avoid a second wait on one semaphore.
+            appendWait(point.semaphore, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, point.value - 1, true);
+        }
         if (point) signals.push_back({point.semaphore, point.value, true});
         VkResult result = VK_SUCCESS;
         if (!VansVKCommandBuffer::SubmitCommands(queue, m_Device, node.commandBuffers, waits, signals, node.fence, false, &result))
         {
-            m_DeviceLost = m_DeviceLost || result == VK_ERROR_DEVICE_LOST;
+            ObserveDeviceResult(result);
             return abort("queue submit failed for node: " + node.name);
         }
         // 只有成功提交才推进计数、资源账本和语义完成点；后段不会重放这些节点。
@@ -606,24 +630,48 @@ bool VansGraphics::VansFrameSubmitOrchestrator::ExecuteRecordedNodes(bool final)
     return true;
 }
 
+void VansGraphics::VansFrameSubmitOrchestrator::ObserveDeviceResult(VkResult result)
+{
+	if (result != VK_ERROR_DEVICE_LOST) return;
+	m_DeviceLost = true;
+	if (m_CrossFrameResourceLedger) m_CrossFrameResourceLedger->Poison();
+}
+
+bool VansGraphics::VansFrameSubmitOrchestrator::FailCompletion(const char* operation, VkResult result)
+{
+	ObserveDeviceResult(result);
+	// These are host submission facts. Do not query fences or timeline counters
+	// on a lost device, or mistake the last submitted node for a fault location.
+	std::ostringstream message;
+	message << "failed to wait for submitted frame graph: " << operation
+		<< " result=" << result << " fences=" << m_PendingFences.size()
+		<< " submitted=" << m_SubmittedNodeCount << "/" << m_Nodes.size();
+	for (std::size_t i = 0; i < m_SubmittedNodeCount; ++i)
+	{
+		const auto& node = m_Nodes[i];
+		message << " [" << node.name << " queue=" << ToString(node.queue);
+		if (const auto point = GetSubmittedTimelinePoint(node.name))
+			message << " signal=" << point->value;
+		message << "]";
+	}
+	return Fail(message.str());
+}
+
 bool VansGraphics::VansFrameSubmitOrchestrator::WaitForSubmittedWork()
 {
+	if (m_DeviceLost) return false;
 	if (!HasPendingWork()) return true;
 	VANS_PROFILE_WAIT("Vulkan::WaitFence.FrameGraph");
 	const VkResult waitResult = VansGraphics::vkWaitForFences(
 		m_Device, static_cast<uint32_t>(m_PendingFences.size()), m_PendingFences.data(), VK_TRUE, UINT64_MAX);
-	if (waitResult != VK_SUCCESS)
-	{
-		m_DeviceLost = m_DeviceLost || waitResult == VK_ERROR_DEVICE_LOST;
-		return Fail("failed to wait for submitted frame graph");
-	}
+	if (waitResult != VK_SUCCESS) return FailCompletion("vkWaitForFences", waitResult);
 	return true;
 }
 
 bool VansGraphics::VansFrameSubmitOrchestrator::WaitForCompletion()
 {
-	if (!HasPendingWork()) return true;
 	if (!WaitForSubmittedWork()) return false;
+	if (!HasPendingWork()) return true;
 	RecycleEdgeSemaphores();
 	m_PendingFences.clear();
 	return true;
@@ -631,11 +679,12 @@ bool VansGraphics::VansFrameSubmitOrchestrator::WaitForCompletion()
 
 VkResult VansGraphics::VansFrameSubmitOrchestrator::PollCompletion()
 {
+	if (m_DeviceLost) return VK_ERROR_DEVICE_LOST;
 	for (const VkFence fence : m_PendingFences)
 	{
 		const auto status = VansGraphics::vkGetFenceStatus(m_Device, fence);
 		if (status == VK_SUCCESS) continue;
-		m_DeviceLost = m_DeviceLost || status == VK_ERROR_DEVICE_LOST;
+		if (status < 0) FailCompletion("vkGetFenceStatus", status);
 		return status;
 	}
 	RecycleEdgeSemaphores();
@@ -668,7 +717,7 @@ bool VansGraphics::VansFrameSubmitOrchestrator::CreateEdgeSemaphore(VkSemaphore&
 	const VkResult result = VansGraphics::vkCreateSemaphore(m_Device, &createInfo, nullptr, &semaphore);
 	if (result != VK_SUCCESS)
 	{
-		m_DeviceLost = m_DeviceLost || result == VK_ERROR_DEVICE_LOST;
+		ObserveDeviceResult(result);
 		semaphore = VK_NULL_HANDLE;
 		return false;
 	}

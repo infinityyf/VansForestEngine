@@ -329,6 +329,8 @@ void VansGraphics::VansVKCommandBuffer::ExecuteSecondaryCommandBuffer(std::vecto
 		m_VansVKCommandBuffer,
 		static_cast<uint32_t>(secondary_command_buffers.size()),
 		secondary_command_buffers.data());
+	// Executing secondaries leaves the primary's pipeline, descriptor and buffer bindings undefined.
+	ResetBindingState();
 }
 
 void VansGraphics::VansVKCommandBuffer::BindMesh(VansMesh& mesh, uint32_t fist_bind, GlobalStateData& global_state_data)

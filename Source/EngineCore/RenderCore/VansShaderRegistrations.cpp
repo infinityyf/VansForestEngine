@@ -1,4 +1,6 @@
 #include "VansShaderPrograms.h"
+#include "PathTracingCore/VansPathPrimary.h"
+#include "PathTracingCore/VansPathTracingConfig.h"
 #include "VansRenderDiagnostics.h"
 #include "VansShaderManager.h"
 #include "../AssetCore/Importers/Shader/VansShaderArtifactCache.h"
@@ -18,6 +20,7 @@
 #include "SkyLightingCore/VansSkyLighting.h"
 #include "ReflectionProbeCore/VansReflectionProbeSystem.h"
 #include "RayTracingCore/VansRayTracing.h"
+#include "../../../EngineAssets/Shaders/PathTracing/PathTracingDI.h"
 
 namespace VansGraphics
 {
@@ -44,6 +47,73 @@ namespace
     }};
 }
 
+void AddShaderIncludeRoots(Vans::VansShaderCompileRequest& request, const std::filesystem::path& root)
+{
+    request.includeRoots.push_back(root);
+    if (request.programId == "GrassCullNoHiZ" || request.programId == "TreeCullNoHiZ")
+        request.featureDefines.emplace_back("VANS_VEGETATION_NO_HIZ");
+    if (request.programId.rfind("PathTracing/Particle",0) == 0 || request.programId.rfind("PathTracing/Rain",0) == 0)
+        request.featureDefines.emplace_back("VANS_PT_PARTICLE");
+    if (request.programId.rfind("PathTracing/",0) == 0)
+        request.includeRoots.push_back(root.parent_path().parent_path() / "External/RTXDI/Include");
+}
+
+VansShaderEntry MakePathGBufferEntry()
+{
+    VansShaderEntry entry{"PathTracing/GBuffer","EngineAssets/Shaders/PathTracing",
+        VK_TRUE,VK_TRUE,VK_COMPARE_OP_LESS_OR_EQUAL,VK_CULL_MODE_BACK_BIT,0,false};
+    entry.colorAttachmentCount = VansGBufferColorAttachmentCount;
+    entry.explicitStageFiles = {{VK_SHADER_STAGE_VERTEX_BIT,"../UnLit/Deferred/UnLit.vert"},
+        {VK_SHADER_STAGE_FRAGMENT_BIT,"GBuffer.frag"}};
+    return MakeGraphicsShaderEntry("PathTracing/GBuffer",std::move(entry));
+}
+
+VansShaderEntry MakeGBufferIntegrator(bool cloth, bool queue)
+{
+    std::string name = queue ? "QueueRealtime" : "GBufferRealtime";
+    if (cloth) name += "Cloth";
+    return MakeComputeShaderEntry("PathTracing/"+name,"EngineAssets/Shaders/PathTracing",8,name+".comp.hlsl");
+}
+
+VansShaderEntry MakePathQueueStage(PTQueueStage stage, bool cloth)
+{
+    std::string name = stage == PTQueueStage::Resume ? "ResumeRealtime" : "ResolveRealtime";
+    if (cloth) name += "Cloth";
+    return MakeComputeShaderEntry("PathTracing/"+name,"EngineAssets/Shaders/PathTracing",8,name+".comp.hlsl");
+}
+
+VansShaderEntry MakePathPrimaryShaderEntry()
+{
+    VansShaderEntry entry{"PathTracing/Primary","EngineAssets/Shaders/PathTracing",
+        VK_TRUE,VK_TRUE,VK_COMPARE_OP_GREATER,VK_CULL_MODE_NONE,96,false};
+    entry.colorAttachmentCount = 1;
+    entry.explicitStageFiles = {{VK_SHADER_STAGE_VERTEX_BIT,"Primary.vert"},{VK_SHADER_STAGE_FRAGMENT_BIT,"Primary.frag"}};
+    return MakeGraphicsShaderEntry("PathTracing/Primary",std::move(entry));
+}
+
+VansShaderEntry MakePrimaryIntegrator(bool cloth)
+{
+    const std::string name = cloth ? "PrimaryRealtimeCloth" : "PrimaryRealtime";
+    return MakeComputeShaderEntry("PathTracing/"+name,"EngineAssets/Shaders/PathTracing",8,name+".comp.hlsl");
+}
+
+VansShaderEntry MakePathTracingShaderEntry(VansPathTracingProgram program)
+{
+    static constexpr const char* names[] = {"LightPower", "Reference", "Skin", "ReferenceCloth", "ReGIR",
+        "LocalPower", "Realtime", "RealtimeCloth", "Neural", "NeuralCloth", "Replay", "ReplayCloth",
+        "SharcUpdate", "SharcUpdateCloth", "SharcResolve", "SharcQuery", "SharcQueryCloth",
+        "CameraVolume", "CameraVolumeCloth", "VisibleCameraVolume", "VisibleCameraVolumeCloth",
+        "VisibleRealtime", "VisibleRealtimeCloth", "TreeWind", "Grass", "Terrain"};
+    const std::string name = names[static_cast<std::size_t>(program)];
+    const bool glsl = program >= VansPathTracingProgram::TreeWind;
+    const auto size = program == VansPathTracingProgram::Terrain ? 36u :
+        program == VansPathTracingProgram::TreeWind ? 128u : program == VansPathTracingProgram::Grass ? 24u :
+        program == VansPathTracingProgram::Skin || program >= VansPathTracingProgram::Realtime ? 8u :
+        program == VansPathTracingProgram::ReGIR ? 16u : 0u;
+    const bool front = program >= VansPathTracingProgram::VisibleCameraVolume && !glsl;
+    return MakeComputeShaderEntry("PathTracing/" + name + (front ? PTFrontProgramSuffix : ""), "EngineAssets/Shaders/PathTracing",
+        size, name + (glsl ? ".comp" : ".comp.hlsl"));
+}
 VansShaderEntry MakeGIWorldShaderEntry(VansGIWorldProgram program)
 {
     const auto& entry = GIWorldShaders.at(static_cast<std::size_t>(program));
@@ -397,6 +467,14 @@ void VisitBuiltInShaderPrograms(VansShaderTargetCapabilities target, VansBuiltIn
         0, false, false, VansGBufferColorAttachmentCount
     }, VansPass::GBUFFER);
 
+    // Only PT packages need the forward variants without raster media inputs.
+    const auto particleSurface = [&](const std::string& name, VansShaderEntry entry)
+    {
+        if (set==VansBuiltInShaderSet::Package && target.rayTracing && target.screenProbeRayQuery &&
+            (!target.packagePathTracing || target.packagePathTracing->mode!=VansRenderMode::Raster))
+            RegisterGraphicsShader("PathTracing/"+name,entry);
+        RegisterGraphicsShader(name,std::move(entry));
+    };
     // Particle billboard shader.
     // - Depth test enabled and depth write disabled for transparent pass.
     // - CULL_NONE keeps billboards visible from both sides.
@@ -409,7 +487,7 @@ void VisitBuiltInShaderPrograms(VansShaderTargetCapabilities target, VansBuiltIn
         16, true
     };
     particle.explicitStageFiles = {{VK_SHADER_STAGE_VERTEX_BIT,"Particle.vert"},{VK_SHADER_STAGE_FRAGMENT_BIT,"Particle.frag"}};
-    RegisterGraphicsShader("Particle", std::move(particle));
+    particleSurface("Particle", std::move(particle));
 
     for (const std::string output : {"Alpha", "Additive", "HalfBlendAdd"})
         for (const bool soft : {false,true})
@@ -425,7 +503,7 @@ void VisitBuiltInShaderPrograms(VansShaderTargetCapabilities target, VansBuiltIn
                 {VK_SHADER_STAGE_FRAGMENT_BIT,soft ? "ParticleCardSoft.frag" : "ParticleCard.frag"}};
             card.enableAdditiveBlend = output == "Additive";
             card.enablePremultipliedAlphaBlend = output == "HalfBlendAdd";
-            RegisterGraphicsShader(name,std::move(card));
+            particleSurface(name,std::move(card));
         }
 
     if (target.features.weather) for (const std::string name : {"RainStreak", "RainSplash"})
@@ -436,7 +514,7 @@ void VisitBuiltInShaderPrograms(VansShaderTargetCapabilities target, VansBuiltIn
         draw.explicitStageFiles = {{VK_SHADER_STAGE_VERTEX_BIT, name + ".vert"}, {VK_SHADER_STAGE_FRAGMENT_BIT, name + ".frag"}};
         draw.enablePremultipliedAlphaBlend = !splash;
         draw.enableAdditiveBlend = splash;
-        RegisterGraphicsShader(name, std::move(draw));
+        particleSurface(name, std::move(draw));
         if (!target.features.capture) continue;
     		const std::string sourceName = std::string(name) + "Source";
     		VansShaderEntry capture{sourceName, "EngineAssets/Shaders/Weather",
@@ -459,7 +537,7 @@ void VisitBuiltInShaderPrograms(VansShaderTargetCapabilities target, VansBuiltIn
         { VK_SHADER_STAGE_VERTEX_BIT, "ParticleRibbon.vert" },
         { VK_SHADER_STAGE_FRAGMENT_BIT, "ParticleRibbon.frag" },
     };
-    RegisterGraphicsShader("ParticleRibbon", std::move(ribbon));
+    particleSurface("ParticleRibbon", std::move(ribbon));
     // 软交界按资产选择独立程序；关闭时不声明场景深度采样器。
     VansShaderEntry ribbonSoft{
         "ParticleRibbonSoft", "EngineAssets/Shaders/ParticleRibbon",
@@ -470,7 +548,7 @@ void VisitBuiltInShaderPrograms(VansShaderTargetCapabilities target, VansBuiltIn
         { VK_SHADER_STAGE_VERTEX_BIT, "ParticleRibbon.vert" },
         { VK_SHADER_STAGE_FRAGMENT_BIT, "ParticleRibbonSoft.frag" },
     };
-    RegisterGraphicsShader("ParticleRibbonSoft", std::move(ribbonSoft));
+    particleSurface("ParticleRibbonSoft", std::move(ribbonSoft));
 
     // Six-way smoke lighting particle shader.
     // - Keeps the regular transparent particle render state.
@@ -483,7 +561,7 @@ void VisitBuiltInShaderPrograms(VansShaderTargetCapabilities target, VansBuiltIn
         80, true
     };
     sixWay.explicitStageFiles = {{VK_SHADER_STAGE_VERTEX_BIT,"ParticleSixWay.vert"},{VK_SHADER_STAGE_FRAGMENT_BIT,"ParticleSixWay.frag"}};
-    RegisterGraphicsShader("ParticleSixWay", std::move(sixWay));
+    particleSurface("ParticleSixWay", std::move(sixWay));
 
     if (target.features.capture)
     {
@@ -759,8 +837,10 @@ void VisitBuiltInShaderPrograms(VansShaderTargetCapabilities target, VansBuiltIn
     {
         RegisterComputeShader("GrassBoneSim", "EngineAssets/Shaders/GrassBoneSim", sizeof(GrassSimPushConstants));
         RegisterComputeShader("GrassCull", "EngineAssets/Shaders/GrassCull", sizeof(GrassCullPushConstants));
+        RegisterComputeShaderFile("GrassCullNoHiZ", "EngineAssets/Shaders/GrassCull", "GrassCull.comp", sizeof(GrassCullNoHiZPushConstants));
         RegisterComputeShader("TreeWind", "EngineAssets/Shaders/TreeWind", sizeof(TreeWindPushConstants));
         RegisterComputeShader("TreeCull", "EngineAssets/Shaders/TreeCull", sizeof(TreeCullPushConstants));
+        RegisterComputeShaderFile("TreeCullNoHiZ", "EngineAssets/Shaders/TreeCull", "TreeCull.comp", sizeof(TreeCullPushConstants));
     }
     if (target.features.temporalUpscaling)
     {
@@ -794,6 +874,67 @@ void VisitBuiltInShaderPrograms(VansShaderTargetCapabilities target, VansBuiltIn
 
     if (target.rayTracing && set == VansBuiltInShaderSet::Package)
     {
+        const auto* pt = target.packagePathTracing;
+        if (target.screenProbeRayQuery && (!pt || pt->mode != VansRenderMode::Raster))
+        {
+            using PT = VansPathTracingProgram;
+            const auto integrator = [&](PT base, PT cloth)
+            {
+                visit(MakePathTracingShaderEntry(base));
+                if (target.lightingFeatures.cloth) visit(MakePathTracingShaderEntry(cloth));
+            };
+            visit(MakePathTracingShaderEntry(PT::Skin));
+            if (!pt || pt->mode == VansRenderMode::PathTracingReference)
+            {
+                visit(MakePathTracingShaderEntry(PT::LightPower));
+                integrator(PT::Reference, PT::ReferenceCloth);
+            }
+            if (!pt || pt->mode == VansRenderMode::PathTracing)
+            {
+                visit(MakePathTracingShaderEntry(PT::ReGIR));
+                if (kRenderDiagnostics && target.debugPreviews && (!pt ||
+                    (pt->realtime.indirect==VansPathIndirect::PathTrace && pt->realtime.denoiser!=VansPathDenoiser::Off &&
+                     pt->samplesPerPixel==1)))
+                {
+                    visit(MakePathGBufferEntry());
+                    for (bool queue : {false,true})
+                    {
+                        visit(MakeGBufferIntegrator(false,queue));
+                        if (target.lightingFeatures.cloth) visit(MakeGBufferIntegrator(true,queue));
+                    }
+                    for (auto stage : {PTQueueStage::Resume,PTQueueStage::Resolve})
+                    {
+                        visit(MakePathQueueStage(stage,false));
+                        if (target.lightingFeatures.cloth) visit(MakePathQueueStage(stage,true));
+                    }
+                    visit(MakePathPrimaryShaderEntry());
+                    visit(MakePrimaryIntegrator(false));
+                    if (target.lightingFeatures.cloth) visit(MakePrimaryIntegrator(true));
+                }
+                visit(MakePathTracingShaderEntry(PT::LocalPower));
+                if (!pt || (pt->realtime.indirect==VansPathIndirect::PathTrace && pt->realtime.denoiser!=VansPathDenoiser::Off))
+                    integrator(PT::CameraVolume, PT::CameraVolumeCloth);
+                if (!pt || pt->RequestsRR())
+                {
+                    integrator(PT::VisibleCameraVolume, PT::VisibleCameraVolumeCloth);
+                    integrator(PT::VisibleRealtime, PT::VisibleRealtimeCloth);
+                }
+                if (!pt || pt->realtime.UsesReplay()) integrator(PT::Replay, PT::ReplayCloth);
+                if (!pt || pt->RequestsSHaRC())
+                {
+                    integrator(PT::SharcUpdate, PT::SharcUpdateCloth);
+                    visit(MakePathTracingShaderEntry(PT::SharcResolve));
+                    integrator(PT::SharcQuery, PT::SharcQueryCloth);
+                }
+                if (!pt || pt->RequestsNRC()) integrator(PT::Neural, PT::NeuralCloth);
+                // NRC falls back to the regular integrator when the SDK cannot initialize.
+                if (!pt || !pt->realtime.UsesReplay()) integrator(PT::Realtime, PT::RealtimeCloth);
+            }
+            if (target.features.terrain)
+                visit(MakePathTracingShaderEntry(VansPathTracingProgram::Terrain));
+            if (target.features.vegetation)
+                visit(MakePathTracingShaderEntry(VansPathTracingProgram::Grass));
+        }
         for (std::size_t index = 0; index < GIWorldShaders.size(); ++index)
             visit(MakeGIWorldShaderEntry(static_cast<VansGIWorldProgram>(index)));
     }
@@ -809,7 +950,7 @@ bool PrepareShaderProgramForCook(const std::string& programId,
     request.featureDefines = featureDefines;
     request.programId = programId;
     request.sourceFolder = sourceFolder;
-    request.includeRoots.push_back(includeRoot);
+    AddShaderIncludeRoots(request,includeRoot);
     request.artifactRoot = artifactRoot;
     if (!Vans::VansShaderCompiler::ResolveProgramStages(sourceFolder, explicitFiles, request.stages, error))
     {

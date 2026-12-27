@@ -292,10 +292,12 @@ namespace VansGraphics
 				{
 					outImage = image;
 					outAllocation = allocation;
-					return true;
 				}
-				vkDestroyImage(device, image, nullptr);
-				if (allocation) vmaFreeMemory(m_Allocator, allocation);
+                else
+                {
+                    vkDestroyImage(device, image, nullptr);
+                    if (allocation) vmaFreeMemory(m_Allocator, allocation);
+                }
 			}
 		}
 		if (result != VK_SUCCESS)
@@ -391,17 +393,18 @@ namespace VansGraphics
 		}
 	}
 
-	void VansVKMemoryAllocator::InvalidateAllocation(VmaAllocation allocation, VkDeviceSize offset, VkDeviceSize size)
+	VkResult VansVKMemoryAllocator::InvalidateAllocation(VmaAllocation allocation, VkDeviceSize offset, VkDeviceSize size)
 	{
 		if (m_Allocator == nullptr || allocation == nullptr || size == 0)
 		{
-			return;
+			return VK_ERROR_MEMORY_MAP_FAILED;
 		}
 		VkResult result = vmaInvalidateAllocation(m_Allocator, allocation, offset, size);
 		if (result != VK_SUCCESS)
 		{
 			VANS_LOG_ERROR("[VMA] vmaInvalidateAllocation failed: " << result);
 		}
+		return result;
 	}
 
 	void* VansVKMemoryAllocator::GetPersistentMappedPtr(VmaAllocation allocation) const

@@ -89,6 +89,9 @@ namespace VansGraphics
 		std::vector<SignalSemaphoreInfo> externalSignals;
 		std::vector<VansSubmitResourceAccess> resources;
 		VkFence fence = VK_NULL_HANDLE;
+		// Require the last successful signal of this physical queue, even
+		// when device-idle retirement has discarded per-resource identities.
+		bool waitForPreviousQueueSubmission = false;
 	};
 
 	struct VansQueueTimelinePoint
@@ -128,6 +131,20 @@ namespace VansGraphics
 		size_t consumer,
 		const std::vector<std::vector<size_t>>& edges);
 
+	// 属于单个逻辑设备。某一帧的 fence 失败仍须等待整个设备一次。
+	// 设备级等待确认丢失后可以销毁子对象，不能再把任何帧当成有效反馈。
+	class VansDeviceIdleState
+	{
+	public:
+		VkResult Wait(VkDevice device, bool alreadyLost);
+		bool DrainedAfterLoss(VkDevice device) const
+		{
+			return device != VK_NULL_HANDLE && device == m_Drained;
+		}
+	private:
+		VkDevice m_Drained = VK_NULL_HANDLE;
+	};
+
 	class VansFrameSubmitOrchestrator
 	{
 	public:
@@ -135,7 +152,7 @@ namespace VansGraphics
 			VkDevice device,
 			VkQueue graphicsQueue,
 			VkQueue computeQueue);
-		void Shutdown();
+		void Shutdown(const VansDeviceIdleState* idle = nullptr);
 		void Reset();
 		void AddNode(VansFrameSubmitNode node);
 		// 已提交的前置阶段：所有节点在任意 GPU stage 开始前等待该 timeline。
@@ -191,6 +208,8 @@ namespace VansGraphics
 		void RecycleEdgeSemaphores();
 		void DestroyActiveEdgeSemaphores();
 		void DestroySemaphorePool();
+		void ObserveDeviceResult(VkResult result);
+		bool FailCompletion(const char* operation, VkResult result);
 		bool Fail(const std::string& message);
 
 		VkDevice m_Device = VK_NULL_HANDLE;

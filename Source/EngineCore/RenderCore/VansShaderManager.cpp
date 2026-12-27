@@ -262,6 +262,15 @@ void VansShaderManager::CommitProjectShaderReplacementsAtIdle(
     RefreshGraphicsMaterialPassBindings();
 }
 
+std::unique_ptr<VansGraphicsShader> VansShaderManager::LoadBuiltInGraphicsInstance(VansShaderEntry entry, VkDevice& device)
+{
+    if (entry.kind != VansManagedShaderKind::Graphics || m_BuiltInArtifactRoot.empty()) return {};
+    VansShaderRecord record;
+    record.entry = std::move(entry);
+    if (!LoadShaderRecord(record, m_BuiltInSourcePrefix, m_BuiltInArtifactRoot, device)) return {};
+    return std::unique_ptr<VansGraphicsShader>(static_cast<VansGraphicsShader*>(record.shader.release()));
+}
+
 std::unique_ptr<VansComputeShader> VansShaderManager::LoadBuiltInComputeInstance(VansShaderEntry entry, VkDevice& device)
 {
     return LoadComputeInstance(std::move(entry), m_BuiltInSourcePrefix, m_BuiltInArtifactRoot, device);

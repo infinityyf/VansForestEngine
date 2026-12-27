@@ -10,11 +10,13 @@
 namespace Vans
 {
     struct VansShaderArtifactSelection;
+    struct VansShaderCompileRequest;
 }
 
 namespace VansGraphics
 {
     struct VansShaderEntry;
+    struct VansPathTracingConfig;
 
     struct VansShaderTargetCapabilities
     {
@@ -24,6 +26,7 @@ namespace VansGraphics
         bool debugPreviews = true;
         VansSceneFeatures features{};
         VansLightingFeatures lightingFeatures{};
+        const VansPathTracingConfig* packagePathTracing = nullptr; // Borrowed for synchronous cook. Null enumerates all variants.
     };
 
     // A Windows distribution serves both device paths. The running device
@@ -38,6 +41,15 @@ namespace VansGraphics
     };
 
     VansShaderEntry MakeGIWorldShaderEntry(VansGIWorldProgram program);
+    void AddShaderIncludeRoots(Vans::VansShaderCompileRequest& request, const std::filesystem::path& root);
+    enum class VansPathTracingProgram : std::uint8_t
+    {
+        LightPower, Reference, Skin, ReferenceCloth, ReGIR, LocalPower, Realtime, RealtimeCloth,
+        Neural, NeuralCloth, Replay, ReplayCloth, SharcUpdate, SharcUpdateCloth, SharcResolve, SharcQuery, SharcQueryCloth,
+        CameraVolume, CameraVolumeCloth, VisibleCameraVolume, VisibleCameraVolumeCloth,
+        VisibleRealtime, VisibleRealtimeCloth, TreeWind, Grass, Terrain
+    };
+    VansShaderEntry MakePathTracingShaderEntry(VansPathTracingProgram program);
     VansShaderEntry MakeGIOffscreenLightingShaderEntry(bool worldEnabled);
 
     void VisitBuiltInShaderPrograms(VansShaderTargetCapabilities target, VansBuiltInShaderSet set,

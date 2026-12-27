@@ -20,7 +20,7 @@
 #include "../EngineCore/AudioCore/VansAudioMixConfig.h"
 #include "../EngineCore/AudioCore/VansAudioVoice.h"
 #include "../EngineCore/ScriptCore/VansScriptContext.h"
-#include "../EngineCore/VansTimer.h"
+#include "VansReplayTestClock.h"
 #include "../EngineCore/RenderCore/VansSceneRuntimeFramePort.h"
 #include "../EngineCore/RuntimeCore/VansRuntimeFrameScheduler.h"
 #include <AL/al.h>
@@ -1155,6 +1155,88 @@ void TestLightGoesOnLightingGpu(VansGraphics::VansVKDevice& device, const std::s
         {"scope","production Script/Transform/frame publication and GPU images; image difference checks and visual review are separate"}}).dump(2);
     fixture.services.PauseSimulation();Check(failure.empty(),failure);
     std::cout<<"LIGHT_GOES_ON_LIGHTING_NATIVE_CAPTURED frames="<<frames<<'\n';
+}
+
+void TestLightGoesOnLocomotionGpu(VansGraphics::VansVKDevice& device, const std::string& projectRoot, const std::string& outputRoot)
+{
+    VANS_INIT_MAIN_THREAD();
+    VANS_SET_FRAME_PHASE(VansFramePhase::GameLogic);
+    auto owner = std::make_unique<ScenePreviewFixture>(device);
+    auto& fixture = *owner;
+    fixture.Load(projectRoot, "Scenes/Verification.json", true, RuntimeSceneLoadMode::Runtime);
+    fixture.services.StartSimulation();
+    VansTimer::SetTimePaused(false);
+    VansTimer::Reset();
+    Vans::VansSceneRuntimeFramePort port(&fixture.scene, &fixture.scripts);
+    const Vans::VansRuntimeFramePolicy policy{true, true, true, true};
+    const auto output = std::filesystem::path(outputRoot) / "frames";
+    std::filesystem::create_directories(output);
+    auto* lua = fixture.scripts.GetLuaState();
+    // 特写机位只用于当前帧提交，不能写回场景相机，否则下一帧瞄准和移动会随取景改变。
+    VansGraphics::VansCamera detailCamera(&device);
+    detailCamera.SetAspectRatio(device.GetAspectRatio());
+    // GPU 回读的耗时不能改变松键帧或动画相位。首帧仍遵守启动时零间隔的约定。
+    int hz = 30;
+    for (int frame = 1; frame <= 4500; ++frame)
+    {
+        VansReplayTestClock::Tick(frame == 1 ? 0.0 : 1.0 / hz);
+        Vans::VansRuntimeFrameScheduler::RunGameplay(port, nullptr, policy, {VansTimer::GetDeltaTime()});
+        auto* renderCamera = &fixture.camera;
+        if (luaL_dostring(lua, "local v=__sliceVerify return v and v.metricsOnly, v and v.capture_view and v.capture_view()") != LUA_OK)
+            throw std::runtime_error(lua_tostring(lua, -1));
+        const bool metricsOnly = lua_toboolean(lua, -2) != 0;
+        if (lua_istable(lua, -1))
+        {
+            auto readNumber = [&](int index) {
+                lua_rawgeti(lua, -1, index);
+                Check(lua_isnumber(lua, -1), "Invalid close-up camera parameter");
+                float value = static_cast<float>(lua_tonumber(lua, -1));
+                lua_pop(lua, 1);
+                return value;
+            };
+            auto view = fixture.camera.CaptureView();
+            view.pose.position = {readNumber(1), readNumber(2), readNumber(3)};
+            view.pose.rotationDegrees = {readNumber(4), readNumber(5), 0.0f};
+            view.lens.fieldOfView = readNumber(6);
+            view.lens.nearClip = 0.1f;
+            detailCamera.ApplyView(view);
+            renderCamera = &detailCamera;
+        }
+        lua_pop(lua, 2);
+        // 无画面的数值回归仍须执行渲染准备阶段负责的骨架求值和事件发布。
+        if (metricsOnly)
+            fixture.scene.EvaluateAnimations(static_cast<float>(VansTimer::GetDeltaTime()));
+        else
+            Check(fixture.renderer.BeginFrame(*renderCamera) && bool(fixture.renderer.SubmitFrame()) &&
+                  fixture.renderer.WaitForIdle(), "Locomotion render failed");
+        for (auto* object : fixture.scene.GetSceneObjects())
+            for (auto* component : object->GetComponents())
+                if (auto* script = dynamic_cast<VansLuaScriptComponent*>(component))
+                    Check(script->m_State != VansLuaScriptState::Faulted, "Lua fault in " + object->m_ObjectName);
+        if (luaL_dostring(lua, "local v=assert(__sliceVerify) assert(v.observe_post_frame()) return v.capture,v.done,v.hz or 30") != LUA_OK)
+            throw std::runtime_error(lua_tostring(lua, -1));
+        const bool capture = lua_toboolean(lua, -3) != 0;
+        Check(!capture || !metricsOnly, "A metrics-only replay cannot request a screenshot");
+        const bool done = lua_toboolean(lua, -2) != 0;
+        hz = static_cast<int>(lua_tointeger(lua, -1));
+        lua_pop(lua, 3);
+        Check(hz == 30 || hz == 60 || hz == 120, "Invalid locomotion sample rate");
+        if (capture)
+        {
+            char name[64];
+            std::snprintf(name, sizeof(name), "frame_%05d.ppm", frame);
+            Check(fixture.renderer.ExecuteRenderThreadTransaction(
+                std::make_unique<VansTests::CaptureEditorFrame>(output / name)), "Locomotion capture failed");
+        }
+        if (done)
+        {
+            fixture.services.PauseSimulation();
+            std::cout << "LIGHT_GOES_ON_LOCOMOTION_CAPTURED frames=" << frame << '\n';
+            return;
+        }
+    }
+    fixture.services.PauseSimulation();
+    Check(false, "Locomotion capture timed out");
 }
 
 void TestLightGoesOnSliceGpu(VansGraphics::VansVKDevice& device, const std::string& projectRoot, const std::string& outputRoot)

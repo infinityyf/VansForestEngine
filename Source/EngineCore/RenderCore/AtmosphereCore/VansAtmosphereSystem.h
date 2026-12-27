@@ -143,6 +143,9 @@ namespace VansGraphics
 		VansVKImage m_White2D;
 		VansVKImage m_Black2D;
 		VansVKImage m_Zero3D;
+		VkImageView m_NeutralCloudShadow = VK_NULL_HANDLE;
+		VansVKBuffer m_NeutralCloudParams;
+		bool m_NeutralCloudParamsCreated = false;
 
 		VkDescriptorSetLayout m_PassLayout = VK_NULL_HANDLE;
 		std::array<VkDescriptorSet, VansCommandRecordingConfig::MaximumFramesInFlight> m_PassSets{};

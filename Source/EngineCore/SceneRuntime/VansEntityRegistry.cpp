@@ -42,37 +42,52 @@ VansEntityHandle VansEntityRegistry::CreateEntity(const VansEntityCreateDesc& de
 	return handle;
 }
 
-bool VansEntityRegistry::DestroyEntity(VansEntityHandle entity, VansDestroyChildrenPolicy childrenPolicy)
+bool VansEntityRegistry::DestroyEntity(VansEntityHandle entity, VansDestroyChildrenPolicy childrenPolicy,
+	std::vector<VansEntityHandle>* activityChanges, std::vector<VansEntityHandle>* destroyedOwners)
 {
-	Slot* slot = nullptr;
-	if (entity.index < m_Slots.size())
-		slot = &m_Slots[entity.index];
-	if (!slot || !IsAlive(entity))
+	auto* root = Edit(entity);
+	if (!root)
 		return false;
 
-	std::vector<VansEntityHandle> children = slot->record.children;
-	if (childrenPolicy == VansDestroyChildrenPolicy::DestroyChildren)
-	{
-		for (VansEntityHandle child : children)
-			DestroyEntity(child, childrenPolicy);
-	}
-	else
+	if (childrenPolicy != VansDestroyChildrenPolicy::DestroyChildren)
 	{
 		const VansEntityHandle newParent =
-			childrenPolicy == VansDestroyChildrenPolicy::ReparentToParent ? slot->record.parent : VansEntityHandle{};
+			childrenPolicy == VansDestroyChildrenPolicy::ReparentToParent ? root->parent : VansEntityHandle{};
+		std::vector<VansEntityHandle> children;
+		children.swap(root->children);
 		for (VansEntityHandle child : children)
-			SetParent(child, newParent);
+			SetParent(child, newParent, activityChanges);
 	}
 
+	// Only the root has a surviving parent. Keep component retirement in preorder
+	// and slot recycling in postorder without erasing each child from a dying list.
 	RemoveFromParent(entity);
-	RemoveIndexes(slot->record);
-	slot->record = VansEntityRecord{};
-	slot->alive = false;
-	slot->generation = NextRuntimeGeneration(slot->generation);
-	m_FreeSlots.push_back(entity.index);
-	--m_AliveCount;
-	++m_LookupRevision;
-	PublishSourceChange(VansRuntimeSourceChangeKind::EntityDestroyed, entity);
+	std::size_t nextChild = 0;
+	for (;;)
+	{
+		auto& slot = m_Slots[entity.index];
+		if (nextChild == 0 && destroyedOwners)
+			destroyedOwners->push_back(entity);
+		if (nextChild < slot.record.children.size())
+		{
+			m_Branches.push_back({entity, nextChild + 1});
+			entity = slot.record.children[nextChild];
+			nextChild = 0;
+			continue;
+		}
+		RemoveIndexes(slot.record);
+		slot.record = {};
+		slot.alive = false;
+		slot.generation = NextRuntimeGeneration(slot.generation);
+		m_FreeSlots.push_back(entity.index);
+		--m_AliveCount;
+		++m_LookupRevision;
+		PublishSourceChange(VansRuntimeSourceChangeKind::EntityDestroyed, entity);
+		if (m_Branches.empty()) break;
+		entity = m_Branches.back().parent;
+		nextChild = m_Branches.back().nextChild;
+		m_Branches.pop_back();
+	}
 	return true;
 }
 
@@ -98,37 +113,42 @@ bool VansEntityRegistry::SetName(VansEntityHandle entity, const std::string& nam
 	return true;
 }
 
-bool VansEntityRegistry::SetParent(VansEntityHandle child, VansEntityHandle parent)
+bool VansEntityRegistry::SetParent(VansEntityHandle child, VansEntityHandle parent,
+	std::vector<VansEntityHandle>* activityChanges)
 {
-	if (!IsAlive(child) || (parent.IsValid() && !IsAlive(parent)) || child == parent)
+	auto* childRecord = Edit(child);
+	if (!childRecord || (parent.IsValid() && !IsAlive(parent)) || child == parent)
 		return false;
 
-	for (VansEntityHandle cursor = parent; cursor.IsValid();)
+	// A leaf cannot already be an ancestor of another entity.
+	if (!childRecord->children.empty())
 	{
-		if (cursor == child)
-			return false;
-		const VansEntityRecord* parentRecord = Get(cursor);
-		cursor = parentRecord ? parentRecord->parent : VansEntityHandle{};
+		for (auto cursor = parent; cursor.IsValid();)
+		{
+			const auto* ancestor = Get(cursor);
+			if (!ancestor || cursor == child) return false;
+			cursor = ancestor->parent;
+		}
 	}
 
 	RemoveFromParent(child);
-	VansEntityRecord* childRecord = Edit(child);
 	childRecord->parent = parent;
 	if (parent.IsValid())
 		Edit(parent)->children.push_back(child);
-	RefreshHierarchyActive(child);
+	RefreshHierarchyActive(child, activityChanges);
 	PublishSourceChange(VansRuntimeSourceChangeKind::EntityHierarchy, child);
 	return true;
 }
 
-bool VansEntityRegistry::SetSelfActive(VansEntityHandle entity, bool active)
+bool VansEntityRegistry::SetSelfActive(VansEntityHandle entity, bool active,
+	std::vector<VansEntityHandle>* activityChanges)
 {
 	VansEntityRecord* record = Edit(entity);
 	if (!record)
 		return false;
 	if (record->selfActive == active) return true;
 	record->selfActive = active;
-	RefreshHierarchyActive(entity);
+	RefreshHierarchyActive(entity, activityChanges);
 	return true;
 }
 
@@ -198,19 +218,35 @@ void VansEntityRegistry::RemoveFromParent(VansEntityHandle entity)
 	record->parent = VansEntityHandle{};
 }
 
-void VansEntityRegistry::RefreshHierarchyActive(VansEntityHandle entity)
+void VansEntityRegistry::RefreshHierarchyActive(VansEntityHandle entity,
+	std::vector<VansEntityHandle>* activityChanges)
 {
-	VansEntityRecord* record = Edit(entity);
-	if (!record)
-		return;
-	const VansEntityRecord* parent = Get(record->parent);
-	const bool active = record->selfActive && (!parent || parent->hierarchyActive);
-    const bool changed = record->hierarchyActive != active;
-    record->hierarchyActive = active;
-    if (changed) PublishSourceChange(VansRuntimeSourceChangeKind::EntityActivity, entity);
-	const std::vector<VansEntityHandle> children = record->children;
-	for (VansEntityHandle child : children)
-		RefreshHierarchyActive(child);
+	// Activity propagation never edits the tree. Keep a cursor per branch instead
+	// of copying every sibling or using one native stack frame per level.
+	for (;;)
+	{
+		auto& record = m_Slots[entity.index].record;
+		const bool active = record.selfActive && (!record.parent.IsValid() || IsHierarchyActive(record.parent));
+		if (record.hierarchyActive != active)
+		{
+			record.hierarchyActive = active;
+			if (activityChanges) activityChanges->push_back(entity);
+			PublishSourceChange(VansRuntimeSourceChangeKind::EntityActivity, entity);
+			const auto& children = record.children;
+			if (!children.empty())
+			{
+				if (children.size() > 1)
+					m_Branches.push_back({entity, 1});
+				entity = children.front();
+				continue;
+			}
+		}
+		if (m_Branches.empty()) return;
+		auto& branch = m_Branches.back();
+		const auto& children = m_Slots[branch.parent.index].record.children;
+		entity = children[branch.nextChild++];
+		if (branch.nextChild == children.size()) m_Branches.pop_back();
+	}
 }
 
 void VansEntityRegistry::RemoveIndexes(const VansEntityRecord& record)

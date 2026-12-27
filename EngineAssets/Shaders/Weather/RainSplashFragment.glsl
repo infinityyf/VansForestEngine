@@ -65,6 +65,12 @@ void main()
     // 衰减目标颜色；暗处水花应不可见，而不是把 Atlas 轮廓画成黑色剪影。
     vec3 radiance = RainSampleReflection(inPositionWS, normalWS, viewWS) +
         RainEvaluateDirectLighting(inPositionWS, normalWS, viewWS);
+#ifdef VANS_PT_PARTICLE
+    // Additive splashes transmit only their own light. The scene already includes foreground fog.
+    vec3 scatter, tau;
+    ExtractViewMediaInterval(vec2(0),-viewWS,length(inPositionWS-cameraPosition.xyz),scatter,tau);
+    radiance *= exp(-tau);
+#endif
 #ifdef VANS_RAIN_SOURCE
     RainStoreSplashSource(sourceKey,max(radiance,vec3(0.0))*coverage,coverage);
 #else

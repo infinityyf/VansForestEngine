@@ -37,6 +37,8 @@ namespace
 		std::condition_variable condition;
 		bool completed = false;
 		bool succeeded = false;
+		bool deviceLost = false;
+		std::vector<std::function<void()>> unretired;
 	};
 
 	struct RenderWorkItem final
@@ -53,13 +55,15 @@ namespace
 
 	void CompleteControl(
 		const std::shared_ptr<RenderControlCompletion>& completion,
-		bool succeeded)
+		bool succeeded,
+		bool deviceLost = false)
 	{
 		if (!completion)
 			return;
 		{
 			std::lock_guard<std::mutex> lock(completion->mutex);
 			completion->succeeded = succeeded;
+			completion->deviceLost = deviceLost;
 			completion->completed = true;
 		}
 		completion->condition.notify_all();
@@ -179,14 +183,16 @@ bool VansGraphics::VansRenderSystem::BeginFrame(VansCamera& camera)
 		return false;
 	}
 
-	VansRenderFrameBuilder builder(m_CurrentFrameId, logicFrameId, m_SurfaceEpoch);
-	if (!builder.SetView(std::move(view)) || !builder.SetTiming(timing) ||
-		!builder.SetScene(std::move(sourceOutput->scene)))
+	// Build only after scene preparation returns. In Debug these two snapshot-sized
+	// temporaries otherwise stay on the stack throughout the scene callbacks.
+	auto packet = [&]() -> std::optional<VansRenderFramePacket>
 	{
-		VANS_SET_FRAME_PHASE(VansFramePhase::GameLogic);
-		return false;
-	}
-	auto packet = std::move(builder).Finalize();
+		VansRenderFrameBuilder builder(m_CurrentFrameId, logicFrameId, m_SurfaceEpoch);
+		if (!builder.SetView(std::move(view)) || !builder.SetTiming(timing) ||
+			!builder.SetScene(std::move(sourceOutput->scene)))
+			return std::nullopt;
+		return std::move(builder).Finalize();
+	}();
 	if (!packet.has_value())
 	{
 		VANS_SET_FRAME_PHASE(VansFramePhase::GameLogic);
@@ -523,6 +529,15 @@ bool VansGraphics::VansRenderSystem::EnqueueAndWait(
 	{
 		return completion->completed;
 	});
+	// Only Main owns the public state and pending list. While it was blocked,
+	// the render thread could observe loss for the first time in a control wait.
+	if (!completion->unretired.empty())
+		m_PendingFrameRetirements = std::move(completion->unretired);
+	if (completion->deviceLost && m_State != VansRenderSystemState::Fatal)
+	{
+		m_LastGpuIdleGeneration.reset();
+		m_State = VansRenderSystemState::Fatal;
+	}
 	return completion->succeeded;
 }
 
@@ -595,6 +610,7 @@ void VansGraphics::VansRenderSystem::RenderThreadMain()
 	Vans::VansBlockingIOStats framePreparationIO;
 	Vans::VansBlockingIOStats frameSubmissionIO;
 	std::string lastFrameFailure;
+	bool lostDuringControlWait = false;
 	bool running = true;
 	while (running)
 	{
@@ -616,6 +632,22 @@ void VansGraphics::VansRenderSystem::RenderThreadMain()
 				for (auto& destroy : item.retirements)
 					destroy();
 				item.retirements.clear();
+			};
+			// As on failed frames, only a completed wait or confirmed loss can
+			// release these owners. Return them intact if the wait is retryable.
+			auto waitForControlIdle = [&]()
+			{
+				const bool idle = !lostDuringControlWait && m_Backend.WaitForIdle();
+				lostDuringControlWait = lostDuringControlWait || (!idle && m_Backend.HasDeviceLost());
+				if (idle || lostDuringControlWait)
+					releaseRetirements();
+				else
+					item.completion->unretired = std::move(item.retirements);
+				return idle;
+			};
+			auto finishControl = [&](bool succeeded)
+			{
+				CompleteControl(item.completion, succeeded, m_Backend.HasDeviceLost());
 			};
 		switch (item.type)
 		{
@@ -750,12 +782,11 @@ void VansGraphics::VansRenderSystem::RenderThreadMain()
 		}
 		case RenderWorkType::Resize:
 		{
-			if (!item.retirements.empty() && !m_Backend.WaitForIdle())
+			if (!item.retirements.empty() && !waitForControlIdle())
 			{
-				CompleteControl(item.completion, false);
+				finishControl(false);
 				break;
 			}
-			releaseRetirements();
 			bool resized = false;
 			try
 			{
@@ -765,26 +796,22 @@ void VansGraphics::VansRenderSystem::RenderThreadMain()
 			{
 				VANS_LOG_ERROR("[RenderSystem] Surface resize threw an exception.");
 			}
-			CompleteControl(item.completion, resized);
+			finishControl(resized);
 			break;
 		}
 		case RenderWorkType::WaitIdle:
 		{
-			const bool idle = m_Backend.WaitForIdle();
-			if (idle)
-				releaseRetirements();
-			CompleteControl(item.completion, idle);
+			finishControl(waitForControlIdle());
 			break;
 		}
 		case RenderWorkType::InitializeProfiler:
-			if (!item.retirements.empty() && !m_Backend.WaitForIdle())
+			if (!item.retirements.empty() && !waitForControlIdle())
 			{
-				CompleteControl(item.completion, false);
+				finishControl(false);
 				break;
 			}
-			releaseRetirements();
 			m_Backend.InitializeGpuProfiler();
-			CompleteControl(item.completion, true);
+			finishControl(true);
 			break;
 		case RenderWorkType::Transaction:
 		{
@@ -792,13 +819,11 @@ void VansGraphics::VansRenderSystem::RenderThreadMain()
 			try
 			{
 				// 维护事务可替换 GPU 资源；已排队的 Present 不代表这些资源已空闲。
-				const bool idle = item.transaction && (!item.transaction->RequiresIdle() || m_Backend.WaitForIdle());
-				succeeded = item.transaction &&
-					(idle || (m_Backend.HasDeviceLost() &&
-						item.transaction->CanExecuteAfterFatal()));
+				const bool ready = item.transaction && (!item.transaction->RequiresIdle() || waitForControlIdle());
+				succeeded = item.transaction && (m_Backend.HasDeviceLost()
+					? item.transaction->CanExecuteAfterFatal() : ready);
 				if (succeeded)
 				{
-					releaseRetirements();
 					succeeded = item.transaction->Execute(m_Backend);
 				}
 			}
@@ -807,7 +832,7 @@ void VansGraphics::VansRenderSystem::RenderThreadMain()
 				succeeded = false;
 			}
 			PublishRenderExtentFromBackend();
-			CompleteControl(item.completion, succeeded);
+			finishControl(succeeded);
 			break;
 		}
 		case RenderWorkType::Stop:

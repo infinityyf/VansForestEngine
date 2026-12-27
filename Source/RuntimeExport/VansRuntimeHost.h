@@ -99,6 +99,8 @@ class VansRuntimeHost final
 	VansFileReadSnapshot m_SettingsSnapshot;
 	VansUserSettings m_Requests;
 	bool m_Rendered = false;
+	bool m_PauseRequested = false;
+	bool m_ReloadRequested = false;
 	VkPresentModeKHR m_PresentMode{};
 	bool m_RestoredGraphics = false;
 	std::unique_ptr<VansRuntimeWindow> m_Window;

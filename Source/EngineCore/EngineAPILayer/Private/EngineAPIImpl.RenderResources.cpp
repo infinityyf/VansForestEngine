@@ -14,6 +14,7 @@
 #include "../../SceneCore/VansSceneRenderNodeConfig.h"
 #include "../../RenderCore/VansScene.h"
 #include "../../RenderCore/VansRenderSystem.h"
+#include "../../RenderCore/VansRenderSettings.h"
 #include "../../PcgCore/VansPcgResourcePlan.h"
 #include "../../RenderCore/PcgCore/VansPcgPreviewProjector.h"
 #include "../../RenderCore/VegetationCore/VansVegetationCollection.h"
@@ -26,6 +27,41 @@
 
 namespace Vans::EditorAPI
 {
+PathTracingSettingsSnapshot EngineAPIImpl::GetPathTracingSettings() const
+{
+    VANS_ASSERT_MAIN_THREAD();
+    PathTracingSettingsSnapshot result;
+    const auto& projects = VansProjectManager::Get();
+    if (!projects.IsProjectLoaded()) return result;
+    result.settings = projects.GetProjectSettings().GetPathTracingConfig();
+    const auto* device = static_cast<const VansGraphics::VansVKDevice*>(m_Device);
+    result.available = device && m_RenderSystem;
+    if (device) result.capabilities = device->GetPathTracingCapabilities();
+    if (device)
+    {
+        result.effectiveMode = device->GetEffectiveRenderMode();
+        result.sampling = device->GetPathTracingSamplingStatus();
+    }
+    return result;
+}
+
+ApplyPathTracingSettingsResult EngineAPIImpl::ApplyPathTracingSettings(const VansGraphics::VansPathTracingConfig& config)
+{
+    VANS_ASSERT_MAIN_THREAD();
+    ApplyPathTracingSettingsResult result;
+    auto& projects = VansProjectManager::Get();
+    if (!projects.IsProjectLoaded()) { result.message = "No project is loaded"; return result; }
+    if (!VansGraphics::ValidatePathTracingConfig(config, result.message)) return result;
+    auto* device = static_cast<VansGraphics::VansVKDevice*>(m_Device);
+    if (!device || !m_RenderSystem) { result.message = "Renderer is unavailable"; return result; }
+    const auto applied = VansGraphics::ApplyRenderSettings(*device, m_RenderSystem, config);
+    if (!applied.accepted) { result.message = applied.error; return result; }
+    if (!projects.SetProjectPathTracingConfig(config, result.message)) return result;
+    result.accepted = true;
+    result.message = "Rendering settings applied in memory. Save project documents to persist.";
+    return result;
+}
+
 struct EngineAPIImpl::RenderResourceApply
 {
     ProjectRenderResourceApplyState state = ProjectRenderResourceApplyState::Failed;

@@ -10,6 +10,7 @@
 namespace VansGraphics
 {
 class IVansRenderThreadTransactionExecutor;
+enum class VansRenderSystemState;
 
 struct VansRenderProfileCaptureOptions
 {
@@ -22,6 +23,7 @@ struct VansRenderProfileCaptureOptions
 	bool exitAfterDump = false;
     bool captureDisplay = false;
     bool captureGIViews = false;
+    bool capturePathTracing = false;
     bool captureSkyLighting = false;
 	std::function<nlohmann::json()> collectMetadata;
 
@@ -41,7 +43,8 @@ public:
         IVansRenderThreadTransactionExecutor* transactions = nullptr);
 	// 返回关闭请求，由 Host 走原有退出流程。仅完成稳态测量后读取一次显存快照。
 	bool FinishFrame(bool capturedThisFrame, IVansRenderThreadTransactionExecutor& transactions);
-	void DumpIncomplete(IVansRenderThreadTransactionExecutor& transactions) const;
+	// Fatal exits may only save host data, including during warmup.
+	void DumpIncomplete(IVansRenderThreadTransactionExecutor& transactions, VansRenderSystemState state) const;
 	bool IsConfigured() const { return !m_Options.outputDirectory.empty(); }
 	bool IsFinished() const { return m_Dumped; }
     // Explicit visual inspection only. Retires submitted work and reads the

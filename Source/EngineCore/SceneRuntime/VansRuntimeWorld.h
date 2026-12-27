@@ -54,7 +54,6 @@ public:
 	bool SetParent(VansEntityHandle entity, VansEntityHandle parent);
 	bool IsAlive(VansEntityHandle entity) const { return m_Entities.IsAlive(entity); }
 
-	VansEntityRegistry& Entities() { return m_Entities; }
 	const VansEntityRegistry& Entities() const { return m_Entities; }
 	VansEntityCommandBuffer& Commands() { return m_Commands; }
 
@@ -139,19 +138,15 @@ public:
 	using PostCommitObserver = std::function<void(const VansRuntimeWorld&)>;
 	void SetPostCommitObserver(PostCommitObserver observer) { m_PostCommitObserver = std::move(observer); }
 	VansRuntimeCommandCommitResult CommitCommands(VansRuntimeCommandCommitPoint commitPoint);
-	void RecomputeComponentEffectiveEnabled();
 	void Clear();
 
 private:
 	IVansComponentStorage* FindStorage(std::uint16_t typeId);
 	const IVansComponentStorage* FindStorage(std::uint16_t typeId) const;
 
-	void CollectEntitiesForDestroy(
-		VansEntityHandle entity,
-		VansDestroyChildrenPolicy childrenPolicy,
-		std::vector<VansEntityHandle>& outEntities) const;
 	void RemoveComponentsOwnedBy(VansEntityHandle entity);
-	void RequestComponentEffectiveEnabledRecompute();
+	void OnHierarchyMutation();
+	void FlushActivityChanges();
 
 	VansEntityRegistry m_Entities;
 	VansEntityCommandBuffer m_Commands;
@@ -159,6 +154,7 @@ private:
 	VansRuntimeSourceChangeObserver m_SourceChangeObserver;
 	std::unordered_map<std::uint16_t, std::unique_ptr<IVansComponentStorage>> m_ComponentStorages;
 	bool m_CommandCommitInProgress = false;
-	bool m_ComponentEffectiveEnabledDirty = false;
+	bool m_HierarchyActivityChanged = false;
+	std::vector<VansEntityHandle> m_ActivityChanges;
 };
 }

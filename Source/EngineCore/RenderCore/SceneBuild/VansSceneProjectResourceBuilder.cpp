@@ -658,7 +658,7 @@ void VansSceneProjectResourceBuilder::ImportDefaultTexture(
 
 VansSceneTextureUsageCollector::VansSceneTextureUsageCollector(const VansScene& scene,
     const VansRenderViewSnapshot& view, std::vector<VansTextureStreamDemand>& output)
-    : m_View(view), m_Output(output)
+    : m_View(view), m_TextureLimit(scene.TextureDetailLimit()), m_DensityScale(scene.TextureDensityScale()), m_Output(output)
 {
     if (scene.HasProjectTextureStreams())
         m_Frustum.emplace(view.projection * view.view);
@@ -688,7 +688,8 @@ void VansSceneTextureUsageCollector::Observe(const VansRenderNode& node,
         maxScale = (std::max)({scale.x, scale.y, scale.z});
     }
     auto demand = ProjectTextureDemand(bounds, m_View, *m_Frustum,
-        node.m_Mesh ? node.m_Mesh->TextureUnitsPerUV() : glm::vec2(0.0f), maxScale);
+        node.m_Mesh ? node.m_Mesh->TextureUnitsPerUV() : glm::vec2(0.0f), maxScale * m_DensityScale);
+    demand.detailLimit = m_TextureLimit;
     if (!demand.dimension) return;
     for (std::size_t i = 0; i < count; ++i)
     {

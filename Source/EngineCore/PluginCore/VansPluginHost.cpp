@@ -36,10 +36,8 @@ namespace Vans
         if (ids.empty()) return true;
 
         // Project files can select IDs only. Never search the project, PATH or cwd.
-        wchar_t path[32768];
-        const DWORD length = GetModuleFileNameW(nullptr, path, 32768);
-        if (!length || length >= 32768) { error = "Cannot resolve plugin directory"; return false; }
-        const auto binaries = std::filesystem::path(path).parent_path();
+        const auto binaries = VansCurrentModuleDirectory();
+        if (binaries.empty()) { error = "Cannot resolve plugin directory"; return false; }
         VansPluginHost staged;
         staged.m_Modules.reserve(ids.size());
         for (const auto& id : ids)

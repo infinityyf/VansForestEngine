@@ -51,6 +51,7 @@ namespace VansEngine
         static std::vector<std::string> ListOutputs();
         bool SelectOutput(const std::string& name);
         bool ApplyDeviceConfig(const VansAudioDeviceConfig& config, std::string& error);
+        void SetPlaybackPaused(bool paused);
         void Shutdown();
 
         bool IsInitialized() const { return m_Initialized; }

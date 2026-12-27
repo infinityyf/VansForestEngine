@@ -207,7 +207,7 @@ void VansVKTextureStreaming::CommitPreparedResidentAtIdle(VansTexture& texture,
     {
         const auto& binding = m_Bindings.at(handle);
         m_Device.ExchangeStreamedTexture(texture, candidate.image);
-        binding.viewChanges->OnTextureViewChanged(texture, false);
+        binding.viewChanges->OnTextureViewChanged(texture, !texture.m_CookedImageFile || !(*texture.m_CookedImageFile == file));
     }
     else
         texture.ExchangeStreamedImage(candidate.image);

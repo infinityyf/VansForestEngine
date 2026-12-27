@@ -97,6 +97,8 @@ namespace VansGraphics
         {error="Display capture is unavailable on this graphics backend.";return false;}
         virtual bool CaptureGIViews(const std::string&,std::string& error)
         {error="GI view capture is unavailable on this graphics backend.";return false;}
+        virtual bool CapturePathTracing(const std::string&, std::string& error)
+        {error="Path tracing capture is unavailable on this graphics backend.";return false;}
         virtual bool CaptureSkyLighting(const std::string&, std::string& error)
         { error = "Sky lighting capture is unavailable on this graphics backend."; return false; }
 

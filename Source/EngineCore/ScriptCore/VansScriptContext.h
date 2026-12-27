@@ -38,6 +38,7 @@ extern "C"
 
 class VansScriptObject;
 class VansLuaScriptComponent;
+struct VansLuaEntryChunk;
 
 namespace VansGraphics
 {
@@ -87,7 +88,7 @@ public:
 
 	virtual ~VansScriptComponent() = default;
 
-	void SetEnabled(bool enabled);
+	virtual void SetEnabled(bool enabled);
 	bool IsEnabled() const { return m_Enabled; }
 	bool IsEffectivelyEnabled() const { return m_EffectiveEnabled; }
 	virtual void MirrorRuntimeEnabledState(bool selfEnabled, bool effectiveEnabled);
@@ -411,7 +412,7 @@ protected:
 class VansLuaScriptComponent : public VansScriptComponent
 {
 public:
-	VansLuaScriptComponent() { m_Enabled = false; }
+	VansLuaScriptComponent() { MirrorRuntimeEnabledState(false, false); }
 	~VansLuaScriptComponent() override;
 
 	std::string m_ScriptPath;
@@ -438,7 +439,8 @@ public:
 	int m_TriggerExitRef = LUA_NOREF;
 	bool m_HasStarted = false;
 
-	bool Instantiate();
+	bool Instantiate(VansLuaEntryChunk* previous = nullptr);
+	void SetEnabled(bool enabled) override;
 	void Enable();
 	void Disable();
 	void Teardown();
@@ -460,6 +462,8 @@ private:
 	bool InvokeCallback(int ref, const char* name, Push... push);
 	void CacheCallback(lua_State* luaState, const char* name, int& ref);
 	void ReleaseLuaRefs(lua_State* luaState);
+	void ReleaseInstance();
+	void PublishState();
 	void EnterFaultedState(const char* phase, const std::string& error);
 };
 
@@ -504,6 +508,7 @@ public:
 	void AttachSceneWithoutRebuild(VansGraphics::VansScene* scene);
 	bool RegisterScriptComponent(VansScriptObject* owner, VansLuaScriptComponent* component);
 	void UnregisterScriptComponent(VansLuaScriptComponent* component);
+	void NavigationSubscriptionsChanged() { m_FrameScriptsDirty = true; }
 	VansGraphics::VansScene* GetScene() const { return m_Scene; }
 
 	void ClearTrackedModules();
@@ -516,18 +521,14 @@ public:
 	static VansScriptContext* GetInstance() { return s_Instance; }
 
 private:
-	struct ScriptBinding
+	friend class VansLuaScriptComponent;
+	struct ScheduledScript
 	{
 		VansLuaScriptComponent* component = nullptr;
-		std::string entityGuid;
-		std::string componentGuid;
+		VansScriptObject* owner = nullptr;
+		std::uint32_t transformID = 0;
 		Vans::VansEntityHandle runtimeEntity;
 		Vans::VansComponentHandle runtimeComponent;
-	};
-
-	struct ScheduledScript : ScriptBinding
-	{
-		VansScriptObject* owner = nullptr;
 		bool cameraScript = false;
 	};
 
@@ -537,13 +538,17 @@ private:
 	VansGraphics::VansScene* m_Scene = nullptr;
 	std::string m_ActiveProjectRoot;
 	std::vector<ScheduledScript> m_ScheduledScripts;
-	std::unordered_map<std::uint32_t, std::vector<ScriptBinding>> m_EventSubscribers;
+	std::unordered_map<VansLuaScriptComponent*, std::size_t> m_ScriptIndices;
+	std::unordered_map<std::uint32_t, std::vector<VansLuaScriptComponent*>> m_EventSubscribers;
+	std::vector<std::size_t> m_FrameScripts;
+	bool m_FrameScriptsDirty = false;
 	Vans::VansScopedEventConnections m_EventConnections;
 
 	void VansScriptPreUpdate();
 	void UpdateScriptComponents(bool cameraScriptsOnly, bool skipCameraScripts);
 	void RebuildScriptSchedule();
-	bool ResolveRuntimeHandles(ScriptBinding& subscriber) const;
+	void RebuildFrameScripts();
+	bool ResolveRuntimeHandles(ScheduledScript& subscriber) const;
 	void HandlePhysicsContactEvent(const VansEngine::VansPhysicsContactEvent& event);
 	void HandleCharacterJumpEvent(const VansEngine::VansCharacterJumpEvent& event);
 	void DispatchToEntityScripts(std::uint32_t transformID,

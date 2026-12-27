@@ -78,7 +78,7 @@ std::filesystem::path DecodeLuaPath(const char* filename)
 }
 
 int CompileLuaFile(lua_State* state, const Vans::VansReadFileLease& file,
-    const std::string& filename, const char* mode)
+    const std::string& filename, const char* mode, VansLuaEntryChunk* previous = nullptr)
 {
     std::string bytes;
     if (const auto readError = Vans::VansReadAll(file, bytes, MaxLuaChunkBytes))
@@ -86,6 +86,13 @@ int CompileLuaFile(lua_State* state, const Vans::VansReadFileLease& file,
         lua_pushfstring(state, "cannot read %s: %s", filename.c_str(), readError.Message().c_str());
         return LUA_ERRFILE;
     }
+
+    // Read through the mounted file provider every time. The exact source, including
+    // edits during a pass, decides reuse. Loading a dump gives each script fresh upvalues.
+    const std::string sourceName = "@" + filename;
+    if (previous && previous->filename == filename && previous->source == bytes &&
+        !previous->bytecode.empty())
+        return luaL_loadbufferx(state, previous->bytecode.data(), previous->bytecode.size(), sourceName.c_str(), "b");
 
     std::string_view chunk(bytes);
     if (chunk.substr(0, 3) == "\xef\xbb\xbf")
@@ -107,11 +114,24 @@ int CompileLuaFile(lua_State* state, const Vans::VansReadFileLease& file,
     if (!chunk.empty() && chunk.front() != LUA_SIGNATURE[0])
         chunk = chunk.substr(0, chunk.find('\x1a'));
 #endif
-    const std::string sourceName = "@" + filename;
-    return luaL_loadbufferx(state, chunk.data(), chunk.size(), sourceName.c_str(), mode);
+    const int result = luaL_loadbufferx(state, chunk.data(), chunk.size(), sourceName.c_str(), mode);
+    if (previous && result == LUA_OK && !chunk.empty() && chunk.front() != LUA_SIGNATURE[0])
+    {
+        previous->bytecode.clear();
+        const auto append = [](lua_State*, const void* data, std::size_t size, void* out) {
+            static_cast<std::string*>(out)->append(static_cast<const char*>(data), size);
+            return 0;
+        };
+        if (lua_dump(state, append, &previous->bytecode, 0) != 0)
+            previous->bytecode.clear();
+        previous->filename = filename;
+        previous->source = std::move(bytes);
+    }
+    return result;
 }
 
-int LoadLuaFile(lua_State* state, const std::filesystem::path& path, const char* mode)
+int LoadLuaFile(lua_State* state, const std::filesystem::path& path, const char* mode,
+    VansLuaEntryChunk* previous = nullptr)
 {
     const std::string filename = path.u8string();
     Vans::VansReadFileLease file;
@@ -120,7 +140,7 @@ int LoadLuaFile(lua_State* state, const std::filesystem::path& path, const char*
         lua_pushfstring(state, "cannot open %s: %s", filename.c_str(), openError.Message().c_str());
         return LUA_ERRFILE;
     }
-    return CompileLuaFile(state, file, filename, mode);
+    return CompileLuaFile(state, file, filename, mode, previous);
 }
 
 int LoadOptionalLuaFile(lua_State* state, const char* filename, const char* mode)
@@ -245,9 +265,9 @@ int SearchLuaPath(lua_State* state)
 }
 }
 
-int VansLoadLuaFile(lua_State* state, const std::filesystem::path& path)
+int VansLoadLuaFile(lua_State* state, const std::filesystem::path& path, VansLuaEntryChunk* previous)
 {
-    return LoadLuaFile(state, path, nullptr);
+    return LoadLuaFile(state, path, nullptr, previous);
 }
 
 void VansInstallLuaFileReaders(lua_State* state)

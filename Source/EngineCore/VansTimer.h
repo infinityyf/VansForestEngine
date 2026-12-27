@@ -25,6 +25,8 @@ namespace VansGraphics
         static bool IsTimePaused();
 
     private:
+        // 仅供离屏回放测试给脚本、物理和渲染注入同一帧间隔。
+        friend struct VansReplayTestClock;
         using Clock = std::chrono::steady_clock;
 
         static std::chrono::time_point<Clock> m_LastFrameTime;

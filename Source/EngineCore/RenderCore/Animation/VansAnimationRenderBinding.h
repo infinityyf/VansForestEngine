@@ -44,6 +44,10 @@ namespace VansGraphics
 		void RebuildNodeTransformBindings(VansAnimationNode& animation);
 
 		std::uint32_t GetSubmeshCount() const;
+		std::size_t GetSkinVertexCount(std::uint32_t stream) const
+		{
+			return stream < m_SkinWeightSupport.size() ? m_SkinWeightSupport[stream].vertexCount : 0;
+		}
 		VansVKBuffer& GetCurrentPoseBuffer(std::uint32_t frameIndex);
 		VansVKBuffer& GetPreviousPoseBuffer(std::uint32_t frameIndex);
 		VansVKBuffer& GetBoneIdBuffer(std::uint32_t submeshIndex);

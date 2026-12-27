@@ -1,5 +1,6 @@
 #include "../VulkanCore/VansTexture.h"
 #include "VansVegetationCollection.h"
+#include <numeric>
 #include "VansVegetationTileStreaming.h"
 #include "../../PcgCore/VansPcgResourcePlan.h"
 #include "../ShadowCore/VansWorldShadowCache.h"
@@ -777,6 +778,7 @@ bool VansVegetationCollection::Apply(VansScene& scene,VansVKDevice& resourceDevi
         grassBuild.CommitUploads();
         for(const auto& item:next)item.second.source->points.SetResident(item.second.resident);
         m_GrassCells.swap(next);m_GrassPools.swap(grassPools);m_TreeBatches.swap(trees);m_TreeCells.swap(treeCells);
+        ++m_Revision;
         m_GrassBoundsIndex=std::move(boundsIndex);
         m_IndexedGrassCells.swap(indexedCells);
         m_ResidentGrassCells.swap(residentCells);
@@ -851,6 +853,17 @@ void VansVegetationCollection::VisitReflectionGrassCells(const VansRenderBoundsI
         visitor(source, FindVariant(source));
     }
 }
+void VansVegetationCollection::VisitGrassPools(
+    const std::function<void(const VansVegetationSystem&, const std::vector<GrassInstanceRange>&)>& visit) const
+{
+    std::vector<GrassInstanceRange> ranges;
+    for (const auto& [key, pool] : m_GrassPools)
+    {
+        ranges.clear();
+        for (const auto& page : pool.viewPages) ranges.push_back(page.range);
+        visit(*pool.system, ranges);
+    }
+}
 void VansVegetationCollection::ForEachViewRelevant(const std::function<void(VansVegetationSystem&)>& visit) const
 {
     for (const auto& entry : m_GrassPools)
@@ -871,7 +884,7 @@ void VansVegetationCollection::PrepareTreeTemporalTarget(
 
 void VansVegetationCollection::RecordSimulation(VansVKCommandBuffer& command, uint32_t frameSlot,
     bool sameQueue, float deltaTime, const Vans::VansWindSample& wind,
-    const VansDirectionalLightGPU* shadowLight) const
+    const VansDirectionalLightGPU* shadowLight, bool producesHZB, const VansCameraDataGPU& camera) const
 {
     const auto lane = sameQueue ? Vans::VansGpuQueueLane::Graphics : Vans::VansGpuQueueLane::Compute;
     struct Work
@@ -898,7 +911,8 @@ void VansVegetationCollection::RecordSimulation(VansVKCommandBuffer& command, ui
         VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
         barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
-        command.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, {barrier});
+        command.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
+            (sameQueue ? VK_PIPELINE_STAGE_VERTEX_SHADER_BIT : 0u), {barrier});
     }
 
     // Profile one scope per phase across all batches to keep GPU query use bounded.
@@ -919,11 +933,12 @@ void VansVegetationCollection::RecordSimulation(VansVKCommandBuffer& command, ui
             command.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, {barrier});
             for (auto& item : work)
                 if (item.grassCullReady)
-                    item.system->DispatchGrassCull(command, frameSlot);
+                    item.system->DispatchGrassCull(command, frameSlot, producesHZB, camera);
 
-            barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            // 未命中的 LOD 直接复制 FillBuffer 写入的零，命中的计数还要等待原子追加。
+            barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT;
             barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
-            command.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            command.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                 VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
                     (sameQueue ? VK_PIPELINE_STAGE_VERTEX_SHADER_BIT : 0u), {barrier});
             for (auto& item : work)
@@ -953,11 +968,12 @@ void VansVegetationCollection::RecordSimulation(VansVKCommandBuffer& command, ui
                 VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, {barrier});
             for (auto& item : work)
                 if (item.treeCullReady)
-                    item.system->DispatchTreeCull(command, shadowLight, frameSlot, deltaTime);
+                    item.system->DispatchTreeCull(command, shadowLight, frameSlot, deltaTime, producesHZB);
 
-            barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            // 未命中的 LOD 直接复制 FillBuffer 写入的零，命中的计数还要等待原子追加。
+            barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_SHADER_WRITE_BIT;
             barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_SHADER_READ_BIT;
-            command.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+            command.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                 VK_PIPELINE_STAGE_TRANSFER_BIT | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
                     (sameQueue ? VK_PIPELINE_STAGE_VERTEX_SHADER_BIT : 0u), {barrier});
             for (auto& item : work)
@@ -978,7 +994,7 @@ void VansVegetationCollection::RecordSimulation(VansVKCommandBuffer& command, ui
             auto& system = *item.system;
             if (!system.GetInstanceCount()) continue;
             system.UpdateGrassSimulation(command, deltaTime, static_cast<float>(wind.timeSeconds), wind,
-                item.grassCullReady && !system.CastsShadows(), sameQueue, frameSlot);
+                !m_WholeWorld && item.grassCullReady && !system.CastsShadows(), sameQueue, frameSlot);
         }
     }
     {
@@ -1014,7 +1030,7 @@ void VansVegetationCollection::FrameResources::AppendTo(VansFrameSubmitNode& nod
     if (mode == FrameAccess::Simulation)
     {
         stages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
-        access = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        access = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT | VK_ACCESS_TRANSFER_READ_BIT;
     }
     else if (mode == FrameAccess::SimulationAndDraw)
     {
@@ -1038,9 +1054,16 @@ void VansVegetationCollection::FrameResources::AppendTo(VansFrameSubmitNode& nod
         }
         if (!writes && buffer.use == VansVegetationBufferUse::ComputeOnly)
             continue;
-        const bool readOnly = buffer.use == VansVegetationBufferUse::ReadOnlyDraw;
-        node.resources.push_back({"VegetationFrameBuffer" + std::to_string(index), stages,
-            readOnly ? VK_ACCESS_SHADER_READ_BIT : access, VK_IMAGE_LAYOUT_UNDEFINED, false, writes && !readOnly,
+        const bool computeRead = buffer.use == VansVegetationBufferUse::ComputeRead;
+        const bool vertexRead = buffer.use == VansVegetationBufferUse::VertexRead;
+        const bool uniform = buffer.use == VansVegetationBufferUse::ScatterUniform;
+        if ((computeRead && !writes) || (vertexRead && mode == FrameAccess::Simulation)) continue;
+        const bool readOnly = computeRead || vertexRead || uniform || buffer.use == VansVegetationBufferUse::ReadOnlyDraw;
+        const VkPipelineStageFlags readStages =
+            (writes && !vertexRead ? VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : 0u) |
+            (mode != FrameAccess::Simulation && !computeRead ? VK_PIPELINE_STAGE_VERTEX_SHADER_BIT : 0u);
+        node.resources.push_back({"VegetationFrameBuffer" + std::to_string(index), readOnly ? readStages : stages,
+            uniform ? VK_ACCESS_UNIFORM_READ_BIT : readOnly ? VK_ACCESS_SHADER_READ_BIT : access, VK_IMAGE_LAYOUT_UNDEFINED, false, writes && !readOnly,
             true, false, VansPhysicalResourceIdentity::ForBuffer(buffer.handle)});
     }
 }
@@ -1053,7 +1076,7 @@ bool VansVegetationCollection::WithinDistance(const Vans::VansPcgBounds& roots,
     return x*x+z*z<=static_cast<double>(distance)*distance;
 }
 bool VansVegetationCollection::UpdateResidency(VansScene& scene,VansVKDevice& resourceDevice,
-    const glm::vec3& cameraPosition,const glm::mat4& worldToClip,uint32_t frameSlot,std::string& error)
+    const glm::vec3& cameraPosition,const glm::mat4& worldToClip,uint32_t frameSlot,std::string& error,bool wholeWorld)
 {
     VANS_PROFILE_SCOPE("Vegetation::Residency", Vans::ProfileCategory::RenderPrepare);
     error.clear();
@@ -1066,7 +1089,7 @@ bool VansVegetationCollection::UpdateResidency(VansScene& scene,VansVKDevice& re
         }
         const glm::vec2 prefetchPosition(cameraX,cameraZ);
         const auto movement=prefetchPosition-m_StreamPrefetchCenter;
-        if(m_StreamPrefetchDirty || !m_HasView || glm::dot(movement,movement)>=64.f)
+        if(!wholeWorld && (m_StreamPrefetchDirty || !m_HasView || glm::dot(movement,movement)>=64.f))
         {
             std::vector<std::uint32_t> indices;
             m_GrassBoundsIndex.QueryXZRadius({cameraX,cameraZ},m_MaximumGrassCullDistance+2*m_MaximumGrassCellSize,indices);
@@ -1088,7 +1111,12 @@ bool VansVegetationCollection::UpdateResidency(VansScene& scene,VansVKDevice& re
         }
         for (auto& pool:m_GrassPools) pool.second.system->RetireGrassStateTransfer(resourceDevice);
         std::vector<std::uint32_t> nearbyCells, candidates, nextResident;
-        m_GrassBoundsIndex.QueryXZRadius({cameraX,cameraZ},m_MaximumGrassCullDistance,nearbyCells);
+        if (wholeWorld)
+        {
+            nearbyCells.resize(m_IndexedGrassCells.size());
+            std::iota(nearbyCells.begin(),nearbyCells.end(),0u);
+        }
+        else m_GrassBoundsIndex.QueryXZRadius({cameraX,cameraZ},m_MaximumGrassCullDistance,nearbyCells);
         candidates.reserve(nearbyCells.size()+m_ResidentGrassCells.size());
         // Include prior residents so cells outside the current query can leave the pool.
         std::set_union(nearbyCells.begin(),nearbyCells.end(),m_ResidentGrassCells.begin(),
@@ -1123,6 +1151,7 @@ bool VansVegetationCollection::UpdateResidency(VansScene& scene,VansVKDevice& re
         const bool initialOrCut=!m_HasView || viewDeltaX*viewDeltaX+viewDeltaZ*viewDeltaZ>4*m_MaximumGrassCellSize*m_MaximumGrassCellSize;
         std::size_t created=0,evicted=0,activeBatches=0,viewRelevantBatches=0,grass=0,viewGrass=0,trees=0;
         const VansRenderClipFrustum frustum(worldToClip);
+        if (!wholeWorld)
         {
             VANS_PROFILE_SCOPE("Vegetation::GrassTileViewCulling", Vans::ProfileCategory::RenderPrepare);
             if(++m_GrassViewSerial==0) {
@@ -1143,10 +1172,10 @@ bool VansVegetationCollection::UpdateResidency(VansScene& scene,VansVKDevice& re
             auto& batch=*m_IndexedGrassCells[index];
             rollback.cells.push_back({&batch,batch.resident,batch.viewRelevant});
             const auto& render=batch.source->plant->render;
-            const bool active=!render.cullingEnabled || WithinDistance(batch.roots,cameraX,cameraZ,render.cullDistance);
+            const bool active=wholeWorld || !render.cullingEnabled || WithinDistance(batch.roots,cameraX,cameraZ,render.cullDistance);
             if(active && !batch.resident)
             {
-                auto points=m_TileStreaming->Ready(batch.source,initialOrCut);
+                auto points=m_TileStreaming->Ready(batch.source,wholeWorld || initialOrCut);
                 if(!points){batch.viewRelevant=false;++m_LateGrassTiles;continue;}
                 pinned.push_back(std::move(points));
             }
@@ -1156,7 +1185,7 @@ bool VansVegetationCollection::UpdateResidency(VansScene& scene,VansVKDevice& re
             { batch.resident=false;++evicted; }
             if (batch.resident) nextResident.push_back(index);
             batch.viewRelevant = active &&
-                (render.castShadows || !render.cullingEnabled ||
+                (wholeWorld || render.castShadows || !render.cullingEnabled ||
                     m_GrassViewTiles[batch.viewTile].visibleSerial==m_GrassViewSerial);
             if (active) { ++activeBatches;grass+=batch.source->points.size(); }
             if (batch.viewRelevant) { ++viewRelevantBatches;viewGrass+=batch.source->points.size(); }
@@ -1206,7 +1235,8 @@ bool VansVegetationCollection::UpdateResidency(VansScene& scene,VansVKDevice& re
         }
         if (!retired.empty()) resourceDevice.EnqueueDeferredDelete([retired=std::move(retired)](){});
         build.CommitUploads();
-        if (rebuild) m_GrassPools.swap(pools);
+        if (rebuild) { m_GrassPools.swap(pools); ++m_Revision; }
+        m_WholeWorld=wholeWorld;
         for(const auto& state:rollback.cells)if(state.resident!=state.cell->resident)
             state.cell->source->points.SetResident(state.cell->resident);
         m_ResidentGrassCells.swap(nextResident);

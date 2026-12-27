@@ -1013,6 +1013,7 @@ namespace
         auto geometry = std::make_unique<VansRayTracingGeometry>();
         geometry->vertexBindings.resize(1);
         geometry->indexBindings.resize(1);
+        geometry->meshLayouts.resize(1);
         geometry->instanceGeometry = {0};
         geometry->materials = {{0, 0.0f}};
         geometry->emission = {glm::vec4(0)};

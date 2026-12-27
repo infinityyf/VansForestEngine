@@ -26,6 +26,36 @@ std::string Lower(std::string text)
     return text;
 }
 
+// A generic Shipping binary can serve any project. A branded one must match
+// the project being cooked. Never use an arbitrary path from a PE resource.
+fs::path ShippingLauncherName(const fs::path& launcher, const std::string& project)
+{
+    DWORD unused = 0;
+    const auto size = GetFileVersionInfoSizeW(launcher.c_str(), &unused);
+    std::vector<char> bytes(size);
+    if (!size || !GetFileVersionInfoW(launcher.c_str(), 0, size, bytes.data()))
+        throw std::runtime_error("Missing launcher metadata. Rebuild with -Shipping");
+    const auto field = [&](const wchar_t* key) -> std::wstring {
+        void* value = nullptr;
+        UINT length = 0;
+        if (!VerQueryValueW(bytes.data(), key, &value, &length) || !length)
+            throw std::runtime_error("Incomplete Shipping launcher metadata");
+        return static_cast<const wchar_t*>(value);
+    };
+    const auto product = field(L"\\StringFileInfo\\040904B0\\ProductName");
+    const auto filename = field(L"\\StringFileInfo\\040904B0\\OriginalFilename");
+    if (product == L"ForestGame" && filename == launcher.filename().native())
+        return launcher.filename();
+    if (product != fs::u8path(project).native())
+        throw std::runtime_error("Launcher product does not match projectName");
+    const auto name = fs::u8path(project + ".exe");
+    fs::path normalized;
+    if (name.has_parent_path() || VansNormalizeContentEntry(name, normalized) || normalized != name ||
+        filename != name.native())
+        throw std::runtime_error("Invalid product filename. Rebuild with -Shipping -ProductProject");
+    return name;
+}
+
 void CheckCompact(const VansPackagedResourcePlan& plan, VansGraphics::VansUpscalerBackend backend)
 {
     if (backend == VansGraphics::VansUpscalerBackend::DLSS)
@@ -159,7 +189,8 @@ private:
 }
 
 bool VansRuntimePackagePlan::Resolve(VansRuntimeProfile selection, VansGraphics::VansUpscalerBackend backend,
-    const VansPackagedResourcePlan& content, const fs::path& source, std::string& error)
+    const VansPackagedResourcePlan& content, const fs::path& source, const std::string& project, std::string& error,
+    const VansGraphics::VansPathTracingConfig& tracing)
 {
     try
     {
@@ -178,11 +209,15 @@ bool VansRuntimePackagePlan::Resolve(VansRuntimeProfile selection, VansGraphics:
             if (bytes.rfind("# " + base + "Dependencies ", 0) != 0)
                 throw std::runtime_error("Wrong runtime profile for " + manifest.u8string());
             plan.manifest = bytes;
+            if (bytes.substr(0, bytes.find('\n')).find(" Shipping") != std::string::npos)
+                plan.shippingLauncher = ShippingLauncherName(source / "ForestGameLauncher.exe", project);
             plan.files = {{"ForestGameLauncher.exe", "ForestGameLauncher.exe"},
                           {base + ".dll", "ForestRuntime.dll"}, {"Zstd-LICENSE.txt", "Zstd-LICENSE.txt"}};
             std::set<std::string> seen;
             for (const auto& file : plan.files) seen.insert(Lower(file.destination.generic_u8string()));
             bool hasDll = false;
+            const bool relax = tracing.mode==VansGraphics::VansRenderMode::PathTracing &&
+                tracing.realtime.denoiser==VansGraphics::VansPathDenoiser::NRDRelax;
             std::istringstream stream(bytes);
             std::string line;
             while (std::getline(stream, line))
@@ -192,16 +227,19 @@ bool VansRuntimePackagePlan::Resolve(VansRuntimeProfile selection, VansGraphics:
                 const auto separator = line.find('|');
                 const auto kind = line.substr(0, separator);
                 fs::path path;
-                if (separator == std::string::npos || (kind != "dll" && kind != "notice" && kind != "exclude") ||
+                if (separator == std::string::npos || (kind != "dll" && kind != "notice" && kind != "exclude" && kind != "nrc") ||
                     VansNormalizeContentEntry(fs::u8path(line.substr(separator + 1)), path) ||
-                    (kind != "notice" && (path.has_parent_path() || Lower(path.extension().string()) != ".dll")) ||
+                    (kind != "notice" && ((kind=="nrc" ? path.parent_path()!="NRC" : path.has_parent_path()) ||
+                        Lower(path.extension().string()) != ".dll")) ||
                     !seen.insert(Lower(path.generic_u8string())).second)
                     throw std::runtime_error("Invalid or duplicate runtime dependency " + line);
-                if (kind == "exclude")
+                if (kind == "exclude" || (kind=="nrc" && !tracing.RequestsNRC()) || (path=="NRD.dll" && !relax))
                 {
-                    plan.excluded.insert(Lower(path.string()));
+                    if (kind!="nrc" || path.filename()=="NRC_Vulkan.dll") plan.excluded.insert(Lower(path.filename().string()));
                     continue;
                 }
+                if (kind=="nrc" && !fs::is_regular_file(source/path))
+                    throw std::runtime_error("NRC is selected. Build ForestNRCRuntime before packaging: " + path.u8string());
                 hasDll |= kind == "dll";
                 plan.files.push_back({path, path});
             }
@@ -214,31 +252,18 @@ bool VansRuntimePackagePlan::Resolve(VansRuntimeProfile selection, VansGraphics:
 }
 
 bool VansRuntimePackagePlan::ValidateImports(const fs::path& root, const fs::path& source,
-    const std::string& project, std::string& error) const
+    std::string& error) const
 {
     fs::path current;
     try
     {
-        const bool shipping = manifest.substr(0, manifest.find('\n')).find(" Shipping") != std::string::npos;
+        const bool shipping = !shippingLauncher.empty();
         if (shipping)
         {
             for (const auto& file : files)
                 if (file.destination == "ForestGameLauncher.exe" || file.destination == "ForestRuntime.dll" ||
                     file.destination.parent_path() == "Plugins")
                     CheckSymbols(root / file.destination, source / file.source);
-        }
-        current = root / "ForestGameLauncher.exe";
-        DWORD unused;
-        const auto size = GetFileVersionInfoSizeW(current.c_str(), &unused);
-        if (size)
-        {
-            std::vector<char> bytes(size);
-            void* value = nullptr;
-            UINT length;
-            if (!GetFileVersionInfoW(current.c_str(), 0, size, bytes.data()) ||
-                !VerQueryValueW(bytes.data(), L"\\StringFileInfo\\040904B0\\ProductName", &value, &length) ||
-                !length || fs::u8path(project).native() != static_cast<const wchar_t*>(value))
-                throw std::runtime_error("Launcher product does not match projectName");
         }
         current = root / "ForestRuntime.dll";
         CheckRuntimeManifest(current, manifest);
@@ -270,6 +295,12 @@ bool VansRuntimePackagePlan::ValidateImports(const fs::path& root, const fs::pat
                 throw std::runtime_error("Launcher and runtime build modes differ");
             for (const auto& dep : image.imports)
             {
+                // Only these two guarded imports in the runtime are optional. The
+                // loader resolves the selected NRC package from its own directory.
+                if (dep.delayed && owner=="forestruntime.dll" &&
+                    (dep.name=="nrd.dll" || dep.name=="nrc_vulkan.dll") &&
+                    (excluded.count(dep.name) || (dep.name=="nrc_vulkan.dll" && fs::is_regular_file(root/"NRC"/dep.name))))
+                    continue;
                 if (platform.count(dep.name) || dep.name.rfind("api-ms-win-", 0) == 0 ||
                     dep.name.rfind("ext-ms-win-", 0) == 0 ||
                     (dep.delayed && owner == "sl.common.dll" && dep.name == "nvlowlatencyvk.dll"))

@@ -24,6 +24,7 @@
 #include "VansMainCameraVisibilityState.h"
 #include "VansVKMainOpaqueDraw.h"
 #include "VansVKImage.h"
+#include "VansVKReadbackRetirement.h"
 #include "VansVKDepthOfField.h"
 #include "VansVKGTAO.h"
 #include "VansVKHZB.h"
@@ -64,10 +65,12 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include "VansVKGraphicsCheckpoints.h"
 namespace Vans { class VansAsyncIO; struct VansCompiledShaderStage; struct VansReadFileMetadata; }
 namespace VansGraphics
 {
 	class VansReflectionProbePageUpload;
+    class VansPathTracer;
 	class IVansRenderThreadTransactionExecutor;
 	class VansVKTextureStreaming;
 	class VansTexture;
@@ -299,6 +302,11 @@ namespace VansGraphics
 		VansDLSS m_DLSSController;
 		VansUpscalerManager m_UpscalerManager;
 		VansVKImage m_UpscalerOutputImage{};
+		VansVKImage m_FrameGenerationHudless{};
+		VansVKImage m_FrameGenerationEncoded{};
+		void BlitDisplayColor(VansVKImage& display, VkImage target);
+		void RecordHudlessColor(VansVKImage& display);
+		void ReleaseFrameGenerationAtIdle();
 		VkExtent2D m_UpscalerOutputExtent{ 0, 0 };
 		// Renderer-owned target resolution. Editor Scene panels only scale the
 		// produced image and must never feed their panel dimensions back here.
@@ -379,6 +387,7 @@ namespace VansGraphics
         bool CaptureGpuMemoryAllocationMap(std::string& json,std::string& error) override;
         bool CaptureFinalDisplay(VansDisplayCapture& capture,std::string& error) override;
         bool CaptureGIViews(const std::string& directory,std::string& error) override;
+        bool CapturePathTracing(const std::string& directory, std::string& error) override;
         bool CaptureSkyLighting(const std::string& directory, std::string& error) override;
         bool RequestSkyLightingRebuild(VansScene& scene);
         Vans::VansSkyLightingRebuildState GetSkyLightingRebuildState(std::uint64_t sceneEpoch) const;
@@ -432,6 +441,25 @@ namespace VansGraphics
 		const VansNearMediaQualityConfig& GetNearMediaQualityConfig() const { return m_NearMediaQualityConfig; }
 		const VansCloudShadowQualityConfig& GetCloudShadowQualityConfig() const { return m_CloudShadowQualityConfig; }
 		const VansTransparencyConfig& GetTransparencyConfig() const { return m_TransparencyConfig; }
+        bool SupportsSHaRC() const { return m_SharcSupported; }
+        VansPathTracingCapabilities GetPathTracingCapabilities() const
+        {
+            const bool queries = m_ShaderTarget.rayTracing && m_ShaderTarget.screenProbeRayQuery;
+            const bool hardware = queries && !m_PathShaderUnavailable;
+            const char* reason = !queries ? "The active Vulkan device does not support the required ray queries" :
+                m_PathShaderUnavailable ? m_PathShaderUnavailable :
+                !m_StartupResources.rayTracing ? "Ray tracing is disabled in the project render settings" :
+                "PT currently requires native resolution and supported scene coverage";
+            return {hardware, hardware && m_StartupResources.rayTracing, reason, m_NrcUnavailable, m_SharcUnavailable};
+        }
+        // 帧快照可以早于首个 PT 管线创建，场景重载和尺寸变化也会暂时释放管线。
+        bool NeedsPathTracingScene() const { return m_PathTracingRequested.load(std::memory_order_acquire); }
+        VansRenderMode GetEffectiveRenderMode() const { return m_EffectiveRenderMode.load(std::memory_order_acquire); }
+        VansPathTracingSamplingStatus GetPathTracingSamplingStatus() const
+        {
+            const auto counts = m_PathTracingSampleCounts.load(std::memory_order_acquire);
+            return {std::uint32_t(counts), std::uint32_t(counts >> 32)};
+        }
 		VkExtent2D GetUpscalerOutputExtent() const { return CalculateUpscalerOutputExtent(); }
 
 		// 窗口大小改变时重建交换链和UI渲染pass
@@ -601,9 +629,10 @@ namespace VansGraphics
 		VkPhysicalDeviceProperties GetDeviceProperties() { return m_DeviceProperties; }
 		const VkPhysicalDeviceFeatures& GetDeviceFeatures() const { return m_EnabledFeatures; }
         const VansShaderTargetCapabilities& GetShaderTarget() const { return m_ShaderTarget; }
-        bool SupportsRayTracing() const { return m_ShaderTarget.rayTracing; }
-        bool SupportsIndirectRayTracing() const { return m_IndirectRayTracing; }
-        bool SupportsRayQuery() const { return m_ShaderTarget.screenProbeRayQuery; }
+        // 编辑器可在同一设备上切换项目。保留设备的着色器能力，场景只使用当前项目允许的子集。
+        bool SupportsRayTracing() const { return m_StartupResources.rayTracing && m_ShaderTarget.rayTracing; }
+        bool SupportsIndirectRayTracing() const { return SupportsRayTracing() && m_IndirectRayTracing; }
+        bool SupportsRayQuery() const { return SupportsRayTracing() && m_ShaderTarget.screenProbeRayQuery; }
         VkPipelineStageFlags GIStages() const
         {
             return VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT |
@@ -620,13 +649,25 @@ namespace VansGraphics
 
 		//获取graphics queue
 		VkQueue& GetGraphicsQueue() { return m_VansVKGraphicsQueue; };
+        VansVKGraphicsCheckpoints& GraphicsCheckpoints() { return m_GraphicsCheckpoints; }
+        void ReportGraphicsProgress(VkResult result, const char* operation);
+        void MarkGraphics(VkCommandBuffer cmd, const char* boundary)
+        {
+            if (m_GraphicsCheckpoints.Enabled())
+                m_GraphicsCheckpoints.Mark(cmd, {GetFrameRecordingSerial(), GetFrameResourceSlot()}, boundary);
+        }
 
 		//获取surface
 		VansVKSurface& GetSurface() { return m_VansVKSurface; }
 
 		VansVKCommandBuffer& GetCommandBuffer() { return *m_pActiveCommandBuffer; }
 
-		VansVKCommandBuffer& GetImmediateGraphicsCommandBuffer() { return m_ImmediateGraphicsCommandBuffer; }
+		VansVKCommandBuffer& GetImmediateGraphicsCommandBuffer()
+        {
+            return m_ReadbackRetirement.Borrow(m_ImmediateGraphicsCommandBuffer, m_DeviceLost);
+        }
+        std::vector<uint8_t> CompleteDiagnosticReadback(VansVKCommandBuffer& command,
+            VansVKResourceLifetime::Lease source, VansVKBuffer& buffer, VkDeviceSize bytes);
 		VansVKCommandBuffer& GetMaintenanceGraphicsCommandBuffer() { return m_MaintenanceGraphicsCommandBuffer; }
 
 
@@ -979,6 +1020,20 @@ namespace VansGraphics
 		VansCloudShadowQualityConfig m_CloudShadowQualityConfig;
 		VansRenderStartupResources m_StartupResources;
 		VansTransparencyConfig m_TransparencyConfig;
+        VansPathTracingConfig m_PathTracingConfig;
+        std::atomic<bool> m_PathTracingRequested{false};
+        void StorePathTracingConfig(const VansPathTracingConfig& config)
+        {
+            m_PathTracingConfig = config;
+            m_PathTracingRequested.store(config.mode != VansRenderMode::Raster, std::memory_order_release);
+        }
+        std::unique_ptr<VansPathTracer> m_PathTracer;
+        std::atomic<const char*> m_SharcUnavailable{nullptr};
+        std::atomic<const char*> m_NrcUnavailable{nullptr};
+        std::atomic<VansRenderMode> m_EffectiveRenderMode{VansRenderMode::Raster};
+        std::atomic<std::uint64_t> m_PathTracingSampleCounts{0};
+        bool ApplyPathTracingConfigAtIdle(const VansPathTracingConfig& config, std::string& error,
+            const VansRenderSceneFrameSnapshot* prepared = nullptr);
 		VansTransparencyCaptureResources m_TransparencyCapture;
         struct TransparencyResolveResources
         {
@@ -1027,7 +1082,12 @@ namespace VansGraphics
 		VansQueueCapabilities m_QueueCapabilities;
 		bool m_EnableParallelCommandRecording = true;
 		bool m_FrameContextRingResourcesReady = false;
+        VansVKGraphicsCheckpoints m_GraphicsCheckpoints;
 		bool m_DeviceLost = false;
+		PFN_vkGetDeviceFaultInfoEXT m_ReadDeviceFault = nullptr;
+        std::string m_DeviceFaultDumpPath;
+        void ReportDeviceFault(const char* operation, const VansFrameContextRingSlot* failed = nullptr);
+		VansDeviceIdleState m_DeviceIdle;
 		uint32_t m_ConfiguredFramesInFlight = 1;
 		uint32_t m_CurrentFrameContextSlotIndex = 0;
 		VansFrameContextRingSlot* m_ActiveFrameContextSlot = nullptr;
@@ -1062,6 +1122,8 @@ namespace VansGraphics
 		uint32_t m_MinDrawsPerSecondary = 32;
 
 		VkPhysicalDeviceProperties m_DeviceProperties;
+        bool m_SharcSupported = false;
+        const char* m_PathShaderUnavailable = "PT shader capabilities have not been queried";
 		bool m_CalibratedTimestampsEnabled = false;
 		bool m_MemoryBudgetEnabled = false;
 		
@@ -1086,7 +1148,7 @@ namespace VansGraphics
 		VansPipelineCacheService m_PipelineCacheService;
 
 		//queues
-		VkQueue m_VansVKGraphicsQueue;
+		VkQueue m_VansVKGraphicsQueue = VK_NULL_HANDLE;
 		VkQueue m_VansVKComputeQueue;
 
 		// Internal synchronous setup/upload work; frame rendering uses the active slot.
@@ -1114,6 +1176,7 @@ namespace VansGraphics
 		uint32_t m_AmbientSkyCacheDebugMode = 0u;
 		
 		VansVKCommandBuffer m_ImmediateGraphicsCommandBuffer;
+        VansVKReadbackRetirement m_ReadbackRetirement;
 
 		INativeWindowProvider* m_NativeWindowProvider = nullptr;
 		bool m_VulkanInitialized = false;

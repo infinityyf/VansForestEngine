@@ -27,17 +27,36 @@ template<class T>T Handle(std::uintptr_t value)
 }
 struct NativeBindProbe
 {
-    std::uint32_t pipelines=0,descriptors=0;
+    std::uint32_t pipelines=0,descriptors=0,vertices=0,indices=0,executions=0,dynamicOffset=0;
     static NativeBindProbe* active;
     PFN_vkCmdBindPipeline pipeline=VansGraphics::vkCmdBindPipeline;
     PFN_vkCmdBindDescriptorSets descriptor=VansGraphics::vkCmdBindDescriptorSets;
+    PFN_vkCmdBindVertexBuffers vertex=VansGraphics::vkCmdBindVertexBuffers;
+    PFN_vkCmdBindIndexBuffer index=VansGraphics::vkCmdBindIndexBuffer;
+    PFN_vkCmdExecuteCommands execute=VansGraphics::vkCmdExecuteCommands;
     static VKAPI_ATTR void VKAPI_CALL Pipeline(VkCommandBuffer,VkPipelineBindPoint,VkPipeline)
     { ++active->pipelines; }
     static VKAPI_ATTR void VKAPI_CALL Descriptors(VkCommandBuffer,VkPipelineBindPoint,VkPipelineLayout,
-        std::uint32_t,std::uint32_t,const VkDescriptorSet*,std::uint32_t,const std::uint32_t*)
-    { ++active->descriptors; }
-    NativeBindProbe(){active=this;VansGraphics::vkCmdBindPipeline=&Pipeline;VansGraphics::vkCmdBindDescriptorSets=&Descriptors;}
-    ~NativeBindProbe(){VansGraphics::vkCmdBindPipeline=pipeline;VansGraphics::vkCmdBindDescriptorSets=descriptor;active=nullptr;}
+        std::uint32_t,std::uint32_t,const VkDescriptorSet*,std::uint32_t count,const std::uint32_t* offsets)
+    { ++active->descriptors;active->dynamicOffset=count==1 ? offsets[0] : 0; }
+    static VKAPI_ATTR void VKAPI_CALL Vertex(VkCommandBuffer,std::uint32_t,std::uint32_t,const VkBuffer*,const VkDeviceSize*)
+    { ++active->vertices; }
+    static VKAPI_ATTR void VKAPI_CALL Index(VkCommandBuffer,VkBuffer,VkDeviceSize,VkIndexType)
+    { ++active->indices; }
+    static VKAPI_ATTR void VKAPI_CALL Execute(VkCommandBuffer,std::uint32_t count,const VkCommandBuffer*)
+    { active->executions+=count; }
+    NativeBindProbe()
+    {
+        active=this;VansGraphics::vkCmdBindPipeline=&Pipeline;VansGraphics::vkCmdBindDescriptorSets=&Descriptors;
+        VansGraphics::vkCmdBindVertexBuffers=&Vertex;VansGraphics::vkCmdBindIndexBuffer=&Index;
+        VansGraphics::vkCmdExecuteCommands=&Execute;
+    }
+    ~NativeBindProbe()
+    {
+        VansGraphics::vkCmdExecuteCommands=execute;VansGraphics::vkCmdBindIndexBuffer=index;
+        VansGraphics::vkCmdBindVertexBuffers=vertex;VansGraphics::vkCmdBindDescriptorSets=descriptor;
+        VansGraphics::vkCmdBindPipeline=pipeline;active=nullptr;
+    }
 };
 NativeBindProbe* NativeBindProbe::active=nullptr;
 }
@@ -273,6 +292,28 @@ bool RunPublishedGBufferContractTests()
             command.BindDescriptorSets(VK_PIPELINE_BIND_POINT_GRAPHICS,nextLayout,1,{sets[1]},{});
             command.BindPreparedGraphicsDescriptorSets(nextLayout,sets);
             CheckPublished(calls.descriptors==4,"A partial general bind left a stale prepared descriptor cache");
+        }
+        {
+            NativeBindProbe calls;VansVKCommandBuffer primary;
+            primary.GetVKCommandBuffer()=Handle<VkCommandBuffer>(51);
+            std::vector<VkCommandBuffer> secondary{Handle<VkCommandBuffer>(52)};
+            auto bind=[&] {
+                primary.BindPreparedGraphicsPipeline(ready.pipeline,ready.pipelineLayout);
+                primary.BindDescriptorSets(VK_PIPELINE_BIND_POINT_GRAPHICS,ready.pipelineLayout,0,sets,{256});
+                const VkDeviceSize offset=0;
+                primary.BindVertexBuffers(0,1,&geometry.vertexBuffer,&offset);
+                primary.BindIndexBuffer(geometry.indexBuffer,0,VK_INDEX_TYPE_UINT32);
+            };
+            bind();bind();
+            CheckPublished(calls.pipelines==1 && calls.descriptors==1 && calls.vertices==1 && calls.indices==1,
+                "Primary did not reuse identical bindings within a recording");
+            primary.ExecuteSecondaryCommandBuffer(secondary);
+            bind();bind();
+            std::cout<<"SECONDARY_CACHE executed="<<calls.executions<<" pipeline="<<calls.pipelines
+                <<" sets="<<calls.descriptors<<" vertex="<<calls.vertices<<" index="<<calls.indices<<'\n';
+            CheckPublished(calls.executions==1 && calls.pipelines==2 && calls.descriptors==2 &&
+                calls.dynamicOffset==256 && calls.vertices==2 && calls.indices==2,
+                "Executing secondary commands retained undefined primary bindings");
         }
         std::cout<<"PUBLISHED_GBUFFER_PASS canonical=1 immutable=1 abi=1 material=1 mesh_observer=1 packet=1\n";
         return true;

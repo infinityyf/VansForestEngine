@@ -2,6 +2,7 @@
 #include "../VansEditorConfiguration.h"
 #include "../VansEditorWidgets.h"
 #include "VansProjectSettingsWindow.h"
+#include <type_traits>
 #include "../VansEditorDebugViewState.h"
 #include "../../EngineAPILayer/Public/IEngineEditorAPI.h"
 #include "../../EngineAPILayer/Public/IGAFEditorAPI.h"
@@ -21,6 +22,7 @@
 #include <cstdarg>
 #include <cstring>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace VansGraphics
@@ -317,6 +319,7 @@ void VansProjectSettingsWindow::ResetProjectDrafts()
 	m_CommandRecordingApplyMessage.clear(); m_CommandRecordingApplySucceeded = false;
 	m_TransparencyEditInitialized = false; m_TransparencyEdit = {};
 	m_TransparencyProjectRoot.clear(); m_TransparencyApplyMessage.clear(); m_TransparencyApplySucceeded = false;
+    m_PathTracingEdit = {}; m_PathTracingEditInitialized = false; m_PathTracingApplyMessage.clear();
 	m_ProjectPassEditInitialized = false; m_ProjectPassProjectRoot.clear(); m_ProjectPassGuids.clear();
 	m_NavigationInitialized = false; m_NavigationProjectRoot.clear();
 	m_NavigationOriginal = {}; m_NavigationDraft = {}; m_NavigationValidation = {};
@@ -626,6 +629,69 @@ void VansProjectSettingsWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& ed
 							? "设备没有独立 Compute Queue，已自动使用兼容渲染路径。"
 							: "设备没有独立 Compute Queue。")));
 			DrawDisabledText("共享 GPU 资源会在上一帧退役后复用。");
+            VansEditorWidgets::PanelHeader(u8"路径追踪 / Path Tracing", VansEditorIcon::Sphere);
+            const auto liveTracing = renderAPI.GetPathTracingSettings();
+            if (!m_PathTracingEditInitialized)
+            { m_PathTracingEdit = liveTracing.settings; m_PathTracingEditInitialized = true; }
+            ImGui::BeginDisabled(!liveTracing.available);
+            if (VansEditorWidgets::VansPropertyCombo combo{"Render Mode", RenderModeName(m_PathTracingEdit.mode), 0, u8"渲染模式", true})
+            {
+                for (const auto mode : {VansRenderMode::Raster, VansRenderMode::PathTracing, VansRenderMode::PathTracingReference})
+                    if (ImGui::Selectable(RenderModeName(mode), mode == m_PathTracingEdit.mode)) m_PathTracingEdit.mode = mode;
+            }
+            const auto editTracing = [&](const char* name, const char* label, auto& value, auto low, auto high) {
+                using T = std::decay_t<decltype(value)>;
+                if constexpr (std::is_enum_v<T>)
+                {
+                    if (VansEditorWidgets::VansPropertyCombo combo{name, PathDenoiserName(value), 0, label, true})
+                        for (auto mode : {low, VansGraphics::VansPathDenoiser::NRDRelax, high})
+                            if (ImGui::Selectable(PathDenoiserName(mode), mode==value)) value = mode;
+                }
+                else
+                {
+                    if (m_PathTracingEdit.mode == VansRenderMode::PathTracing && std::string_view(name) == "targetSamples") return;
+                    VansEditorWidgets::CompactPropertyRow(label, [&] {
+                        return ImGui::InputScalar(name, std::is_floating_point_v<T> ? ImGuiDataType_Float : ImGuiDataType_U32, &value);
+                    });
+                }
+            };
+            if (m_PathTracingEdit.mode != VansRenderMode::Raster)
+                VisitPathTracingFields(m_PathTracingEdit, editTracing);
+            if (m_PathTracingEdit.mode == VansRenderMode::PathTracing)
+            {
+                VisitRealtimeFields(m_PathTracingEdit.realtime, editTracing);
+                auto& indirect = m_PathTracingEdit.realtime.indirect;
+                if (VansEditorWidgets::VansPropertyCombo combo{"indirect",PathIndirectName(indirect),0,u8"间接光",true})
+                    for (auto mode : {VansPathIndirect::PathTrace,VansPathIndirect::SHaRC,VansPathIndirect::NRC,VansPathIndirect::ReSTIRPT})
+                        if (ImGui::Selectable(PathIndirectName(mode),mode==indirect)) indirect=mode;
+                if (m_PathTracingEdit.RequestsSHaRC()) VisitSHaRCFields(m_PathTracingEdit.realtime,editTracing);
+                if (m_PathTracingEdit.RequestsNRC()) VisitNRCFields(m_PathTracingEdit.realtime,editTracing);
+            }
+            if (VansEditorWidgets::HistoryButton("Apply Path Tracing Settings", u8"应用渲染模式"))
+                m_PathTracingApplyMessage = renderAPI.ApplyPathTracingSettings(m_PathTracingEdit).message;
+            ImGui::SameLine();
+            if (VansEditorWidgets::HistoryButton("Reload Path Tracing Settings", u8"重新读取"))
+            { m_PathTracingEdit = liveTracing.settings; m_PathTracingApplyMessage.clear(); }
+            ImGui::EndDisabled();
+            DrawDisabledText(u8"实际模式：%s", RenderModeName(liveTracing.effectiveMode));
+            if (liveTracing.effectiveMode == VansRenderMode::PathTracing)
+            {
+                const auto& c = liveTracing.settings.realtime;
+                const bool fallback = (liveTracing.settings.RequestsNRC() && liveTracing.capabilities.nrcUnavailable) ||
+                    (liveTracing.settings.RequestsSHaRC() && liveTracing.capabilities.sharcUnavailable);
+                DrawDisabledText(u8"实际间接光：%s", fallback || (c.indirect==VansPathIndirect::ReSTIRPT && !c.UsesReplay()) ?
+                    "PathTrace" : PathIndirectName(c.indirect));
+            }
+            if (m_PathTracingEdit.RequestsSHaRC() && liveTracing.capabilities.sharcUnavailable)
+                DrawDisabledText("%s", liveTracing.capabilities.sharcUnavailable);
+            if (m_PathTracingEdit.RequestsNRC() && liveTracing.capabilities.nrcUnavailable)
+                DrawDisabledText("%s", liveTracing.capabilities.nrcUnavailable);
+            if (liveTracing.effectiveMode != VansRenderMode::Raster)
+                DrawDisabledText(u8"上一帧实际 SPP %u，累计样本 %u",
+                    liveTracing.sampling.lastFrameSpp, liveTracing.sampling.accumulatedSamples);
+            if (!liveTracing.capabilities.reason.empty()) DrawDisabledText("%s", liveTracing.capabilities.reason.c_str());
+            if (!m_PathTracingApplyMessage.empty()) ImGui::TextWrapped("%s", m_PathTracingApplyMessage.c_str());
+
 			VansEditorWidgets::PanelHeader(u8"透明渲染 / Transparency", VansEditorIcon::Sphere);
 			const auto liveTransparency = renderAPI.GetTransparencySettings();
 			const auto transparencyProjectRoot = projectAPI.GetProjectRootPath();

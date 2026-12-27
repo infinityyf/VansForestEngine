@@ -61,6 +61,9 @@ namespace VansGraphics
 		Vans::EditorAPI::TransparencySettingsSnapshot m_TransparencyEdit;
 		std::string m_TransparencyProjectRoot, m_TransparencyApplyMessage;
 		bool m_TransparencyEditInitialized = false, m_TransparencyApplySucceeded = false;
+        VansPathTracingConfig m_PathTracingEdit;
+        bool m_PathTracingEditInitialized = false;
+        std::string m_PathTracingApplyMessage;
         std::string m_ProjectPassProjectRoot;
         std::vector<std::string> m_ProjectPassGuids;
         bool m_ProjectPassEditInitialized=false;

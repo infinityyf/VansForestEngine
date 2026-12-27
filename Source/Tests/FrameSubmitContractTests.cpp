@@ -1,4 +1,10 @@
 #include "FrameSubmitContractTests.h"
+#include "../EngineCore/RenderCore/VulkanCore/VansRenderPass.h"
+#include "../EngineCore/RenderCore/VulkanCore/VansVKCommandBuffer.h"
+#include "../EngineCore/RenderCore/VulkanCore/VansVKGraphicsCheckpoints.h"
+#include "../EngineCore/RenderCore/VulkanCore/VansTexture.h"
+#include "../EngineCore/RenderCore/VulkanCore/VansVKBindlessTextureTable.h"
+#include "../EngineCore/RenderCore/VegetationCore/VansGrassWorkset.h"
 #include "../EngineCore/RenderCore/VulkanCore/VansVKCascadeShadowReuse.h"
 #include "../EngineCore/RenderCore/ShadowCore/VansShadowCasterStability.h"
 #include "../EngineCore/RenderCore/VansRenderFrame.h"
@@ -8,11 +14,17 @@
 #include "../EngineCore/RenderCore/GICore/VansSSGIHistory.h"
 #include "../Graphics/Vulkan/VansVKFunctions.h"
 #include "../EngineCore/RenderCore/VulkanCore/VansFrameSubmitOrchestrator.h"
+#include "../EngineCore/RenderCore/VulkanCore/VansVKFaultReport.h"
+#include "../EngineCore/RenderCore/PathTracingCore/VansPathFrameGeometry.h"
 #include "../EngineCore/RenderCore/VulkanCore/VansRenderPassCatalog.h"
 #include "../EngineCore/RenderCore/VulkanCore/VansGIFrameSubmission.h"
 #include "../EngineCore/ProjectSystem/Serialization/VansProjectSettingsJsonCodec.h"
 #include "../EngineCore/ProjectSystem/VansProjectSettings.h"
 
+#include "../EngineCore/AssetCore/VansAssetGuid.h"
+#include <filesystem>
+#include <cstring>
+#include <fstream>
 #include <nlohmann/json.hpp>
 #include <algorithm>
 #include <cstdint>
@@ -49,6 +61,239 @@ __declspec(noinline) std::unique_ptr<VansGraphics::VansRenderFramePacket> Finali
 {
     auto frame=std::move(builder).Finalize();
     return frame ? std::make_unique<VansGraphics::VansRenderFramePacket>(std::move(*frame)) : nullptr;
+}
+
+template<class Fn> struct ScopedFaultEntry
+{
+    Fn& entry;
+    Fn saved;
+    ScopedFaultEntry(Fn& target, Fn mock) : entry(target), saved(std::exchange(target,mock)) {}
+    ~ScopedFaultEntry() { entry=saved; }
+};
+
+bool TestFrameEndImageRetirement()
+{
+    using namespace VansGraphics;
+    // Exercise the real recorder with CPU-only images. No Vulkan instance or device is created.
+    struct Scope { VkPipelineStageFlags stages; VkAccessFlags access; VkImageLayout oldLayout, newLayout; };
+    static std::vector<Scope> captured;
+    ScopedFaultEntry<PFN_vkCmdPipelineBarrier> capture(VansGraphics::vkCmdPipelineBarrier,
+        [](VkCommandBuffer, VkPipelineStageFlags src, VkPipelineStageFlags, VkDependencyFlags,
+            uint32_t, const VkMemoryBarrier*, uint32_t, const VkBufferMemoryBarrier*,
+            uint32_t count, const VkImageMemoryBarrier* images)
+        {
+            for (uint32_t i = 0; i < count; ++i)
+                captured.push_back({src,images[i].srcAccessMask,images[i].oldLayout,images[i].newLayout});
+        });
+    VansVKCommandBuffer command{};
+    auto& passes = *VansRenderPassManager::GetInstance();
+    constexpr auto sampled = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+    constexpr auto depthRead = VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL;
+    constexpr auto readers = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT;
+    unsigned missing = 0;
+    for (uint32_t slot : {0u,1u})
+    {
+        auto& depth = passes.GetDepth(slot);
+        auto& motion = passes.GetMotionVector(slot);
+        for (auto* image : {&passes.GetColor(), &passes.GetNormal(slot), &passes.GetTreeLocalVisibility(slot),
+                 &passes.GetGbuffer0(slot), &passes.GetGbuffer1(slot), &passes.GetGbuffer2(slot), &depth, &motion})
+        {
+            if (image->HasResources()) return false;
+            *image = VansVKImage{};
+            image->SetTrackedImageLayout(image == &depth ? depthRead : sampled);
+        }
+    }
+    for (uint32_t slot : {0u,1u})
+    {
+        const bool preserve = slot == 1;
+        captured.clear();
+        passes.RecordFrameBufferImageLayoutReset(command,slot,preserve);
+        if (captured.size() != (preserve ? 6u : 8u)) return false;
+        for (const auto& s : captured)
+        {
+            if ((s.oldLayout != sampled && s.oldLayout != depthRead) || s.newLayout != VK_IMAGE_LAYOUT_GENERAL)
+                return false;
+            if ((s.stages & readers) != readers || !(s.access & VK_ACCESS_SHADER_READ_BIT)) ++missing;
+        }
+        if (passes.GetColor().GetImageLayout() != VK_IMAGE_LAYOUT_GENERAL ||
+            passes.GetNormal(slot).GetImageLayout() != VK_IMAGE_LAYOUT_GENERAL ||
+            passes.GetDepth(slot).GetImageLayout() != (preserve ? depthRead : VK_IMAGE_LAYOUT_GENERAL) ||
+            passes.GetMotionVector(slot).GetImageLayout() != (preserve ? sampled : VK_IMAGE_LAYOUT_GENERAL))
+            return false;
+    }
+    std::cout << "FRAME_END_READERS slots=2 preserve=0,1 barriers=14 missing=" << missing << std::endl;
+    return missing == 0;
+}
+
+bool TestGraphicsCheckpoints()
+{
+    using Checkpoints=VansGraphics::VansVKGraphicsCheckpoints;
+    if (Checkpoints::Requested(nullptr,"1") || Checkpoints::Requested("1",nullptr) ||
+        Checkpoints::Requested("1","0") || !Checkpoints::Requested("1","1")) return false;
+    const auto device=reinterpret_cast<VkPhysicalDevice>(100);
+    const auto queue=reinterpret_cast<VkQueue>(101);
+    const auto primary=reinterpret_cast<VkCommandBuffer>(102);
+    const auto transfer=reinterpret_cast<VkCommandBuffer>(103);
+    const auto window=reinterpret_cast<VkSurfaceKHR>(104);
+    static uint32_t calls,mode;
+    static std::vector<const void*> tokens;
+    calls=mode=0; tokens.clear();
+    const PFN_vkGetPhysicalDeviceQueueFamilyProperties2 families=[](VkPhysicalDevice,uint32_t* n,VkQueueFamilyProperties2* p) {
+        if (*n!=3 || p[0].pNext || p[2].pNext || p[1].sType!=VK_STRUCTURE_TYPE_QUEUE_FAMILY_PROPERTIES_2) return;
+        auto* out=static_cast<VkQueueFamilyCheckpointPropertiesNV*>(p[1].pNext);
+        if (out && out->sType==VK_STRUCTURE_TYPE_QUEUE_FAMILY_CHECKPOINT_PROPERTIES_NV)
+            out->checkpointExecutionStageMask=VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT|VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+    };
+    const auto mask=Checkpoints::Stages(device,1,3,families);
+    if (mask!=(VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT|VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT) ||
+        Checkpoints::Stages(device,3,3,families) || Checkpoints::Stages(device,1,3,nullptr)) return false;
+    const PFN_vkCmdSetCheckpointNV mark=[](VkCommandBuffer,const void* token) { tokens.push_back(token); };
+    const PFN_vkGetQueueCheckpointDataNV read=[](VkQueue q,uint32_t* n,VkCheckpointDataNV* data) {
+        ++calls;
+        if (q!=reinterpret_cast<VkQueue>(101)) { *n=0; return; }
+        if (!data) { *n=mode==1 ? 0 : 2; return; }
+        if (*n!=2 || data[0].sType!=VK_STRUCTURE_TYPE_CHECKPOINT_DATA_NV ||
+            data[1].sType!=VK_STRUCTURE_TYPE_CHECKPOINT_DATA_NV || mode==2) { *n=1; return; }
+        data[0].stage=VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT;
+        data[1].stage=VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT;
+        if (mode==3)
+        {
+            data[0].pCheckpointMarker=&mode;
+            data[1].pCheckpointMarker=nullptr;
+        }
+        else
+        {
+            data[0].pCheckpointMarker=const_cast<void*>(tokens.at(2));
+            data[1].pCheckpointMarker=const_cast<void*>(tokens.at(1));
+        }
+    };
+    Checkpoints c;
+    const auto prefix=[&](Checkpoints& target,uint64_t frame,uint32_t slot) {
+        std::vector<uint32_t> ids;
+        for (const auto* name:{"graphics.begin","hints.begin","gbuffer.begin","gbuffer.end","sky.end"})
+            ids.push_back(target.Mark(primary,{frame,slot},name));
+        return ids;
+    };
+    if (prefix(c,1,0)!=std::vector<uint32_t>(5,0) || !tokens.empty()) return false;
+    c.Configure(1,0,mark,read);
+    c.Configure(1,mask,nullptr,read);
+    c.Configure(1,mask,mark,nullptr);
+    c.Mark(primary,{1,0},"pt.end");
+    if (c.Enabled() || !tokens.empty() || !c.Report(VK_ERROR_DEVICE_LOST,queue).empty() || calls) return false;
+    c.Configure(1,mask,mark,read);
+    c.Mark(primary,{1,0},"pt.end");
+    c.Mark(transfer,{2,1},"window.end",window,2);
+    c.Mark(primary,{3,0},"rr.begin");
+    c.Mark(primary,{3,0},"rr.end");
+    if (tokens.size()!=4 || tokens[0]==tokens[2] || !c.Report(VK_SUCCESS,queue).empty() ||
+        !c.Report(VK_TIMEOUT,queue).empty() || calls) return false;
+    const auto report=c.Report(VK_ERROR_DEVICE_LOST,queue);
+    if (report.find("stage=1 lastMarker=rr.begin serial=3 slot=0 cmd=")==std::string::npos ||
+        report.find("stage=8192 lastMarker=window.end serial=2 slot=1 cmd=")==std::string::npos ||
+        report.find("windowSlot=2")==std::string::npos || report.find("rr.end")!=std::string::npos ||
+        !c.Report(VK_ERROR_DEVICE_LOST,queue).empty() || calls!=2) return false;
+    std::cout<<"CHECKPOINT_CPU_SYNTHETIC "<<report<<"\n";
+    c.ResetAfterDestroy();
+    tokens.clear();
+    c.Configure(1,mask,mark,read);
+    if (prefix(c,1,0).back()!=5 || prefix(c,2,1).back()!=10 || prefix(c,3,0).back()!=15 ||
+        prefix(c,3,0).back()!=20 || tokens[10]==tokens[15] || tokens[2]==tokens[12]) return false;
+    // Same native command and frame, different recordings. The queue chooses the tokens.
+    tokens[2]=tokens[19];
+    tokens[1]=tokens[12];
+    const auto early=c.Report(VK_ERROR_DEVICE_LOST,queue);
+    if (early.find("stage=1 lastMarker=sky.end serial=3 slot=0")==std::string::npos ||
+        early.find("markerId=20")==std::string::npos ||
+        early.find("stage=8192 lastMarker=gbuffer.begin serial=3 slot=0")==std::string::npos ||
+        early.find("markerId=13")==std::string::npos) return false;
+    for (mode=1;mode<=3;++mode)
+    {
+        c.ResetAfterDestroy();
+        c.Configure(1,mask,mark,read);
+        c.Mark(primary,{4,1},"pt.end");
+        const auto unknown=c.Report(VK_ERROR_DEVICE_LOST,queue);
+        if (unknown.find("progress=unknown")==std::string::npos || unknown.find("lastMarker=")!=std::string::npos) return false;
+    }
+    c.ResetAfterDestroy();
+    tokens.clear();
+    mode=0;
+    c.Configure(1,mask,mark,read);
+    for (uint64_t serial=1;serial<=4097;++serial)
+        c.Mark(primary,{serial,static_cast<uint32_t>((serial-1)%2)},"pt.regir.end");
+    const auto full=c.Report(VK_ERROR_DEVICE_LOST,queue);
+    if (tokens.size()!=4096 || full.find("progress=unknown capacity-exhausted")==std::string::npos ||
+        full.find("lastMarker=pt.regir.end serial=3 slot=0")==std::string::npos ||
+        full.find("serial=4097")!=std::string::npos) return false;
+    c.ResetAfterDestroy();
+    return !c.Enabled();
+}
+
+bool TestVulkanFaultCapture(VkDevice device)
+{
+    using namespace VansGraphics;
+    namespace fs = std::filesystem;
+    const auto dir = fs::temp_directory_path() / ("ForestFault-" + Vans::VansAssetGuid::New().ToString());
+    const auto name = (dir / "vendor.dat").string();
+    const auto shortName = (dir / "short.dat").string();
+    const auto read = [](const std::string& path) {
+        std::ifstream file(path,std::ios::binary);
+        return std::vector<char>(std::istreambuf_iterator<char>(file), {});
+    };
+    static std::vector<char> blob;
+    static VkResult status;
+    {
+        VkDeviceFaultVendorBinaryHeaderVersionOneEXT header{};
+        header.headerSize = sizeof(header);
+        header.headerVersion = VK_DEVICE_FAULT_VENDOR_BINARY_HEADER_VERSION_ONE_EXT;
+        blob.assign(4096, 42);
+        std::memcpy(blob.data(), &header, sizeof(header));
+    }
+    if (!fs::create_directory(dir)) return false;
+    const auto simulate = [](VkDevice, VkDeviceFaultCountsEXT* counts, VkDeviceFaultInfoEXT* info) -> VkResult {
+        if (!info || !info->pVendorBinaryData || counts->vendorBinarySize < blob.size() ||
+            counts->vendorBinarySize > (16u << 20)) return VK_ERROR_UNKNOWN;
+        counts->addressInfoCount = 1;
+        counts->vendorInfoCount = 0;
+        info->pAddressInfos[0] = { VK_DEVICE_FAULT_ADDRESS_TYPE_READ_INVALID_EXT, 0x12340000ull, 4096 };
+        counts->vendorBinarySize = blob.size();
+        std::memcpy(info->pVendorBinaryData, blob.data(), blob.size());
+        return status;
+    };
+    PFN_vkGetDeviceFaultInfoEXT query = simulate;
+    const bool healthy = ReadVulkanFaultOnce(device,VK_SUCCESS,query,name.c_str()).empty() &&
+        query && !fs::exists(name);
+    status = VK_SUCCESS;
+    const auto saved = ReadVulkanFaultOnce(device,VK_ERROR_DEVICE_LOST,query,name.c_str());
+    const bool single = !query && ReadVulkanFaultOnce(device,VK_ERROR_DEVICE_LOST,query,name.c_str()).empty();
+    blob.back() ^= 1;
+    query = simulate;
+    const auto collision = ReadVulkanFaultOnce(device,VK_ERROR_DEVICE_LOST,query,name.c_str());
+    blob.back() ^= 1;
+    const bool exact = read(name) == blob;
+    fs::remove(name);
+    status = VK_INCOMPLETE;
+    query = simulate;
+    const auto partial = ReadVulkanFaultOnce(device,VK_ERROR_DEVICE_LOST,query,name.c_str());
+    const bool partialBytes = read(name) == blob;
+    fs::remove(name);
+    const auto* shortWrite = WriteVulkanFaultBinary(shortName.c_str(),blob.data(),blob.size(),
+        [](const void* p, size_t size, size_t n, FILE* f) { return std::fwrite(p,size,n-1,f); });
+    const bool rejectedShort = !std::strcmp(shortWrite,"write-failed") && fs::file_size(shortName)==blob.size()-1;
+    fs::remove(shortName);
+    query = [](VkDevice, VkDeviceFaultCountsEXT* counts, VkDeviceFaultInfoEXT*) -> VkResult {
+        ++counts->vendorBinarySize;
+        counts->addressInfoCount = counts->vendorInfoCount = 0;
+        return VK_SUCCESS;
+    };
+    const auto invalid = ReadVulkanFaultOnce(device,VK_ERROR_DEVICE_LOST,query,name.c_str());
+    const bool pass = healthy && single && exact && partialBytes && rejectedShort && !query && !fs::exists(name) &&
+        saved.find("partial=0") != std::string::npos && saved.find("capture=saved") != std::string::npos &&
+        partial.find("partial=1") != std::string::npos && partial.find("address=0x12340000 precision=4096") != std::string::npos &&
+        partial.find("capture=saved") != std::string::npos && collision.find("capture=create-failed") != std::string::npos &&
+        invalid.find("capture=invalid-size") != std::string::npos;
+    fs::remove(dir);
+    blob.clear();
+    return pass;
 }
 
 bool TestPublishedTransformSlotFrameBoundary()
@@ -629,6 +874,7 @@ bool TestShadowStatePublication()
 
 bool TestFrameSubmitRetirementContract()
 {
+    if (!TestFrameEndImageRetirement()) return false;
     if (!TestPublishedTransformSlotFrameBoundary() || !TestPublishedShadowFrameBoundary() ||
         !TestResourceValidationCallLocalCachesAndOwnedDiagnostics() || !TestShadowStatePublication())
     {
@@ -746,6 +992,7 @@ bool TestFrameSubmitRetirementContract()
 	{
 		PFN_vkQueueSubmit submit = VansGraphics::vkQueueSubmit;
 		PFN_vkWaitForFences wait = VansGraphics::vkWaitForFences;
+		PFN_vkGetFenceStatus status = VansGraphics::vkGetFenceStatus;
 		PFN_vkResetFences reset = VansGraphics::vkResetFences;
 		PFN_vkDeviceWaitIdle idle = VansGraphics::vkDeviceWaitIdle;
 		PFN_vkCreateSemaphore create = VansGraphics::vkCreateSemaphore;
@@ -753,6 +1000,7 @@ bool TestFrameSubmitRetirementContract()
 		~RestoreFunctions()
 		{
 			VansGraphics::vkQueueSubmit = submit; VansGraphics::vkWaitForFences = wait; VansGraphics::vkResetFences = reset;
+			VansGraphics::vkGetFenceStatus = status;
 			VansGraphics::vkDeviceWaitIdle = idle; VansGraphics::vkCreateSemaphore = create; VansGraphics::vkDestroySemaphore = destroy;
 		}
 	} restore;
@@ -1008,6 +1256,231 @@ bool TestFrameSubmitRetirementContract()
 		distinctQueueTimelines.NextSignal(fakeQueue).semaphore !=
 			distinctQueueTimelines.NextSignal(otherQueue).semaphore;
 	distinctQueueTimelines.Shutdown();
+	// Recreate the first three PT submissions across a successful idle drain.
+	// The old graph relied solely on physical resource records that were cleared.
+	for (bool ordered : { false, true })
+	{
+		calls = {};
+		VansQueueTimelines signals;
+		VansCrossFrameResourceLedger history;
+		VansFrameSubmitOrchestrator handoff;
+		handoff.Bind(fakeDevice, fakeQueue, fakeQueue);
+		if (!signals.Initialize(fakeDevice, fakeQueue, fakeQueue)) return false;
+		handoff.SetQueueTimelines(&signals);
+		handoff.SetCrossFrameResourceLedger(&history);
+		for (uintptr_t i = 1; i <= 3; ++i)
+		{
+			handoff.Reset();
+			VansFrameSubmitNode next;
+			next.name = "GraphicsFrame";
+			next.commandBuffers = { reinterpret_cast<VkCommandBuffer>(120 + i) };
+			next.fence = reinterpret_cast<VkFence>(130 + i);
+			next.waitForPreviousQueueSubmission = ordered;
+			const VkPipelineStageFlags stages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+			next.resources = { { "SharedGrass", stages, VK_ACCESS_SHADER_WRITE_BIT,
+				VK_IMAGE_LAYOUT_UNDEFINED, false, true, true, false,
+				VansPhysicalResourceIdentity::ForBuffer(reinterpret_cast<VkBuffer>(uintptr_t(144))) } };
+			handoff.AddNode(std::move(next));
+			if (!handoff.Execute() || !handoff.WaitForCompletion()) return false;
+			const bool needsWait = i == 3 || (i == 2 && ordered);
+			if (calls.partWaits.back() != (needsWait ? 1u : 0u) || !calls.timelinePayloadValid) return false;
+			if (needsWait && (calls.crossFrameWaitSemaphore != signals.NextSignal(fakeQueue).semaphore ||
+				calls.crossFrameWaitValue != i - 1 ||
+				calls.crossFrameWaitStages != ((i == 3 ? stages : 0u) | (ordered ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : 0u)))) return false;
+			if (i == 1) history.Clear();
+		}
+		handoff.Shutdown();
+		signals.Shutdown();
+	}
+	// Use the production PT geometry declarations all the way to fake vkQueueSubmit.
+	// Both slots remain in flight. Isolate resource-ledger coverage from the queue fallback.
+	for (unsigned variant = 0; variant < 5; ++variant)
+	{
+		calls = {};
+		VansQueueTimelines signals;
+		VansCrossFrameResourceLedger history;
+		VansPathFrameGeometry geometry;
+		geometry.Prepare(true, true);
+		VansFrameSubmitOrchestrator graphs[2];
+		if (!signals.Initialize(fakeDevice, fakeQueue, fakeQueue)) return false;
+		const auto shared = reinterpret_cast<VkBuffer>(uintptr_t(145));
+		for (unsigned slot = 0; slot < 2; ++slot)
+		{
+			auto& graph = graphs[slot];
+			graph.Bind(fakeDevice, fakeQueue, fakeQueue);
+			graph.SetQueueTimelines(&signals);
+			graph.SetCrossFrameResourceLedger(&history);
+			VansFrameSubmitNode node;
+			node.name = "GraphicsFrame";
+			node.commandBuffers = { reinterpret_cast<VkCommandBuffer>(uintptr_t(150 + slot)) };
+			node.fence = reinterpret_cast<VkFence>(uintptr_t(160 + slot));
+			node.waitForPreviousQueueSubmission = variant == 1;
+			if (variant == 2)
+			{
+				if (!slot) node.resources.push_back({ "MeshUpload", VK_PIPELINE_STAGE_TRANSFER_BIT,
+					VK_ACCESS_TRANSFER_WRITE_BIT, VK_IMAGE_LAYOUT_UNDEFINED, false, true, true, false,
+					VansPhysicalResourceIdentity::ForBuffer(shared) });
+				else geometry.AppendIndices(node, 0, shared, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, true);
+			}
+			else
+			{
+				geometry.AppendBlas(node, "PathTracingTerrainAS", shared, slot, !slot);
+				if (slot && variant == 3) node.resources.back().stages &= ~VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR;
+				if (slot && variant == 4) node.resources.clear();
+			}
+			graph.AddNode(std::move(node));
+			if (!graph.Execute()) return false;
+			geometry.Accept(slot);
+		}
+		const auto stages = calls.crossFrameWaitStages;
+		const bool asWait = (stages & VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR) != 0;
+		if (!graphs[0].HasPendingWork() || !graphs[1].HasPendingWork() || calls.wait ||
+			calls.partWaits.size() != 2 || calls.partWaits[0] || calls.partWaits[1] != (variant == 4 ? 0u : 1u) ||
+			asWait != (variant < 3) || !calls.timelinePayloadValid ||
+			(variant != 4 && (calls.crossFrameWaitValue != 1 ||
+				calls.crossFrameWaitSemaphore != signals.NextSignal(fakeQueue).semaphore)) ||
+			(variant == 1 && !(stages & VK_PIPELINE_STAGE_ALL_COMMANDS_BIT))) return false;
+		if (!graphs[0].WaitForCompletion() || !graphs[1].HasPendingWork() || !graphs[1].WaitForCompletion()) return false;
+		for (auto& graph : graphs) graph.Shutdown();
+		signals.Shutdown();
+	}
+
+    // Keep the queue timeline across the maintenance drain. Ring order is
+    // 0 -> 1 -> 0 here. The second and third submissions must overlap on CPU.
+    for (bool ordered : {false,true})
+    {
+        calls = {};
+        VansQueueTimelines timeline;
+        VansCrossFrameResourceLedger ledger;
+        VansFrameSubmitOrchestrator ring[2];
+        VansPathFrameGeometry geometry;
+        if (!timeline.Initialize(fakeDevice,fakeQueue,fakeQueue)) return false;
+        for (auto& graph : ring)
+        {
+            graph.Bind(fakeDevice,fakeQueue,fakeQueue);
+            graph.SetQueueTimelines(&timeline);
+            graph.SetCrossFrameResourceLedger(&ledger);
+        }
+        const auto terrain = reinterpret_cast<VkBuffer>(uintptr_t(182));
+        const auto bank = [](unsigned slot) { return reinterpret_cast<VkBuffer>(uintptr_t(183 + slot)); };
+        for (unsigned signal = 1; signal <= 3; ++signal)
+        {
+            unsigned slot = (signal - 1) % 2;
+            auto& graph = ring[slot];
+            graph.Reset();
+            VansFrameSubmitNode node;
+            node.name = "GraphicsFrame";
+            const auto cmd = reinterpret_cast<VkCommandBuffer>(uintptr_t(185 + slot));
+            node.commandBuffers = {cmd};
+            node.fence = reinterpret_cast<VkFence>(uintptr_t(187 + slot));
+            node.waitForPreviousQueueSubmission = ordered;
+            geometry.Prepare(true,true);
+            geometry.AppendBlas(node,"PathTracingTerrainAS",terrain,slot,signal != 3);
+            geometry.AppendBlas(node,"PathTracingDynamicAS/0",bank(slot),slot,true);
+            VansPathFrameGeometry::AppendIndices(node,0,reinterpret_cast<VkBuffer>(uintptr_t(189)),
+                VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,true);
+            graph.AddNode(std::move(node));
+            if (!graph.Execute() || !graph.HasPendingWork() || calls.parts.back().front()!=cmd ||
+                !calls.timelinePayloadValid || timeline.NextSignal(fakeQueue).value!=signal+1) return false;
+            geometry.Accept(slot);
+            const bool wait = signal == 3 || (ordered && signal == 2);
+            const auto required = (ordered ? VK_PIPELINE_STAGE_ALL_COMMANDS_BIT : 0u) |
+                (signal == 3 ? VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT : 0u);
+            if (calls.partWaits.back() != unsigned(wait) || (wait &&
+                (calls.crossFrameWaitValue != signal-1 || calls.crossFrameWaitStages != required ||
+                 calls.crossFrameWaitSemaphore != timeline.NextSignal(fakeQueue).semaphore))) return false;
+            if (signal==1)
+            {
+                if (!graph.WaitForCompletion() || VansGraphics::vkDeviceWaitIdle(fakeDevice)!=VK_SUCCESS) return false;
+                ledger.Clear();
+            }
+        }
+        if (calls.wait!=1 || calls.idle!=1 || calls.pendingFences.size()!=2 || calls.invalidFenceReuse ||
+            !ring[1].HasPendingWork() || !ring[0].HasPendingWork() ||
+            !ring[1].WaitForCompletion() || !ring[0].HasPendingWork() || !ring[0].WaitForCompletion()) return false;
+        for (auto& graph : ring) graph.Shutdown();
+        timeline.Shutdown();
+    }
+    {
+        struct Guide
+        {
+            VkImageLayout layout = VK_IMAGE_LAYOUT_GENERAL;
+            Guide& GetImage() { return *this; }
+            VkImageLayout GetImageLayout() const { return layout; }
+            void SetTrackedImageLayout(VkImageLayout next) { layout = next; }
+        } data[4];
+        Guide* guides[] = {&data[0], &data[1], &data[2], &data[3]};
+        VansPathGuideLayouts layouts;
+        for (bool queued : {false,true,false})
+        {
+            const auto old = data[0].layout;
+            layouts.Begin(guides);
+            for (auto& guide : data) guide.layout = queued || old == VK_IMAGE_LAYOUT_GENERAL ?
+                VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : VK_IMAGE_LAYOUT_GENERAL;
+            layouts.Resolve(guides,queued);
+            for (const auto& guide : data)
+                if (guide.layout != (queued ? VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL : old)) return false;
+        }
+    }
+    {
+        VansTexture slots[8];
+        for (const auto& entry : std::array<std::pair<unsigned,unsigned>,8>{{
+            {0u,1u},{PT_GRASS,9u},{PT_TREE|PT_LEAF,17u},{PT_GLASS,63u},
+            {PT_CLOTH,5u},{PT_HAIR,5u},{PT_UNLIT,1u},{PT_ALPHA,17u}}})
+        {
+            VansVKBindlessTextureTable linked;
+            linked.Reset({slots,slots+1,slots+2,slots+3,slots+4,slots+5,slots+6,slots+7});
+            VansPathFrameGeometry::TrackMipSignals(linked,{0,0,entry.first|(1u<<PT_TEXTURE_SHIFT),
+                entry.first==PT_ALPHA || entry.first==PT_UNLIT || entry.first==PT_GRASS ? 1u : 0u});
+            for (unsigned k=0;k<8;++k)
+            {
+                const auto before = linked.ContentRevision();
+                linked.MarkImageChanged(slots[k],false);
+                if (linked.ContentRevision()!=before+((entry.second<<1u)>>k & 1u)) return false;
+            }
+        }
+        std::cout << "PT_MIP_SIGNALS cases=64 albedo=1 grassTransmission=1 leafMask=1 unused=0\n";
+        VansTexture emitter, mask, unrelated;
+        VansVKBindlessTextureTable table;
+        table.Reset({&emitter,&unrelated,&mask,&emitter});
+        table.TrackMipSignal(3);
+        table.TrackMipSignal(2);
+        const auto start = table.ContentRevision();
+        table.MarkImageChanged(unrelated,false);
+        if (table.ContentRevision()!=start) return false;
+        table.MarkImageChanged(emitter,false);
+        if (table.ContentRevision()!=start+1) return false;
+        table.MarkImageChanged(mask,false);
+        if (table.ContentRevision()!=start+2) return false;
+        table.MarkImageChanged(unrelated,true);
+        if (table.ContentRevision()!=start+3) return false;
+        std::cout << "PT_SIGNAL unrelated=0 aliasEmitter=1 mask=1 sourceChanged=1\n";
+    }
+    {
+        // Exercise the actual workset producer at the five archived pool capacities.
+        // Saturate every page. No assumptions about culling or the historical page split.
+        unsigned total = 0;
+        for (unsigned capacity : {1280u,1152u,768u,1408u,3328u})
+        {
+            const auto groups = BuildGrassWorkgroups(capacity,{{64,capacity-64,capacity-64},{0,64,64}});
+            unsigned covered = 0;
+            for (const auto& group : groups)
+                for (unsigned i=0;i<GrassWorkgroupWidth;++i)
+                {
+                    const auto local = group.localBase+i;
+                    if (local >= group.instanceCount) continue;
+                    if (group.baseInstance+local >= capacity || ++covered > capacity) return false;
+                }
+            if (covered!=capacity) return false;
+            total += unsigned(groups.size());
+            try { BuildGrassWorkgroups(capacity,{{0,capacity,capacity},{0,64,64}}); return false; }
+            catch (const std::invalid_argument&) {}
+            try { BuildGrassWorkgroups(capacity,{{64,capacity,capacity}}); return false; }
+            catch (const std::invalid_argument&) {}
+        }
+        if (total != 124) return false;
+        std::cout << "PT_WORKSET saturated=7936 groups=" << total << " invalidRejected=10\n";
+    }
 	// A later compute write to the same physical image must wait for the
 	// previous frame's graphics read while both frame graphs remain pending.
 	calls = {};
@@ -1149,8 +1622,17 @@ bool TestFrameSubmitRetirementContract()
 	// A device-lost result from the second submit must survive the partial
 	// submit drain and prevent this graph from submitting again.
 	calls = {};
+	VansQueueTimelines failureTimelines;
+	const bool failureTimelinesReady = failureTimelines.Initialize(fakeDevice, fakeQueue, otherQueue);
+	VansCrossFrameResourceLedger partialLedger, waitLedger, pollLedger;
+	const auto shareLedger = [&](VansFrameSubmitOrchestrator& target, VansCrossFrameResourceLedger& ledger)
+	{
+		target.SetQueueTimelines(&failureTimelines);
+		target.SetCrossFrameResourceLedger(&ledger);
+	};
 	VansFrameSubmitOrchestrator lostGraph;
 	lostGraph.Bind(fakeDevice, fakeQueue, otherQueue);
+	shareLedger(lostGraph, partialLedger);
 	VansFrameSubmitNode submittedBeforeLoss;
 	submittedBeforeLoss.name = "SubmittedBeforeDeviceLoss";
 	submittedBeforeLoss.commandBuffers = { reinterpret_cast<VkCommandBuffer>(uintptr_t(100)) };
@@ -1165,20 +1647,111 @@ bool TestFrameSubmitRetirementContract()
 	calls.failSubmitResult = VK_ERROR_DEVICE_LOST;
 	const bool partialDeviceLossDetected = !lostGraph.Execute() &&
 		lostGraph.WasDeviceLost() && !lostGraph.HasPendingWork() && calls.idle == 1;
+	// The fake idle succeeds even after a failed queue submit. The failed
+	// device cannot be made reusable by that success, including other slots.
+	const bool noResetAfterLoss = !partialLedger.IsUsable() && calls.reset == 0;
+	VansFrameSubmitOrchestrator otherSlot;
+	otherSlot.Bind(fakeDevice, fakeQueue, otherQueue);
+	shareLedger(otherSlot, partialLedger);
+	addFrame(otherSlot, 112);
+	std::string reason;
+	const bool lostLedgerBlocksSibling = !otherSlot.Validate(&reason) &&
+		reason.find("no usable queue timeline") != std::string::npos;
+	otherSlot.Shutdown();
 	const int submitsAtLoss = calls.submit;
 	lostGraph.Reset();
 	addFrame(lostGraph, 104);
 	const bool lostGraphRejectsReuse = !lostGraph.Execute() && calls.submit == submitsAtLoss;
 	lostGraph.Shutdown();
 	calls = {};
+	VansFrameSubmitOrchestrator firstLost;
+	VansCrossFrameResourceLedger firstLedger;
+	firstLost.Bind(fakeDevice, fakeQueue, otherQueue);
+	shareLedger(firstLost, firstLedger);
+	addFrame(firstLost, 114);
+	calls.failSubmit = 1;
+	calls.failSubmitResult = VK_ERROR_DEVICE_LOST;
+	const bool firstInvalidated = !firstLost.Execute() && firstLost.WasDeviceLost() &&
+		!firstLedger.IsUsable() && !firstLost.HasPendingWork() && !calls.idle && !calls.reset;
+	firstLost.Shutdown();
+	calls = {};
 	VansFrameSubmitOrchestrator lostFenceGraph;
 	lostFenceGraph.Bind(fakeDevice, fakeQueue, otherQueue);
+	shareLedger(lostFenceGraph, waitLedger);
 	addFrame(lostFenceGraph, 106);
 	const bool submittedBeforeFenceLoss = lostFenceGraph.Execute();
 	calls.waitResult = VK_ERROR_DEVICE_LOST;
 	const bool fenceDeviceLossDetected = submittedBeforeFenceLoss &&
 		!lostFenceGraph.WaitForCompletion() && lostFenceGraph.WasDeviceLost();
+	const bool waitInvalidated = !waitLedger.IsUsable() &&
+		lostFenceGraph.GetLastError().find("vkWaitForFences result=-4 fences=1 submitted=1/1") != std::string::npos &&
+		lostFenceGraph.GetLastError().find("GraphicsFrame queue=Graphics signal=") != std::string::npos;
+	// A later successful wait must not turn a lost submission into valid feedback.
+	calls.waitResult = VK_SUCCESS;
+	const bool lossIsTerminal = !lostFenceGraph.WaitForSubmittedWork() &&
+		!lostFenceGraph.WaitForCompletion() && lostFenceGraph.PollCompletion() == VK_ERROR_DEVICE_LOST &&
+		lostFenceGraph.HasPendingWork() && calls.wait == 1;
 	lostFenceGraph.Shutdown();
+	const bool lossShutdown = !lostFenceGraph.HasPendingWork() && calls.wait == 1 && calls.idle == 0;
+	// 第一帧发生设备错误时，第二帧仍有 pending fence。只做一次设备级等待，
+	// 第二帧释放引用，不再尝试等待该 fence 或发布其反馈。
+	calls = {};
+	VansFrameSubmitOrchestrator sibling;
+	sibling.Bind(fakeDevice, fakeQueue, otherQueue);
+	addFrame(sibling, 107);
+	const bool siblingSubmitted = sibling.Execute() && sibling.HasPendingWork();
+	VansDeviceIdleState lostIdle;
+	PFN_vkGetDeviceFaultInfoEXT readFault = [](VkDevice, VkDeviceFaultCountsEXT* counts, VkDeviceFaultInfoEXT* info) -> VkResult {
+		if (!counts || !info || counts->vendorBinarySize || info->pVendorBinaryData ||
+			!counts->addressInfoCount || !counts->vendorInfoCount) return VK_ERROR_UNKNOWN;
+		counts->addressInfoCount = counts->vendorInfoCount = 1;
+		info->pAddressInfos[0].reportedAddress = 0x123456789ull;
+		info->pVendorInfos[0].vendorFaultCode = 33;
+		return VK_INCOMPLETE;
+	};
+	const bool ignoreHealthy = ReadVulkanFaultOnce(fakeDevice,VK_SUCCESS,readFault).empty() && readFault;
+	const auto report = ReadVulkanFaultOnce(fakeDevice,VK_ERROR_DEVICE_LOST,readFault);
+	const bool faultOnce = ignoreHealthy && !readFault && report.find("partial=1")!=std::string::npos &&
+		report.find("address=0x123456789")!=std::string::npos && report.find("code=33")!=std::string::npos &&
+		ReadVulkanFaultOnce(fakeDevice,VK_ERROR_DEVICE_LOST,readFault).empty();
+	std::cout << "DEVICE_FAULT_ONCE " << faultOnce << '\n';
+	const auto idleFunction = VansGraphics::vkDeviceWaitIdle;
+	VansGraphics::vkDeviceWaitIdle = [](VkDevice) -> VkResult { ++calls.idle; return VK_ERROR_DEVICE_LOST; };
+	const bool idleReportedLoss = lostIdle.Wait(fakeDevice,false)==VK_ERROR_DEVICE_LOST;
+	VansGraphics::vkDeviceWaitIdle = idleFunction;
+	const bool idleIsTerminal = lostIdle.Wait(fakeDevice,true)==VK_ERROR_DEVICE_LOST &&
+		lostIdle.DrainedAfterLoss(fakeDevice) && !lostIdle.DrainedAfterLoss(VK_NULL_HANDLE);
+	sibling.Shutdown(&lostIdle);
+	const bool lostIdleShutdown = siblingSubmitted && idleReportedLoss && idleIsTerminal &&
+		!sibling.HasPendingWork() && calls.idle==1 && !calls.wait;
+	calls = {};
+	VansDeviceIdleState healthy;
+	const bool idleRetry = healthy.Wait(fakeDevice,false)==VK_SUCCESS &&
+		healthy.Wait(fakeDevice,false)==VK_SUCCESS && !healthy.DrainedAfterLoss(fakeDevice) && calls.idle==2;
+	const bool lostBeforeIdle = healthy.Wait(fakeDevice,true)==VK_ERROR_DEVICE_LOST &&
+		healthy.Wait(fakeDevice,true)==VK_ERROR_DEVICE_LOST && calls.idle==3;
+	calls = {};
+	VansFrameSubmitOrchestrator lostPollGraph;
+	lostPollGraph.Bind(fakeDevice, fakeQueue, otherQueue);
+	shareLedger(lostPollGraph, pollLedger);
+	addFrame(lostPollGraph, 108);
+	VansGraphics::vkGetFenceStatus = [](VkDevice, VkFence) -> VkResult { return VK_NOT_READY; };
+	const bool stillPending = lostPollGraph.Execute() && lostPollGraph.PollCompletion() == VK_NOT_READY &&
+		pollLedger.IsUsable() && lostPollGraph.HasPendingWork() && lostPollGraph.GetLastError().empty();
+	VansGraphics::vkGetFenceStatus = [](VkDevice, VkFence) -> VkResult { return VK_ERROR_DEVICE_LOST; };
+	const bool pollLossDetected = stillPending &&
+		lostPollGraph.PollCompletion() == VK_ERROR_DEVICE_LOST && lostPollGraph.WasDeviceLost();
+	const bool pollInvalidated = !pollLedger.IsUsable() &&
+		lostPollGraph.GetLastError().find("vkGetFenceStatus result=-4") != std::string::npos;
+	VansGraphics::vkGetFenceStatus = [](VkDevice, VkFence) -> VkResult { return VK_SUCCESS; };
+	const bool pollLossIsTerminal = lostPollGraph.PollCompletion() == VK_ERROR_DEVICE_LOST &&
+		!lostPollGraph.WaitForCompletion() && lostPollGraph.HasPendingWork() && calls.wait == 0;
+	lostPollGraph.Shutdown();
+	failureTimelines.Shutdown();
+	std::cout << "SUBMIT_LOSS noReset=" << noResetAfterLoss << " siblingBlocked=" << lostLedgerBlocksSibling
+		<< " waitInvalidated=" << waitInvalidated << " pollInvalidated=" << pollInvalidated
+		<< " firstInvalidated=" << firstInvalidated << " stillPending=" << stillPending << '\n';
+	VansGraphics::vkGetFenceStatus = restore.status;
     calls={};
     VansFrameSubmitOrchestrator feedbackGraph;
     feedbackGraph.Bind(reinterpret_cast<VkDevice>(uintptr_t(1)),reinterpret_cast<VkQueue>(uintptr_t(2)),reinterpret_cast<VkQueue>(uintptr_t(3)));
@@ -1354,6 +1927,9 @@ bool TestFrameSubmitRetirementContract()
 		sameQueueReadAfterWrite && sameQueueReadAfterRead && sameQueueWriteAfterRead &&
 		reverseGraphsRetired && resourceGraphsCleanedUp &&
 		partialDeviceLossDetected && lostGraphRejectsReuse && fenceDeviceLossDetected &&
+		failureTimelinesReady && firstInvalidated && noResetAfterLoss && lostLedgerBlocksSibling && waitInvalidated && pollInvalidated &&
+		lossIsTerminal && lossShutdown && lostIdleShutdown && idleRetry && lostBeforeIdle && faultOnce && TestGraphicsCheckpoints() && TestVulkanFaultCapture(fakeDevice) &&
+		pollLossDetected && pollLossIsTerminal &&
         feedbackWait && feedbackCannotReuse && feedbackRetired && pipelineContract && physicalWaitAudit && incrementalValidation;
 }
 

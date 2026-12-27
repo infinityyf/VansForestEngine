@@ -71,7 +71,11 @@ namespace Vans
 	{
 		if (!m_PhysicsInitialized)
 			return;
-		VansEngine::VansPhysicsSystem::GetInstance().StartSimulation();
+		auto& physics = VansEngine::VansPhysicsSystem::GetInstance();
+		if (m_State == VansRuntimeServiceState::Quiesced && physics.IsSimulationRunning())
+			physics.ResumeSimulation();
+		else
+			physics.StartSimulation();
 		m_State = VansRuntimeServiceState::Simulating;
 	}
 
@@ -145,7 +149,7 @@ namespace Vans
 
 	bool VansRuntimeServices::IsSimulationRunning() const
 	{
-		return m_PhysicsInitialized &&
+		return m_State == VansRuntimeServiceState::Simulating && m_PhysicsInitialized &&
 			VansEngine::VansPhysicsSystem::GetInstance().IsSimulationRunning();
 	}
 }

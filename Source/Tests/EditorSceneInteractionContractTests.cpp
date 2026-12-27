@@ -2577,6 +2577,8 @@ static void TestTextureDiagnosticsPresentationContract()
         ApplyUpscalerSettingsResult ApplyUpscalerSettings( const UpscalerSettingsSnapshot& settings) override { return {}; }
         CommandRecordingSettingsSnapshot GetCommandRecordingSettings() const override { return {}; }
         TransparencySettingsSnapshot GetTransparencySettings() const override { return {}; }
+        PathTracingSettingsSnapshot GetPathTracingSettings() const override { return {}; }
+        ApplyPathTracingSettingsResult ApplyPathTracingSettings(const VansGraphics::VansPathTracingConfig&) override { return {}; }
         ApplyTransparencySettingsResult ApplyTransparencySettings(const TransparencySettingsSnapshot& settings) override { return {}; }
         ProjectRenderResourceSettingsSnapshot GetProjectRenderResourceSettings() const override { return {}; }
         void ApplyProjectRenderPassSettings(const std::vector<std::string>& assetGuids) override {}
@@ -9626,7 +9628,7 @@ bool TestEditorSceneInteractionContract()
 			runtimeWorldHeader.find("CommitCommands(VansRuntimeCommandCommitPoint") != std::string::npos &&
 			runtimeWorldSource.find("VANS_ASSERT_FRAME_PHASE(VansFramePhase::GameLogic)") != std::string::npos &&
 			runtimeWorldSource.find("m_CommandCommitInProgress") != std::string::npos &&
-			runtimeWorldSource.find("m_ComponentEffectiveEnabledDirty") != std::string::npos,
+			runtimeWorldSource.find("FlushActivityChanges();") != std::string::npos,
 			"untyped runtime-world command flush or unguarded commit boundary returned");
 		Check(sceneVehicleBuilderHeader.find("struct VansSceneVehicleBuildRequest") != std::string::npos &&
 			sceneVehicleBuilderHeader.find("std::string ownerEntityGuid") != std::string::npos &&

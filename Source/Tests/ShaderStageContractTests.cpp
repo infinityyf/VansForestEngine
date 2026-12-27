@@ -1,13 +1,16 @@
 #include "../EngineCore/RenderCore/VansGBufferLayout.h"
+#include "../EngineCore/RenderCore/PathTracingCore/VansPathTracingReGIR.h"
 #define VK_NO_PROTOTYPES
 #include "../Graphics/Vulkan/VansVKFunctions.h"
 #include "../EngineCore/RenderCore/VansShaderManager.h"
 #include "../EngineCore/RenderCore/VansMaterial.h"
 #include "../EngineCore/RenderCore/VansShaderPrograms.h"
+#include "../EngineCore/RenderCore/PathTracingCore/VansPathTracingConfig.h"
 #include "../EngineCore/RenderCore/SceneBuild/VansSceneShaderPrograms.h"
 #include "../EngineCore/AssetCore/Importers/Shader/VansShaderArtifactCache.h"
 #include "../EngineCore/EditorCore/ShaderHotReload/VansEditorShaderHotReloadController.h"
 #include "../EngineCore/EventCore/VansEventBus.h"
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <filesystem>
@@ -18,6 +21,10 @@
 #include <string_view>
 #include <thread>
 #include <unordered_map>
+#include <cmath>
+#include <cstring>
+#include <spirv_cross/spirv_cross.hpp>
+#include "../../EngineAssets/Shaders/PathTracing/PathTracingDI.h"
 
 namespace
 {
@@ -38,6 +45,7 @@ VKAPI_ATTR VkBool32 VKAPI_CALL Validation(VkDebugUtilsMessageSeverityFlagBitsEXT
 struct NativeDevice
 {
     VkInstance instance{}; VkDevice device{}; VkDebugUtilsMessengerEXT messenger{};
+    VkPhysicalDevice physical{}; VkQueue graphicsQueue{}; uint32_t queueFamily = 0;
     PFN_vkDestroyDebugUtilsMessengerEXT destroyMessenger{};
     ~NativeDevice()
     {
@@ -59,7 +67,11 @@ struct NativeDevice
         debug.messageSeverity = VK_DEBUG_UTILS_MESSAGE_SEVERITY_ERROR_BIT_EXT;
         debug.messageType = VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT | VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT;
         debug.pfnUserCallback = Validation;
-        VkInstanceCreateInfo create{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO}; create.pNext = &debug;
+        const auto synchronization = VK_VALIDATION_FEATURE_ENABLE_SYNCHRONIZATION_VALIDATION_EXT;
+        VkValidationFeaturesEXT validation{VK_STRUCTURE_TYPE_VALIDATION_FEATURES_EXT};
+        validation.enabledValidationFeatureCount = 1; validation.pEnabledValidationFeatures = &synchronization;
+        validation.pNext = &debug;
+        VkInstanceCreateInfo create{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO}; create.pNext = &validation;
         create.pApplicationInfo = &app; create.enabledLayerCount = 1; create.ppEnabledLayerNames = &layer;
         create.enabledExtensionCount = 1; create.ppEnabledExtensionNames = &extension;
         Check(vkCreateInstance(&create, nullptr, &instance) == VK_SUCCESS && LoadVulkanInstanceLevelFunctions(instance), "Vulkan instance failed");
@@ -69,7 +81,7 @@ struct NativeDevice
         uint32_t count = 0; Check(vkEnumeratePhysicalDevices(instance, &count, nullptr) == VK_SUCCESS && count, "No GPU");
         std::vector<VkPhysicalDevice> devices(count);
         Check(vkEnumeratePhysicalDevices(instance, &count, devices.data()) == VK_SUCCESS, "GPU enumeration failed");
-        const auto physical = devices.front();
+        physical = devices.front();
         vkGetPhysicalDeviceQueueFamilyProperties(physical, &count, nullptr);
         std::vector<VkQueueFamilyProperties> queues(count); vkGetPhysicalDeviceQueueFamilyProperties(physical, &count, queues.data());
         uint32_t family = 0; while (family < count && !(queues[family].queueFlags & VK_QUEUE_GRAPHICS_BIT)) ++family;
@@ -85,6 +97,8 @@ struct NativeDevice
         VkDeviceCreateInfo info{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO}; info.pNext = &features;
         info.queueCreateInfoCount = 1; info.pQueueCreateInfos = &queue;
         Check(vkCreateDevice(physical, &info, nullptr, &device) == VK_SUCCESS && LoadVulkanDeviceLevelFunctions(device), "Vulkan device failed");
+        queueFamily = family;
+        vkGetDeviceQueue(device, family, 0, &graphicsQueue);
     }
 };
 struct TemporarySources
@@ -95,6 +109,219 @@ struct TemporarySources
     ~TemporarySources() { std::error_code ignored; fs::remove_all(path, ignored); }
 };
 using ProgramBytes = std::map<std::string, std::map<VkShaderStageFlagBits, std::vector<unsigned char>>>;
+
+void CheckHlslPathTracing(NativeDevice& native, const fs::path& temporary, const std::string& program)
+{
+    const bool bsdf = program == "BSDF", lookup = program == "ReGIRLookup", regir = lookup || program == "ReGIR";
+    Vans::VansShaderCompileRequest request;
+    request.programId = regir && !lookup ? "PathTracing/ReGIR" : "PathTracing" + program + "Contract";
+    request.sourceFolder = fs::current_path() / (regir && !lookup ? "EngineAssets/Shaders/PathTracing" : "Source/Tests/Fixtures/PathTracing");
+    request.artifactRoot = temporary / "HlslCache" / request.programId;
+    if (regir && !lookup) VansGraphics::AddShaderIncludeRoots(request,request.sourceFolder.parent_path());
+    else request.includeRoots = {fs::current_path() / "External/RTXDI/Include", fs::current_path() / "External/NRC/Include",
+        fs::current_path() / "EngineAssets/Shaders/PathTracing"};
+    std::string error;
+    Check(Vans::VansShaderCompiler::ResolveProgramStages(request.sourceFolder,
+        {program+".comp.hlsl"}, request.stages, error), error.c_str());
+    auto& cache = Vans::VansShaderArtifactCache::Get();
+    const auto prepared = cache.Prepare(request, false);
+    for (const auto& diagnostic : prepared.compileResult.diagnostics) std::cerr << diagnostic << '\n';
+    Check(prepared.success && prepared.compiled && prepared.compileResult.stages.size() == 1,
+        "DXC path-tracing shader compilation failed");
+    const auto& words = prepared.compileResult.stages.front().spirv;
+    const spirv_cross::Compiler reflection(words);
+    const auto resources = reflection.get_shader_resources();
+    const unsigned bindings = regir ? 3u : 1u;
+    Check(resources.storage_buffers.size() == bindings && resources.push_constant_buffers.size() == 1,
+        "HLSL reflection lost its storage or push constants");
+    for (const auto& b : resources.storage_buffers)
+        Check(reflection.get_decoration(b.id, spv::DecorationDescriptorSet) == 0 &&
+            reflection.get_decoration(b.id, spv::DecorationBinding) - (regir ? 32u : 0u) < bindings,
+            "HLSL descriptor mapping changed");
+    const auto& pushType = reflection.get_type(resources.push_constant_buffers[0].base_type_id);
+    Check(reflection.get_declared_struct_size(pushType) == 16 &&
+        reflection.type_struct_member_offset(pushType, 2) == 8, "HLSL push-constant ABI differs from C++");
+    Check(cache.CommitActive(prepared) && cache.Prepare(request, false).cacheHit, "HLSL artifact cache miss");
+    Vans::VansShaderArtifactSelection cooked;
+    Check(cache.PrepareForCook(request, cooked, error) &&
+        cache.ExportCookedArtifacts({cooked}, temporary / "HlslCooked", error), error.c_str());
+    Check(cache.ConfigureCookedRuntime(temporary / "HlslCooked"), "HLSL cooked runtime setup failed");
+    auto sourceFree = request; sourceFree.stages.clear(); sourceFree.sourceFolder.clear();
+    const auto packaged = cache.LoadCooked(sourceFree);
+    Check(packaged.success && packaged.compileResult.stages.front().spirv == words,
+        "Source-free HLSL cook changed SPIR-V");
+    cache.ResetRuntimeConfiguration();
+
+    struct Resources
+    {
+        VkDevice device;
+        VkBuffer buffer{}; VkDeviceMemory memory{}; void* mapped{};
+        VkDescriptorSetLayout setLayout{}; VkDescriptorPool descriptors{};
+        VkShaderModule shader{}; VkPipelineLayout layout{}; VkPipeline pipeline{};
+        VkCommandPool commandPool{};
+        ~Resources()
+        {
+            vkDeviceWaitIdle(device);
+            if (commandPool) vkDestroyCommandPool(device, commandPool, nullptr);
+            if (pipeline) vkDestroyPipeline(device, pipeline, nullptr);
+            if (layout) vkDestroyPipelineLayout(device, layout, nullptr);
+            if (shader) vkDestroyShaderModule(device, shader, nullptr);
+            if (descriptors) vkDestroyDescriptorPool(device, descriptors, nullptr);
+            if (setLayout) vkDestroyDescriptorSetLayout(device, setLayout, nullptr);
+            if (mapped) vkUnmapMemory(device, memory);
+            if (buffer) vkDestroyBuffer(device, buffer, nullptr);
+            if (memory) vkFreeMemory(device, memory, nullptr);
+        }
+    } gpu{native.device};
+    constexpr uint32_t count = 64;
+    const VansGraphics::PTReGIRGrid grid(2.f,256.f,64,32);
+    constexpr VkDeviceSize volumeOffset = (sizeof(ReGIR_Parameters)+255)&~255ull;
+    constexpr VkDeviceSize proposalOffset = volumeOffset+256;
+    const VkDeviceSize bytes = regir ? proposalOffset+grid.ProposalBytes() : count*sizeof(float)*4;
+    VkBufferCreateInfo buffer{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
+    buffer.size = bytes; buffer.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    Check(vkCreateBuffer(gpu.device, &buffer, nullptr, &gpu.buffer) == VK_SUCCESS, "HLSL output buffer failed");
+    VkMemoryRequirements requirements{}; vkGetBufferMemoryRequirements(gpu.device, gpu.buffer, &requirements);
+    VkPhysicalDeviceMemoryProperties memory{}; vkGetPhysicalDeviceMemoryProperties(native.physical, &memory);
+    uint32_t memoryType = 0;
+    constexpr auto flags = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    while (memoryType < memory.memoryTypeCount && (!(requirements.memoryTypeBits & (1u << memoryType)) ||
+        (memory.memoryTypes[memoryType].propertyFlags & flags) != flags)) ++memoryType;
+    Check(memoryType < memory.memoryTypeCount, "HLSL readback memory unavailable");
+    VkMemoryAllocateInfo allocation{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+    allocation.allocationSize = requirements.size; allocation.memoryTypeIndex = memoryType;
+    Check(vkAllocateMemory(gpu.device, &allocation, nullptr, &gpu.memory) == VK_SUCCESS &&
+        vkBindBufferMemory(gpu.device, gpu.buffer, gpu.memory, 0) == VK_SUCCESS &&
+        vkMapMemory(gpu.device, gpu.memory, 0, bytes, 0, &gpu.mapped) == VK_SUCCESS, "HLSL readback allocation failed");
+    std::memset(gpu.mapped, 0xcd, bytes);
+    VkDescriptorSetLayoutBinding binding[3]{};
+    for (unsigned i=0;i<bindings;++i)
+        binding[i] = {regir ? 32+i : 0,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,1,VK_SHADER_STAGE_COMPUTE_BIT,nullptr};
+    VkDescriptorSetLayoutCreateInfo setInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
+    setInfo.bindingCount = bindings; setInfo.pBindings = binding;
+    Check(vkCreateDescriptorSetLayout(gpu.device, &setInfo, nullptr, &gpu.setLayout) == VK_SUCCESS, "HLSL set layout failed");
+    VkDescriptorPoolSize size{VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, bindings};
+    VkDescriptorPoolCreateInfo pool{VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO};
+    pool.maxSets = 1; pool.poolSizeCount = 1; pool.pPoolSizes = &size;
+    Check(vkCreateDescriptorPool(gpu.device, &pool, nullptr, &gpu.descriptors) == VK_SUCCESS, "HLSL descriptor pool failed");
+    VkDescriptorSetAllocateInfo allocate{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO};
+    allocate.descriptorPool = gpu.descriptors; allocate.descriptorSetCount = 1; allocate.pSetLayouts = &gpu.setLayout;
+    VkDescriptorSet set{};
+    Check(vkAllocateDescriptorSets(gpu.device, &allocate, &set) == VK_SUCCESS, "HLSL descriptor allocation failed");
+    VkDescriptorBufferInfo info[] = {{gpu.buffer,0,bytes},{gpu.buffer,volumeOffset,256},
+        {gpu.buffer,proposalOffset,grid.ProposalBytes()}};
+    if (regir)
+    {
+        info[0].range = sizeof(grid.parameters);
+        // Index zero is an infinite light outside the local sampling region.
+        const float volumes[3][4] = {{0,0,0,1e6f},{-12,0,0,1},{12,0,0,1}};
+        std::memcpy(gpu.mapped,&grid.parameters,sizeof(grid.parameters));
+        std::memcpy(static_cast<char*>(gpu.mapped)+volumeOffset,volumes,sizeof(volumes));
+    }
+    VkWriteDescriptorSet write{VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET};
+    write.dstSet = set; write.dstBinding = binding[0].binding;
+    write.descriptorCount = bindings; write.descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; write.pBufferInfo = info;
+    vkUpdateDescriptorSets(gpu.device, 1, &write, 0, nullptr);
+    VkPushConstantRange push{VK_SHADER_STAGE_COMPUTE_BIT, 0, 16};
+    VkPipelineLayoutCreateInfo layout{VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO};
+    layout.setLayoutCount = 1; layout.pSetLayouts = &gpu.setLayout; layout.pushConstantRangeCount = 1; layout.pPushConstantRanges = &push;
+    Check(vkCreatePipelineLayout(gpu.device, &layout, nullptr, &gpu.layout) == VK_SUCCESS, "HLSL pipeline layout failed");
+    VkShaderModuleCreateInfo module{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
+    module.codeSize = words.size() * sizeof(uint32_t); module.pCode = words.data();
+    Check(vkCreateShaderModule(gpu.device, &module, nullptr, &gpu.shader) == VK_SUCCESS, "HLSL shader module failed");
+    VkComputePipelineCreateInfo pipeline{VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO};
+    pipeline.layout = gpu.layout; pipeline.stage = {VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO};
+    pipeline.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT; pipeline.stage.module = gpu.shader; pipeline.stage.pName = "main";
+    Check(vkCreateComputePipelines(gpu.device, VK_NULL_HANDLE, 1, &pipeline, nullptr, &gpu.pipeline) == VK_SUCCESS,
+        "HLSL Vulkan compute pipeline failed");
+    VkCommandPoolCreateInfo commandPool{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
+    commandPool.queueFamilyIndex = native.queueFamily;
+    Check(vkCreateCommandPool(gpu.device, &commandPool, nullptr, &gpu.commandPool) == VK_SUCCESS, "HLSL command pool failed");
+    VkCommandBufferAllocateInfo commandAllocation{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
+    commandAllocation.commandPool = gpu.commandPool; commandAllocation.commandBufferCount = 1;
+    VkCommandBuffer command{};
+    Check(vkAllocateCommandBuffers(gpu.device, &commandAllocation, &command) == VK_SUCCESS, "HLSL command allocation failed");
+    VkCommandBufferBeginInfo begin{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
+    Check(vkBeginCommandBuffer(command, &begin) == VK_SUCCESS, "HLSL begin failed");
+    vkCmdBindPipeline(command, VK_PIPELINE_BIND_POINT_COMPUTE, gpu.pipeline);
+    vkCmdBindDescriptorSets(command, VK_PIPELINE_BIND_POINT_COMPUTE, gpu.layout, 0, 1, &set, 0, nullptr);
+    struct Parameters { uint32_t count, candidates; float scale; uint32_t reserved; } parameters{count, bsdf ? 8192u : 4u, 2, 0};
+    const uint32_t build[]{1,2,grid.slots,3457};
+    vkCmdPushConstants(command, gpu.layout, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof(parameters),
+        regir ? static_cast<const void*>(build) : &parameters);
+    vkCmdDispatch(command, regir && !lookup ? (grid.slots+63)/64 : 1, 1, 1);
+    VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+    barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT; barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+    vkCmdPipelineBarrier(command, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, 0, 1, &barrier, 0, nullptr, 0, nullptr);
+    Check(vkEndCommandBuffer(command) == VK_SUCCESS, "HLSL end failed");
+    VkSubmitInfo submit{VK_STRUCTURE_TYPE_SUBMIT_INFO}; submit.commandBufferCount = 1; submit.pCommandBuffers = &command;
+    Check(vkQueueSubmit(native.graphicsQueue, 1, &submit, VK_NULL_HANDLE) == VK_SUCCESS &&
+        vkQueueWaitIdle(native.graphicsQueue) == VK_SUCCESS, "HLSL execution failed");
+    const auto* values = static_cast<const float*>(gpu.mapped);
+    if (regir)
+    {
+        struct Proposal { uint32_t light; float weight; };
+        const auto* output = reinterpret_cast<const Proposal*>(static_cast<char*>(gpu.mapped)+proposalOffset);
+        if (lookup)
+        {
+            for (unsigned i=0;i<64;++i)
+            {
+                Check(output[64+i].light==1 && output[64+i].weight==17,"Central cell lookup failed");
+                Check(output[128+i].light==1+i/32 && output[128+i].weight==2,"Outside-grid fallback failed");
+                Check(output[192+i].weight==0,"Empty light list generated a proposal");
+            }
+            std::cout<<"PT_REGIR_LOOKUP center=64 outside=32+32 empty=0\n";
+            return;
+        }
+        const auto& onion = grid.parameters.onionParams;
+        const auto& outer = onion.layers[onion.numLayerGroups-1];
+        Check(outer.outerRadius>=256.f && outer.outerRadius/outer.layerScale<256.f,"ReGIR coverage underflow or redundant layer");
+        unsigned lowest=64,highest=0;
+        double sum=0;
+        for (unsigned cell=0;cell<grid.slots;cell+=64)
+        {
+            unsigned left=0;
+            for (unsigned i=cell;i<cell+64;++i)
+            {
+                const auto p=output[i];
+                Check((p.light==1 || p.light==2) && p.weight>0.f && std::isfinite(p.weight),"Invalid local proposal");
+                if (!cell) Check(std::abs(p.weight-2.f)<1e-4f,"Asymmetric central cell");
+                left+=p.light==1;
+                sum+=p.weight;
+            }
+            lowest=std::min(lowest,left); highest=std::max(highest,left);
+        }
+        std::cout<<"PT_REGIR slots="<<grid.slots<<" bytes="<<grid.ProposalBytes()<<" radius="<<outer.outerRadius
+            <<" leftMin="<<lowest<<" leftMax="<<highest<<" weighted="<<sum/grid.slots<<std::endl;
+        Check(lowest<8 && highest>56 && std::abs(sum/grid.slots-2.)<.02,"ReGIR spatial preference or weighted energy failed");
+        return;
+    }
+    if (bsdf)
+    {
+        float minimum = 1.0f, maximum = 0.0f;
+        for (uint32_t i = 0; i < count; ++i)
+        {
+            Check(values[i * 4 + 3] == 0.0f, "BSDF produced invalid energy or inconsistent PDF");
+            for (uint32_t channel = 0; channel < 3; ++channel)
+            {
+                const float energy = values[i * 4 + channel];
+                minimum = std::min(minimum, energy); maximum = std::max(maximum, energy);
+                if (!std::isfinite(energy) || energy < 0.0f || energy > 1.035f)
+                    throw std::runtime_error("BSDF white furnace failed at case=" + std::to_string(i) +
+                        " channel=" + std::to_string(channel) + " energy=" + std::to_string(energy));
+            }
+        }
+        std::cout << "PATH_TRACING_BSDF_GPU_PASS cases=64 samples_per_case=8192 finite=all pdf=consistent furnace_min="
+            << minimum << " furnace_max=" << maximum << '\n';
+        return;
+    }
+    for (uint32_t i = 0; i < count; ++i)
+        Check(std::abs(values[i * 4] - 20.0f) < 0.00001f && values[i * 4 + 1] == 4 &&
+            values[i * 4 + 2] >= 0 && values[i * 4 + 2] < 4 && values[i * 4 + 3] == 1.25f,
+            "RTXDI GPU energy, candidate count, selection or empty-reservoir contract failed");
+    std::cout << "HLSL_PATH_TRACING_GPU_PASS dxc=spirv reflection=exact cooked=source_free reservoirs=64 energy=20 nrcPosition=1.25 empty=0\n";
+}
+
 ProgramBytes ReadPrograms()
 {
     ProgramBytes result;
@@ -352,6 +579,228 @@ void CheckProjectMaterialReloadRecovery(VkDevice device, const fs::path& directo
 }
 }
 
+static bool CheckPathTracingCompiler(const std::string& program)
+{
+    try
+    {
+        TemporarySources temporary;
+        Vans::VansShaderCompileRequest request;
+        request.programId = "PathTracing/"+program;
+        if (program.rfind("Visible",0)==0) request.programId += VansGraphics::PTFrontProgramSuffix;
+        request.sourceFolder = fs::current_path() / "EngineAssets/Shaders/PathTracing";
+        request.artifactRoot = temporary.path;
+        VansGraphics::AddShaderIncludeRoots(request, request.sourceFolder.parent_path());
+        std::string error;
+        if (!Vans::VansShaderCompiler::ResolveProgramStages(request.sourceFolder,
+                {program+".comp.hlsl"}, request.stages, error))
+            throw std::runtime_error(error);
+        // Compile from source. A last-known-good artifact would hide an incompatible DXC.
+        const Vans::VansShaderCompiler compiler;
+        const auto snapshot = compiler.CaptureInputs(request);
+        std::cout << "PT compiler " << program << " " << snapshot.CompilerFingerprint() << '\n';
+        const auto result = compiler.Compile(snapshot);
+        for (const auto& message : result.diagnostics) std::cerr << message << '\n';
+        Check(result.success && result.stages.size() == 1, "PT HLSL compilation failed");
+        const auto& words = result.stages.front().spirv;
+        const spirv_cross::Compiler reflection(words);
+        Check(reflection.get_execution_model() == spv::ExecutionModelGLCompute &&
+            !reflection.get_shader_resources().acceleration_structures.empty(), "Invalid PT compute program");
+        const auto& capabilities = reflection.get_declared_capabilities();
+        Check(std::find(capabilities.begin(), capabilities.end(), spv::CapabilityStorageBufferArrayNonUniformIndexing)
+            != capabilities.end(), "Missing PT non-uniform storage buffer capability");
+        Check(std::find(capabilities.begin(), capabilities.end(), spv::CapabilitySampledImageArrayNonUniformIndexing)
+            != capabilities.end(), "Missing PT non-uniform sampled image capability");
+
+        // DXC can decorate the index alone. The pointer used by OpLoad must carry NonUniform.
+        // Set 0 contains the vertex/index streams, material textures/samplers and light cookies/samplers.
+        const std::set<unsigned> descriptorArrays{3, 4, 6, 7, 24, 25};
+        std::set<unsigned> checkedBindings;
+        unsigned maxAtomics = 0;
+        for (std::size_t offset = 5; offset < words.size();)
+        {
+            const unsigned count = words[offset] >> 16;
+            Check(count && count <= words.size() - offset, "Malformed PT SPIR-V instruction");
+            const unsigned op = words[offset] & 0xffffu;
+            if (op == spv::OpAtomicUMax) ++maxAtomics;
+            if ((op == spv::OpAccessChain || op == spv::OpInBoundsAccessChain) && count >= 5)
+            {
+                const auto resource = words[offset+3];
+                if (reflection.has_decoration(resource, spv::DecorationBinding) &&
+                    reflection.get_decoration(resource, spv::DecorationDescriptorSet) == 0)
+                {
+                    const auto binding = reflection.get_decoration(resource, spv::DecorationBinding);
+                    if (descriptorArrays.count(binding))
+                    {
+                        Check(reflection.has_decoration(words[offset+2], spv::DecorationNonUniform),
+                            "PT descriptor array pointer lost NonUniform");
+                        checkedBindings.insert(binding);
+                    }
+                }
+            }
+            offset += count;
+        }
+        Check(checkedBindings == descriptorArrays, "Missing PT descriptor array access");
+        if (program.rfind("Visible",0)==0 || program.rfind("CameraVolume",0)==0)
+        {
+            if (program.rfind("VisibleCameraVolume",0)==0)
+                Check(maxAtomics==1, "Expected one camera depth limit atomic per hit");
+            const auto resources = reflection.get_shader_resources();
+            Check(std::any_of(resources.storage_buffers.begin(),resources.storage_buffers.end(),
+                [&](const auto& buffer) {
+                    return reflection.get_decoration(buffer.id,spv::DecorationDescriptorSet)==0 &&
+                        reflection.get_decoration(buffer.id,spv::DecorationBinding)==56;
+                }), "Missing PT camera volume storage");
+        }
+        return true;
+    }
+    catch (const std::exception& error)
+    {
+        std::cerr << error.what() << '\n';
+        return false;
+    }
+}
+
+// PT 的帧图不生成遮挡金字塔。推送常量不能替代对静态资源接口的检查。
+static bool CheckVegetationCullCompiler(const std::string& program, unsigned depthBinding)
+{
+    try
+    {
+        TemporarySources temporary;
+        const Vans::VansShaderCompiler compiler;
+        for (bool noDepth : {false, true})
+        {
+            Vans::VansShaderCompileRequest request;
+            request.programId = program + (noDepth ? "NoHiZ" : "");
+            request.sourceFolder = fs::current_path() / "EngineAssets/Shaders" / program;
+            request.artifactRoot = temporary.path;
+            VansGraphics::AddShaderIncludeRoots(request, request.sourceFolder.parent_path());
+            std::string error;
+            if (!Vans::VansShaderCompiler::ResolveProgramStages(request.sourceFolder,
+                    {program+".comp"}, request.stages, error))
+                throw std::runtime_error(error);
+            const auto result = compiler.Compile(compiler.CaptureInputs(request));
+            for (const auto& message : result.diagnostics) std::cerr << message << '\n';
+            Check(result.success && result.stages.size() == 1, "Vegetation culling compilation failed");
+            const spirv_cross::Compiler reflection(result.stages.front().spirv);
+            const auto resources = reflection.get_shader_resources();
+            const bool localGrass = noDepth && program == "GrassCull";
+            Check(!resources.storage_buffers.empty() && resources.uniform_buffers.empty() == localGrass,
+                "Unexpected vegetation visibility or camera bindings");
+            if (program == "GrassCull")
+            {
+                std::set<unsigned> bindings;
+                for (const auto& buffer : resources.storage_buffers)
+                {
+                    Check(reflection.get_decoration(buffer.id,spv::DecorationDescriptorSet) == (localGrass ? 0u : 1u),
+                        "Grass cull descriptor set does not match dispatch");
+                    bindings.insert(reflection.get_decoration(buffer.id,spv::DecorationBinding));
+                }
+                Check(bindings == std::set<unsigned>{0,1,2,3,6} && resources.push_constant_buffers.size()==1,
+                    "Grass cull local buffer layout mismatch");
+                const auto& push = reflection.get_type(resources.push_constant_buffers.front().base_type_id);
+                Check(reflection.get_declared_struct_size(push) == (localGrass ? 128u : 52u),
+                    "Grass cull push constant size mismatch");
+                if (localGrass)
+                    Check(push.member_types.size()==15 && reflection.type_struct_member_offset(push,13)==56 &&
+                        reflection.type_struct_member_offset(push,14)==64 &&
+                        reflection.type_struct_member_matrix_stride(push,14)==16,
+                        "Grass cull camera push constant offsets mismatch");
+            }
+            Check(resources.sampled_images.size() == (noDepth ? 0u : 1u) &&
+                resources.separate_images.empty() && resources.storage_images.empty(),
+                "Unexpected vegetation depth dependency");
+            if (!noDepth)
+            {
+                const auto image = resources.sampled_images.front().id;
+                Check(reflection.get_decoration(image,spv::DecorationDescriptorSet)==1 &&
+                    reflection.get_decoration(image,spv::DecorationBinding)==depthBinding,
+                    "Vegetation depth image binding mismatch");
+            }
+        }
+        return true;
+    }
+    catch (const std::exception& error)
+    {
+        std::cerr << program << " " << error.what() << '\n';
+        return false;
+    }
+}
+
+static bool CheckStaticGrassCompiler()
+{
+    try
+    {
+        TemporarySources temporary;
+        const Vans::VansShaderCompiler compiler;
+        Vans::VansShaderCompileRequest request;
+        request.programId = "PathTracing/Grass";
+        request.sourceFolder = fs::current_path() / "EngineAssets/Shaders/PathTracing";
+        request.artifactRoot = temporary.path;
+        VansGraphics::AddShaderIncludeRoots(request, request.sourceFolder.parent_path());
+        std::string error;
+        if (!Vans::VansShaderCompiler::ResolveProgramStages(request.sourceFolder, {"Grass.comp"}, request.stages, error))
+            throw std::runtime_error(error);
+        const auto result = compiler.Compile(compiler.CaptureInputs(request));
+        for (const auto& message : result.diagnostics) std::cerr << message << '\n';
+        Check(result.success && result.stages.size() == 1, "Static PT grass compilation failed");
+        const spirv_cross::Compiler reflection(result.stages.front().spirv);
+        const auto resources = reflection.get_shader_resources();
+        Check(resources.push_constant_buffers.size() == 1 && reflection.get_declared_struct_size(
+            reflection.get_type(resources.push_constant_buffers.front().base_type_id)) == 24, "Static grass range mismatch");
+        std::set<unsigned> slots;
+        for (const auto& buffer : resources.storage_buffers)
+        {
+            Check(reflection.get_decoration(buffer.id,spv::DecorationDescriptorSet)==0, "Unexpected grass storage set");
+            slots.insert(reflection.get_decoration(buffer.id,spv::DecorationBinding));
+        }
+        Check(resources.storage_buffers.size()==6 && slots==std::set<unsigned>{0,2,3,4,5,6} &&
+            resources.uniform_buffers.size()==1 &&
+            reflection.get_decoration(resources.uniform_buffers.front().id,spv::DecorationDescriptorSet)==0 &&
+            reflection.get_decoration(resources.uniform_buffers.front().id,spv::DecorationBinding)==1,
+            "PT static grass must use remap, scatter, placements, source and output geometry only");
+        std::cout << "PT_STATIC_GRASS bindings=7 push=24\n";
+        return true;
+    }
+    catch (const std::exception& error)
+    {
+        std::cerr << error.what() << '\n';
+        return false;
+    }
+}
+
+bool TestPathTracingCompilerContract()
+{
+    using namespace VansGraphics;
+    VansPathTracingConfig config;
+    config.mode = VansRenderMode::PathTracing;
+    auto target = VansWindowsShaderTarget;
+    target.packagePathTracing = &config;
+    for (bool preview : {false, true})
+        for (bool cloth : {false, true})
+            for (auto denoiser : {VansPathDenoiser::DLSSRR, VansPathDenoiser::Off, VansPathDenoiser::DLSSRR})
+            {
+                target.debugPreviews = preview;
+                target.lightingFeatures.cloth = cloth;
+                config.realtime.denoiser = denoiser;
+                std::set<std::string> programs;
+                VisitBuiltInShaderPrograms(target, VansBuiltInShaderSet::Package,
+                    [&](VansShaderEntry&& entry) { programs.insert(entry.name); });
+                for (const std::string prefix : {"PathTracing/VisibleCameraVolume", "PathTracing/VisibleRealtime"})
+                    if (bool(programs.count(prefix + PTFrontProgramSuffix)) != config.RequestsRR() ||
+                        bool(programs.count(prefix + "Cloth" + PTFrontProgramSuffix)) != (config.RequestsRR() && cloth))
+                        return false;
+            }
+    return CheckStaticGrassCompiler() &&
+        CheckVegetationCullCompiler("GrassCull",5) &&
+        CheckVegetationCullCompiler("TreeCull",4) &&
+        CheckPathTracingCompiler("RealtimeCloth") &&
+        CheckPathTracingCompiler("CameraVolumeCloth") &&
+        CheckPathTracingCompiler("VisibleCameraVolume") &&
+        CheckPathTracingCompiler("VisibleRealtime") &&
+        CheckPathTracingCompiler("VisibleCameraVolumeCloth") &&
+        CheckPathTracingCompiler("VisibleRealtimeCloth");
+}
+
 bool TestShaderStageSharingContract()
 {
     try
@@ -359,6 +808,7 @@ bool TestShaderStageSharingContract()
         validationErrors = 0;
         TemporarySources temporary;
         NativeDevice native; native.Initialize();
+        for (auto program : {"Resampling","BSDF","ReGIR","ReGIRLookup"}) CheckHlslPathTracing(native,temporary.path,program);
         auto& manager = VansShaderManager::Get(); RegisterEngineShaders(VansWindowsShaderTarget);
         std::vector<VansShaderEntry> entries;
         for (const char* name : ProgramNames)

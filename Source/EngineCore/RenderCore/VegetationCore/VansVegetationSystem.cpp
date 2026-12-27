@@ -602,6 +602,7 @@ void VansVegetationSystem::BindGrassPrograms()
 	const auto& programs = VansShaderManager::Get();
 	m_BoneSimShader = programs.FindComputeShader("GrassBoneSim");
 	m_CullShader = programs.FindComputeShader("GrassCull");
+	m_CullNoHiZShader = programs.FindComputeShader("GrassCullNoHiZ");
 	m_GrassShadowShader = programs.FindGraphicsShader("GrassShadow");
 	m_GrassGBufferShader = programs.FindGraphicsShader("GrassGBuffer");
 	m_GrassDepthShader = programs.FindGraphicsShader("GrassDepth");
@@ -610,7 +611,7 @@ void VansVegetationSystem::BindGrassPrograms()
 		throw std::invalid_argument("Grass depth and visible programs are unavailable.");
 	if (m_CastShadows && !m_GrassShadowShader)
 		throw std::invalid_argument("Grass shadow shaders are unavailable.");
-	if (!m_BoneSimShader || !m_CullShader)
+	if (!m_BoneSimShader || !m_CullShader || !m_CullNoHiZShader)
 		throw std::invalid_argument("Grass simulation or culling shader is unavailable.");
 }
 
@@ -627,12 +628,13 @@ void VansVegetationSystem::BindTreePrograms()
             throw std::runtime_error("Tree billboard shadow shader unavailable.");
     }
 	m_TreeCullShader = programs.FindComputeShader("TreeCull");
+	m_TreeCullNoHiZShader = programs.FindComputeShader("TreeCullNoHiZ");
 	if (!m_TreeGBufferShader)
 		VANS_LOG_WARN("[VegetationSystem] TreeGBuffer shader not found.");
 	if (!m_TreeShadowShader)
 		VANS_LOG_WARN("[VegetationSystem] TreeShadow shader not found.");
-	if (!m_TreeCullShader)
-		VANS_LOG_WARN("[VegetationSystem] TreeCull shader not found.");
+	if (!m_TreeCullShader || !m_TreeCullNoHiZShader)
+		throw std::invalid_argument("Tree culling shader is unavailable.");
 }
 
 // ============================================================================
@@ -926,10 +928,12 @@ bool VansVegetationSystem::PrepareGrassCull(VansVKCommandBuffer& computeCmd)
 	return true;
 }
 
-void VansVegetationSystem::DispatchGrassCull(VansVKCommandBuffer& computeCmd, uint32_t frameSlot)
+void VansVegetationSystem::DispatchGrassCull(VansVKCommandBuffer& computeCmd, uint32_t frameSlot, bool producesHZB,
+	const VansCameraDataGPU& camera)
 {
 	// ── Fill push constants ─────────────────────────────────────────
-	GrassCullPushConstants cullPC = {};
+	GrassCullNoHiZPushConstants payload{};
+	auto& cullPC = payload.cull;
 	cullPC.cullDistance      = m_CullEnabled ? m_CullDistance : -1.0f;
 	cullPC.grassHeight       = m_BladeHeight;
 	cullPC.instanceCount     = m_InstanceCount;
@@ -939,21 +943,33 @@ void VansVegetationSystem::DispatchGrassCull(VansVKCommandBuffer& computeCmd, ui
 	// Hi-Z 遮挡剔除参数
 	cullPC.hizSampleBias     = m_HiZSampleBias;
 	cullPC.hizMipCount       = static_cast<int>(m_HiZMipCount);
-	cullPC.hizEnabled        = (m_HiZEnabled && m_HiZView != VK_NULL_HANDLE) ? 1 : 0;
+	cullPC.hizEnabled        = (producesHZB && m_HiZEnabled && m_HiZView && m_HiZSampler && m_HiZMipCount) ? 1 : 0;
 	cullPC.shadowEnabled     = m_CastShadows ? 1u : 0u;
     cullPC.lodCount=m_GrassLodCount;
     cullPC.lodMidDistance=m_SubBladeLodMidDist;cullPC.lodFarDistance=m_SubBladeLodFarDist;
 
 	// ── Ensure pipeline + dispatch ──────────────────────────────────
-	computeCmd.EnsureComputeShader(*m_CullShader, { m_GlobalDescSetLayout, m_CullLayout });
+	// 仅关闭推送常量不能移除对未绑定图像的静态引用。无深度生产者时使用纯缓冲版本。
+	auto& cull = cullPC.hizEnabled ? *m_CullShader : *m_CullNoHiZShader;
+	const auto local = m_CullDescSets.at(frameSlot);
+	if (cullPC.hizEnabled)
+		computeCmd.EnsureComputeShader(cull, { m_GlobalDescSetLayout, m_CullLayout });
+	else
+	{
+		payload.eyeXZ = { camera.cameraPosition.x, camera.cameraPosition.z };
+		payload.unjitteredVP = camera.unjitteredViewProjectionMatrix;
+		computeCmd.EnsureComputeShader(cull, { m_CullLayout });
+	}
 
 	const uint32_t groupCount = m_GrassWorkgroupCounts.at(frameSlot);
 	for (uint32_t offset = 0; offset < groupCount;)
 	{
 		const uint32_t count = std::min(groupCount - offset, GrassDispatchGroupLimit);
 		cullPC.workgroupOffset = offset;
-		computeCmd.DispatchCompute(*m_CullShader, count, 1, 1,
-			{ m_GlobalDescSet, m_CullDescSets.at(frameSlot) }, &cullPC, sizeof(cullPC));
+		if (cullPC.hizEnabled)
+			computeCmd.DispatchCompute(cull, count, 1, 1, { m_GlobalDescSet, local }, &cullPC, sizeof(cullPC));
+		else
+			computeCmd.DispatchCompute(cull, count, 1, 1, { local }, &payload, sizeof(payload));
 		offset += count;
 	}
 }
@@ -992,7 +1008,7 @@ bool VansVegetationSystem::FarTreeShadowIntersects(const VansRenderClipFrustum& 
 }
 
 void VansVegetationSystem::DispatchTreeCull(VansVKCommandBuffer& computeCmd,
-	const VansDirectionalLightGPU* light, uint32_t frameSlot,float renderDeltaSeconds)
+	const VansDirectionalLightGPU* light, uint32_t frameSlot, float renderDeltaSeconds, bool producesHZB)
 {
 	TreeCullPushConstants pc = {};
 	pc.shadowDistance=m_CullDistance;
@@ -1004,7 +1020,7 @@ void VansVegetationSystem::DispatchTreeCull(VansVKCommandBuffer& computeCmd,
 	pc.lodMidDistance=lodSettings.midDistance;pc.lodFarDistance=lodSettings.farDistance;pc.hysteresis=lodSettings.hysteresis;
 	pc.instanceCount = static_cast<uint32_t>(m_TreeInstancesCPU.size());
 	pc.lodCount = m_TreeLodCount;
-	pc.hizEnabled = (m_HiZEnabled && m_HiZView != VK_NULL_HANDLE) ? 1u : 0u;
+	pc.hizEnabled = (producesHZB && m_HiZEnabled && m_HiZView && m_HiZSampler && m_HiZMipCount) ? 1u : 0u;
 	pc.hizSampleBias = m_HiZSampleBias;
 	pc.hizMipCount = static_cast<int>(m_HiZMipCount);
 	pc.shadowCascadeCount = m_CastShadows ? MeshTreeShadowCascadeCount : 0u;
@@ -1015,9 +1031,10 @@ void VansVegetationSystem::DispatchTreeCull(VansVKCommandBuffer& computeCmd,
             if (FarTreeShadowIntersects(VansRenderClipFrustum(light->m_ShadowMatrix[cascade])))
                 pc.farShadowCascadeMask |= 1u << cascade;
     }
-	computeCmd.EnsureComputeShader(*m_TreeCullShader, { m_GlobalDescSetLayout, m_TreeCullLayout });
+	auto& cull = pc.hizEnabled ? *m_TreeCullShader : *m_TreeCullNoHiZShader;
+	computeCmd.EnsureComputeShader(cull, { m_GlobalDescSetLayout, m_TreeCullLayout });
 	uint32_t groupsX = (pc.instanceCount + 63u) / 64u;
-	computeCmd.DispatchCompute(*m_TreeCullShader, groupsX, 1, 1,
+	computeCmd.DispatchCompute(cull, groupsX, 1, 1,
 		{ m_GlobalDescSet, m_TreeCullDescSets.at(frameSlot) }, &pc, sizeof(pc));
 }
 
@@ -1470,6 +1487,7 @@ void VansVegetationSystem::Cleanup(VkDevice device)
 	// resource rebuilds. Only release this subsystem's non-owning references.
 	m_BoneSimShader = nullptr;
 	m_CullShader = nullptr;
+	m_CullNoHiZShader = nullptr;
 	m_GrassShadowShader = nullptr;
 	m_GrassGBufferShader = nullptr;
 	m_GrassDepthShader = nullptr;
@@ -1479,6 +1497,7 @@ void VansVegetationSystem::Cleanup(VkDevice device)
 	m_TreeShadowShader = nullptr;
     m_TreeBillboardShadowShader = nullptr;
 	m_TreeCullShader = nullptr;
+	m_TreeCullNoHiZShader = nullptr;
 }
 
 // ============================================================================

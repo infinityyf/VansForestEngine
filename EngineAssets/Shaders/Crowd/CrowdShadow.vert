@@ -7,7 +7,6 @@
 
 layout(location = 0) in vec4 position;
 layout(location = 1) in vec3 normal;
-layout(location = 0) out float shadowDepth;
 
 void main()
 {
@@ -16,5 +15,4 @@ void main()
         instances[agent].model * skinMatrix(agent).current * position;
     clip.z = clip.z * 0.5 + 0.5;
     gl_Position = clip;
-    shadowDepth = clip.z;
 }

@@ -2334,16 +2334,22 @@ bool VansGraphics::VansRenderPassManager::RecreateUIRenderPass(VansVKCommandBuff
 }
 
 void VansGraphics::VansRenderPassManager::RecordFrameBufferImageLayoutReset(
-	VansVKCommandBuffer& command_buffer, std::uint32_t gbufferTargetSlot)
+	VansVKCommandBuffer& command_buffer, std::uint32_t gbufferTargetSlot, bool preserveDepthAndMotion)
 {
-	auto reset = [&](VansVKImage& image, VkPipelineStageFlags source = VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
-		VkAccessFlags access = VK_ACCESS_NONE)
-	{
-		VansRenderGraphVulkanSyncRecorder::RecordImageTransition(command_buffer, image, source,
-			VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, access, VK_ACCESS_NONE,
-			VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
-	};
-	if (m_Features.vegetation) reset(GetTreeLocalVisibility(gbufferTargetSlot), VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT);
+    auto reset = [&](VansVKImage& image)
+    {
+        // The layout transition can write the image. Finish RR, post-process and preview reads
+        // before returning it to GENERAL, even when no later pass reads it in this submission.
+        constexpr auto stages = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT |
+            VK_PIPELINE_STAGE_COLOR_ATTACHMENT_OUTPUT_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT;
+        constexpr auto access = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT |
+            VK_ACCESS_INPUT_ATTACHMENT_READ_BIT | VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT |
+            VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+        VansRenderGraphVulkanSyncRecorder::RecordImageTransition(command_buffer, image, stages,
+            VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, access, VK_ACCESS_NONE,
+            VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL, VK_IMAGE_LAYOUT_GENERAL);
+    };
+    if (m_Features.vegetation) reset(GetTreeLocalVisibility(gbufferTargetSlot));
 	// These transitions belong to the frame that consumed the attachments.
 	// Recording them before that frame is submitted preserves ordering without
 	// a second queue submission. The swapchain image is intentionally excluded:
@@ -2353,6 +2359,9 @@ void VansGraphics::VansRenderPassManager::RecordFrameBufferImageLayoutReset(
 	reset(GetGbuffer0(gbufferTargetSlot));
 	reset(GetGbuffer1(gbufferTargetSlot));
 	reset(GetGbuffer2(gbufferTargetSlot));
+	// Keep both tagged layouts intact for the asynchronous presentation consumer.
+	// The next GBuffer pass clears both attachments from UNDEFINED after acquire.
+	if (preserveDepthAndMotion) return;
 	auto& depth = GetDepth(gbufferTargetSlot);
 	// Hair starts from UNDEFINED when its pass runs; an inactive target has no sampled layout to reset.
 	constexpr auto depthStages = VK_PIPELINE_STAGE_EARLY_FRAGMENT_TESTS_BIT | VK_PIPELINE_STAGE_LATE_FRAGMENT_TESTS_BIT |

@@ -1,0 +1,37 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+// The shared vertex deformation binds set 3 in raster. This compute pass has one set.
+#define layout(format, group, slot) layout(format, set=0, slot)
+#include "../Tree/TreeWind.glsl"
+#undef layout
+
+layout(local_size_x=64) in;
+layout(std430,set=0,binding=0) readonly buffer Source { uint src[]; };
+layout(std430,set=0,binding=1) writeonly buffer Target { uint dst[]; };
+layout(push_constant) uniform WindParams {
+    mat4 model;
+    vec4 directionSpeed, clock;
+    uvec4 range; // vertex count, stride in words, tree index, bones per tree
+    vec4 motion; // instance phase, distance gain, warmup
+} pc;
+
+void main()
+{
+    uint id=gl_GlobalInvocationID.x;
+    if (id>=pc.range.x) return;
+    uint i=id*pc.range.y;
+    vec2 zu=unpackHalf2x16(src[i+1]), vx=unpackHalf2x16(src[i+2]);
+    vec3 p=vec3(unpackHalf2x16(src[i]),zu.x);
+    vec3 n=vec3(vx.y,unpackHalf2x16(src[i+3]));
+    vec3 t=pc.range.y==6u ? vec3(unpackHalf2x16(src[i+4]),unpackHalf2x16(src[i+5]).x) : vec3(1,0,0);
+    TreeWindDeform(p,n,t,id,pc.range.z,pc.range.w,pc.model,pc.directionSpeed,pc.clock,
+        pc.motion.x,false,pc.motion.y,pc.motion.z);
+    dst[i]=packHalf2x16(p.xy);
+    dst[i+1]=packHalf2x16(vec2(p.z,zu.y));
+    dst[i+2]=packHalf2x16(vec2(vx.x,n.x));
+    dst[i+3]=packHalf2x16(n.yz);
+    if (pc.range.y==6u) {
+        dst[i+4]=packHalf2x16(t.xy);
+        dst[i+5]=(src[i+5]&0xffff0000u)|packHalf2x16(vec2(t.z,0));
+    }
+}

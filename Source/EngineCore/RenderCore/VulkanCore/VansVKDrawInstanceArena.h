@@ -26,6 +26,9 @@ namespace VansGraphics
 		bool CanUpload(std::size_t recordCount) const;
 		VansVKBuffer& GetBuffer() { return m_Buffer; }
 		const VansVKBuffer& GetBuffer() const { return m_Buffer; }
+		// firstInstance already includes the frame segment. Both slots bind the whole buffer.
+		VkDescriptorBufferInfo InstanceDescriptor() const
+		{ return {m_Buffer.GetNativeBuffer(), 0, m_Buffer.GetBufferSize()}; }
 
 	private:
 		VansVKBuffer m_Buffer;

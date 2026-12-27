@@ -1,6 +1,7 @@
 #include "VansRenderProfileCapture.h"
 
 #include "VansGraphicsDevice.h"
+#include "VansRenderSystem.h"
 #include "VansRenderThreadTransaction.h"
 #include "../Util/VansLog.h"
 #include "../Util/VansProfiler.h"
@@ -67,6 +68,8 @@ VansRenderProfileCaptureOptions VansRenderProfileCaptureOptions::FromEnvironment
         options.captureDisplay=std::string(value)=="1";
     if(const char* value=VansGraphics::RenderDiagnosticOption("FORESTENGINE_GPU_PROFILE_CAPTURE_GI_VIEWS"))
         options.captureGIViews=std::string(value)=="1";
+    if (const char* value = VansGraphics::RenderDiagnosticOption("FORESTENGINE_GPU_PROFILE_CAPTURE_PATH_TRACING"))
+        options.capturePathTracing = std::string(value) == "1";
     if (const char* value = VansGraphics::RenderDiagnosticOption("FORESTENGINE_GPU_PROFILE_CAPTURE_SKY_LIGHTING"))
         options.captureSkyLighting = std::string(value) == "1";
 #endif
@@ -200,18 +203,39 @@ bool VansRenderProfileCapture::FinishFrame(bool capturedThisFrame, IVansRenderTh
 #endif
 }
 
-void VansRenderProfileCapture::DumpIncomplete(IVansRenderThreadTransactionExecutor& transactions) const
+void VansRenderProfileCapture::DumpIncomplete(IVansRenderThreadTransactionExecutor& transactions,
+	VansRenderSystemState state) const
 {
 #if VANS_PROFILER_ENABLED
 	if (!IsConfigured() || m_Dumped) return;
 	auto& profiler = Vans::VansProfiler::Get();
-	DumpReport();
+	if (state == VansRenderSystemState::Fatal)
+	{
+		// Neither view readbacks nor a host metadata callback may re-enter a failed renderer.
+		const auto& capture = profiler.GetStableCapture();
+		const nlohmann::ordered_json failure = {
+			{"accepted", false}, {"reason", "renderSystemFatal"}, {"readyFrames", m_ReadyFrames},
+			{"warmupFrames", m_Options.warmupFrames}, {"captureActive", capture.IsActive()},
+			{"samples", capture.GetSamples().size()}
+		};
+		const auto directory = std::filesystem::path(m_Options.outputDirectory);
+		if (!Vans::VansProfileCapture::WriteArtifact(directory / "profile_failure.json", failure.dump(2)))
+			VANS_LOG_ERROR("[Profiler] Could not save the fatal capture status");
+		if (capture.IsActive() && capture.GetPhase() != Vans::VansProfileCapture::Phase::Complete)
+			capture.DumpJson(m_Options.outputDirectory.c_str(), nullptr);
+		VANS_LOG_WARN("[Profiler] Render system failed after " << m_ReadyFrames
+			<< " ready frames. Skipping GPU readback.");
+	}
+	else
+	{
+		DumpReport();
+		DumpDiagnosticViews(transactions);
+	}
 	profiler.DumpFrameJson(m_Options.outputDirectory.c_str());
-		profiler.DumpTraceJson(m_Options.outputDirectory.c_str());
-    DumpDiagnosticViews(transactions);
+	profiler.DumpTraceJson(m_Options.outputDirectory.c_str());
 	VANS_LOG("[Profiler] Capture ended before stability/measurement completed, no performance acceptance");
 #else
-    (void)transactions;
+	(void)transactions; (void)state;
 #endif
 }
 
@@ -241,6 +265,13 @@ bool VansRenderProfileCapture::DumpReport() const
 void VansRenderProfileCapture::DumpDiagnosticViews(IVansRenderThreadTransactionExecutor& transactions) const
 {
 #if VANS_PROFILER_ENABLED
+    if (m_Options.capturePathTracing)
+    {
+        std::string error;
+        const auto directory = (std::filesystem::path(m_Options.outputDirectory) / "path_tracing").u8string();
+        if (!ReadDiagnostic(transactions, [&](VansGraphicsDevice& device) { return device.CapturePathTracing(directory, error); }))
+            VANS_LOG_ERROR("[Profiler] Path tracing capture failed: " << error);
+    }
     if(m_Options.captureGIViews)
     {
         std::string error;

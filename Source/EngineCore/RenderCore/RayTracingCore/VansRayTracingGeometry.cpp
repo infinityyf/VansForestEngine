@@ -1,4 +1,5 @@
 #include "VansRayTracingGeometry.h"
+#include "VansRayTracingBuild.h"
 #include "../VulkanCore/VansMesh.h"
 #include "../../../../EngineAssets/Shaders/GI/GIEmissivePolicy.h"
 #include "../VansMaterial.h"
@@ -9,6 +10,30 @@
 
 namespace VansGraphics
 {
+VansRayTracingMeshLayout DescribeRayTracingMesh(const VansMesh& mesh)
+{
+    VansRayTracingMeshLayout layout;
+    layout.offsets.x = mesh.GetMeshVertexStride();
+    layout.formats.y = mesh.GetDrawGeometry().indexType == VK_INDEX_TYPE_UINT16 ? 1u : 0u;
+    for (const auto& attribute : mesh.m_VertexInputAttributeDescriptions)
+    {
+        if (attribute.binding != 0u || attribute.location > 3u) continue;
+        const bool half = attribute.format == VK_FORMAT_R16G16_SFLOAT ||
+            attribute.format == VK_FORMAT_R16G16B16_SFLOAT || attribute.format == VK_FORMAT_R16G16B16A16_SFLOAT;
+        const bool full = attribute.format == VK_FORMAT_R32G32_SFLOAT ||
+            attribute.format == VK_FORMAT_R32G32B32_SFLOAT || attribute.format == VK_FORMAT_R32G32B32A32_SFLOAT;
+        if (!half && !full) continue;
+        if (attribute.location == 3u)
+        {
+            if (attribute.format != VK_FORMAT_R16G16B16A16_SFLOAT && attribute.format != VK_FORMAT_R32G32B32A32_SFLOAT) continue;
+            layout.formats.z = attribute.offset + 1u; // packed tangent and handedness, zero if absent
+        }
+        else layout.offsets[attribute.location + 1u] = attribute.offset;
+        if (full) layout.formats.x |= 1u << attribute.location;
+    }
+    return layout;
+}
+
 // Built once per TLAS topology. A convex surface projects to half the sum of
 // absolute triangle projections. A single sheet projects only once.
 void VansRayTracingGeometry::CollectEmitter(const VansMesh& mesh, const glm::mat4& transform, uint32_t instance)
@@ -171,53 +196,63 @@ VansRayTracingMaterialBindings VansRayTracingGeometry::ProjectMaterialOverrides(
 }
 }
 
-VansGraphics::VansRayTracingGeometry::~VansRayTracingGeometry()
+VansGraphics::VansRayTracingTopLevel::~VansRayTracingTopLevel()
 {
-    if(!m_Device) return;
-    for(auto& slot:slots)
-    {
-        if(slot.top) m_Device->DestroyAccelerationStructure(slot.top);
-        slot.storage.DestroyVulkanBuffer(m_Device->GetLogicDevice());
-        slot.scratch.DestroyVulkanBuffer(m_Device->GetLogicDevice());
-        slot.instances.DestroyVulkanBuffer(m_Device->GetLogicDevice());
-    }
+    if (!m_Device) return;
+    if (top) m_Device->DestroyAccelerationStructure(top);
+    for (auto* buffer : {&storage, &scratch, &instances}) buffer->DestroyVulkanBuffer(m_Device->GetLogicDevice());
 }
 
-void VansGraphics::VansRayTracingGeometry::RecordTopLevelBuild(VansVKCommandBuffer& command,std::uint32_t index,bool update)
+VkTransformMatrixKHR VansGraphics::VansRayTracingTopLevel::Transform(const glm::mat4& transform)
 {
-    auto& device=*m_Device;
-    auto& slot=slots.at(index);
+    VkTransformMatrixKHR result{};
+    for (int row = 0; row < 3; ++row)
+        for (int col = 0; col < 4; ++col) result.matrix[row][col] = transform[col][row];
+    return result;
+}
+
+void VansGraphics::VansRayTracingTopLevel::Record(VansVKDevice& device, VansVKCommandBuffer& command,
+    std::uint32_t index, bool update)
+{
+    m_Device = &device;
+    if (instanceData.Rows().empty() || instanceData.Rows().size()>UINT32_MAX || (update && !top))
+        throw std::runtime_error("Invalid frame-slot TLAS instance count or update before first build");
+    const VkDeviceSize bytes = sizeof(VkAccelerationStructureInstanceKHR) * instanceData.Rows().size();
+    if (!instances.GetNativeBuffer() && !instances.CreatVulkanBuffer(device.GetLogicDevice(), bytes, VK_FORMAT_UNDEFINED,
+        VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_BUILD_INPUT_READ_ONLY_BIT_KHR | VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT,
+        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT))
+        throw std::runtime_error("Frame-slot TLAS instance allocation failed");
+    if (!instanceData.Upload(instances, update))
+        throw std::runtime_error("Frame-slot TLAS instance upload failed");
     VkAccelerationStructureGeometryKHR geometry{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_KHR};
     geometry.geometryType=VK_GEOMETRY_TYPE_INSTANCES_KHR;
     geometry.geometry.instances.sType=VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_GEOMETRY_INSTANCES_DATA_KHR;
-    geometry.geometry.instances.data.deviceAddress=slot.instances.GetDeviceAddress(device.GetLogicDevice());
-    VkAccelerationStructureBuildGeometryInfoKHR build{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_GEOMETRY_INFO_KHR};
-    build.type=VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;
-    build.flags=VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_TRACE_BIT_KHR|VK_BUILD_ACCELERATION_STRUCTURE_ALLOW_UPDATE_BIT_KHR;
-    build.geometryCount=1;build.pGeometries=&geometry;
-    auto count=std::uint32_t(slot.instanceData.size());
-    const auto alignment=device.GetAccelerationStructureScratchAlignment();
-    if(!update)
+    geometry.geometry.instances.data.deviceAddress=instances.GetDeviceAddress(device.GetLogicDevice());
+    if (!RayBuild::AddressRange(geometry.geometry.instances.data.deviceAddress, bytes, 16))
+        throw std::runtime_error("Invalid frame-slot TLAS instance device address or range");
+    auto build = RayBuild::Describe(geometry, true);
+    auto count=std::uint32_t(instanceData.Rows().size());
+    if(!top)
     {
-        VkAccelerationStructureBuildSizesInfoKHR sizes{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_BUILD_SIZES_INFO_KHR};
-        device.GetAccelerationStructureBuildSizes(&build,&count,&sizes);
-        if(!slot.storage.CreatVulkanBuffer(device.GetLogicDevice(),sizes.accelerationStructureSize,VK_FORMAT_UNDEFINED,
+        const auto sizes = RayBuild::Measure(device, build, count);
+        m_RequiredScratch = sizes.requiredScratch;
+        if(!storage.CreatVulkanBuffer(device.GetLogicDevice(),sizes.storage,VK_FORMAT_UNDEFINED,
                 VK_BUFFER_USAGE_ACCELERATION_STRUCTURE_STORAGE_BIT_KHR|VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT) ||
-            !slot.scratch.CreatVulkanBuffer(device.GetLogicDevice(),std::max(sizes.buildScratchSize,sizes.updateScratchSize)+alignment-1,
+            !scratch.CreatVulkanBuffer(device.GetLogicDevice(),sizes.scratch,
                 VK_FORMAT_UNDEFINED,VK_BUFFER_USAGE_STORAGE_BUFFER_BIT|VK_BUFFER_USAGE_SHADER_DEVICE_ADDRESS_BIT))
             throw std::runtime_error("Scene frame-slot TLAS allocation failed");
         VkAccelerationStructureCreateInfoKHR create{VK_STRUCTURE_TYPE_ACCELERATION_STRUCTURE_CREATE_INFO_KHR};
-        create.type=VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;create.size=sizes.accelerationStructureSize;create.buffer=slot.storage.GetNativeBuffer();
-        device.CreateAccelerationStructure(&create,&slot.top);
-        if(!slot.top) throw std::runtime_error("Scene frame-slot TLAS creation failed");
+        create.type=VK_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL_KHR;create.size=sizes.storage;create.buffer=storage.GetNativeBuffer();
+        device.CreateAccelerationStructure(&create,&top);
+        if(!top) throw std::runtime_error("Scene frame-slot TLAS creation failed");
         const auto suffix=std::to_string(index);
-        slot.storage.SetAllocationDiagnosticName(("AS/TLAS/Storage/"+suffix).c_str());
-        slot.scratch.SetAllocationDiagnosticName(("AS/TLAS/Scratch/"+suffix).c_str());
-        slot.instances.SetAllocationDiagnosticName(("AS/TLAS/Instances/"+suffix).c_str());
+        storage.SetAllocationDiagnosticName(("AS/TLAS/Storage/"+suffix).c_str());
+        scratch.SetAllocationDiagnosticName(("AS/TLAS/Scratch/"+suffix).c_str());
+        instances.SetAllocationDiagnosticName(("AS/TLAS/Instances/"+suffix).c_str());
     }
     build.mode=update?VK_BUILD_ACCELERATION_STRUCTURE_MODE_UPDATE_KHR:VK_BUILD_ACCELERATION_STRUCTURE_MODE_BUILD_KHR;
-    build.srcAccelerationStructure=update?slot.top:VK_NULL_HANDLE;build.dstAccelerationStructure=slot.top;
-    build.scratchData.deviceAddress=(slot.scratch.GetDeviceAddress(device.GetLogicDevice())+alignment-1)&~(alignment-1);
+    build.srcAccelerationStructure=update?top:VK_NULL_HANDLE;build.dstAccelerationStructure=top;
+    build.scratchData.deviceAddress=RayBuild::CheckedScratch(device,scratch,m_RequiredScratch);
     VkMemoryBarrier ready{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
     ready.srcAccessMask=VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR|VK_ACCESS_HOST_WRITE_BIT;
     ready.dstAccessMask=VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR|VK_ACCESS_SHADER_READ_BIT;
@@ -228,6 +263,5 @@ void VansGraphics::VansRayTracingGeometry::RecordTopLevelBuild(VansVKCommandBuff
     ready.srcAccessMask=VK_ACCESS_ACCELERATION_STRUCTURE_WRITE_BIT_KHR;
     ready.dstAccessMask=VK_ACCESS_ACCELERATION_STRUCTURE_READ_BIT_KHR|VK_ACCESS_SHADER_READ_BIT;
     command.PipelineBarrier(VK_PIPELINE_STAGE_ACCELERATION_STRUCTURE_BUILD_BIT_KHR,
-        VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR,{ready});
+        VK_PIPELINE_STAGE_RAY_TRACING_SHADER_BIT_KHR | VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,{ready});
 }
-

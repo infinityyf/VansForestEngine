@@ -1,11 +1,10 @@
 #pragma once
 
-#include "VansRuntimeHandle.h"
+#include "VansEntityRegistry.h"
 #include "VansRuntimeSourceChange.h"
 
 #include <algorithm>
 #include <cstdint>
-#include <functional>
 #include <string>
 #include <unordered_map>
 #include <utility>
@@ -31,15 +30,13 @@ public:
 	virtual bool Contains(VansComponentHandle handle) const = 0;
 	virtual VansComponentHandle FindByStableGuid(const std::string& stableGuid) const = 0;
 	virtual const VansComponentHeader* GetHeaderUntyped(VansComponentHandle handle) const = 0;
-	virtual bool SetEnabled(
-		VansComponentHandle handle,
-		bool enabled,
-		const std::function<bool(VansEntityHandle)>& activeQuery) = 0;
+	virtual bool SetEnabled(VansComponentHandle handle, bool enabled, bool ownerActive) = 0;
 	virtual bool Remove(VansComponentHandle handle) = 0;
 	virtual void RemoveOwnedBy(VansEntityHandle owner) = 0;
 	virtual void CollectOwnedBy(VansEntityHandle owner, std::vector<VansComponentHandle>& outComponents) const = 0;
 	virtual VansComponentHandle FindFirstOwnedBy(VansEntityHandle owner) const = 0;
-	virtual void RecomputeEffectiveEnabled(const std::function<bool(VansEntityHandle)>& activeQuery) = 0;
+	virtual void RefreshOwnerActivity(const VansEntityRegistry& entities,
+		const std::vector<VansEntityHandle>& owners) = 0;
 	virtual void Clear() = 0;
 	virtual std::size_t Size() const = 0;
 };
@@ -164,28 +161,12 @@ public:
 		return GetHeader(handle);
 	}
 
-	bool SetEnabled(VansComponentHandle handle, bool enabled, bool ownerActive)
+	bool SetEnabled(VansComponentHandle handle, bool enabled, bool ownerActive) override
 	{
 		VansComponentHeader* header = MutableHeader(handle);
 		if (!header)
 			return false;
         const bool effective = enabled && ownerActive;
-        const bool changed = header->selfEnabled != enabled || header->effectiveEnabled != effective;
-        header->selfEnabled = enabled;
-        header->effectiveEnabled = effective;
-        if (changed) PublishSourceChange(VansRuntimeSourceChangeKind::ComponentEnabled, header->owner, handle);
-		return true;
-	}
-
-	bool SetEnabled(
-		VansComponentHandle handle,
-		bool enabled,
-		const std::function<bool(VansEntityHandle)>& activeQuery) override
-	{
-		VansComponentHeader* header = MutableHeader(handle);
-		if (!header)
-			return false;
-        const bool effective = enabled && activeQuery(header->owner);
         const bool changed = header->selfEnabled != enabled || header->effectiveEnabled != effective;
         header->selfEnabled = enabled;
         header->effectiveEnabled = effective;
@@ -275,15 +256,35 @@ public:
 			? VansComponentHandle{} : m_Headers[found->second.front()].self;
 	}
 
-	void RecomputeEffectiveEnabled(const std::function<bool(VansEntityHandle)>& activeQuery) override
+	void RefreshOwnerActivity(const VansEntityRegistry& entities,
+		const std::vector<VansEntityHandle>& owners) override
 	{
-        for (VansComponentHeader& header : m_Headers)
-        {
-            const bool effective = header.selfEnabled && activeQuery(header.owner);
-            if (header.effectiveEnabled == effective) continue;
-            header.effectiveEnabled = effective;
-            PublishSourceChange(VansRuntimeSourceChangeKind::ComponentEnabled, header.owner, header.self);
-        }
+		// Resolve dense positions after all swap-removes, preserving notification order.
+		auto refresh = [&](VansComponentHeader& header) {
+			const bool effective = header.selfEnabled && entities.IsHierarchyActive(header.owner);
+			if (header.effectiveEnabled == effective)
+				return;
+			header.effectiveEnabled = effective;
+			PublishSourceChange(VansRuntimeSourceChangeKind::ComponentEnabled, header.owner, header.self);
+		};
+		std::vector<std::uint32_t> indices;
+		for (VansEntityHandle owner : owners)
+		{
+			const auto found = m_OwnerDenseIndices.find(OwnerKey(owner));
+			if (found == m_OwnerDenseIndices.end())
+				continue;
+			if (owners.size() == 1)
+			{
+				for (auto dense : found->second)
+					refresh(m_Headers[dense]);
+				return;
+			}
+			indices.insert(indices.end(), found->second.begin(), found->second.end());
+		}
+		std::sort(indices.begin(), indices.end());
+		indices.erase(std::unique(indices.begin(), indices.end()), indices.end());
+		for (auto dense : indices)
+			refresh(m_Headers[dense]);
 	}
 
 	const std::vector<T>& DenseData() const { return m_Data; }

@@ -57,6 +57,7 @@ namespace VansGraphics
 		VansStreamlineImageResource output;
 		VansStreamlineImageResource exposure;
         VansStreamlineImageResource biasCurrentColorHint;
+        VansStreamlineImageResource diffuseAlbedo, specularAlbedo, normalRoughness, specularHitDistance;
 		std::uint32_t renderWidth = 0;
 		std::uint32_t renderHeight = 0;
 		std::uint32_t outputWidth = 0;
@@ -87,12 +88,13 @@ namespace VansGraphics
 
 		// Must run before any Vulkan instance/device creation. On failure the caller
 		// continues with the system Vulkan loader and DLSS remains unavailable.
-		HMODULE TryInitializeVulkanLoader();
+		HMODULE TryInitializeVulkanLoader(bool requestFrameGeneration = false);
 		void RefreshDeviceCapabilities(VkPhysicalDevice physicalDevice);
 		void ShutdownBeforeVulkan();
 
 		bool IsInitialized() const { return m_Initialized; }
 		bool IsDLSSAvailable() const { return m_DLSSAvailable; }
+        bool IsRRAvailable() const { return m_RRSetOptions != nullptr; }
 		VansStreamlineDLSSAvailability GetDLSSAvailability() const
 		{
 			return m_DLSSAvailability;
@@ -113,12 +115,44 @@ namespace VansGraphics
 		bool EvaluateDLSS(const VansStreamlineDLSSDispatch& dispatch);
 		void ReleaseDLSSResources();
 
+		// Simulation runs one packet ahead. The packet id joins its Reflex
+		// markers to the same SL token on the render thread, even after a resize.
+		void BeginSimulation(std::uint64_t packet);
+		void EndSimulation();
+		void BeginRender(std::uint64_t packet, VkExtent2D extent, VkPresentModeKHR present);
+		bool HasFrameGenerationInputs() const { return m_Generation.inputsReady; }
+		bool IsFrameGenerationAvailable() const { return m_Generation.available; }
+		void TagHudlessColor(const VansStreamlineImageResource& image, VkCommandBuffer command);
+		void BeginPresent();
+		void EndPresent(VkResult result);
+		void ReleaseFrameGeneration();
+
 		HMODULE GetModule() const { return m_Module; }
 
 	private:
+		friend struct VansStreamlineContractAccess;
 		VansStreamlineRuntime() = default;
 		bool ResolveCoreFunctions();
 		bool ResolveDLSSFunctions();
+		void ResolveFrameGeneration(VkPhysicalDevice physicalDevice);
+		bool SetGenerationMode(bool enable);
+
+		struct Generation
+		{
+			void* getState = nullptr;
+			void* setOptions = nullptr;
+			void* marker = nullptr;
+			void* sleep = nullptr;
+			struct Simulation { std::uint64_t packet = 0; void* token = nullptr; };
+			Simulation pending[3]{};
+			void* simulation = nullptr;
+			void* render = nullptr;
+			std::uint32_t minimum = 0;
+			std::uint32_t pingMessage = 0;
+			bool requested = false, available = false, enabled = false;
+			bool eligible = false, inputsReady = false, tagged = false, failed = false;
+			std::uint64_t submitted = 0, presented = 0;
+		} m_Generation;
 
 		HMODULE m_Module = nullptr;
 		bool m_Initialized = false;
@@ -141,5 +175,9 @@ namespace VansGraphics
 		void* m_FreeResources = nullptr;
 		void* m_DLSSGetOptimalSettings = nullptr;
 		void* m_DLSSSetOptions = nullptr;
+        void* m_RRSetOptions = nullptr;
+        void* m_RRGetOptimalSettings = nullptr;
+        VansStreamlineDLSSMode m_Mode{};
+        bool m_UsingRR = false;
 	};
 }

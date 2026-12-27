@@ -1,6 +1,6 @@
 #include "../Common/CameraData.glsl"
 #include "../Atmosphere/AtmosphereCommon.glsl"
-#include "../Atmosphere/AtmosphereMediaComposition.glsl"
+#include "../Particle/ParticleMedia.glsl"
 layout(location=0) in vec4 fragColor;
 layout(location=1) in vec2 fragUV;
 layout(location=2) in vec3 fragWorldPos;

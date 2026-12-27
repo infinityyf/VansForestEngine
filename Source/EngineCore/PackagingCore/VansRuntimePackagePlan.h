@@ -2,6 +2,7 @@
 
 #include "../ProjectSystem/VansPackageSettings.h"
 #include "../RenderCore/UpscalingCore/VansUpscalerTypes.h"
+#include "../RenderCore/PathTracingCore/VansPathTracingConfig.h"
 #include <filesystem>
 #include <string>
 #include <vector>
@@ -16,13 +17,14 @@ struct VansRuntimePackagePlan
 {
     struct File { std::filesystem::path source, destination; };
     std::string profile;
+    std::filesystem::path shippingLauncher;
     std::vector<File> files;
 
     bool Resolve(VansRuntimeProfile selection, VansGraphics::VansUpscalerBackend backend,
         const VansPackagedResourcePlan& content, const std::filesystem::path& binarySource,
-        std::string& error);
+        const std::string& project, std::string& error, const VansGraphics::VansPathTracingConfig& tracing = {});
     bool ValidateImports(const std::filesystem::path& root, const std::filesystem::path& source,
-        const std::string& project, std::string& error) const;
+        std::string& error) const;
 
 private:
     std::string manifest;

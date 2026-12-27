@@ -162,7 +162,7 @@ namespace Vans
 				m_VerticalDisplacement = falling.displacement;
 			}
 			else
-				// 当前 CCT 仍靠下压保持接地；完整地面检测/坡面流程另行迁移。
+				// 兼容单步位移接口。扫掠子步单独求解支撑面，不消费这段下压。
 				m_VerticalDisplacement = -0.5f * m_FrameDeltaTime;
 			return jumpAccepted;
 		}
@@ -246,13 +246,16 @@ namespace Vans
 			result.displacementWorld.y = m_VerticalDisplacement;
 		result.deltaTime = deltaTime;
 		result.hasMove = true;
-		result.substepped = m_Intent.valid && m_Intent.accelerationModel && !movementBlocked &&
-			authority.mode != VansLocomotionAuthorityMode::Blend;
+		result.substepped = m_Intent.valid && m_Intent.accelerationModel && !movementBlocked;
 		if (result.substepped)
 		{
-			const auto rootVelocity = authority.mode == VansLocomotionAuthorityMode::RootMotion
-				? std::optional<glm::vec3>(deltaTime > 0 ? rootWorldDelta / deltaTime : glm::vec3(0))
-				: std::nullopt;
+			// 动画权重只决定位移来源。切换动作时仍由同一个扫掠求解器维持离地间隙。
+			// 零权重保留逐子步加速度和碰撞反馈；有权重时平面位移已经混合过一次。
+			std::optional<glm::vec3> rootVelocity;
+			if (authority.mode == VansLocomotionAuthorityMode::RootMotion)
+				rootVelocity = deltaTime > 0 ? rootWorldDelta / deltaTime : glm::vec3(0);
+			else if (rootWeight > 0 && deltaTime > 0)
+				rootVelocity = glm::vec3(result.displacementWorld.x, 0, result.displacementWorld.z) / deltaTime;
 			m_MotionStepper.Begin(m_Intent,m_FrameInitialVelocity,m_FrameGrounded,deltaTime,rootVelocity);
 		}
 

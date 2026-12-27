@@ -47,6 +47,7 @@ namespace VansRuntime
     {
         std::uint32_t width = 0, height = 0, channels = 1;
         std::vector<std::uint8_t> pixels;
+        bool srgb = false;
         bool Valid() const
         {
             return width > 0 && height > 0 && width <= 16384 && height <= 16384 &&

@@ -1,6 +1,7 @@
 #include "../EngineCore/NavigationCore/VansNavigationQueryContext.h"
 #include "../EngineCore/NavigationCore/Storage/VansNavigationSettingsStorage.h"
 #include "GAFContractTests.h"
+#include "FixtureWorkspace.h"
 #include "NavigationAIContractTests.h"
 #include <assimp/Importer.hpp>
 #include <assimp/postprocess.h>
@@ -7283,10 +7284,9 @@ static bool TestSurfaceDamageRuntime(const Vans::VansGameplayAssetLibrary& asset
 static bool TestDemoHallCombatHitRuntime(bool hitscan, bool damageTest = false)
 {
 	namespace fs = std::filesystem;
-	fs::path workspace = fs::current_path();
-	for (int depth = 0; depth < 6 && !fs::exists(workspace / "DemoHallProject"); ++depth)
-		workspace = workspace.parent_path();
-	const fs::path projectRoot = workspace / "DemoHallProject";
+	const auto workspace = VansTests::FixtureWorkspace("DemoHall2Project");
+	if (!ExpectGAF(!workspace.empty(), "Missing DemoHall2Project combat fixtures")) return false;
+	const fs::path projectRoot = workspace / "DemoHall2Project";
 	const fs::path temporaryRoot =
 		fs::temp_directory_path() / (hitscan ? "ForestGAFDemoHallPistolHitRuntimeContract" : "ForestGAFDemoHallMeleeHitRuntimeContract");
 	std::error_code filesystemError;
@@ -7308,8 +7308,9 @@ static bool TestDemoHallCombatHitRuntime(bool hitscan, bool damageTest = false)
 		for (const auto& source : {workspace / "DustV3Project/Assets/CS2/FirstPerson/AK47/GAF/AK47.vdamage",
 			workspace / "DustV3Project/Assets/CS2/Characters/T_Phoenix_A/GAF/Character.vattributeset"})
 		{
-			fs::copy_file(source, assetsRoot / source.filename(), fs::copy_options::overwrite_existing);
-			fs::copy_file(source.string()+".meta", (assetsRoot / source.filename()).string()+".meta", fs::copy_options::overwrite_existing);
+			for (const auto& file : {source, fs::path(source.string() + ".meta")})
+				if (!fs::copy_file(file, assetsRoot / file.filename(), fs::copy_options::overwrite_existing, filesystemError))
+					return ExpectGAF(false, ("Cannot copy damage fixture: " + file.string() + " " + filesystemError.message()).c_str());
 		}
 	}
 	fs::copy(projectRoot / "Assets/GAF/PlayerAttack", assetsRoot,
@@ -10343,14 +10344,14 @@ bool TestDemoHallPlayerThrowContract()
 
 bool TestHitFeedbackScriptContract()
 {
-	std::filesystem::path workspace = std::filesystem::current_path();
-	for (int i=0; i<6 && !std::filesystem::exists(workspace / "DemoHallProject"); ++i) workspace = workspace.parent_path();
+	const auto workspace = VansTests::FixtureWorkspace("DemoHall2Project");
+	if (!ExpectGAF(!workspace.empty(), "Missing DemoHall2Project hit feedback fixtures")) return false;
+	const auto project = workspace / "DemoHall2Project";
 	lua_State* state = luaL_newstate();
 	if (!state) return false;
 	luaL_openlibs(state);
-	const auto project = (workspace / "DemoHallProject").generic_string();
-	lua_pushstring(state, project.c_str()); lua_setglobal(state, "feedback_project");
-	const auto path = workspace / "DemoHallProject/Tests/hit_feedback_contract.lua";
+	lua_pushstring(state, project.generic_string().c_str()); lua_setglobal(state, "feedback_project");
+	const auto path = project / "Tests/hit_feedback_contract.lua";
 	const bool ok = luaL_loadfile(state, path.string().c_str()) == LUA_OK && lua_pcall(state, 0, 0, 0) == LUA_OK;
 	const std::string error = ok ? "" : lua_tostring(state, -1);
 	lua_close(state);

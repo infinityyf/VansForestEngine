@@ -184,6 +184,8 @@ namespace Vans::EditorAPI
 		CommandRecordingSettingsSnapshot GetCommandRecordingSettings() const override;
 		TransparencySettingsSnapshot GetTransparencySettings() const override;
 		ApplyTransparencySettingsResult ApplyTransparencySettings(const TransparencySettingsSnapshot& settings) override;
+        PathTracingSettingsSnapshot GetPathTracingSettings() const override;
+        ApplyPathTracingSettingsResult ApplyPathTracingSettings(const VansGraphics::VansPathTracingConfig& settings) override;
         ProjectRenderResourceSettingsSnapshot GetProjectRenderResourceSettings() const override;
         void ApplyProjectRenderPassSettings(const std::vector<std::string>& assetGuids) override;
         void ApplyTextureStreamingMode(VansTextureStreamingMode mode) override;

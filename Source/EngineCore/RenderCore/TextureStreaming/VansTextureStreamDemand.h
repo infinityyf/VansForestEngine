@@ -16,6 +16,7 @@ struct VansTextureStreamDemand
     float importance = 1.0f;
     // 为零时 dimension 表示长边；否则两者分别表示 U、V 所需的纹素数。
     std::uint32_t vertical = 0;
+    std::uint32_t detailLimit = 0; // Long edge, applied after UV aspect correction.
 
     std::uint32_t LongEdge(std::uint32_t width, std::uint32_t height) const;
 };

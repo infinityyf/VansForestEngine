@@ -638,9 +638,22 @@ void VansAudioSystem::SetDefaultReverbParameters(
     CommitDefaultReverbParameters();
 }
 
-// ===========================================================================
+void VansAudioSystem::SetPlaybackPaused(bool paused)
+{
+    // Suspend the device clock without changing individual voices' play states.
+    auto* device = static_cast<ALCdevice*>(m_Device);
+    if (!device || !m_Initialized) return;
+    auto suspend = reinterpret_cast<LPALCDEVICEPAUSESOFT>(alcGetProcAddress(device, "alcDevicePauseSOFT"));
+    auto resume = reinterpret_cast<LPALCDEVICERESUMESOFT>(alcGetProcAddress(device, "alcDeviceResumeSOFT"));
+    if (suspend && resume)
+    {
+        if (paused) suspend(device);
+        else resume(device);
+    }
+    else VANS_LOG_WARN("[Audio] Device pause is unavailable");
+}
+
 // Shutdown — 释放上下文和设备
-// ===========================================================================
 void VansAudioSystem::Shutdown()
 {
     if (!m_Initialized)

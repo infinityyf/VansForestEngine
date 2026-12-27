@@ -8,6 +8,9 @@ struct HairData
 {
     vec3 tangentWS;
     vec3 viewDirWS;
+    vec3 cardNormalWS;
+    float cardVisibility;
+    float viewPath;
     vec3 albedo;
     float longitudinalRoughness;
     float azimuthalRoughness;
@@ -20,6 +23,13 @@ struct HairData
     float sinView;
     float cosView;
 };
+// 阴影图只能分辨发片之间的遮挡。用贴图 AO 近似沿法线穿过整个局部发层的可见度。
+// 平行纤维的投影宽度为 |T x W|，穿过发层的路程正比于 1/|N.W|。
+// T 垂直于 N，二者之比至少为 1。掠射时限制分母，双面使用相同的路程。
+float HairCardPath(float projectedWidth, float normalDotW)
+{
+    return max(1.0, projectedWidth / max(abs(normalDotW), 1e-4));
+}
 // Material/view terms are prepared once per surviving fragment, outside every light loop.
 void PrepareHairScattering(inout HairData hair)
 {
@@ -32,6 +42,7 @@ void PrepareHairScattering(inout HairData hair)
     hair.absorption=logColor*logColor;
     hair.sinView=clamp(dot(hair.tangentWS,hair.viewDirWS),-1.0,1.0);
     hair.cosView=sqrt(max(0.0,1.0-hair.sinView*hair.sinView));
+    hair.viewPath=HairCardPath(hair.cosView,dot(hair.cardNormalWS,hair.viewDirWS));
     vec4 shifts=hair.cuticleTilt*vec4(-2.0,1.0,4.0,0.0);
     hair.sinOutgoing=hair.sinView*cos(shifts)+hair.cosView*sin(shifts);
     hair.cosOutgoing=abs(hair.cosView*cos(shifts)-hair.sinView*sin(shifts));
@@ -97,11 +108,7 @@ vec3 EvaluateHairScattering(HairData hair,vec3 L)
     for(int q=0;q<2;++q)
     {
         float h=q==0?0.0:0.7745966692;
-        float go=asin(h), gt=asin(h*co/sqrt(1.55*1.55-so*so));
-        float f=HairFresnel(co*sqrt(1.0-h*h));
-        vec3 tr=exp(-hair.absorption*(2.0*cos(gt)/cosT));
-        vec3 a1=(1.0-f)*(1.0-f)*tr, a2=a1*tr*f;
-        vec3 residual=a2*tr*f/max(vec3(1e-6),vec3(1.0)-tr*f);
+#include "HairFiberTerms.glsl"
         for(int j=0;j<=q;++j)
         {
             result+=(q==0?0.4444444444:0.2777777778)*(m.x*f*HairN(phi+2.0*go,scale)
@@ -111,8 +118,15 @@ vec3 EvaluateHairScattering(HairData hair,vec3 L)
             go=-go; gt=-gt;
         }
     }
+    // 按发层中点估算单次散射，入射与出射各穿过半层。法线方向合计只计一次 AO。
+    if (hair.cardVisibility < 1.0)
+    {
+        float lightPath=HairCardPath(ci,dot(hair.cardNormalWS,L));
+        result*=pow(hair.cardVisibility,0.5*(hair.viewPath+lightPath));
+    }
     return result;
 }
+#ifndef VANS_HAIR_SCATTERING_ONLY
 // 未解析发群的间接光：方向性 R 反射 + 有效发色控制的低频体散射。
 // SigmaAFromReflectance 的输入是多次散射后的颜色，不能把由它反推的
 // 单纤维 TT 透射率当作发群反照率，否则深棕色会被抬成浅灰色。
@@ -143,4 +157,5 @@ vec3 EvaluateHairEnvironment(HairData hair,vec3 position,vec3 normal)
     }
     return result;
 }
+#endif
 #endif

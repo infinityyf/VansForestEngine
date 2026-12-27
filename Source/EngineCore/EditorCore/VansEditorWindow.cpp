@@ -1841,6 +1841,15 @@ bool VansGraphics::VansEditorWindow::StartEditorLoop(
 	std::chrono::steady_clock::time_point automationPlayConfirmedAt{};
     // 仅显式原生验证延迟和重复既有 Play 流程；普通启动保持原有行为。
     unsigned automationPreviewFramesRequired = 0;
+    unsigned previewFrameLimit = 0, previewPackets = 0;
+    if (const char* value = std::getenv("FORESTENGINE_EDITOR_PREVIEW_FRAME_LIMIT"))
+    {
+        const std::string_view text(value);
+        const auto end = text.data() + text.size();
+        const auto parsed = std::from_chars(text.data(), end, previewFrameLimit);
+        if (parsed.ec != std::errc{} || parsed.ptr != end || !previewFrameLimit || automationPlayObservationSeconds > 0.0)
+            failAndClose("[Editor] A preview frame limit requires a positive integer and Edit mode");
+    }
     unsigned automationPlayCycles = 1;
     unsigned automationPlayCycle = 0;
     unsigned completedPreviewFrames = 0;
@@ -2701,6 +2710,8 @@ bool VansGraphics::VansEditorWindow::StartEditorLoop(
         }
 #endif
 	{
+            // Focus release may require one last GUI update. Never enqueue an extra preview packet.
+            if (previewFrameLimit && previewPackets >= previewFrameLimit) continue;
 		VANS_PROFILE_SCOPE("Render::BuildFrame", Vans::ProfileCategory::RenderPrepare);
 			if (!renderSystem.BeginFrame(camera))
 			{
@@ -2721,7 +2732,21 @@ bool VansGraphics::VansEditorWindow::StartEditorLoop(
                         giEventInput=automationGIEvents->CaptureInput(*frame);
                 }
 #endif
+            const bool limitedPreview = previewFrameLimit && m_ProjectSession.IsLoaded() &&
+                !m_SceneLoadSession.HasPendingRequest() && runtimeSceneAPI.IsRuntimeSceneReady() &&
+                playModeAPI.GetPlayState() == Vans::EditorAPI::EnginePlayState::Edit;
 			const auto submitResult = renderSystem.SubmitFrame(std::move(editorOverlay));
+            if (limitedPreview)
+            {
+                if (!submitResult) failAndClose("[Editor] Limited preview submission failed");
+                else if (++previewPackets == previewFrameLimit)
+                {
+                    // Count accepted packets, not delayed GPU retirements. Reuse the normal exit gate.
+                    VANS_LOG("[Editor] Preview packet limit reached=" << previewPackets
+                        << " lastPacket=" << submitResult.frameId.Value());
+                    window.RequestClose();
+                }
+            }
 			if (submitResult.surfaceResizeRequired)
 				window.RequestFramebufferResize();
 			if (!submitResult)
@@ -2819,7 +2844,7 @@ bool VansGraphics::VansEditorWindow::StartEditorLoop(
         catch(const std::exception& error) { VANS_LOG_ERROR("[GIEvents] Finalization failed: "<<error.what()); }
     }
     // 所有退出原因都保留未完成采样，不把稳定性拒绝或 Play 观察结束变成无证据退出。
-    automationGpuProfile.DumpIncomplete(renderSystem);
+    automationGpuProfile.DumpIncomplete(renderSystem, renderSystem.GetState());
 #endif
     m_Workspaces.Save(m_WindowCatalog);
     m_Cameras.clear();

@@ -23,8 +23,9 @@ public:
         const VansParticleRendererConfig& config, const VansParticleTextureBindings& textures);
 	bool SelectFrameDescriptorSets(VkDescriptorSet globalSet,
 		std::uint32_t frameSlot, std::uint32_t gbufferTargetSlot);
-    void Draw(VansVKCommandBuffer& cmd, GlobalStateData& state,
-        VkBuffer buffer, const VansParticleDrawItem& item) const;
+    const std::string& ForwardProgram() const { return m_Shader->GetPipelineProgramDesc().name; }
+    bool Draw(VansVKCommandBuffer& cmd, GlobalStateData& state,
+        VkBuffer buffer, const VansParticleDrawItem& item, VansGraphicsShader* variant = nullptr) const;
     bool BindCaptureHistory(VkBuffer buffer,VkDeviceSize offset,VkDeviceSize range,std::uint32_t frameSlot);
     bool SupportsTransparencyCapture() const;
     VansRenderOBB CaptureBillboardBounds(const void* instances, std::uint32_t count, const glm::mat4& view) const;
@@ -32,7 +33,7 @@ public:
         VkBuffer buffer, const VansParticleDrawItem& item, std::uint32_t firstToken) const;
 private:
     bool Record(VansVKCommandBuffer& cmd, GlobalStateData& state, VkBuffer buffer,
-        const VansParticleDrawItem& item, bool capture, std::uint32_t firstToken) const;
+        const VansParticleDrawItem& item, VansGraphicsShader* shader, std::uint32_t firstToken) const;
     VansParticleRendererConfig m_Config;
     VansGraphicsShader* m_Shader = nullptr;
     VansGraphicsShader* m_CaptureShader = nullptr;

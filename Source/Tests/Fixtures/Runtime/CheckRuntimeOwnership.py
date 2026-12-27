@@ -31,11 +31,19 @@ if args.acceptance:
     for key in ("LOCALAPPDATA", "APPDATA", "USERPROFILE", "TEMP", "TMP"):
         os.environ[key] = str(home)
     os.environ["PATH"] = str(Path(os.environ["SystemRoot"]) / "System32")
-    launcher = binary / "ForestGameLauncher.exe"
+    launchers = list(root.glob("*.exe"))
+    nested = binary / "ForestGameLauncher.exe"
+    if nested.is_file():
+        launchers.append(nested)
+    if len(launchers) != 1:
+        raise RuntimeError(f"Expected one packaged launcher, found {launchers}")
+    launcher = launchers[0]
     with launcher.open("rb") as pe:
         pe.seek(60)
         pe.seek(int.from_bytes(pe.read(4), "little") + 92)
         subsystem = int.from_bytes(pe.read(2), "little")
+    if (subsystem == 2 and launcher.parent != root) or (subsystem == 3 and launcher != nested):
+        raise RuntimeError(f"Unexpected package layout for launcher subsystem {subsystem}")
     check = subprocess.run([launcher, "--no-window"], cwd=home, capture_output=True, timeout=60)
     print((check.stdout + check.stderr).decode("utf8", errors="replace"), flush=True)
     expected = {2: (2, b"Automation disabled in Shipping"), 3: (0, b"packaged-project stage")}

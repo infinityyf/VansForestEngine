@@ -634,15 +634,29 @@ VansScriptObject* VansGraphics::VansScene::FindObjectByName(const std::string& n
     return nullptr;
 }
 
+void VansGraphics::VansScene::PublishSceneObject(
+	Vans::VansEntityHandle entity, std::unique_ptr<VansScriptObject> object)
+{
+	if (entity.index >= m_SceneObjectSlots.size())
+		m_SceneObjectSlots.resize(static_cast<std::size_t>(entity.index) + 1);
+	object->BindComponentMembershipRevision(m_SceneComponentMembershipRevision);
+	m_SceneObjects.push_back(object.get());
+	m_SceneObjectSlots[entity.index] = {entity, object.release()};
+	++m_SceneObjectCollectionGeneration;
+}
+
+VansScriptObject* VansGraphics::VansScene::FindObjectByEntity(Vans::VansEntityHandle entity) const
+{
+	if (entity.index >= m_SceneObjectSlots.size() || !m_RuntimeWorld || !m_RuntimeWorld->IsAlive(entity))
+		return nullptr;
+	const auto& slot = m_SceneObjectSlots[entity.index];
+	return slot.entity == entity ? slot.object : nullptr;
+}
+
 VansScriptObject* VansGraphics::VansScene::FindObjectByGuid(const std::string& guid) const
 {
-    if (guid.empty()) return nullptr;
-    for (auto* obj : m_SceneObjects)
-    {
-        if (obj && obj->m_EntityGuid == guid)
-            return obj;
-    }
-    return nullptr;
+	return m_RuntimeWorld && !guid.empty()
+		? FindObjectByEntity(m_RuntimeWorld->Entities().FindByGuid(guid)) : nullptr;
 }
 
 bool VansGraphics::VansScene::SetEntityParentReferenceByGuid(
