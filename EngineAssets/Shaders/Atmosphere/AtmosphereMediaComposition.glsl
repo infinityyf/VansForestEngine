@@ -13,8 +13,8 @@ vec3 SampleFarAerialScatteringAt(vec2 uv, float distanceMeters)
         max(uAtmosphereFrame.aerialPerspectiveParameters.z, 1.0);
     float centeredSlice =
         (slice * (sliceCount - 1.0) + 0.5) / sliceCount;
-    return texture(
-        atmosphereAerialScattering, vec3(uv, centeredSlice)).rgb;
+    return textureLod(
+        atmosphereAerialScattering, vec3(uv, centeredSlice), 0.0).rgb;
 }
 
 vec3 SampleFarAerialOpticalDepthAt(vec2 uv, float distanceMeters)
@@ -26,8 +26,8 @@ vec3 SampleFarAerialOpticalDepthAt(vec2 uv, float distanceMeters)
         max(uAtmosphereFrame.aerialPerspectiveParameters.z, 1.0);
     float centeredSlice =
         (slice * (sliceCount - 1.0) + 0.5) / sliceCount;
-    return texture(
-        atmosphereAerialOpticalDepth, vec3(uv, centeredSlice)).rgb;
+    return textureLod(
+        atmosphereAerialOpticalDepth, vec3(uv, centeredSlice), 0.0).rgb;
 }
 
 vec3 SampleNearMediaScatteringAt(vec2 uv, float viewDepthMeters)
@@ -45,8 +45,8 @@ vec3 SampleNearMediaScatteringAt(vec2 uv, float viewDepthMeters)
     float firstIntervalWeight = min(slice * sliceCount, 1.0);
     float textureZ = clamp(slice - 0.5 / sliceCount,
         0.5 / sliceCount, 1.0 - 0.5 / sliceCount);
-    return texture(atmosphereLocalMediaScattering,
-        vec3(uv, textureZ)).rgb * firstIntervalWeight;
+    return textureLod(atmosphereLocalMediaScattering,
+        vec3(uv, textureZ), 0.0).rgb * firstIntervalWeight;
 }
 
 vec3 SampleNearMediaOpticalDepthAt(vec2 uv, float viewDepthMeters)
@@ -64,8 +64,8 @@ vec3 SampleNearMediaOpticalDepthAt(vec2 uv, float viewDepthMeters)
     float firstIntervalWeight = min(slice * sliceCount, 1.0);
     float textureZ = clamp(slice - 0.5 / sliceCount,
         0.5 / sliceCount, 1.0 - 0.5 / sliceCount);
-    return texture(atmosphereLocalMediaOpticalDepth,
-        vec3(uv, textureZ)).rgb * firstIntervalWeight;
+    return textureLod(atmosphereLocalMediaOpticalDepth,
+        vec3(uv, textureZ), 0.0).rgb * firstIntervalWeight;
 }
 
 void ComposeInterval(
@@ -146,7 +146,7 @@ void AppendFarAerialInterval(
 
 // NearMedia 已联合积分 Physical Atmosphere、Height Fog 与全部 Local Fog。
 // 它在自身距离范围内替换 FarPhysicalAP 的对应区间，避免物理大气重复累计。
-void ExtractBaseMediaInterval(
+void ExtractGridMediaInterval(
     vec2 uv,
     vec3 rayDirection,
     float startDistance,
@@ -188,6 +188,8 @@ void ExtractBaseMediaInterval(
     AppendFarAerialInterval(uv, max(startDistance, overlapEnd),
         endDistance, intervalScattering, intervalOpticalDepth);
 }
+
+#include "../Smoke/VolumeMarch.glsl"
 
 void ReconstructViewCloudInterval(
     vec2 uv,

@@ -19,7 +19,7 @@ layout(set=3,binding=9) uniform sampler2D visibilityNegative;
 layout(push_constant) uniform TreeDrawPC {
     int materialIndex,objectIndex;uint visibleOffset,alphaTestEnabled,windBoneCount;
     float windFullDistance,windExitDistance,windWarmupSeconds;
-    vec4 windDirectionSpeed,previousWindDirectionSpeed,windPhase,previousWindPhase;
+    vec4 windPhase,previousWindPhase;
     vec4 billboardAnchorRadius,billboardLayout;
 } pc;
 layout(location=0) out vec4 outNormal;

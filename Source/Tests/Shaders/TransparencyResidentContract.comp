@@ -12,18 +12,24 @@ TransparencyTransport TransparencyQuerySurfacePrefix(vec2 uv,VansTransparencySur
 }
 TransparencyTransport TransparencyEvaluateUnqueriedSurface(VansTransparencySurfaceRecordGPU record,vec2 uv,TransparencyTransport prefix)
 { return TransparencyUnpackSurface(record); }
-TransparencyTransport TransparencyEvaluateSurface(VansTransparencySurfaceRecordGPU record,vec2 uv,uint phase,uint querySource,TransparencyTransport prefix,out bool nativeAlpha)
+TransparencyTransport TransparencyEvaluateSurface(VansTransparencySurfaceRecordGPU record,vec2 uv,uint phase,uint querySource,TransparencyTransport prefix)
 {
-    nativeAlpha=all(equal(TransparencyUnpackSurface(record).transmittance,vec3(1.0-unpackHalf2x16(record.transmittanceBAndBlendAlpha).y))); return TransparencyUnpackSurface(record); }
+    return TransparencyUnpackSurface(record); }
+bool TransparencyReadResidentBackground(uvec2 pixel,out vec3 background)
+{
+    background=uintBitsToFloat(uvec3(0x3f800001u+pixel.x,0x40000001u,0x40400001u));
+    return all(lessThan(pixel,uvec2(transparencyFrame.width,transparencyFrame.height)));
+}
 void main()
 {
     uvec2 pixel=uvec2(gl_GlobalInvocationID.xy);
     if(pixel.x>=transparencyFrame.width || pixel.y>=transparencyFrame.height)return;
     vec2 uv=(vec2(pixel)+0.5)/vec2(transparencyFrame.width,transparencyFrame.height);
-    vec3 B=uintBitsToFloat(uvec3(0x3f800001u+pixel.x,0x40000001u,0x40400001u));
+    vec3 B;TransparencyReadResidentBackground(pixel,B);
     bool writeColor;
     if(operation==0u)
     {
+        if(querySource==VANS_TRANSPARENCY_QUERY_RESIDENT_RECORDS) return;
         TransparencyResolveSurfacePixel(pixel,uv,vec4(B,0.6),writeColor,VANS_TRANSPARENCY_RESOLVE_BUILD_SUFFIX,querySource,resolveStateOffset);
         return;
     }

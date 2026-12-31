@@ -1,4 +1,5 @@
 #extension GL_EXT_nonuniform_qualifier : require
+#define VANS_SMOKE_RECEIVER
 #include "DeferredInputs.glsl"
 #ifndef VANS_NO_SSR
 #include "../Common/SSRReflection.glsl"
@@ -248,6 +249,9 @@ void main()
     if (tree)
         sssShadow = min(sssShadow, texelFetch(treeLocalVisibilityInput, ivec2(gl_FragCoord.xy), 0).r);
 #endif
+    float smokeSun = SmokeSunVisibility(position_world);
+    float geometryShadow = sssShadow;
+    sssShadow *= smokeSun;
     float leafTranslucency = clamp(normalData.w, 0.0, 1.0);
 
 #ifdef THIN_SURFACE
@@ -281,11 +285,14 @@ void main()
         brdfData.fresnel0 = vec3(0.04);
         float backAO = clamp(min(ao, imageLoad(gtao, gtaoCoord).g), 0.0, 1.0);
         vec3 L = normalize(uDirectionLight.direction.xyz);
-        float sunShadow = min(sssShadow, GrassContactShadow(brdfData.positionWS, L,
-            uSSS.directionalRayParams.x, uSSS.directionalRayParams, uSSS.fadeParams.z));
+        // 高度控制采样间距与覆盖范围。没有深度命中时保留全部阳光。
+        float heightVisibility = texelFetch(treeLocalVisibilityInput, pixelCoord, 0).r;
+        float nearFocus = 1.0 - smoothstep(0.74, 0.94, heightVisibility);
+        float sunShadow = smokeSun * min(geometryShadow, GrassContactShadow(brdfData.positionWS, L,
+            uSSS.directionalRayParams.x, uSSS.directionalRayParams, uSSS.fadeParams.z, nearFocus, true));
         vec4 grassEnergy = GrassIntegratedEnergy(
             max(dot(brdfData.normal, brdfData.viewDirection), 0.0), brdfData.roughness);
-        CalculateDirectLight_Grass(brdfData, transmission, grassEnergy, sunShadow,
+        CalculateDirectLight_Grass(brdfData, transmission, grassEnergy, L, sunShadow,
             punctualShadowMap, lightResult);
         AmbientBRDF_Grass(brdfData, backIrradiance, transmission, backAO, grassEnergy,
             clamp(gbufferData1.w, 0.0, 2.0), lightResult);
@@ -297,23 +304,32 @@ void main()
         // 薄叶双面透射仅影响当前像素，不写入探针 SH。
         brdfData.ao = clamp(min(ao, gtaoValue), 0.0, 1.0);
         TreeLeafMaterialPayload leafPayload = GetTreeLeafMaterialPayload(treeMaterialIndex);
-        vec4 leafSubsurface = max(leafPayload.subsurfaceColorAndStrength, vec4(0.0));
+        vec3 leafTint = max(leafPayload.subsurfaceColorAndStrength.rgb, vec3(0.0));
         vec4 leafScattering = leafPayload.scattering;
 
+        // 反射、透射共用朝向观察者的法线。GBuffer 已包含叶片透射遮罩和材质强度。
+        brdfData.normal = dot(normal, viewDirection) < 0.0 ? -normal : normal;
+        brdfData.metallic = 0.0;
+        brdfData.fresnel0 = vec3(0.04);
         VegetationParams veg;
-        veg.subsurfaceColor = brdfData.albedo * leafSubsurface.rgb * leafTranslucency;
+        vec3 transmission = leafTint * leafTranslucency;
+        // 将原来的 1:T 相对权重按通道归一化，保留薄叶透射色和独立的介电高光。
+        veg.reflectionWeight = 1.0 / (1.0 + transmission);
+        veg.transmissionColor = brdfData.albedo * (1.0 - veg.reflectionWeight) * (1.0 - brdfData.fresnel0);
         if (staticLeafIndex >= 0)
-            veg.subsurfaceColor = staticLeafSubsurface.rgb * leafSubsurface.rgb * leafTranslucency;
-        veg.opacity = 1.0;
+        {
+            // 静态薄叶的独立透光纹理保留原有材质权重。
+            veg.reflectionWeight = vec3(1.0);
+            veg.transmissionColor = staticLeafSubsurface.rgb * transmission;
+        }
         veg.wrap = clamp(leafScattering.x, 0.0, 0.9);
-        veg.scatterRoughness = max(leafScattering.y, 0.05);
-        veg.transmissionScale = 1.0;
+        float scatterRoughness = max(leafScattering.y, 0.05);
+        veg.scatterAlpha2 = scatterRoughness * scatterRoughness;
         veg.specularScale = max(leafScattering.z, 0.0);
 
         CalculateDirectLight_Vegetation(brdfData, veg, punctualShadowMap, sssShadow, lightResult);
-        AmbientBRDF_Vegetation(brdfData, veg, viewDirection,
-                               lightResult.ambientDiffuse, lightResult.ambientSpecular);
-        lightResult.ambientSpecular *= 0.35;
+        AmbientBRDF(brdfData, viewDirection, lightResult.ambientDiffuse, lightResult.ambientSpecular);
+        lightResult.ambientSpecular *= 0.35 * veg.specularScale;
     }
 #else
     {

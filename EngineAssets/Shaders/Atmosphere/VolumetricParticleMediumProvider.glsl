@@ -6,7 +6,8 @@ struct VolumetricParticle
     vec4 scatteringAlbedoExtinction;
     vec4 emissiveAnisotropy;
     vec4 lightingEdgeCloud;
-    vec4 distanceAndPadding;
+    vec4 distanceNoiseShadow;
+    vec4 noisePhase;
     uvec4 metadata;
 };
 
@@ -28,17 +29,6 @@ layout(set = 1, binding = 16) uniform VolumetricParticleParams
 } uParticleParams;
 layout(set = 1, binding = 17, r16f) uniform writeonly image3D currentParticleActivity;
 
-float ParticleRadialDensity(float axialDistance,
-    float perpendicularDistance, float radius, float edgeSoftness)
-{
-    float normalizedRadius = sqrt(
-        perpendicularDistance * perpendicularDistance +
-        axialDistance * axialDistance) / max(radius, 1.0e-5);
-    if (edgeSoftness <= 1.0e-5)
-        return normalizedRadius < 1.0 ? 1.0 : 0.0;
-    float edgeStart = max(1.0 - edgeSoftness, 0.0);
-    return 1.0 - smoothstep(edgeStart, 1.0, normalizedRadius);
-}
 
 // 对粒子球体与 Froxel 深度段的实际相交弦做确定性积分。
 // 四点 Gauss-Legendre 积分不会把整个体素的密度交给一个随机点决定，
@@ -46,7 +36,7 @@ float ParticleRadialDensity(float axialDistance,
 float IntegrateParticleDensityOverFroxel(
     float overlapStartDistance, float overlapEndDistance,
     float particleDistanceAlongRay, float perpendicularDistance,
-    float radius, float edgeSoftness)
+    float radius, float edgeSoftness, VolumetricParticle particle, vec3 rayDirection)
 {
     const float nodes[4] = float[](
         -0.8611363116, -0.3399810436,
@@ -60,7 +50,10 @@ float IntegrateParticleDensityOverFroxel(
     for (int sampleIndex = 0; sampleIndex < 4; ++sampleIndex)
     {
         float distance = midpoint + halfLength * nodes[sampleIndex];
-        averageDensity += weights[sampleIndex] * ParticleRadialDensity(
+        vec3 localMeters = cameraPosition.xyz + rayDirection * distance - particle.worldPositionRadius.xyz;
+        float noise = SmokeDensity(localMeters, particle.noisePhase,
+            particle.distanceNoiseShadow.y, particle.distanceNoiseShadow.z);
+        averageDensity += weights[sampleIndex] * noise * ParticleRadialDensity(
             distance - particleDistanceAlongRay,
             perpendicularDistance, radius, edgeSoftness);
     }
@@ -137,7 +130,7 @@ float InjectVolumetricParticleMedium(
         float integratedDensity = IntegrateParticleDensityOverFroxel(
             overlapStartDistance, overlapEndDistance,
             particleDistanceAlongRay, effectivePerpendicularDistance,
-            radius, particle.lightingEdgeCloud.z);
+            radius, particle.lightingEdgeCloud.z, particle, rayDirection);
         float weight = overlapFraction * lateralCoverage * integratedDensity;
         if (weight <= 1.0e-7)
             continue;
@@ -152,6 +145,7 @@ float InjectVolumetricParticleMedium(
         medium.directLightingScale = particle.lightingEdgeCloud.x;
         medium.skyLightingScale = particle.lightingEdgeCloud.y;
         medium.receiveCloudShadows = particle.lightingEdgeCloud.w;
+        medium.castsSmokeShadow = particle.distanceNoiseShadow.w;
         activity += AccumulateNearMediaMaterial(
             accumulation, medium, weight);
     }

@@ -24,7 +24,7 @@ void main()
     vec3 p=vec3(unpackHalf2x16(src[i]),zu.x);
     vec3 n=vec3(vx.y,unpackHalf2x16(src[i+3]));
     vec3 t=pc.range.y==6u ? vec3(unpackHalf2x16(src[i+4]),unpackHalf2x16(src[i+5]).x) : vec3(1,0,0);
-    TreeWindDeform(p,n,t,id,pc.range.z,pc.range.w,pc.model,pc.directionSpeed,pc.clock,
+    TreeWindDeform(p,n,t,id,pc.range.z,pc.range.w,pc.model,pc.clock,
         pc.motion.x,false,pc.motion.y,pc.motion.z);
     dst[i]=packHalf2x16(p.xy);
     dst[i+1]=packHalf2x16(vec2(p.z,zu.y));

@@ -42,8 +42,6 @@ layout(push_constant) uniform TreeDrawPC
     float windFullDistance;
     float windExitDistance;
     float windWarmupSeconds;
-    vec4 windDirectionSpeed;
-    vec4 previousWindDirectionSpeed;
     vec4 windPhase;
     vec4 previousWindPhase;
 } pc;
@@ -61,11 +59,11 @@ void main()
     float previousDistance=FrameIndex<1.?distance(model[3].xyz,cameraPosition.xyz):length((LastViewMatrix*model[3]).xyz);
     float previousAmplitude=1.-smoothstep(pc.windFullDistance,pc.windExitDistance,previousDistance);
     TreeWindDeform(localPosition,localNormal,localTangent,uint(gl_VertexIndex),treeIndex,pc.windBoneCount,
-        model,pc.windDirectionSpeed,pc.windPhase,phase,false,amplitude,pc.windWarmupSeconds);
+        model,pc.windPhase,phase,false,amplitude,pc.windWarmupSeconds);
     vec4 worldPos=model*vec4(localPosition,1);
     vec3 previousPosition=position.xyz,previousNormal=normal,previousTangent=tangentFrame.xyz;
     TreeWindDeform(previousPosition,previousNormal,previousTangent,uint(gl_VertexIndex),treeIndex,pc.windBoneCount,
-        model,pc.previousWindDirectionSpeed,pc.previousWindPhase,phase,true,previousAmplitude,pc.windWarmupSeconds);
+        model,pc.previousWindPhase,phase,true,previousAmplitude,pc.windWarmupSeconds);
     current_clip=UnjitteredVPMatrix*worldPos;
     previous_clip=LastUnjitteredVPMatrix*model*vec4(previousPosition,1);
     mat3 normalMatrix=transpose(inverse(mat3(model)));

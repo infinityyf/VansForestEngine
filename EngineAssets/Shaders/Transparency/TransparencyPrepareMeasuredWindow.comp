@@ -5,6 +5,8 @@
 #include "TransparencyQueryPayload.glsl"
 #include "TransparencyMeasurement.glsl"
 #include "TransparencyPackedLayout.glsl"
+#include "TransparencySelection.glsl"
+#include "TransparencyCompact.glsl"
 
 const uint TileSize = VANS_TRANSPARENCY_TILE_SIZE;
 const uint TilePixels = TileSize * TileSize;
@@ -155,11 +157,21 @@ void BudgetTile(uint group, uint lane)
     if (tileOverflow != 0u) atomicOr(transparencyMeasurement[band + 3u], 1u);
 }
 
+uint compactPages;
+
+uint SpareRecordPages(uint records)
+{
+    return (params.window.packedRecordCapacity-records) * (VANS_TRANSPARENCY_RECORD_BYTES/4u) / CompactTileWords;
+}
+
 bool TryPackedDemand(inout uvec3 admitted, uvec3 increment, inout TransparencyPackedLayout packedLayout)
 {
     if (any(greaterThan(increment, uvec3(0xffffffffu) - admitted))) return false;
     TransparencyPackedLayout candidate;
     if (!TransparencyPlanPackedLayout(admitted + increment, params.window, candidate)) return false;
+    uint pages = admitted.x + increment.x;
+    uint spare = SpareRecordPages(admitted.y+increment.y) + (params.window.packedArenaEnd-candidate.end)/CompactTileWords;
+    if (pages + spare < compactPages) return false;
     admitted += increment;
     packedLayout = candidate;
     return true;
@@ -188,11 +200,17 @@ void ChoosePackedTiles()
     uint boundary = VANS_TRANSPARENCY_BUDGET_DEPTH_BANDS;
     uint measuredPages = 0u;
     for (uint band = 0u; band < VANS_TRANSPARENCY_BUDGET_DEPTH_BANDS; ++band)
+        measuredPages += transparencyMeasurement[BandBudgetOffset(band)];
+    // Depth pairs are temporary. PrepareTile copies only spill pixels before normal capture reuses the keys.
+    bool measuredDepth = transparencyMeasurement[VANS_TRANSPARENCY_FRAME_FRONT_CAPACITY_WORD] != 0u;
+    uint available = SpareRecordPages(0u) + (params.window.packedArenaEnd-packedLayout.end)/CompactTileWords;
+    compactPages = measuredDepth && measuredPages <= available ? measuredPages : 0u;
+    transparencyMeasurement[admission + VANS_TRANSPARENCY_ADMISSION_OVERFLOW] = 0u;
+    for (uint band = 0u; band < VANS_TRANSPARENCY_BUDGET_DEPTH_BANDS; ++band)
     {
         const uint budget = BandBudgetOffset(band);
         const uvec3 cost = uvec3(transparencyMeasurement[budget], transparencyMeasurement[budget + 1u],
             transparencyMeasurement[budget + 2u]);
-        measuredPages += cost.x;
         if (boundary != VANS_TRANSPARENCY_BUDGET_DEPTH_BANDS || cost.x == 0u) continue;
         if (transparencyMeasurement[budget + 3u] != 0u || !TryPackedDemand(admitted, cost, packedLayout))
             boundary = band;
@@ -219,6 +237,7 @@ void ChoosePackedTiles()
             }
         }
     }
+    transparencyMeasurement[VANS_TRANSPARENCY_FRAME_FRONT_CAPACITY_WORD] = compactPages > admitted.x ? compactPages-admitted.x : 0u;
     transparencyMeasurement[SelectionOffset()] = boundary + 1u;
     transparencyMeasurement[admission + VANS_TRANSPARENCY_ADMISSION_PAGES] = admitted.x;
     transparencyMeasurement[admission + VANS_TRANSPARENCY_ADMISSION_PROTECTED] = admitted.y;
@@ -236,8 +255,7 @@ void ChoosePackedTiles()
     transparencyMetadata[VANS_TRANSPARENCY_FRAME_SUFFIX_COUNT_WORD] = packedLayout.suffixOffset != 0u ? packedLayout.pixels : 0u;
     transparencyMetadata[VANS_TRANSPARENCY_FRAME_MEDIA_OFFSET_WORD] = packedLayout.mediaOffset;
     if (packedLayout.queryOffset != 0u) transparencyMetadata[packedLayout.queryOffset - 1u] = 0u;
-    // Before the resident background is stored, its arena holds one unbounded
-    // query flag and one demand word per admitted tile. No additional allocation.
+    // One global demand flag and one flag per admitted tile.
     if (packedLayout.suffixOffset != 0u && admitted.x != 0u)
         transparencyMetadata[packedLayout.suffixOffset] = 0u;
 }
@@ -331,8 +349,31 @@ void PrepareTile(uint group, uint lane)
             const uint boundary = selection - 1u;
             if (band > boundary || (band == boundary && (activity & TileSelected) == 0u))
             {
-                if (lane == 0u && params.window.packedRecordCapacity != 0u)
-                    transparencyMetadata[VANS_TRANSPARENCY_METADATA_HEADER_WORDS + tile] = VANS_TRANSPARENCY_OVERFLOW_PAGE;
+                if (params.window.packedRecordCapacity == 0u) return;
+                if (lane == 0u)
+                {
+                    uint index = atomicAdd(transparencyMeasurement[admission + VANS_TRANSPARENCY_ADMISSION_OVERFLOW],1u);
+                    uint spare = SpareRecordPages(transparencyFrame.protectedRecordCapacity);
+                    page = VANS_TRANSPARENCY_OVERFLOW_PAGE;
+                    if (index < transparencyMeasurement[VANS_TRANSPARENCY_FRAME_FRONT_CAPACITY_WORD])
+                    {
+                        page = index < spare ? (0xc0000000u | (params.window.packedRecordCapacity * (VANS_TRANSPARENCY_RECORD_BYTES/4u)
+                            - (index+1u)*CompactTileWords)) :
+                            (0x80000000u | (params.window.packedArenaEnd - (index-spare+1u)*CompactTileWords));
+                    }
+                    transparencyMetadata[VANS_TRANSPARENCY_METADATA_HEADER_WORDS + tile] = page;
+                }
+                barrier();
+                if (TransparencyCompactPage(page))
+                {
+                    uvec2 p = tilePosition*TileSize + uvec2(lane%TileSize,lane/TileSize);
+                    if (p.x >= params.window.imageWidth || p.y >= params.window.imageHeight) return;
+                    uvec2 keys = transparencyFrontKeys[p.y*params.window.imageWidth+p.x];
+                    uint base = page + lane*CompactWords;
+                    CompactWrite(base,keys.x);
+                    CompactWrite(base+1u,keys.y);
+                    for (uint i=10u; i<CompactWords; ++i) CompactWrite(base+i,0u);
+                }
                 return;
             }
         }

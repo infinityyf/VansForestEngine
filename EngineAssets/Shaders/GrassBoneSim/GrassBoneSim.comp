@@ -13,7 +13,7 @@ layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
 // Set 0: global camera UBO (same pattern as all other engine compute passes)
 #include "../Common/CameraData.glsl"
 #include "../Grass/GrassWorkgroup.glsl"
-layout(std430, set = 1, binding = 7) readonly buffer GrassWorkBuffer
+layout(std430, set = 1, binding = 4) readonly buffer GrassWorkBuffer
 {
     GrassWorkgroup grassWorkgroups[];
 };
@@ -47,60 +47,33 @@ layout(std430, set = 1, binding = 2) buffer BoneMatrixBuffer
     mat4 boneMatrices[];
 };
 
-// ── Terrain heightmap (read only, for ground placement) ────────────────────
-
-// ── Per-instance LOD factor (write) ────────────────────────────────────────
-layout(std430, set = 1, binding = 4) writeonly buffer LodFactorBuffer
-{
-    float lodFactors[];
-};
-
-// P6a 优化: 共享散布偏移 UBO — 仅 subBladeCount 个 vec4(dx, 0, dz, 0)
-// Terrain Y 采样移至顶点着色器，bone sim 不再需要读写每个子叶片根位置
-layout(std140, set = 1, binding = 5) uniform ScatterOffsetUBO
-{
-    vec4 scatterOffsets[32]; // 最多 32 个子叶片，实际使用 pc.subBladeCount 个
-};
-
 // 本帧 GrassCull 输出的可见性标记。只有 pc.cullVisibilityEnabled != 0 时读取。
-layout(std430, set = 1, binding = 6) readonly buffer VisibilityBuffer
+layout(std430, set = 1, binding = 3) readonly buffer VisibilityBuffer
 {
     uint visibilityFlags[];
 };
-// ── Push constants ─────────────────────────────────────────────────────────
+#include "../Weather/Wind.glsl"
 layout(push_constant) uniform PushConstants
 {
     float deltaTime;
-    float time;
-    float windSpeedMetersPerSecond;
-    float windDirX;
-    float windDirZ;
+    float velocityX;
+    float velocityZ;
     float stiffness;
     float damping;
-    float softness;           // 0.0 = rigid (hard blade), 1.0 = fully soft
-
-
-
-
-    // LOD distances (camera position comes from CameraData UBO at set=0, not push constant)
-    float lodFullDist;        // full simulation within this XZ radius
-    float lodFadeDist;        // fade zone end; skip entirely beyond this
-    int   subBladeCount;      // number of sub-blades per instance (must match CPU m_SubBladeCount)
-    float grassHeight;         // blade height in world units — controls segment length
-    uint  cullVisibilityEnabled; // GrassCull 已在本帧写入 visibilityFlags 时为 1
-    uint  boneCount;          // number of bones per instance (must match CPU m_BoneCountPerInstance)
+    float softness;
+    float lodFullDist;
+    float lodFadeDist;
+    float grassHeight;
+    uint  cullVisibilityEnabled;
+    uint  boneCount;
     uint  workgroupOffset;
+    WindHarmonics gust;
 } pc;
 
-// ── Constants ──────────────────────────────────────────────────────────────
-// BONE_COUNT is now driven by pc.boneCount (push constant) so the shader
-// works for any bone chain length without recompilation.
-// The constant below is kept only for the fallback initialiser guard.
 const float MAX_BEND_ANGLE_COS = 0.5;        // cos(60°)
 const float GRAVITY = -9.8;
 const float SEGMENT_MASS = 0.001;
-const float SPRING_K_MAX = 200.0;      // high spring constant keeps blade rigid as a unit
-#include "../Weather/Wind.glsl"
+const float SPRING_K_MAX = 200.0;
 
 // ── Build bone frame using parallel-transport (twist-free) ─────────────────
 // prevRight: the right vector from the parent bone (or seed for root).
@@ -152,132 +125,87 @@ void main()
     GrassInstance inst = instances[instanceID];
     // Derive segment length from the runtime blade height so JSON can control blade size.
     uint  BONE_COUNT = pc.boneCount;  // runtime bone count from push constant
-    float segLength = (pc.grassHeight / float(BONE_COUNT - 1u)) * length(inst.modelMatrix[1].xyz);
+    float scale = length(inst.modelMatrix[1].xyz);
+    float segLength = pc.grassHeight * scale / float(BONE_COUNT - 1u);
     float dt = pc.deltaTime;
     // Persistent bone state is bone-major; skinning matrices remain instance-major
     // so the main and shadow vertex shaders keep contiguous per-blade reads.
     uint rootBoneIndex = work.baseInstance * BONE_COUNT + localInstance;
     uint stateStride = work.stateStride;
 
-    // ── LOD: compute XZ distance to camera (position from CameraData UBO) ──────
-    vec2 camXZ   = vec2(cameraPosition.x, cameraPosition.z);
-    vec2 instXZ  = grassRoot(inst).xz;
-    float dist   = distance(instXZ, camXZ);
-
     vec3 rootPos = grassRoot(inst);
+    float dist = distance(rootPos.xz, cameraPosition.xz);
     bones[rootBoneIndex].position = vec4(rootPos, 1.0);
     bones[rootBoneIndex].velocity = vec4(rootPos, 0.0);
 
-    // ── Beyond fade distance: skip Verlet entirely, render in frozen rest-pose ─
-    if (dist >= pc.lodFadeDist)
+    // Distant instances keep the last bone state. Both paths publish the same skinning layout.
+    if (dist < pc.lodFadeDist)
     {
-        // Write 1.0 — far grass still renders using the frozen bone matrices below.
-        // lod=1.0 in the vertex shader means full blade, no collapse blend.
-        // Only the smoothstep fade-zone can organically produce lod=0 (→ cull).
-        lodFactors[instanceID] = 1.0;
-        // P4: 直接读取预计算的 sin/cos，不再调用三角函数
-        vec3 seedRight = grassBindFrame(inst)[0];
-        vec3 prevRight = seedRight;
-        for (uint j = 0; j < BONE_COUNT; ++j)
+        // LOD factor: 1.0 when fully close (≤ lodFullDist), fades to 0.0 at lodFadeDist.
+        // Wind/dynamics are scaled down as blades approach the frozen threshold.
+        float lodFactor = 1.0 - smoothstep(pc.lodFullDist, pc.lodFadeDist, dist);
+
+        float softness       = clamp(pc.softness, 0.0, 1.0);
+        float springK        = SPRING_K_MAX * (1.0 - softness);
+        float effectiveDamp  = mix(0.65, pc.damping, softness);
+        float bendLimit      = mix(0.92, MAX_BEND_ANGLE_COS, softness);
+        float resistance     = pc.stiffness * dt / (1. - bendLimit);
+
+        // The lower stem receives the full field. Long waves also load the
+        // exposed tips, so adjacent clumps lean together through a gust.
+        vec2 mean = vec2(pc.velocityX, pc.velocityZ), broad;
+        vec2 velocity = mean + WindGustXZ(rootPos, pc.gust, broad);
+        vec2 sweep = mean + broad;
+        float pressure = dot(sweep, sweep);
+        float variation = float(inst.randomSeed & 1023u) / 1023.;
+        float exposure = (.84 + .32 * variation) * (.35 + 2.1 * pressure / (pressure + 64.));
+        // Limit the extra load in gales. Short clumps expose less area.
+        vec2 extra = sweep * (exposure * min(1.25, scale) * inversesqrt(1. + pressure / 196.));
+        float load = .65 * mix(.7, 1., softness) * lodFactor;
+
+        for (uint j = 1; j < BONE_COUNT; ++j)
         {
             uint idx = j * stateStride + rootBoneIndex;
-            vec3 pos = bones[idx].position.xyz;
-            vec3 tangent;
-            if (j == 0)
-            {
-                // Force root bone to be world-up so the blade base lies flat on terrain.
-                // Leaning starts from bone 1 upward.
-                tangent = grassBindFrame(inst)[1];
-            }
-            else if (j < BONE_COUNT - 1)
-            {
-                tangent = normalize(bones[idx + stateStride].position.xyz - pos);
-            }
-            else
-            {
-                tangent = normalize(pos - bones[idx - stateStride].position.xyz);
-            }
-            mat4 boneMat;
-            // Store root-relative position so the vertex shader can add subRoot.xyz
-            // (world-space) without double-counting the instance world translation.
-            prevRight = buildBoneMatrixPT(pos - rootPos, tangent, prevRight, boneMat);
-            mat4 skinMatrix = boneMat * grassInverseBind(inst, float(j) * segLength);
-            boneMatrices[instanceID * BONE_COUNT + j] = skinMatrix;
+            vec3 curPos  = bones[idx].position.xyz;
+            vec3 prevPos = bones[idx].velocity.xyz;  // velocity.xyz stores prevPosition
+            vec3 parentPos = bones[idx - stateStride].position.xyz;
+
+            // Rest-pose target for this bone
+            vec3 restDir   = normalize(bones[idx].restOffset.xyz);
+            vec3 restTarget = parentPos + restDir * segLength;
+
+            // Spring restoring force — pulls bone back toward rest pose
+            vec3 springForce = (restTarget - curPos) * springK;
+
+            float heightRatio = float(j) / float(BONE_COUNT - 1);
+            float tip = max(2. * heightRatio - 1., 0.);
+            vec2 air = (velocity + extra * tip) * (heightRatio * load);
+            vec3 wind = vec3(air.x, 0., air.y);
+            vec3 gravity = vec3(0.0, GRAVITY * SEGMENT_MASS, 0.0);
+            vec3 force = wind + gravity + springForce;
+
+            // Carry slightly more momentum in the exposed half of the blade.
+            float damping = mix(effectiveDamp, pc.damping, tip * (.32 + .18 * variation));
+            vec3 newPos = curPos + (curPos - prevPos) * damping + force * dt * dt;
+            vec3 dir = normalize(newPos - parentPos);
+            // Ramp resistance from zero at the bend limit. A fixed correction
+            // here kicks the tip back every time a wave crosses that angle.
+            float excess = bendLimit - dot(restDir, dir);
+            if (excess > 0.)
+                dir = normalize(mix(dir, restDir, clamp(excess * resistance, 0., 1.)));
+            newPos = mix(restTarget, parentPos + dir * segLength, lodFactor);
+
+            // Store: current becomes prev, new becomes current
+            bones[idx].velocity = vec4(curPos, 0.0);   // prevPosition
+            bones[idx].position = vec4(newPos, 1.0);
         }
-        return;
-    }
-
-    // LOD factor: 1.0 when fully close (≤ lodFullDist), fades to 0.0 at lodFadeDist.
-    // Wind/dynamics are scaled down as blades approach the frozen threshold.
-    float lodFactor = 1.0 - smoothstep(pc.lodFullDist, pc.lodFadeDist, dist);
-    lodFactors[instanceID] = lodFactor;
-
-    // Derive per-frame simulation parameters from softness
-    float softness       = clamp(pc.softness, 0.0, 1.0);
-    float springK        = SPRING_K_MAX * (1.0 - softness);  // stiffer when softness is low
-    float effectiveDamp  = mix(0.65, pc.damping, softness);   // more damping when stiff
-    float windScale      = mix(0.7, 1.0, softness);           // strong wind even when stiff
-    float bendLimit      = mix(0.92, MAX_BEND_ANGLE_COS, softness); // very tight per-segment when stiff
-
-    // Sample wind ONCE at root — all bones share the same wind direction
-    // so the blade bends uniformly instead of waving per-segment.
-    vec3 rootWind = WindGrassForce(rootPos, vec3(pc.windDirX, 0.0, pc.windDirZ), pc.windSpeedMetersPerSecond, pc.time) * windScale;
-
-    // Simulate bones 1..5 (Verlet integration)
-    for (uint j = 1; j < BONE_COUNT; ++j)
-    {
-        uint idx = j * stateStride + rootBoneIndex;
-        vec3 curPos  = bones[idx].position.xyz;
-        vec3 prevPos = bones[idx].velocity.xyz;  // velocity.xyz stores prevPosition
-        vec3 parentPos = bones[idx - stateStride].position.xyz;
-
-        // Rest-pose target for this bone
-        vec3 restDir   = normalize(bones[idx].restOffset.xyz);
-        vec3 restTarget = parentPos + restDir * segLength;
-
-        // Spring restoring force — pulls bone back toward rest pose
-        vec3 springForce = (restTarget - curPos) * springK;
-
-        // Wind force scaled by height AND lodFactor: tip bends more, far grass barely moves
-        float heightRatio = float(j) / float(BONE_COUNT - 1);
-        vec3 wind = rootWind * heightRatio * lodFactor;
-        vec3 gravity = vec3(0.0, GRAVITY * SEGMENT_MASS, 0.0);
-        vec3 force = wind + gravity + springForce;
-
-        // Verlet integration with effective damping
-        vec3 newPos = curPos + (curPos - prevPos) * effectiveDamp + force * dt * dt;
-
-        // Distance constraint: maintain segment length
-        vec3 dir = normalize(newPos - parentPos);
-        newPos = parentPos + dir * segLength;
-
-        // Angle constraint: limit bending from rest pose (tighter when stiff)
-        vec3 newDir = normalize(newPos - parentPos);
-        float cosA = dot(restDir, newDir);
-        if (cosA < bendLimit)
-        {
-            // Blend towards rest direction
-            newDir = normalize(mix(newDir, restDir, pc.stiffness * dt));
-            newPos = parentPos + newDir * segLength;
-        }
-
-        // Fade movement toward rest pose as lodFactor decreases
-        // lodFactor=1 → full dynamics, lodFactor=0 → blade snaps to rest target
-        newPos = mix(restTarget, newPos, lodFactor);
-
-        // Store: current becomes prev, new becomes current
-        bones[idx].velocity = vec4(curPos, 0.0);   // prevPosition
-        bones[idx].position = vec4(newPos, 1.0);
     }
 
     // Build bone matrices for skinning (parallel-transport to avoid twist)
     //
     // Seed the initial right vector from the instance rotation so that the
     // blade face stays consistent with the per-instance Y-axis rotation.
-    // P4: 直接读取预计算的 sin/cos
-    vec3 seedRight = grassBindFrame(inst)[0];
-
-    vec3 prevRight = seedRight;
+    vec3 prevRight = grassBindFrame(inst)[0];
     for (uint j = 0; j < BONE_COUNT; ++j)
     {
         uint idx = j * stateStride + rootBoneIndex;

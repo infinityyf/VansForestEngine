@@ -24,22 +24,15 @@ layout(std140, set = 3, binding = 3) uniform ScatterOffsetUBO
     vec4 scatterOffsets[32]; // 最多 32 个子叶片
 };
 
-// Binding 4 — LOD factors (one float per main instance, written by bone-sim)
-layout(std430, set = 3, binding = 4) readonly buffer LodFactorsBuffer
-{
-    float lodFactors[];
-};
-
-// Binding 5 — Per-instance data (position, scale, precomputed rotation sin/cos)
+// Binding 4 — Per-instance data (position, scale, precomputed rotation sin/cos)
 // P4 优化: 预计算旋转的 sin/cos，避免每顶点调用三角函数
 #include "GrassInstance.glsl"
 
-layout(std430, set = 3, binding = 5) readonly buffer InstanceDataBuffer
+layout(std430, set = 3, binding = 4) readonly buffer InstanceDataBuffer
 {
     GrassInstance instances[];
 };
 
-// Binding 6 — Terrain heightmap (for sub-blade ground placement in VS)
 
 // ── Dual-bone skinning ─────────────────────────────────────────────────────
 vec3 skinPosition(vec3 localPos, uint globalBoneBase, vec4 bw)

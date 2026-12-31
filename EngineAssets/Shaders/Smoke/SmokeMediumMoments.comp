@@ -1,0 +1,99 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "../Common/Common.glsl"
+#include "../Common/CameraData.glsl"
+#include "../Common/FogVolumeCommon.glsl"
+#include "../Atmosphere/LocalFogVolume.glsl"
+#define SMOKE_WRITE_SET 2
+#include "SmokeMomentWrite.glsl"
+#include "VolumeSampling.glsl"
+
+struct MediumCaster
+{
+    vec4 bounds;
+    vec4 optics;
+    vec4 phase;
+    uvec4 source;
+};
+layout(set=2,binding=3,std430) readonly buffer Media { MediumCaster media[]; };
+
+void MarchMedium(inout SmokeRay r, MediumCaster c)
+{
+    float radius=c.bounds.w;
+    vec3 delta=c.bounds.xyz-r.origin;
+    float center=dot(delta,r.direction);
+    vec3 nearest=delta-center*r.direction;
+    float radial2=dot(nearest,nearest);
+    float chord2=radius*radius-radial2;
+    if (chord2<=0.0) return;
+    float halfChord=sqrt(chord2);
+    float lo=max(0.0,center-halfChord);
+    float hi=min(r.view.originRange.w,center+halfChord);
+    if (hi<=lo) return;
+
+    if (c.source.x==2u)
+    {
+        VolumeInstance v=svt.items[c.source.y];
+        v.optics.z=v.lower.w; // Shadow step in voxels, independent of camera integration.
+        if (!VolumeBoundsSegment(v.toLocal,r.origin,r.direction,v.lower.xyz,v.upper.xyz,lo,hi)) return;
+        float stride=max(VolumeStep(v,r.direction),(hi-lo)/1024.0);
+        vec3 start=(v.toLocal*vec4(r.origin,1)).xyz;
+        vec3 dir=mat3(v.toLocal)*r.direction;
+        for (int i=0;i<1152 && lo<hi;++i)
+        {
+            float skip=VolumeEmptyDistance(v,start+(lo+.0001*stride)*dir,r.direction);
+            if (skip>stride)
+            {
+                lo+=skip;
+                continue;
+            }
+            float ds=min(hi-lo,stride);
+            float t=lo+.5*ds;
+            float sigma=VolumeChannels(v,start+dir*t).r*v.albedoExtinction.a;
+            AddOpticalDepth(r,t,sigma*ds);
+            lo+=ds;
+        }
+        return;
+    }
+    bool isBox=c.source.x==1u;
+    LocalFogVolume box;
+    float scale=c.optics.z;
+    if (isBox)
+    {
+        box=uLocalFogVolumes.volumes[c.source.y];
+        if (!IntersectLocalFogSliceSegment(box,r.origin,r.direction,0.0,r.view.originRange.w,lo,hi))
+            return;
+        scale=box.flowFallbackDirectionPadding.z;
+    }
+    float footprint=2.0*(r.view.rightExtent.w+lo*r.view.forwardTan.w)/float(r.view.tile.z);
+    int steps=int(clamp(ceil((hi-lo)/max(footprint,.25*scale)),8.0,48.0));
+    float ds=(hi-lo)/float(steps);
+    for (int i=0;i<steps;i++)
+    {
+        float t=lo+(float(i)+.5)*ds;
+        vec3 world=r.origin+t*r.direction;
+        float extinction;
+        if (isBox)
+        {
+            vec3 localPos=(box.worldToLocal*vec4(world,1)).xyz;
+            extinction=box.extinctionAnisotropyCloudPadding.x*
+                LocalFogSmokeWeight(box,localPos,length(world-smoke.camera.xyz));
+            if ((box.fieldHandlesAndFlags.w & (LOCAL_FOG_SHAPE_ENABLED|LOCAL_FOG_DETAIL_ENABLED))!=0u)
+                extinction*=EvaluateLocalFogDensityFactor(box,localPos,vec2(max(ds,footprint)));
+        }
+        else
+        {
+            extinction=c.optics.x*ParticleRadialDensity(t-center,sqrt(radial2),radius,c.optics.y)*
+                SmokeDensity(world-c.bounds.xyz,c.phase,scale,c.optics.w);
+        }
+        AddOpticalDepth(r,t,ds*extinction);
+    }
+}
+
+void main()
+{
+    SmokeRay r;
+    if (!BeginSmokeRay(r)) return;
+    for (uint i=0u;i<batch.source.y;++i) MarchMedium(r,media[i]);
+    EndSmokeRay(r);
+}

@@ -6,6 +6,7 @@
 #include "../Common/CameraData.glsl"
 #define LightCBBind 0
 #define VANS_WORLD_SHADOW_RECEIVER
+#define VANS_SMOKE_RECEIVER
 #include "../Lights/LightsData.glsl"
 #include "../Lighting/RectLightGeometry.glsl"
 #include "HairIndirectLighting.glsl"
@@ -58,6 +59,7 @@ vec3 EvaluateHairSurfaceRadiance(vec2 fragUV, vec3 normalWS, vec3 tangentWS,
     if(uDirectionLight.intensity>0.0)
     {
         float visibility=SampleSurfaceLightCookie(0,positionWS)*SampleCascadeShadow(positionWS,N,cascadeShadowMap,viewDepth);
+        visibility*=SmokeSunVisibility(positionWS);
         if(visibility>0.0)
             direct=EvaluateHairScattering(hair,L)*uDirectionLight.color.rgb*uDirectionLight.intensity*visibility;
     }
@@ -114,6 +116,7 @@ vec3 EvaluateHairSurfaceRadiance(vec2 fragUV, vec3 normalWS, vec3 tangentWS,
             }
             // Rect PCSS already filters the full emitter. Keep four scattering directions.
             float shadow=SamplePunctualShadowAtlas(positionWS,N,L,punctualShadowMap,uint(lightType),i,GetPunctualShadowQuality(shadowMetaIndex));
+            shadow*=SmokeLocalVisibility(positionWS,uint(lightType),int(i));
             if(shadow<=0.0) continue;
             int cookieSlot=(lightType==0?1:(lightType==1?LIGHT_COOKIE_SPOT_OFFSET:LIGHT_COOKIE_RECT_OFFSET))+i;
             shadow*=SampleSurfaceLightCookie(cookieSlot,positionWS);

@@ -39,10 +39,7 @@ layout(push_constant) uniform TreeShadowPC
     float alphaFootprintScale;
     uint padding1;
     uint padding2;
-    vec4 windDirectionSpeed;
-    vec4 previousWindDirectionSpeed;
     vec4 windPhase;
-    vec4 previousWindPhase;
 } pc;
 
 void main()
@@ -54,7 +51,7 @@ void main()
     vec3 p=position.xyz,n=normal,t=tangentFrame.xyz;
     float phase=float(instances[treeIndex].randomSeed&0xffffu)/65536.;
     TreeWindDeform(p,n,t,uint(gl_VertexIndex),treeIndex,pc.windBoneCount,
-        model,pc.windDirectionSpeed,pc.windPhase,phase,false,
+        model,pc.windPhase,phase,false,
         TreeWindDistanceGain(model[3].xyz,cameraPosition.xyz,pc.windFullDistance,pc.windExitDistance),
         pc.windWarmupSeconds);
     vec4 clipCoord = uDirectionLight.shadowMatrix[pc.cascadeIndex] * model * vec4(p,1);

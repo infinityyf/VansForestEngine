@@ -67,10 +67,10 @@ vec2 QueryCascadeMinMax(vec2 uv, int cascadeIdx, float radiusTexels, ivec2 shado
     return depthRange;
 }
 
-#include "DirectionalContactShadow.glsl"
-
 #include "../Decal/DecalResponse.glsl"
 #include "../Common/SurfaceClass.glsl"
+#include "../Grass/GrassGroundContact.glsl"
+#include "DirectionalContactShadow.glsl"
 layout(set=1,binding=12,std430) writeonly buffer SurfaceTiles { uint tiles[]; };
 shared uint surfaceBits[SURFACE_MASK_SIZE * SURFACE_MASK_SIZE];
 
@@ -139,7 +139,8 @@ void main()
         // Terrain relief normals affect the BRDF, while the contact ray traces geometry.
         vec3 contactFacingNormal = terrainReceiver ? geometricNormalWS : normalWS;
         cascadeVisibility = min(cascadeVisibility,
-            TraceDirectionalScreenShadow(posData.xyz, contactFacingNormal, geometricNormalWS, receiverDepth, receiverFootprint));
+            TraceDirectionalScreenShadow(posData.xyz, contactFacingNormal, geometricNormalWS, receiverDepth, receiverFootprint,
+                GrassGroundFade(receiverMaterial, geometricNormalWS, receiverDepth)));
     }
     float visibility = BlendCascadeWithWorldShadow(cascadeVisibility,
         cascadePositionWS, geometricNormalWS, receiverDepth, lastSplit);

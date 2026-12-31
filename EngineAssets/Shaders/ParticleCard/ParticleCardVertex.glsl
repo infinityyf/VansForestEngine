@@ -58,6 +58,10 @@ void main()
     vec2 local=vec2(c*inLocalPos.x-s*inLocalPos.y,s*inLocalPos.x+c*inLocalPos.y);
     local.y+=card.sheet.w;
     vec3 world=instWorldPos+instSize*(right*local.x+up*local.y/max(card.style.x,0.01));
+    vec2 axisUV=vec2(inLocalPos.x,(inLocalPos.y+card.sheet.w)/max(card.style.x,0.01));
+    if (card.sheet.z<0.0)
+        world=instWorldPos+ParticleAxisOffset(axisUV,right,up,
+            vec3(ViewMatrix[0][2],ViewMatrix[1][2],ViewMatrix[2][2]),c,s,instSize,instCardData.x);
     gl_Position=VPMatrix*vec4(world,1);
 #ifdef VANS_PARTICLE_CAPTURE
     if(transparencyFrame.mode==VANS_TRANSPARENCY_MODE_CAPTURE)
@@ -86,6 +90,10 @@ void main()
     vec2 previousLocal=vec2(previousC*inLocalPos.x-previousS*inLocalPos.y,previousS*inLocalPos.x+previousC*inLocalPos.y);
     previousLocal.y+=card.sheet.w;
     vec3 previousWorld=previous.position+previous.size*(previousRight*previousLocal.x+previousUp*previousLocal.y/max(card.style.x,0.01));
+    if (card.sheet.z<0.0)
+        previousWorld=previous.position+ParticleAxisOffset(axisUV,previousRight,previousUp,
+            vec3(LastViewMatrix[0][2],LastViewMatrix[1][2],LastViewMatrix[2][2]),
+            previousC,previousS,previous.size,previous.card.x);
     TransparencyExportWorldMotion(vec4(world,1),vec4(previousWorld,1),previous.policy);
     }
 #endif

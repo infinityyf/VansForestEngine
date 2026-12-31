@@ -23,31 +23,39 @@ layout(std430, set = 3, binding = 3) readonly buffer VansSkinningPreviousBoneMat
 
 mat4 VansBuildCurrentSkinMatrix()
 {
-    ivec4 ids = vansSkinningBoneIDs.boneIDs[gl_VertexIndex];
-    vec4 weights = vansSkinningWeights.weights[gl_VertexIndex];
-
     mat4 skinMatrix = mat4(0.0);
-    for (int influence = 0; influence < 4; ++influence)
+    uint row = uint(gl_VertexIndex);
+    for (int group = 0; group < 2; ++group)
     {
-		if (weights[influence] != 0.0)
-			skinMatrix += weights[influence] * vansSkinningCurrentBones.boneMatrices[ids[influence]];
+        ivec4 ids = vansSkinningBoneIDs.boneIDs[row];
+        vec4 weights = vansSkinningWeights.weights[row];
+        uint offset = uint(ids.x) >> 8;
+        ids.x &= 255;
+        for (int i = 0; i < 4; ++i)
+            if (weights[i] != 0.0)
+                skinMatrix += weights[i] * vansSkinningCurrentBones.boneMatrices[ids[i]];
+        if (offset == 0u) break;
+        row += offset;
     }
-
 	return skinMatrix;
 }
 
 mat4 VansBuildPreviousSkinMatrix()
 {
-    ivec4 ids = vansSkinningBoneIDs.boneIDs[gl_VertexIndex];
-    vec4 weights = vansSkinningWeights.weights[gl_VertexIndex];
-
     mat4 skinMatrix = mat4(0.0);
-    for (int influence = 0; influence < 4; ++influence)
+    uint row = uint(gl_VertexIndex);
+    for (int group = 0; group < 2; ++group)
     {
-		if (weights[influence] != 0.0)
-			skinMatrix += weights[influence] * vansSkinningPreviousBones.boneMatrices[ids[influence]];
+        ivec4 ids = vansSkinningBoneIDs.boneIDs[row];
+        vec4 weights = vansSkinningWeights.weights[row];
+        uint offset = uint(ids.x) >> 8;
+        ids.x &= 255;
+        for (int i = 0; i < 4; ++i)
+            if (weights[i] != 0.0)
+                skinMatrix += weights[i] * vansSkinningPreviousBones.boneMatrices[ids[i]];
+        if (offset == 0u) break;
+        row += offset;
     }
-
 	return skinMatrix;
 }
 

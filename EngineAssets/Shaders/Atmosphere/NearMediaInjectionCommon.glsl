@@ -11,77 +11,12 @@ layout(set = 1, binding = 19, rgba16f) uniform writeonly image3D nearMediaScatte
 layout(set = 1, binding = 20, rgba16f) uniform writeonly image3D nearMediaLightingPhaseCloud;
 layout(set = 1, binding = 21, rgba16f) uniform writeonly image3D nearMediaEmissiveWeight;
 
-struct LocalFogVolume
-{
-    mat4 worldToLocal;
-    vec4 extinctionAnisotropyCloudPadding;
-    vec4 dimensionsAndEdgeFade;
-    vec4 scatteringAlbedo;
-    vec4 emissivePerMeter;
-    vec4 lightingAndDistanceFade;
-    uvec4 fieldHandlesAndFlags;
-    vec4 shapeTilingOffset;
-    vec4 shapeRemapInfluenceLod;
-    vec4 detailTilingOffset;
-    vec4 detailRemapInfluenceLod;
-    vec4 flowTilingOffset;
-    vec4 flowSpeedDistancePhaseLod;
-    vec4 flowFallbackDirectionPadding;
-};
-
-layout(set = 1, binding = 7, std430) readonly buffer LocalFogVolumes
-{
-    LocalFogVolume volumes[];
-} uLocalFogVolumes;
-
+#include "LocalFogVolume.glsl"
+#include "../Smoke/VolumeSampling.glsl"
 layout(set = 1, binding = 8, std430) readonly buffer LocalFogTileMasks
 {
     uvec2 masks[];
 } uLocalFogTileMasks;
-
-#include "LocalFogFieldSampling.glsl"
-#include "LocalFogFlowAdvection.glsl"
-#include "LocalFogMediumCommon.glsl"
-
-bool IntersectLocalFogSliceSegment(
-    LocalFogVolume volume,
-    vec3 rayDirection,
-    float sliceStartDistance,
-    float sliceEndDistance,
-    out float overlapStartDistance,
-    out float overlapEndDistance)
-{
-    vec3 localOrigin =
-        (volume.worldToLocal * vec4(cameraPosition.xyz, 1.0)).xyz;
-    vec3 localDirection =
-        (volume.worldToLocal * vec4(rayDirection, 0.0)).xyz;
-    float entryDistance = sliceStartDistance;
-    float exitDistance = sliceEndDistance;
-
-    for (int axis = 0; axis < 3; ++axis)
-    {
-        float origin = localOrigin[axis];
-        float direction = localDirection[axis];
-        if (abs(direction) <= 1.0e-7)
-        {
-            if (origin < -0.5 || origin > 0.5)
-                return false;
-            continue;
-        }
-
-        float inverseDirection = 1.0 / direction;
-        float plane0 = (-0.5 - origin) * inverseDirection;
-        float plane1 = (0.5 - origin) * inverseDirection;
-        entryDistance = max(entryDistance, min(plane0, plane1));
-        exitDistance = min(exitDistance, max(plane0, plane1));
-        if (exitDistance <= entryDistance)
-            return false;
-    }
-
-    overlapStartDistance = entryDistance;
-    overlapEndDistance = exitDistance;
-    return overlapEndDistance > overlapStartDistance;
-}
 
 // 所有近场介质提供者只构造光学属性；这里不允许读取或计算任何光源。
 struct NearMediaMediumSample
@@ -93,6 +28,7 @@ struct NearMediaMediumSample
     float directLightingScale;
     float skyLightingScale;
     float receiveCloudShadows;
+    float castsSmokeShadow;
 };
 
 struct NearMediaMaterialAccumulation
@@ -101,7 +37,7 @@ struct NearMediaMaterialAccumulation
     vec4 scatteringExtinction;
     // 以散射亮度加权的 direct、sky、phase g、receiveCloudShadows 分子。
     vec4 lightingPhaseCloud;
-    // RGB: 单位长度自发光，A: 上述加权量的分母。
+    // RGB: 单位长度自发光，A: 已送入烟影的 sigmaT，供灯光追踪去重。
     vec4 emissiveWeight;
 };
 
@@ -111,7 +47,7 @@ float AccumulateNearMediaMaterial(
     float weight)
 {
     float sigmaT = max(medium.extinctionPerMeter, 0.0) * weight;
-    if (sigmaT <= 1.0e-7)
+    if (sigmaT <= 1.0e-7 && !any(greaterThan(medium.emissivePerMeter, vec3(0.0))))
         return 0.0;
 
     vec3 sigmaS = clamp(medium.scatteringAlbedo,
@@ -126,7 +62,7 @@ float AccumulateNearMediaMaterial(
         max(medium.skyLightingScale, 0.0),
         clamp(medium.anisotropy, -0.98, 0.98),
         medium.receiveCloudShadows > 0.5 ? 1.0 : 0.0);
-    accumulation.emissiveWeight += vec4(emissive, scatteringWeight);
+    accumulation.emissiveWeight += vec4(emissive, sigmaT * medium.castsSmokeShadow);
     return sigmaT + dot(emissive, vec3(0.2126, 0.7152, 0.0722));
 }
 
@@ -198,7 +134,7 @@ void main()
 
         float overlapStartDistance;
         float overlapEndDistance;
-        if (!IntersectLocalFogSliceSegment(volume, rayDirection,
+        if (!IntersectLocalFogSliceSegment(volume, cameraPosition.xyz, rayDirection,
             sliceStartDistance, sliceEndDistance,
             overlapStartDistance, overlapEndDistance))
         {
@@ -212,24 +148,7 @@ void main()
             rayDirection * sampleDistance;
         vec3 localPosition =
             (volume.worldToLocal * vec4(sampleWorldPosition, 1.0)).xyz;
-        vec3 distanceToFaceMeters =
-            (vec3(0.5) - abs(localPosition)) *
-            max(volume.dimensionsAndEdgeFade.xyz, vec3(1.0e-4));
-        float minimumDistanceToFace = min(min(
-            distanceToFaceMeters.x, distanceToFaceMeters.y),
-            distanceToFaceMeters.z);
-        if (minimumDistanceToFace < 0.0)
-            continue;
-        float edgeFadeMeters = max(volume.dimensionsAndEdgeFade.w, 0.0);
-        float boxWeight = edgeFadeMeters > 0.0
-            ? smoothstep(0.0, edgeFadeMeters, minimumDistanceToFace)
-            : 1.0;
-        float distanceWeight = 1.0 - smoothstep(
-            volume.lightingAndDistanceFade.z,
-            max(volume.lightingAndDistanceFade.w,
-                volume.lightingAndDistanceFade.z + 1.0e-3),
-            sampleDistance);
-        float baseWeight = boxWeight * distanceWeight * overlapFraction;
+        float baseWeight = overlapFraction * LocalFogSmokeWeight(volume, localPosition, sampleDistance);
         if (baseWeight <= 1.0e-7)
             continue;
 
@@ -275,6 +194,7 @@ void main()
         medium.skyLightingScale = volume.lightingAndDistanceFade.y;
         medium.receiveCloudShadows =
             volume.extinctionAnisotropyCloudPadding.z;
+        medium.castsSmokeShadow = volume.extinctionAnisotropyCloudPadding.w;
         AccumulateNearMediaMaterial(current, medium,
             baseWeight * densityFactor);
     }
@@ -288,6 +208,27 @@ void main()
     imageStore(currentParticleActivity, voxel,
         vec4(particleActivity, 0.0, 0.0, 0.0));
 #endif
+
+    if (svt.counts.y!=0u)
+    for (uint i=0u;i<svt.counts.x;++i)
+    {
+        VolumeInstance v=svt.items[i];
+        if (v.grid.w==0u) continue;
+        float lo=sliceStartDistance, hi=sliceEndDistance;
+        if (!VolumeSegment(v.toLocal,cameraPosition.xyz,rayDirection,lo,hi)) continue;
+        vec3 pos=cameraPosition.xyz+rayDirection*mix(lo,hi,.5);
+        vec2 channels=VolumeChannels(v,(v.toLocal*vec4(pos,1)).xyz);
+        NearMediaMediumSample sampleData;
+        sampleData.scatteringAlbedo=v.albedoExtinction.rgb;
+        sampleData.extinctionPerMeter=channels.x*v.albedoExtinction.w;
+        sampleData.emissivePerMeter=VolumeEmission(v,channels.y);
+        sampleData.anisotropy=v.optics.y;
+        sampleData.directLightingScale=1.0;
+        sampleData.skyLightingScale=1.0;
+        sampleData.receiveCloudShadows=1.0;
+        sampleData.castsSmokeShadow=v.optics.w;
+        AccumulateNearMediaMaterial(current,sampleData,(hi-lo)/sliceThickness);
+    }
 
     imageStore(nearMediaScatteringExtinction, voxel,
         current.scatteringExtinction);

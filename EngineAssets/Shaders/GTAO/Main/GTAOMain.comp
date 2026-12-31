@@ -2,6 +2,8 @@
 #extension GL_GOOGLE_include_directive : require
 #include "../../Common/CameraData.glsl"
 #include "../../Common/Common.glsl"
+#include "../../Common/SurfaceClass.glsl"
+#include "../../Grass/GrassGroundContact.glsl"
 #include "../GrassOcclusion.glsl"
 #include "../GTAOCommon.glsl"
 
@@ -67,7 +69,28 @@ vec2 SpatialNoise(ivec2 pixel)
     return fract(0.5 + float(index) * vec2(0.75487766624669276, 0.56984029099805327));
 }
 
-float IntegrateGTAO(ivec2 pixel, float depth, vec3 normal)
+// 地表只接收附近草叶的环境遮蔽。投影邻域提供候选，世界距离排除前景高草和隔空遮挡。
+float GrassGroundCoverage(ivec2 pixel, ivec2 size, vec3 normal, float depth, vec2 focalLength, float rotation)
+{
+    vec3 ground = texelFetch(positionInput, pixel, 0).xyz;
+    vec2 direction = vec2(cos(rotation), sin(rotation));
+    const mat2 turn = mat2(-0.737369, 0.675490, -0.675490, -0.737369); // 黄金角
+    float coverage = 0.0;
+    const int taps = 12;
+    for (int i = 0; i < taps; ++i)
+    {
+        float radius = (float(i) + 1.0) * (0.12 / float(taps));
+        ivec2 q = pixel + ivec2(round(direction * focalLength * (radius / depth)));
+        direction = turn * direction;
+        if (any(lessThan(q, ivec2(0))) || any(greaterThanEqual(q, size))) continue;
+        if (int(round(texelFetch(materialInput, q, 0).z)) != MATERIAL_ID_GRASS) continue;
+        vec4 leaf = texelFetch(positionInput, q, 0);
+        if (leaf.w > 0.0) coverage += GrassGroundWeight(leaf.xyz - ground, normal);
+    }
+    return min(0.8, coverage * (1.5 / float(taps)));
+}
+
+float IntegrateGTAO(ivec2 pixel, float depth, vec3 normal, vec4 material)
 {
     const float pi = 3.14159265358979323846;
     ivec2 size = textureSize(positionInput, 0);
@@ -133,7 +156,15 @@ float IntegrateGTAO(ivec2 pixel, float depth, vec3 normal)
     }
     // 有限切片的正负估计误差必须一起进入重建；提前截掉 >1 的值会使斜面偏暗。
     // Raw 为 RG16F，无需 XeGTAO 的 UNORM 缩放编码，最终范围由降噪输出约束。
-    return max(visibility / float(gtaoParams.sliceCount), 0.0);
+    visibility = max(visibility / float(gtaoParams.sliceCount), 0.0);
+    // 地形和普通地面均按 PBR 编码。复用原有双边降噪，和已有可见度取小以免重复遮蔽。
+    float fade = GrassGroundFade(material, normal, depth);
+    if (fade > 0.0)
+    {
+        float coverage = GrassGroundCoverage(pixel, size, normal, depth, focalLength, TWO_PI * noise.y);
+        if (coverage > 0.0) visibility = min(visibility, 1.0 - fade * coverage);
+    }
+    return visibility;
 }
 
 void main()
@@ -145,7 +176,7 @@ void main()
     ivec2 aoSize = imageSize(rawOutput);
     ivec2 stride = (inputSize + aoSize - 1) / aoSize;
     ivec2 pixel = min(aoPixel * stride, inputSize - 1);
-    // 普通积分与边缘只需要已生成的 R32 深度；草分支再读取实际世界位置。
+    // 边缘和地平线积分沿用 R32 深度，草叶与地表接触另查实际世界位置。
     float depth = texelFetch(depthInput, pixel, 0).r;
     vec3 normal = texelFetch(normalInput, pixel, 0).xyz;
     if (depth <= 0.0 || dot(normal, normal) < 0.25)
@@ -156,14 +187,15 @@ void main()
     }
     normal = normalize(normal);
     vec2 visibility;
-    if (int(round(texelFetch(materialInput, pixel, 0).z)) == MATERIAL_ID_GRASS)
+    vec4 material = texelFetch(materialInput, pixel, 0);
+    if (int(round(material.z)) == MATERIAL_ID_GRASS)
     {
         vec3 worldPosition = texelFetch(positionInput, pixel, 0).xyz;
         visibility = vec2(GTAOGrassHemisphereAO(positionInput, materialInput, depthInput, worldPosition, normal),
                           GTAOGrassHemisphereAO(positionInput, materialInput, depthInput, worldPosition, -normal));
     }
     else
-        visibility = vec2(IntegrateGTAO(pixel, depth, normal));
+        visibility = vec2(IntegrateGTAO(pixel, depth, normal, material));
     imageStore(rawOutput, aoPixel, vec4(visibility, 1.0, 1.0));
     imageStore(edgeOutput, aoPixel, vec4(float(GTAOPackEdges(CalculateEdges(pixel, depth, stride)))));
 }

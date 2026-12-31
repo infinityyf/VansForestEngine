@@ -12,9 +12,11 @@ layout(push_constant) uniform RibbonParameters { vec4 parameters; } ribbon;
 
 vec4 EvaluateParticleRibbonSurface()
 {
-    vec4 color = texture(ribbonTexture,fragUV)*fragColor;
-    // 横向边缘有连续衰减；纵向 UV 由稳定的点年龄产生。
-    float edge = 1.0-smoothstep(0.2,1.0,abs(fragUV.y*2.0-1.0));
+    vec4 color = ribbon.parameters.z>0.0
+        ? textureGrad(ribbonTexture,vec2(fract(fragUV.x),fragUV.y),dFdx(fragUV),dFdy(fragUV))*fragColor
+        : texture(ribbonTexture,fragUV)*fragColor;
+    float edge = ribbon.parameters.y>0.0 ?
+        1.0-smoothstep(1.0-ribbon.parameters.y,1.0,abs(fragUV.y*2.0-1.0)) : 1.0;
     color.a *= edge;
     vec2 screenUV = gl_FragCoord.xy/max(ScreenParams.xy,vec2(1));
 #if VANS_RIBBON_SOFT_DEPTH

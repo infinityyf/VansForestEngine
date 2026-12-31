@@ -18,7 +18,9 @@ void main()
         bitangent+=inverseDeterminant*(coefficients.z*e1+coefficients.w*e2);
     }
     normal=Normalized(normal,vec3(0,0,1));
-    vec3 position=localPositions[v].xyz;uint uvPacked=Word(Word(3u).x+v).z;
+    vec3 position=localPositions[v].xyz;
+    uvec4 texcoord=Word(Word(3u).x+v);
+    uint uvPacked=texcoord.z;
     uint start=v*(counts.z/2u);
     uint xy=packHalf2x16(position.xy),zu=(packHalf2x16(vec2(position.z,0))&65535u)|(uvPacked<<16u);
     packedVertices[start]=xy;packedVertices[start+1u]=zu;
@@ -28,7 +30,9 @@ void main()
         vec3 orthogonal=tangent-normal*dot(normal,tangent);float tangentLength=length(orthogonal);
         tangent=tangentLength>1.e-8?orthogonal/tangentLength:
             Normalized(cross(abs(normal.y)<.9?vec3(0,1,0):vec3(0,0,1),normal),vec3(1,0,0));
-        float signValue=dot(cross(normal,tangent),bitangent)<0?-1:1;
+        // A shared UV orientation is invariant even when two folded bitangents cancel.
+        float signValue=texcoord.w==1u?1.0:texcoord.w==2u?-1.0:
+            (dot(cross(normal,tangent),bitangent)<0?-1.0:1.0);
         packedVertices[start+4u]=packHalf2x16(tangent.xy);packedVertices[start+5u]=packHalf2x16(vec2(tangent.z,signValue));
     }
     // Motion vectors use the actual half-float vertex consumed by all graphics passes.

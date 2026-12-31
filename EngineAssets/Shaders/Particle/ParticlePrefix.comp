@@ -1,0 +1,31 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "ParticleDispatch.glsl"
+
+shared uint sums[128];
+void main()
+{
+    uint lane=gl_LocalInvocationID.x;
+    uint stride=(job.blocks+127)/128;
+    uint start=lane*stride,limit=min(start+stride,job.blocks);
+    uint total=0;
+    for (uint i=start;i<limit;++i) total+=storage[job.baseCount+i];
+    sums[lane]=total;
+    barrier();
+    for (uint step=1;step<128;step*=2)
+    {
+        uint left=lane>=step ? sums[lane-step] : 0;
+        barrier();
+        sums[lane]+=left;
+        barrier();
+    }
+    if (lane==127) WriteDraws(sums[127]);
+    if (job.sorted!=0u) return;
+    uint offset=sums[lane]-total;
+    for (uint i=start;i<limit;++i)
+    {
+        uint count=storage[job.baseCount+i];
+        storage[job.baseCount+i]=offset;
+        offset+=count;
+    }
+}

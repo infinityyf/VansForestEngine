@@ -29,11 +29,19 @@ void main(uint3 id : SV_DispatchThreadID)
 {
     if (id.x >= range.count) return;
     uint base = id.x * range.stride;
-    float4 w = weights[id.x];
-    int4 indices = bones[id.x];
     float4x4 skin = (float4x4)0;
-    [unroll] for (uint i = 0; i < 4; ++i)
-        if (w[i] != 0.0) skin += pose[indices[i]] * w[i];
+    uint row = id.x;
+    [unroll] for (uint group = 0; group < 2; ++group)
+    {
+        float4 w = weights[row];
+        int4 indices = bones[row];
+        uint offset = asuint(indices.x) >> 8;
+        indices.x &= 255;
+        [unroll] for (uint i = 0; i < 4; ++i)
+            if (w[i] != 0.0) skin += pose[indices[i]] * w[i];
+        if (offset == 0) break;
+        row += offset;
+    }
     Pack(base, mul(skin, float4(Unpack(base), 1.0)).xyz);
     output[base + 3] = source[base + 3];
     output[base + 4] = source[base + 4];

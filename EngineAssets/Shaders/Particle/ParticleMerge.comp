@@ -1,0 +1,24 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "ParticleDispatch.glsl"
+
+// Each key is unique. Its rank in the other run plus its own local index
+// gives a collision-free destination, including the incomplete final run.
+void main()
+{
+    uint i=gl_GlobalInvocationID.x;
+    if (i>=job.count) return;
+    uint base=i/(2*job.span)*(2*job.span);
+    bool right=i>=base+job.span;
+    uint other=right ? base : base+job.span;
+    uint lo=other,hi=min(other+job.span,job.count);
+    uvec2 key=ReadKey(i);
+    while (lo<hi)
+    {
+        uint mid=(lo+hi)/2;
+        if (Before(ReadKey(mid),key)) lo=mid+1;
+        else hi=mid;
+    }
+    uint dest=base+i%job.span+(lo-other);
+    WriteKey(job.outputKeys,dest,key);
+}

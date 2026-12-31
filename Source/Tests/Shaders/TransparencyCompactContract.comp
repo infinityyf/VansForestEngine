@@ -1,0 +1,21 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "../../../EngineAssets/Shaders/Transparency/TransparencyCompact.glsl"
+layout(local_size_x=64) in;
+void main()
+{
+    uint i=gl_WorkGroupID.x, lane=gl_LocalInvocationIndex;
+    uint base=((i&1u)==0u ? 0x80000000u : 0xc0000000u) + i*CompactWords;
+    if (lane<CompactWords) CompactWrite(base+lane,lane<2u ? lane+1u : 0u);
+    memoryBarrierBuffer(); barrier();
+    uint rank=(lane*31u+i)%64u;
+    float a=rank<2u ? 0.5 : 0.03125;
+    vec3 L=rank==0u ? vec3(a,0,0) : rank==1u ? vec3(0,a,0) : vec3(0,0,a);
+    CompactCapture(base,rank+1u,TransparencyTransport(L,vec3(1.0-a)),0.0);
+    memoryBarrierBuffer(); barrier();
+    if (lane==0u)
+    {
+        vec4 c=CompactResolve(base,vec4(0),vec3(0));
+        for (uint j=0u;j<4u;++j) compactRecords[i*CompactWords+j]=floatBitsToUint(c[j]);
+    }
+}

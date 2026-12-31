@@ -40,6 +40,10 @@ void ReconstructCloudInterval(
 	cloudDistances = vec2(0.0);
 	reconstructionWeight = 0.0;
 #ifndef VANS_NO_CLOUDS
+	// The cloud system publishes zero density when the layer is disabled.
+	// Avoid four depth/optical-depth pairs per background pixel in this case.
+	if (CLOUD_PARAM(0).w <= 0.0)
+		return;
 	vec3 cloudTransmittance = vec3(0.0);
 	float cloudOnlyTransmittance = 0.0;
 	for (int y = 0; y < 2; ++y)

@@ -1,0 +1,21 @@
+#version 450
+layout(local_size_x=8,local_size_y=8) in;
+layout(set=0,binding=0) uniform sampler2D sheet;
+// 取样器已将 sRGB 转到线性空间。保留低亮度方向响应，避免再次量化到线性 8 位。
+#ifdef VANS_FRAME_ARRAY_HIGH_PRECISION
+layout(set=0,binding=1,rgba16f) writeonly uniform image2DArray frames;
+#else
+layout(set=0,binding=1,rgba8) writeonly uniform image2DArray frames;
+#endif
+layout(push_constant) uniform SliceRun { int sourceFirst; int targetFirst; } run;
+void main()
+{
+    ivec3 p=ivec3(gl_GlobalInvocationID);
+    ivec2 size=imageSize(frames).xy;
+    if (any(greaterThanEqual(p.xy,size))) return;
+    int columns=textureSize(sheet,0).x/size.x;
+    int source=run.sourceFirst+p.z;
+    ivec2 tile=ivec2(source%columns,source/columns);
+    p.z+=run.targetFirst;
+    imageStore(frames,p,texelFetch(sheet,tile*size+p.xy,0));
+}

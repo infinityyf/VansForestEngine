@@ -1,29 +1,53 @@
 #ifndef BRDF_GRASS_GLSL
 #define BRDF_GRASS_GLSL
 // 入射方向偏移不依赖 N·L，背光与侧光不会丢失草间的接触阴影。
-float GrassContactShadow(vec3 position,vec3 L,float maxDistance,vec4 rayParams,float strength)
+float GrassContactShadow(vec3 position,vec3 L,float maxDistance,vec4 rayParams,float strength,float focus,bool sun)
 {
     float distance=min(maxDistance,rayParams.x);
     if(distance<=0.02) return 1.0;
     vec3 originSS;
-    if(!HiZ_ProjectToScreenChecked(ViewMatrix,ProjectionMatrix,position,originSS)) return 1.0;
+    vec4 startVS=ViewMatrix*vec4(position,1.0);
+    if(!HiZ_ProjectViewToScreenChecked(ProjectionMatrix,startVS,originSS)) return 1.0;
+    vec3 rayVS=mat3(ViewMatrix)*L;
     float bias=max(rayParams.z*0.25,0.005);
     float thickness=max(min(rayParams.y,0.08),0.01);
     int steps=clamp(int(rayParams.w),8,32);
     float visibility=1.0;
     float jitter=RandomInterLeaved(originSS.xy*uSSS.screenSize.xy);
+    ivec2 size=textureSize(screenSpaceShadowHZB,0);
+    // 只收窄太阳光下草根的随机偏移，保留均值和草尖的原分布。
+    jitter=mix(jitter,0.5,0.8*focus);
+    float nearDensity=12.0*focus;
     for(int i=0;i<steps;++i)
     {
-        float t=(float(i)+0.5+jitter*0.5)/float(steps);
+        // 草根把更多采样放到相邻叶片之间。草尖和局部灯仍沿用均匀分布。
+        float u=(float(i)+0.5+jitter*0.5)/float(steps);
+        float t=u/(1.0+nearDensity*(1.0-u));
         float travel=mix(max(bias*2.0,0.02),distance,t);
         vec3 sampleSS;
-        if(!HiZ_ProjectToScreenChecked(ViewMatrix,ProjectionMatrix,position+L*travel,sampleSS)) break;
+        if(!HiZ_ProjectViewToScreenChecked(ProjectionMatrix,vec4(startVS.xyz+rayVS*travel,1.0),sampleSS)) break;
         if(any(lessThan(sampleSS.xy,vec2(0))) || any(greaterThanEqual(sampleSS.xy,vec2(1)))) break;
-        ivec2 size=textureSize(screenSpaceShadowHZB,0);
-        float depth=texelFetch(screenSpaceShadowHZB,clamp(ivec2(sampleSS.xy*vec2(size)),ivec2(0),size-1),0).r;
-        // 先排除接收叶片，再继续搜索其它草片，不能在第一个自相交处结束整条射线。
-        if(depth<=0.0 || abs(depth-originSS.z)<max(bias,0.01)) continue;
-        float separation=sampleSS.z-depth;
+        float separation;
+        if(sun)
+        {
+            // 一次 gather 覆盖光线上落点周围的 2x2 深度。先逐个排除接收面及光线后面的点。
+            vec4 depth=textureGather(screenSpaceShadowHZB,sampleSS.xy);
+            vec4 delta=sampleSS.z-depth;
+            delta=mix(delta,vec4(thickness),lessThan(abs(depth-originSS.z),vec4(max(bias,0.01))));
+            delta=mix(delta,vec4(thickness),lessThanEqual(delta,vec4(0.003)));
+            delta=min(delta,vec4(thickness));
+            float best=min(min(delta.x,delta.y),min(delta.z,delta.w));
+            // 草尖严格选择原本的最近像素，向草根平滑扩大到相邻深度。
+            vec2 sub=fract(sampleSS.xy*vec2(size)-0.5);
+            float center=sub.y<0.5?(sub.x<0.5?delta.w:delta.z):(sub.x<0.5?delta.x:delta.y);
+            separation=mix(center,best,focus);
+        }
+        else
+        {
+            float depth=texelFetch(screenSpaceShadowHZB,clamp(ivec2(sampleSS.xy*vec2(size)),ivec2(0),size-1),0).r;
+            if(depth<=0.0 || abs(depth-originSS.z)<max(bias,0.01)) continue;
+            separation=sampleSS.z-depth;
+        }
         if(separation>0.003 && separation<thickness)
         {
             float weight=(1.0-smoothstep(0.003,thickness,separation))*(1.0-smoothstep(0.65,1.0,t));
@@ -42,10 +66,10 @@ void AddGrassLight(BRDFData b,vec3 L,vec3 irradiance,float visibility,float tran
     result.directDiffuse+=diffuse*irradiance*visibility;
     result.directSpecular+=specular*irradiance*visibility;
 }
-void CalculateDirectLight_Grass(BRDFData b,float transmission,vec4 energy,float sunVisibility,
+void CalculateDirectLight_Grass(BRDFData b,float transmission,vec4 energy,vec3 sunDirection,float sunVisibility,
     sampler2DShadow shadowMap[PUNCTUAL_SHADOW_ATLAS_COUNT],inout LightResult result)
 {
-    AddGrassLight(b,normalize(uDirectionLight.direction.xyz),
+    AddGrassLight(b,sunDirection,
         uDirectionLight.color.rgb*uDirectionLight.intensity*SampleSurfaceLightCookie(0,b.positionWS),sunVisibility,transmission,energy,result);
     TileLightHeader tile=GetFragTileLightHeader();
     for (TileLightIterator k = GetTilePointLights(tile); AdvanceTileLight(k);)
@@ -60,7 +84,7 @@ void CalculateDirectLight_Grass(BRDFData b,float transmission,vec4 energy,float 
         vec3 shadowN=dot(b.normal,L)<0.0?-b.normal:b.normal;
         float shadow=SamplePointShadowMapBRDF(b.positionWS,shadowN,L,shadowMap,int(i));
         if(IsPointShadowFallbackSelected(tile,i)) shadow=BlendPunctualShadowFallback(shadow,
-            GrassContactShadow(b.positionWS,L,distance,uSSS.punctualRayParams,uSSS.fadeParams.w),0u,int(i));
+            GrassContactShadow(b.positionWS,L,distance,uSSS.punctualRayParams,uSSS.fadeParams.w,0.0,false),0u,int(i));
         float falloff=pow(1.0-distance/light.radius,2.0);
         if(light.iesProfileIndex>=0.0) falloff*=SampleIESProfile(int(light.iesProfileIndex),L,vec3(0,-1,0));
         AddGrassLight(b,L,light.color.rgb*light.intensity*falloff*SampleSurfaceLightCookie(1+int(i),b.positionWS),shadow,transmission,energy,result);
@@ -78,7 +102,7 @@ void CalculateDirectLight_Grass(BRDFData b,float transmission,vec4 energy,float 
         vec3 shadowN=dot(b.normal,L)<0.0?-b.normal:b.normal;
         float shadow=SampleSpotShadowMapBRDF(b.positionWS,shadowN,L,shadowMap,int(i));
         if(IsSpotShadowFallbackSelected(tile,i)) shadow=BlendPunctualShadowFallback(shadow,
-            GrassContactShadow(b.positionWS,L,distance,uSSS.punctualRayParams,uSSS.fadeParams.w),1u,int(i));
+            GrassContactShadow(b.positionWS,L,distance,uSSS.punctualRayParams,uSSS.fadeParams.w,0.0,false),1u,int(i));
         float falloff=pow(1.0-distance/light.radius,2.0)*cone;
         if(light.iesProfileIndex>=0.0) falloff*=SampleIESProfile(int(light.iesProfileIndex),L,light.direction.xyz)*light.iesIntensityScale;
         AddGrassLight(b,L,light.color.rgb*light.intensity*falloff*SampleSurfaceLightCookie(LIGHT_COOKIE_SPOT_OFFSET +int(i),b.positionWS),shadow,transmission,energy,result);
@@ -100,7 +124,7 @@ void CalculateDirectLight_Grass(BRDFData b,float transmission,vec4 energy,float 
         vec3 L=delta/distance,shadowN=dot(b.geometricNormal,L)<0.0?-b.geometricNormal:b.geometricNormal;
         float shadow=SampleRectShadowMapBRDF(b.positionWS,shadowN,L,shadowMap,int(i));
         if(IsRectShadowFallbackSelected(tile,i)) shadow=BlendPunctualShadowFallback(shadow,
-            GrassContactShadow(b.positionWS,L,distance,min(uSSS.punctualRayParams,vec4(.5,.025,.005,12)),uSSS.fadeParams.w),2u,int(i));
+            GrassContactShadow(b.positionWS,L,distance,min(uSSS.punctualRayParams,vec4(.5,.025,.005,12)),uSSS.fadeParams.w,0.0,false),2u,int(i));
         result.directDiffuse+=(d+back)*shadow*GrassDiffuseEnergyScale(energy,transmission);
         result.directSpecular+=s*shadow;
     }

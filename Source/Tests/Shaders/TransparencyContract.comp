@@ -2,6 +2,7 @@
 #extension GL_GOOGLE_include_directive : require
 #include "../../../EngineAssets/Shaders/Transparency/TransparencyRecords.glsl"
 #include "../../../EngineAssets/Shaders/Transparency/TransparencyHairTransport.glsl"
+#include "../../../EngineAssets/Shaders/Transparency/TransparencyMaterial.glsl"
 
 layout(local_size_x = 64) in;
 struct CaseInput
@@ -66,5 +67,18 @@ void main()
     result.hairLocalApplied = vec4(TransparencyApply(localHair,inputValue.background.rgb),localHair.transmittance.x);
     result.rainFactored=vec4(TransparencyApply(TransparencySurfaceInCameraSpace(surface,
         TransparencyTransport(inputValue.farS.rgb,vec3(inputValue.farTau.w)),0u),inputValue.background.rgb),0.0);
+    if (index == 0u)
+    {
+        // Two fully covered, half-transmitting windows in front of a premultiplied red particle.
+        VansTransparencySurfaceRecordGPU glass, dust;
+        TransparencyPackSurface(uvec2(1),VANS_TRANSPARENCY_KIND_SURFACE|VANS_TRANSPARENCY_FLAG_RADIANCE_QUERY,
+            0u,TransparencyScreenQueryTransport(vec3(0),vec3(.5),vec3(0),1.,1.),1.,1.,vec2(0),1.,0u,glass);
+        TransparencyTransport rear = TransparencyEvaluateUnqueriedSurface(glass,vec2(.5),TransparencyIdentity());
+        result.applied.w = .5 * TransparencyApply(rear,vec3(.5,0,0)).r;
+        const float alpha = 1.0/8192.0;
+        TransparencyPackSurface(uvec2(2),VANS_TRANSPARENCY_KIND_SURFACE|VANS_TRANSPARENCY_FLAG_SCALAR_ALPHA,
+            0u,TransparencyTransport(vec3(0),vec3(1.-alpha)),alpha,alpha,vec2(0),1.,0u,dust);
+        result.cameraFactored.w = pow(TransparencyUnpackSurface(dust).transmittance.x,512.);
+    }
     outputs[index] = result;
 }

@@ -3,6 +3,7 @@
 #include "TransparencyFrame.glsl"
 #include "TransparencyCapture.glsl"
 #include "TransparencyMeasurement.glsl"
+#include "TransparencyCompact.glsl"
 
 bool TransparencySurfaceContributes(TransparencyTransport surface,float coverage)
 {
@@ -21,10 +22,24 @@ bool TransparencyResolveFragmentKey(float deviceDepth, uint stableToken, out uve
     return false;
 }
 
+uint TransparencyCompactAddress(uvec2 pixel)
+{
+    if (any(greaterThanEqual(pixel,uvec2(transparencyFrame.width,transparencyFrame.height))))
+        return VANS_TRANSPARENCY_EMPTY_KEY;
+    uint page = TransparencyTilePage(pixel,transparencyFrame.tileColumns);
+    return CompactPixel(page,pixel,transparencyFrame);
+}
+
 bool TransparencyResolveFragmentPixel(uvec2 pixel, inout uvec2 key, out uint densePixel)
 {
-    densePixel = TransparencyDensePixel(pixel, transparencyFrame);
-    if (densePixel == VANS_TRANSPARENCY_EMPTY_KEY) return false;
+    bool replay = transparencyFrame.rank == VANS_TRANSPARENCY_EMPTY_KEY;
+    densePixel = replay ? VANS_TRANSPARENCY_EMPTY_KEY : TransparencyDensePixel(pixel, transparencyFrame);
+    if (densePixel == VANS_TRANSPARENCY_EMPTY_KEY)
+    {
+        densePixel = TransparencyCompactAddress(pixel);
+        if (replay) key.x = 0x3f800001u-key.x;
+        return densePixel != VANS_TRANSPARENCY_EMPTY_KEY;
+    }
     if (transparencyFrame.peelCursorOffset != 0u)
     {
         key = TransparencyReverseKey(key);
@@ -54,12 +69,37 @@ uint TransparencyRecordFragment(float deviceDepth, uint stableToken, uint kindAn
     }
     if (transparencyFrame.mode == VANS_TRANSPARENCY_MODE_MEASURE_RECORDS)
     {
+        if (transparencyFrame.rank == VANS_TRANSPARENCY_EMPTY_KEY)
+        {
+            uint address;
+            if (TransparencyResolveFragmentPixel(pixel,key,address))
+            {
+                uint p = address & 0x3fffffffu;
+                uint previous = atomicMax(compactRecords[p],key.x);
+                if (previous != 0u) atomicMax(compactRecords[p+1u],min(previous,key.x));
+            }
+            return VANS_TRANSPARENCY_EMPTY_KEY;
+        }
+        const uint index = pixel.y * transparencyFrame.width + pixel.x;
+        if (index < transparencyFrame.frontKeyCapacity)
+        {
+            uint first = atomicMin(transparencyFrontKeys[index].x,key.x);
+            if (first != VANS_TRANSPARENCY_EMPTY_KEY)
+                atomicMin(transparencyFrontKeys[index].y,max(first,key.x));
+        }
         TransparencyMeasureRecords(pixel, transparencyFrame, key.x,
             (kindAndFlags & VANS_TRANSPARENCY_FLAG_RADIANCE_QUERY) != 0u);
         return VANS_TRANSPARENCY_EMPTY_KEY;
     }
     uint densePixel;
     if (!TransparencyResolveFragmentPixel(pixel, key, densePixel)) return VANS_TRANSPARENCY_EMPTY_KEY;
+    if (TransparencyCompactPage(densePixel))
+    {
+        bool hair = (kindAndFlags & VANS_TRANSPARENCY_KIND_MASK) == VANS_TRANSPARENCY_KIND_HAIR;
+        if (hair) surface = TransparencyTransport(vec3(0.0),vec3(1.0-coverage));
+        CompactCapture(densePixel,key.x,surface,hair ? coverage : 0.0);
+        return VANS_TRANSPARENCY_EMPTY_KEY;
+    }
     uint recordSlot = VANS_TRANSPARENCY_EMPTY_KEY;
     if (transparencyFrame.mode == VANS_TRANSPARENCY_MODE_SELECT_DEPTH)
         TransparencySelectDepth(key, densePixel, transparencyFrame.rank);
@@ -71,5 +111,13 @@ uint TransparencyRecordFragment(float deviceDepth, uint stableToken, uint kindAn
         TransparencyCaptureSurface(key, densePixel, transparencyFrame, kindAndFlags, payloadIndex,
             surface, coverage, blendAlpha, motion, rayDistanceMeters, motionValidityAndPolicy, recordSlot);
     return recordSlot;
+}
+
+void TransparencyRecordAlpha(uint token, vec4 color, vec2 motion, float distanceMeters, uint motionPolicy)
+{
+    TransparencyRecordFragment(gl_FragCoord.z, token,
+        VANS_TRANSPARENCY_KIND_SURFACE | VANS_TRANSPARENCY_FLAG_SCALAR_ALPHA, 0u,
+        TransparencyTransport(color.rgb * color.a, vec3(1.0-color.a)),
+        color.a, color.a, motion, distanceMeters, motionPolicy);
 }
 #endif

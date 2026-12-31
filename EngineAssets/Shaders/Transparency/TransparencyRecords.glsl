@@ -35,8 +35,11 @@ bool TransparencyPackSurface(uvec2 key, uint kindAndFlags, uint payloadIndex,
 
 TransparencyTransport TransparencyUnpackSurface(VansTransparencySurfaceRecordGPU record)
 {
+    // Preserve very small opacities: half(1-alpha) can round to one.
+    vec2 ba = unpackHalf2x16(record.transmittanceBAndBlendAlpha);
+    vec3 transmission = (record.kindAndFlags & VANS_TRANSPARENCY_FLAG_SCALAR_ALPHA) != 0u ?
+        vec3(1.0-ba.y) : vec3(unpackHalf2x16(record.transmittanceRG),ba.x);
     return TransparencyTransport(vec3(unpackHalf2x16(record.radianceRG),
-            unpackHalf2x16(record.radianceBAndCoverage).x),
-        vec3(unpackHalf2x16(record.transmittanceRG), unpackHalf2x16(record.transmittanceBAndBlendAlpha).x));
+            unpackHalf2x16(record.radianceBAndCoverage).x),transmission);
 }
 #endif

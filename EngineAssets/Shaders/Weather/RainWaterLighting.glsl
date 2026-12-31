@@ -5,6 +5,9 @@
 #define VANS_SURFACE_COOKIES
 #include "../Common/TileLightData.glsl"
 #define VANS_WORLD_SHADOW_RECEIVER
+#ifndef VANS_PT_PARTICLE
+#define VANS_SMOKE_RECEIVER
+#endif
 #include "../Lights/LightsData.glsl"
 #ifdef VANS_PT_PARTICLE
 #include "../Particle/ParticleMedia.glsl"
@@ -96,7 +99,7 @@ vec3 RainEvaluateDirectLighting(vec3 positionWS, vec3 normalWS, vec3 viewWS)
     float directionalVisibility = 1.0;
 #else
     float directionalVisibility = SampleCascadeShadow(
-        positionWS, normalWS, cascadeShadowMap, viewDepth);
+        positionWS, normalWS, cascadeShadowMap, viewDepth) * SmokeSunVisibility(positionWS);
 #endif
     direct += RainDirectSpecular(
         positionWS, normalWS, viewWS, directionalL,

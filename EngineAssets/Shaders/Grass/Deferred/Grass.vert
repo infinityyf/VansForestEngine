@@ -17,6 +17,7 @@ layout( location = 1 ) out vec3 normal_ws;
 layout(location=2) out vec4 current_clip;
 layout(location=3) out vec4 previous_clip;
 layout( location = 4 ) out vec3 position_world;
+layout( location = 5 ) out float restHeight;
 
 
 // ── Push constants ─────────────────────────────────────────────────────────
@@ -63,17 +64,6 @@ void main()
         }
     }
 
-    // LOD factor (1 = full physics / frozen rest-pose, fades toward 0 at boundary).
-    // We do NOT cull based on lod — even lod≈0 means rest-pose, not invisible.
-    // The smoothstep produces lod≈0 right at lodFadeDist; culling there would create
-    // a camera-tracking invisible ring.  Only skip truly degenerate vertices (lod<0).
-    float lod = lodFactors[globalInstIdx];
-    if (lod < 0.0)
-    {
-        gl_Position = vec4(0.0);
-        return;
-    }
-
     // 子叶片跟随实例坐标系；根位置只由 PCG 或手工覆盖确定。
     mat3 modelBasis = mat3(inst.modelMatrix);
     vec3 bladeNormal=inNormal;
@@ -88,6 +78,8 @@ void main()
     // ── Dual-bone skinning ──────────────────────────────────────────
     uint globalBoneBase = globalInstIdx * pc.boneCount;
     vec4 bw = boneWeights[gl_VertexIndex]; // per-template-vertex weights
+    // The source mesh's height scale is shared by LODs and independent of wind.
+    restHeight = clamp(dot(bw.xy, bw.zw) / max(float(pc.boneCount) - 1.0, 1.0), 0.0, 1.0);
 
     mat3 skinning=mat3(boneMatrices[globalBoneBase+uint(bw.x)])*bw.z+
         mat3(boneMatrices[globalBoneBase+uint(bw.y)])*bw.w;

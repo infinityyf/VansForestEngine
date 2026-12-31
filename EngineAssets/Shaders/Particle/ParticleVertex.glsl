@@ -3,7 +3,7 @@
 #include "../Common/CameraData.glsl"
 
 // ── Quad 顶点（binding 0，per-vertex） ────────────────────────────────────
-layout(location = 0) in vec2 inLocalPos;   // 局部位置 [-0.5, 0.5]
+layout(location = 0) in vec3 inLocalPos;   // 贴片绑定 vec2，缺失的 Z 按 Vulkan 规则补零
 layout(location = 1) in vec2 inUV;         // 基础 UV
 
 // ── 实例数据（binding 1，per-instance） ──────────────────────────────────
@@ -13,7 +13,7 @@ layout(location = 3) in float instSize;        // m_Size
 layout(location = 4) in vec4  instColor;       // m_Color (rgba)
 layout(location = 5) in float instRotation;    // m_Rotation（弧度）
 layout(location = 6) in float instFrameIndex;  // m_FrameIndex（精灵动画帧）
-layout(location = 7) in vec2  instPadding;     // m_Padding（保留）
+layout(location = 7) in uvec2 instPadding;
 
 // ── 输出到片元着色器 ─────────────────────────────────────────────────────
 layout(location = 0) out vec4 fragColor;
@@ -29,6 +29,12 @@ layout(push_constant) uniform ParticlePushConst
 } pushConst;
 
 #include "../Particle/ParticleCaptureVertex.glsl"
+vec3 ParticleModelWorld(vec3 center,float size,float angle)
+{
+    float c=cos(angle),s=sin(angle);
+    vec2 xy=mat2(c,s,-s,c)*inLocalPos.xy;
+    return center+size*vec3(xy,inLocalPos.z);
+}
 void main()
 {
 #ifdef VANS_PARTICLE_CAPTURE
@@ -51,12 +57,20 @@ void main()
         + camRight * rotLocal.x * instSize
         + camUp    * rotLocal.y * instSize;
 
+    bool projected = pushConst.spriteSheetParams.z < 0.0;
+    bool mesh = pushConst.spriteSheetParams.z > 0.0;
+    if (mesh) worldPos=ParticleModelWorld(instWorldPos,instSize,instRotation);
+    else if (projected)
+        worldPos = instWorldPos + ParticleAxisOffset(inLocalPos.xy,camRight,camUp,
+            vec3(ViewMatrix[0][2],ViewMatrix[1][2],ViewMatrix[2][2]),cosR,sinR,instSize,instPadding.x);
     gl_Position = VPMatrix * vec4(worldPos, 1.0);
 #ifdef VANS_PARTICLE_CAPTURE
     if(transparencyFrame.mode==VANS_TRANSPARENCY_MODE_CAPTURE)
     {
     ParticlePreviousInstance previous=ReadPreviousParticle(pushConst.captureDraw);
-    TransparencyExportWorldMotion(vec4(worldPos,1.0),vec4(PreviousBillboardWorld(previous,inLocalPos,false),1.0),previous.policy);
+    vec3 old=mesh ? ParticleModelWorld(previous.position,previous.size,previous.rotation)
+                  : PreviousBillboardWorld(previous,inLocalPos.xy,false,projected);
+    TransparencyExportWorldMotion(vec4(worldPos,1.0),vec4(old,1.0),previous.policy);
     }
 #endif
 

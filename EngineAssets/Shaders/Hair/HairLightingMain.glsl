@@ -20,7 +20,7 @@ void main()
     vec3 radiance;
 #ifdef HAIR_MEDIA_PREFIX
     // Deliberately unmapped tiles have no prefix. Do not invalidate other tiles.
-    if (TransparencyTilePage(uvec2(gl_FragCoord.xy),transparencyFrame.tileColumns)!=VANS_TRANSPARENCY_OVERFLOW_PAGE)
+    if (TransparencyTilePage(uvec2(gl_FragCoord.xy),transparencyFrame.tileColumns)<transparencyFrame.activeTileCapacity)
     {
         if (!CompositeHairMediaRadiance(rawRadiance,radiance)) discard;
     }

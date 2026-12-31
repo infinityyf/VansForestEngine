@@ -8,7 +8,7 @@
 // 原介质 owner 提供实际记录的相机前缀；局部着色不发起二次查询。
 TransparencyTransport TransparencyQuerySurfacePrefix(vec2 uv, VansTransparencySurfaceRecordGPU surface,uint phase);
 TransparencyTransport TransparencyEvaluateUnqueriedSurface(VansTransparencySurfaceRecordGPU surface,vec2 uv,TransparencyTransport prefix);
-TransparencyTransport TransparencyEvaluateSurface(VansTransparencySurfaceRecordGPU surface,vec2 uv,uint phase,uint querySource,TransparencyTransport prefix,out bool nativeAlpha);
+TransparencyTransport TransparencyEvaluateSurface(VansTransparencySurfaceRecordGPU surface,vec2 uv,uint phase,uint querySource,TransparencyTransport prefix);
 TransparencyTransport TransparencyRetainedCameraPrefix(VansTransparencySurfaceRecordGPU record,uint slot,vec2 uv,uint phase,out TransparencyTransport media,out TransparencyTransport rain)
 {
     bool hair=(record.kindAndFlags & VANS_TRANSPARENCY_KIND_MASK)==VANS_TRANSPARENCY_KIND_HAIR;
@@ -28,6 +28,7 @@ TransparencyTransport TransparencyRetainedCameraSurface(VansTransparencySurfaceR
     return surface;
 }
 
+bool TransparencyReadResidentBackground(uvec2 pixel,out vec3 background);
 bool TransparencyReadResidentSuffix(TransparencyRetainedRange range,uvec2 pixel,vec2 uv,uint layer,out vec3 localRadiance)
 {
     localRadiance=vec3(0.0);
@@ -62,14 +63,11 @@ vec4 TransparencyResolveSurfaceRange(TransparencyRetainedRange range,uvec2 pixel
         VansTransparencySurfaceRecordGPU record=TransparencyReadRetainedSurface(range,layer);
         bool hair=(record.kindAndFlags & VANS_TRANSPARENCY_KIND_MASK)==VANS_TRANSPARENCY_KIND_HAIR;
         TransparencyTransport prefix;
-        bool nativeAlpha;
         uint slot=TransparencyRetainedSlot(range,layer);
         TransparencyTransport media,rain;
         prefix=TransparencyRetainedCameraPrefix(record,slot,uv,phase,media,rain);
         TransparencyTransport surface=TransparencyRetainedCameraSurface(record,slot,uv,phase,
-            TransparencyEvaluateSurface(record,uv,phase,querySource,prefix,nativeAlpha),media,rain);
-        if(!nativeAlpha) state.flags|=TRANSPARENCY_RESOLVE_GENERAL;
-        state.radiance=TransparencyApply(surface,state.radiance);
+            TransparencyEvaluateSurface(record,uv,phase,querySource,prefix),media,rain);
         float blendAlpha=hair ? 1.0-surface.transmittance.x : unpackHalf2x16(record.transmittanceBAndBlendAlpha).y;
         state.alphaRetention*=hair ? surface.transmittance.x : 1.0-blendAlpha;
         resolved=vec4(TransparencyApply(surface,resolved.rgb),blendAlpha+(1.0-blendAlpha)*resolved.a);
@@ -87,11 +85,6 @@ vec4 TransparencyResolveSurfacePixel(uvec2 pixel,vec2 uv,vec4 background,out boo
     TransparencyRetainedRange range=TransparencyGetRetainedRange(pixel);
     bool peeling=transparencyFrame.peelCursorOffset!=0u;
     if(!peeling && range.status!=TRANSPARENCY_RANGE_COMPLETE) return background;
-    if(!peeling && phase==VANS_TRANSPARENCY_RESOLVE_BUILD_SUFFIX && querySource==VANS_TRANSPARENCY_QUERY_RESIDENT_RECORDS)
-    {
-        TransparencyStoreResidentBackground(pixel,background.rgb);
-        return background;
-    }
     uint dense=TransparencyDensePixel(pixel,transparencyFrame);
     if(dense==VANS_TRANSPARENCY_EMPTY_KEY || range.status==TRANSPARENCY_RANGE_INVALID || range.status==TRANSPARENCY_RANGE_REPLAY) return background;
     stateOffset=TransparencyResolveStateOffset(transparencyFrame,stateOffset);
@@ -106,7 +99,7 @@ vec4 TransparencyResolveSurfacePixel(uvec2 pixel,vec2 uv,vec4 background,out boo
     uint base=stateOffset+dense*VANS_TRANSPARENCY_RESOLVE_STATE_WORDS;
     TransparencyResolveState state=peeling && transparencyFrame.peelIndex!=0u ?
         TransparencyLoadResolveState(base) : TransparencyIdentityResolveState();
-    state.flags&=(TRANSPARENCY_RESOLVE_ACTIVE|TRANSPARENCY_RESOLVE_GENERAL);
+    state.flags&=TRANSPARENCY_RESOLVE_ACTIVE;
     vec4 resolved=peeling && transparencyFrame.peelIndex!=0u ? TransparencyLoadResolvedColor(base) : background;
     if(range.status==TRANSPARENCY_RANGE_COMPLETE)
         resolved=TransparencyResolveSurfaceRange(range,pixel,uv,resolved,phase,querySource,state);

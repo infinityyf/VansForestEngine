@@ -13,11 +13,10 @@ TransparencyTransport TransparencyQuerySurfacePrefix(vec2 uv, VansTransparencySu
     vec3 transmittance = exp(-distance * vec3(0.01, 0.03, 0.05));
     return TransparencyTransport(vec3(0.03, 0.01, 0.02) * (vec3(1.0)-transmittance), transmittance);
 }
-TransparencyTransport TransparencyEvaluateSurface(VansTransparencySurfaceRecordGPU surface,vec2 uv,uint phase,uint querySource,TransparencyTransport prefix,out bool nativeAlpha)
+TransparencyTransport TransparencyEvaluateSurface(VansTransparencySurfaceRecordGPU surface,vec2 uv,uint phase,uint querySource,TransparencyTransport prefix)
 {
     if((surface.kindAndFlags&VANS_TRANSPARENCY_KIND_MASK)==VANS_TRANSPARENCY_KIND_HAIR)
-    { nativeAlpha=true;return TransparencyHairMeanTransport(vec4(0.03,0.01,0.02,1.0),uintBitsToFloat(surface.payloadIndex)); }
-    nativeAlpha=all(equal(TransparencyUnpackSurface(surface).transmittance,vec3(1.0-unpackHalf2x16(surface.transmittanceBAndBlendAlpha).y)));
+    { return TransparencyHairMeanTransport(vec4(0.03,0.01,0.02,1.0),uintBitsToFloat(surface.payloadIndex)); }
     return TransparencyUnpackSurface(surface);
 }
 void main()

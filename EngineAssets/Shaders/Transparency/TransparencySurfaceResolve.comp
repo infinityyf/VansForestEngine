@@ -11,12 +11,30 @@ layout(push_constant) uniform TransparencyResolveConstants { VansTransparencyRes
 
 #include "TransparencySurfaceMedia.glsl"
 #include "TransparencyHairResolve.glsl"
+#include "TransparencyCompact.glsl"
 #include "TransparencySurfaceEvaluation.glsl"
+// SceneColor is immutable until the following graphics composite.
+bool TransparencyReadResidentBackground(uvec2 pixel,out vec3 background)
+{
+    background=imageLoad(transparencySceneColor,ivec2(pixel)).rgb;
+    return !any(isnan(background)) && !any(isinf(background));
+}
 void main()
 {
     if (gl_GlobalInvocationID.x >= resolveRegion.width || gl_GlobalInvocationID.y >= resolveRegion.height) return;
     ivec2 pixel = ivec2(gl_GlobalInvocationID.xy + uvec2(resolveRegion.x, resolveRegion.y));
     if (any(greaterThanEqual(pixel, imageSize(transparencySceneColor)))) return;
+    uint page = TransparencyTilePage(uvec2(pixel),transparencyFrame.tileColumns);
+    uint base = CompactPixel(page,uvec2(pixel),transparencyFrame);
+    if (base != VANS_TRANSPARENCY_EMPTY_KEY)
+    {
+        vec4 h = texelFetch(transparencyHairLighting,pixel,0);
+        vec4 color = CompactResolve(base,imageLoad(transparencySceneColor,pixel),h.rgb/max(1e-5,h.a));
+        CompactWrite(base,packHalf2x16(color.rg));
+        CompactWrite(base+1u,packHalf2x16(color.ba));
+        return;
+    }
+    if (transparencyFrame.rank == VANS_TRANSPARENCY_EMPTY_KEY) return;
     vec2 uv = (vec2(pixel)+0.5)/vec2(transparencyFrame.width, transparencyFrame.height);
     bool writeColor;
     TransparencyResolveSurfacePixel(uvec2(pixel), uv, imageLoad(transparencySceneColor, pixel), writeColor,resolveRegion.phase,resolveRegion.querySource,resolveRegion.resolveStateOffsetWords);

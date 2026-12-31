@@ -7,6 +7,7 @@
 #include "../../Common/TileLightData.glsl"
 #include "../../Common/CustomMaterialData.glsl"
 #define VANS_WORLD_SHADOW_RECEIVER
+#define VANS_SMOKE_RECEIVER
 #include "../../Lights/LightsData.glsl"
 #include "../../Atmosphere/AtmosphereViewCommon.glsl"
 #include "../../Atmosphere/AtmosphereMediaComposition.glsl"
@@ -307,7 +308,7 @@ void EvaluateDirectLighting(BRDFData brdf, float transmission, out vec3 diffuse,
     specular = vec3(0.0);
     float viewDepth = abs((ViewMatrix * vec4(brdf.positionWS, 1.0)).z);
     float directionShadow = SampleCascadeShadow(
-        brdf.positionWS, brdf.normal, cascadeShadowMap, viewDepth);
+        brdf.positionWS, brdf.normal, cascadeShadowMap, viewDepth) * SmokeSunVisibility(brdf.positionWS);
     AccumulatePunctualBRDF(
         brdf, normalize(uDirectionLight.direction.xyz),
         uDirectionLight.color.rgb * uDirectionLight.intensity * SampleSurfaceLightCookie(0, brdf.positionWS),

@@ -1,0 +1,29 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#include "../Atmosphere/NearMediaLightTransport.glsl"
+#include "VolumeSampling.glsl"
+layout(local_size_x=4,local_size_y=4,local_size_z=4) in;
+layout(set=0,binding=VOLUME_WRITE_BINDING,rgba16f) uniform writeonly image3D volumeLight;
+
+void main()
+{
+    uvec3 pos=gl_GlobalInvocationID;
+    uint side=svt.counts.w;
+    uint index=pos.z/side;
+    VolumeInstance v=svt.items[index];
+    if (v.grid.w!=0u) return;
+    vec3 cell=vec3(pos.xy,pos.z%side);
+    vec3 localPos=(cell+.5)/float(side)-.5;
+    // View rays are clipped to the union of the frame bounds. Keep a whole
+    // lighting cell around it so both trilinear neighbours are always written.
+    vec3 support=vec3(1.0/float(side));
+    if (any(lessThan(localPos+support,v.lower.xyz)) ||
+        any(greaterThan(localPos-support,v.upper.xyz))) return;
+    vec3 world=(v.toWorld*vec4(localPos,1)).xyz;
+    vec3 delta=cameraPosition.xyz-world;
+    vec3 wo=delta/max(length(delta),1.e-6);
+    vec2 uv=clamp(NearMediaCurrentUVW(world,uLocalMedia.depthRangeAndGrid.x,
+        uLocalMedia.depthRangeAndGrid.y,uLocalMedia.sliceHistoryAndJitter.x).xy,vec2(0),vec2(1));
+    vec3 radiance=MediaSourceRadiance(world,wo,uv,v.optics.y,1,1,1);
+    imageStore(volumeLight,ivec3(pos),vec4(clamp(radiance,vec3(0),vec3(65000)),1));
+}

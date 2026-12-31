@@ -1,0 +1,121 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define PARTICLE_EXPRESSION
+#include "ParticleDispatch.glsl"
+
+#include "ParticleForce.glsl"
+
+ParticleFlow FieldAt(ParticleFlow flow,Birth p,float age)
+{
+    return AdvanceField(flow,p.positionSize.xyz,p.velocityAngle.xyz,age,
+        words[job.code-3],words[job.code-2],words[job.code-1]);
+}
+
+Instance Evaluate(Birth p,uint page,vec4 time,ParticleFlow flow,vec4 extras)
+{
+    vec3 world=p.positionSize.xyz+p.velocityAngle.xyz*time.z+words[page+1].xyz;
+    world+=DisplayField(flow,time.y);
+    vec4 color=p.color*words[page+3]+words[page+4];
+    vec4 style=words[page+5];
+    vec4 positionSize=vec4(world,p.positionSize.w*style.x);
+    vec2 angleFrame=vec2(p.velocityAngle.w+style.y+extras.x*time.y,style.z);
+    if (job.code!=job.endCode)
+    {
+        vec4 motion=words[page+2];
+        vec3 velocity=p.velocityAngle.xyz*motion.w+motion.xyz+flow.speed;
+        float age=time.y+p.timing.y;
+        float reg[17]=float[17](world.x,world.y,world.z,positionSize.w,
+            color.r,color.g,color.b,color.a,angleFrame.x,angleFrame.y,
+            velocity.x,velocity.y,velocity.z,age,p.timing.x,age/p.timing.x,p.timing.z);
+        RunParticleProgram(job.code,job.endCode,reg,extras);
+        positionSize=vec4(reg[0],reg[1],reg[2],reg[3]);
+        color=vec4(reg[4],reg[5],reg[6],reg[7]);
+        angleFrame=vec2(reg[8],reg[9]);
+    }
+    return Instance(positionSize,vec4(color.rgb,color.a*time.w),vec4(angleFrame,0,0));
+}
+
+void main()
+{
+    uint i=LoadParticleGroup();
+    if (i>=job.count) return;
+    if (i==0) WriteDraws(job.count);
+    uint lo=0,hi=job.pages;
+    while (lo+1<hi)
+    {
+        uint mid=(hi+lo)/2;
+        if (uint(words[job.pageStart+6*mid].x)>i) hi=mid;
+        else lo=mid;
+    }
+    uint page=job.pageStart+lo*6;
+    vec4 time=words[page];
+    // Logical order stays stable while the frame slot recycles expired page ranges.
+    uint encoded=floatBitsToUint(words[page+1].w);
+    uint start=(encoded&0x7fffffffu)*4u,local=i-uint(time.x);
+    uint address=start+4u*local;
+    Birth p=Birth(birthWords[address],birthWords[address+1u],birthWords[address+2u],birthWords[address+3u]);
+    uint dest=job.source+i;
+    if (time.y>=p.timing.w)
+    {
+        surfaces[dest]=Instance(vec4(0),vec4(0),vec4(0,0,0,-1));
+        return;
+    }
+    vec4 extras=vec4(0);
+    if ((encoded&0x80000000u)!=0u)
+    {
+        uint end=lo+1u<job.pages ? uint(words[page+6u].x) : job.count;
+        extras=birthWords[start+4u*(end-uint(time.x))+local];
+    }
+    ParticleFlow saved=ParticleFlow(vec3(0),vec3(0),0);
+    ParticleFlow flow=saved;
+    float field=words[page+5].w;
+    if (field!=0.f)
+    {
+        // Descending per-page ranges from the end of the device-local buffer.
+        // A negative end marks a new page, relocated allocation or invalid frame.
+        uint state=uint(surfaces.length())-uint(abs(field))+i-uint(time.x);
+        if (field>0.f)
+        {
+            Instance old=surfaces[state];
+            saved=ParticleFlow(old.positionSize.xyz,old.color.xyz,old.positionSize.w);
+        }
+        flow=FieldAt(saved,p,time.y);
+        surfaces[state].positionSize=vec4(flow.offset,flow.steps);
+        surfaces[state].color=vec4(flow.speed,0);
+    }
+    Instance current=Evaluate(p,page,time,flow,extras);
+    // Evaluate custom displacement first. Reuse the death flag and the
+    // existing stable compact/sort pass, with no CPU readback or extra buffer.
+    if (job.radiusScale>0.0)
+    {
+        float radius=abs(current.positionSize.w)*job.radiusScale+.001;
+        vec4 center=vec4(current.positionSize.xyz,1.0);
+        for (int plane=0;plane<6;++plane)
+            if (dot(words[plane],center)<-radius)
+            {
+                // 仅剔除相机绘制。灯光仍能读取完整世界位置、覆盖率和帧号。
+                current.angleFramePadding.w=-1;
+                surfaces[dest]=current;
+                return;
+            }
+    }
+    surfaces[dest]=current;
+    if (job.span!=0u)
+    {
+        uint oldPage=page+6u*job.pages;
+        vec4 previousTime=words[oldPage];
+        bool valid=previousTime.x>=0.0 && previousTime.y<p.timing.w;
+        Instance previous=current;
+        if (valid)
+        {
+            if (field!=0.f) saved=FieldAt(saved,p,previousTime.y);
+            previous=Evaluate(p,oldPage,previousTime,saved,extras);
+        }
+        bool unstable=any(notEqual(previous.color,current.color)) ||
+            previous.angleFramePadding.y!=current.angleFramePadding.y;
+        uint base=job.span+6u*i;
+        for (uint j=0u;j<4u;++j) storage[base+j]=floatBitsToUint(previous.positionSize[j]);
+        storage[base+4u]=floatBitsToUint(previous.angleFramePadding.x);
+        storage[base+5u]=valid ? (unstable ? 5u : 1u) : 0u;
+    }
+}

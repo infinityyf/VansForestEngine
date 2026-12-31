@@ -19,6 +19,7 @@ struct TransparencyPackedLayout
     uint mediaOffset;
     uint queryOffset;
     uint suffixOffset;
+    uint end;
 };
 
 bool TransparencyReservePackedWords(inout uint cursor, uint end, uint count, uint stride, out uint offset)
@@ -32,7 +33,7 @@ bool TransparencyReservePackedWords(inout uint cursor, uint end, uint count, uin
 bool TransparencyPlanPackedLayout(uvec3 demand, VansTransparencyMeasuredWindowParamsGPU window,
     out TransparencyPackedLayout packedLayout)
 {
-    packedLayout = TransparencyPackedLayout(0u, 0u, 0u, 0u, 0u);
+    packedLayout = TransparencyPackedLayout(0u, 0u, 0u, 0u, 0u, 0u);
     const uint tilePixels = VANS_TRANSPARENCY_TILE_SIZE * VANS_TRANSPARENCY_TILE_SIZE;
     if (demand.x > window.tileCount || demand.x > 0xffffffffu / (tilePixels * VANS_TRANSPARENCY_FRONT_LAYER_COUNT) ||
         demand.y > window.packedRecordCapacity || demand.z > demand.y ||
@@ -55,9 +56,9 @@ bool TransparencyPlanPackedLayout(uvec3 demand, VansTransparencyMeasuredWindowPa
     if (window.packedResidentQueries != 0u &&
         (!TransparencyReservePackedWords(cursor,end,1u,1u,unused) ||
          !TransparencyReservePackedWords(cursor,end,demand.z,VANS_TRANSPARENCY_QUERY_PAYLOAD_WORDS,queryOffset) ||
-         !TransparencyReservePackedWords(cursor,end,pixels,VANS_TRANSPARENCY_SUFFIX_ENTRY_WORDS,suffixOffset)))
+         !TransparencyReservePackedWords(cursor,end,1u+demand.x,1u,suffixOffset)))
         return false;
-    packedLayout = TransparencyPackedLayout(pixels, resolveOffset, mediaOffset, queryOffset, suffixOffset);
+    packedLayout = TransparencyPackedLayout(pixels, resolveOffset, mediaOffset, queryOffset, suffixOffset, cursor);
     return true;
 }
 #endif

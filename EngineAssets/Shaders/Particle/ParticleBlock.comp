@@ -1,0 +1,73 @@
+#version 450
+#extension GL_GOOGLE_include_directive : require
+#define PARTICLE_BLOCK
+#include "ParticleDispatch.glsl"
+
+shared uvec2 keys[128];
+shared uint ranks[128];
+
+void ReportCount(uint count)
+{
+    if (job.blocks==1u) WriteDraws(count);
+    else storage[job.baseCount+gl_WorkGroupID.x]=count;
+}
+
+void main()
+{
+    uint i=LoadParticleGroup(),lane=gl_LocalInvocationID.x;
+    bool alive=i<job.count && surfaces[job.source+i].angleFramePadding.w==0.f;
+    if (job.sorted==0)
+    {
+        ranks[lane]=alive ? 1u : 0u;
+        barrier();
+        for (uint step=1;step<128;step*=2)
+        {
+            uint left=lane>=step ? ranks[lane-step] : 0;
+            barrier();
+            ranks[lane]+=left;
+            barrier();
+        }
+        if (lane==127) ReportCount(ranks[127]);
+        if (alive)
+        {
+            if (job.blocks==1u) PublishInstance(i,ranks[lane]-1u);
+            else storage[job.inputKeys+i]=ranks[lane]-1u;
+        }
+        return;
+    }
+    uint key=0xffffffffu;
+    if (alive)
+    {
+        float z=dot(job.depth,vec4(surfaces[job.source+i].positionSize.xyz,1));
+        if (isnan(z) || isinf(z) || z==0.f) z=0.f;
+        uint bits=floatBitsToUint(z);
+        key=z<0.f ? ~bits : bits^0x80000000u;
+    }
+    // The second key is stable birth order, including ties across pages.
+    keys[lane]=uvec2(key,i);
+    barrier();
+    // All lanes beyond the next power of two already hold invalid keys.
+    for (uint size=2;size<=128 && size/2<job.count;size*=2)
+        for (uint step=size/2;step>0;step/=2)
+        {
+            uvec2 a=keys[lane],b=keys[lane^step];
+            bool ascending=(lane&size)==0;
+            bool takeLow=((lane&step)==0)==ascending;
+            barrier();
+            keys[lane]=Before(a,b)==takeLow ? a : b;
+            barrier();
+        }
+    // Invalid keys are at the end. One boundary lane reports the count,
+    // including empty and partial blocks, without a second prefix scan.
+    if (keys[lane].x==0xffffffffu)
+    {
+        if (lane==0 || keys[lane-1].x!=0xffffffffu)
+            ReportCount(lane);
+    }
+    else
+    {
+        if (lane==127) ReportCount(128u);
+        if (job.blocks==1u) PublishInstance(keys[lane].y,lane);
+    }
+    if (i<job.count) WriteKey(job.inputKeys,i,keys[lane]);
+}

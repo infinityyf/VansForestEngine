@@ -28,7 +28,7 @@ void main()
         uvec2 tile = uvec2(pixel) / VANS_TRANSPARENCY_TILE_SIZE;
         uint page = transparencyMetadata[VANS_TRANSPARENCY_METADATA_HEADER_WORDS + tile.y * transparencyFrame.tileColumns + tile.x];
         // Overflow glass uses background depth and motion. Bias the upscaler toward this frame.
-        if (page == VANS_TRANSPARENCY_OVERFLOW_PAGE) imageStore(outputReactive,pixel,vec4(1.0));
+        if (page == VANS_TRANSPARENCY_OVERFLOW_PAGE || TransparencyCompactPage(page)) imageStore(outputReactive,pixel,vec4(1.0));
         return;
     }
     uint pixels=transparencyFrame.frontKeyCapacity/VANS_TRANSPARENCY_FRONT_LAYER_COUNT;

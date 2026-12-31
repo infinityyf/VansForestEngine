@@ -1,7 +1,6 @@
 #ifndef VANS_WEATHER_WIND_GLSL
 #define VANS_WEATHER_WIND_GLSL
-// Shared spatial phase travels downwind. Consumer response parameters are
-// independent of the environment's metres/second value.
+// Smooth local oscillators for branch and leaf response.
 float WindWave(float x)
 {
     float q = abs(2.0 * fract(x + 0.5) - 1.0);
@@ -13,16 +12,28 @@ float WindOscillation(float t, float phase)
     float b = WindWave(0.689*t + 0.413*phase + 0.37);
     return (a + 0.4*a*b) / 1.4;
 }
-float WindSpatialPhase(vec3 p, vec3 direction, float time)
+// Packed by VansWindSample::HorizontalHarmonics once for all vegetation.
+struct WindHarmonics
 {
-    return dot(p, direction) * 0.25 - time * 0.18;
-}
-vec3 WindGrassForce(vec3 p, vec3 direction, float speed, float time)
+    float offset[6];
+    float gain[6];
+    float inverseLength;
+};
+// Split the existing harmonics by wavelength, without sampling the field twice.
+// The constant wave-vector test disappears during compilation.
+vec2 WindGustXZ(vec3 root, WindHarmonics field, out vec2 broad)
 {
-    float phase = WindSpatialPhase(p, direction, time);
-    float wave = WindOscillation(time * 0.13, phase);
-    float detail = WindOscillation(time * 0.43, phase * 1.71);
-    vec3 side = vec3(-direction.z, 0.0, direction.x);
-    return speed * (direction * (0.65 + 0.25*wave) + side * (0.1*detail));
+    broad = vec2(0.);
+    if (field.inverseLength == 0.) return vec2(0.);
+    vec3 q = root * field.inverseLength;
+    vec2 gust = vec2(0.);
+#define VANS_WIND_MODE(i,kx,ky,kz,ax,ay,az,phase) \
+    { const vec3 k = vec3(kx,ky,kz); \
+      vec2 wave = vec2(ax,az) * (field.gain[i] * sin(6.28318530718 * (dot(q,k) + field.offset[i]))); \
+      gust += wave; \
+      if (dot(k,k) < 2.) broad += wave; }
+#include "WindModes.glsl"
+#undef VANS_WIND_MODE
+    return gust;
 }
 #endif

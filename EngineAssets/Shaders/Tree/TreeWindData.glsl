@@ -19,6 +19,8 @@ struct TreeWindBone
     vec4 traits;
     ivec4 hierarchy;
 };
+// Each resident slot stores the horizontal root velocity for both temporal samples.
+struct TreeWindOwner {uint instance;uint frame;float age;float previousAge;vec4 velocity;};
 struct TreeWindState {vec4 angle;vec4 velocity;mat4 model;};
 struct TreeWindPose {mat4 current;mat4 previous;};
 mat3 TreeWindRotation(vec3 axis,float angle)

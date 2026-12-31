@@ -14,8 +14,6 @@ void main()
 {
     vec4 surface = EvaluateCustomTransparentSurface();
     uint token = uint(VansGetDrawData().passUser0) + uint(gl_PrimitiveID);
-    TransparencyRecordFragment(gl_FragCoord.z, token, VANS_TRANSPARENCY_KIND_SURFACE, 0u,
-        TransparencyTransport(surface.rgb * surface.a, vec3(1.0 - surface.a)),
-        surface.a, surface.a, TransparencyMotionFromClips(motion_current_clip,motion_previous_clip,vec2(1.0,0.0)),
+    TransparencyRecordAlpha(token,surface,TransparencyMotionFromClips(motion_current_clip,motion_previous_clip,vec2(1.0,0.0)),
         length(position_world-cameraPosition.xyz),TransparencyMotionPolicyFromClips(motion_current_clip,motion_previous_clip,vec2(1.0,0.0)));
 }

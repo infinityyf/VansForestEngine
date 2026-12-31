@@ -1,5 +1,8 @@
 #include "../Common/Common.glsl"
 #include "LightCapacity.h"
+#ifdef VANS_SMOKE_RECEIVER
+#include "../Smoke/SmokeShadow.glsl"
+#endif
 #include "PunctualShadowOwner.h"
 #include "PunctualShadowReceiver.glsl"
 #define PUNCTUAL_SHADOW_ATLAS_COUNT        2u
@@ -502,14 +505,22 @@ float SamplePointShadowMapBRDF(vec3 position_world, vec3 normalWS, vec3 lightDir
 {
     uint metaIndex = uPointLights[lightIndex].shadowMetaIndex;
     int quality = GetPunctualShadowQuality(metaIndex);
-    return SamplePunctualShadowAtlas(position_world, normalWS, lightDirectionWS, shadowMap, 0u, lightIndex, quality);
+    float visibility = SamplePunctualShadowAtlas(position_world, normalWS, lightDirectionWS, shadowMap, 0u, lightIndex, quality);
+#ifdef VANS_SMOKE_RECEIVER
+    visibility *= SmokeLocalVisibility(position_world,0u,lightIndex);
+#endif
+    return visibility;
 }
 
 float SampleSpotShadowMapBRDF(vec3 position_world, vec3 normalWS, vec3 lightDirectionWS, sampler2DShadow shadowMap[PUNCTUAL_SHADOW_ATLAS_COUNT], int lightIndex)
 {
     uint metaIndex = uSpotLights[lightIndex].shadowMetaIndex;
     int quality = GetPunctualShadowQuality(metaIndex);
-    return SamplePunctualShadowAtlas(position_world, normalWS, lightDirectionWS, shadowMap, 1u, lightIndex, quality);
+    float visibility = SamplePunctualShadowAtlas(position_world, normalWS, lightDirectionWS, shadowMap, 1u, lightIndex, quality);
+#ifdef VANS_SMOKE_RECEIVER
+    visibility *= SmokeLocalVisibility(position_world,1u,lightIndex);
+#endif
+    return visibility;
 }
 
 // RectLight uses the same metadata/view indirection as point and spot lights.

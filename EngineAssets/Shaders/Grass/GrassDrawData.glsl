@@ -16,5 +16,7 @@ layout(push_constant) uniform GrassDrawPC
     uint instanceCount;
     float indirectDiffuseStrength;
     uint visibleOffset;
+    float rootAoStrength;
+    float rootAoFalloff;
 } pc;
 #endif

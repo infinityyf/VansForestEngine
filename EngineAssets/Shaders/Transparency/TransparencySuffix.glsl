@@ -98,24 +98,4 @@ void TransparencyInsertSuffix(uvec2 pixel,uvec2 key,vec3 color,TransparencyTrans
     else transparencyMetadata[transparencyFrame.suffixOffsetWords+previous*VANS_TRANSPARENCY_SUFFIX_ENTRY_WORDS+5u]=entry;
     transparencyMetadata[address+1u]=range.count+1u;
 }
-// 完整驻留只保存一份背景，不分配链表头，不将背景冒充表面。
-void TransparencyStoreResidentBackground(uvec2 pixel,vec3 background)
-{
-    uint dense=TransparencyDensePixel(pixel, transparencyFrame);
-    if(dense>=transparencyFrame.suffixEntryCount)return;
-    uint offset=transparencyFrame.suffixOffsetWords+dense*VANS_TRANSPARENCY_SUFFIX_ENTRY_WORDS;
-    transparencyMetadata[offset]=VANS_TRANSPARENCY_EMPTY_KEY;transparencyMetadata[offset+1u]=VANS_TRANSPARENCY_EMPTY_KEY;
-    uvec3 bits=floatBitsToUint(background);
-    for(uint c=0u;c<3u;++c)transparencyMetadata[offset+2u+c]=bits[c];
-    transparencyMetadata[offset+5u]=VANS_TRANSPARENCY_EMPTY_KEY;
-}
-bool TransparencyReadResidentBackground(uvec2 pixel,out vec3 background)
-{
-    background=vec3(0.0);uint dense=TransparencyDensePixel(pixel, transparencyFrame);
-    if(dense>=transparencyFrame.suffixEntryCount)return false;
-    uint offset=transparencyFrame.suffixOffsetWords+dense*VANS_TRANSPARENCY_SUFFIX_ENTRY_WORDS;
-    if(any(notEqual(uvec2(transparencyMetadata[offset],transparencyMetadata[offset+1u]),uvec2(VANS_TRANSPARENCY_EMPTY_KEY))))return false;
-    background=uintBitsToFloat(uvec3(transparencyMetadata[offset+2u],transparencyMetadata[offset+3u],transparencyMetadata[offset+4u]));
-    return !any(isnan(background)) && !any(isinf(background));
-}
 #endif

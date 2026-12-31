@@ -19,7 +19,7 @@ layout(std430,set=3,binding=1) readonly buffer TreeVisibleIndices {uint visibleI
 layout(push_constant) uniform TreeDrawPC {
     int materialIndex,objectIndex;uint visibleOffset,alphaTestEnabled,windBoneCount;
     float windFullDistance,windExitDistance,windWarmupSeconds;
-    vec4 windDirectionSpeed,previousWindDirectionSpeed,windPhase,previousWindPhase;
+    vec4 windPhase,previousWindPhase;
     vec4 billboardAnchorRadius,billboardLayout;
 } pc;
 vec4 PlanePosition(mat4 model,vec3 camera,uint tile) {
