@@ -1,6 +1,11 @@
 #define VK_NO_PROTOTYPES
+#include "MaterialTestSurface.h"
+#include "../EngineCore/AssetCore/VansBuiltInAssetCatalog.h"
+#include "../EngineCore/AssetCore/Storage/VansMaterialAuthoringAssetStorage.h"
+#include "../EngineCore/AssetCore/Serialization/VansSerializedValueAccess.h"
 #include "../Graphics/Vulkan/VansVKFunctions.h"
 #include "../EngineCore/RenderCore/GICore/VansGIWorld.h"
+#include "../EngineCore/RenderCore/GICore/VansGIProbeWork.h"
 #include "../EngineCore/RenderCore/GICore/VansGIProbeDispatchParameters.h"
 #include "../EngineCore/RenderCore/VansScene.h"
 #include "../EngineCore/RenderCore/VansMaterial.h"
@@ -62,25 +67,27 @@ namespace
     // 复用生产 Profiler 拆解捕获提交成本；不向捕获实现添加测试回调。
     struct CaptureProfile
     {
-        inline static uint64_t lastFrame=Vans::VansProfiler::INVALID_FRAME_INDEX;
-        bool active=true;
-        CaptureProfile(){Vans::VansProfiler::Get().BeginFrame();}
-        ~CaptureProfile(){if(active)Vans::VansProfiler::Get().EndFrame();}
-        void Finish(Json& report)
+        CaptureProfile(Json& report, size_t& submissions)
         {
-            auto& profiler=Vans::VansProfiler::Get();profiler.EndFrame();active=false;
-            const auto& frame=profiler.GetLatestGpuTimeline();Json stages=Json::object();
-            if(frame.mainWorkUs<=0 || frame.frameIndex==lastFrame)return;
-            lastFrame=frame.frameIndex;
-            Check(!frame.overflow && frame.droppedCpuEvents==0,"Capture profiling lost CPU events");
+            auto& profiler=Vans::VansProfiler::Get();
+            profiler.BeginFrame();
+            // CPU 事件在下一帧开始时入库。逐帧取走，避免长时间 Debug 烘焙淘汰早期提交。
+            const auto current=profiler.GetActiveFrameIndex();
+            if (!current) return;
+            const auto& frame=profiler.GetTimeline();
+            Check(frame.frameIndex+1==current && !frame.overflow && frame.droppedCpuEvents==0,
+                "Capture profiling lost a frame or CPU events");
+            Json stages=Json::object();
             for(uint32_t i=0;i<frame.eventCount;++i)
             {
                 const auto& event=frame.events[i];const std::string name=event.name;
-                if(name.rfind("GIWorld.Capture.",0)==0)
-                    stages[name]=stages.value(name,0.0)+(event.endUs-event.startUs)/1000.0;
+                if(name.rfind("GIWorld.Capture.",0)!=0)continue;
+                if(name=="GIWorld.Capture.Submit")++submissions;
+                stages[name]=stages.value(name,0.0)+(event.endUs-event.startUs)/1000.0;
             }
             if(!stages.empty())report["captureSetupMilliseconds"].push_back({{"frameIndex",frame.frameIndex},{"stages",std::move(stages)}});
         }
+        ~CaptureProfile(){Vans::VansProfiler::Get().EndFrame();}
     };
     class EnqueueObserver
     {
@@ -133,7 +140,7 @@ namespace
             VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)&&readback.buffer.PersistentMap(),"Query readback allocation failed");
         VansComputeShader shader;shader.SetName("GIWorldForestQuery");shader.SetArtifactRoot(std::filesystem::current_path()/"Library/Artifacts/Shaders");
         Check(shader.InitShader(device.GetLogicDevice(),"Source/Tests/Shaders",{{VK_SHADER_STAGE_COMPUTE_BIT,"GIWorldLodBoundary.comp"}}),"Forest query shader failed");
-        VansPipelineProgramDesc desc{};desc.kind=VansPipelineProgramKind::Compute;desc.pushConstantSize=32;
+        VansPipelineProgramDesc desc{};desc.kind=Vans::VansShaderProgramKind::Compute;desc.pushConstantSize=32;
         shader.SetPipelineProgramDesc(desc);shader.SetPushConstant(32);
         auto& command=device.GetImmediateGraphicsCommandBuffer();
         Check(command.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT),"Query recording failed");
@@ -171,13 +178,34 @@ namespace
         Check(error<=1e-5f,"Incremental field differs from fresh initialization");
         return {{"maxAbsoluteError",error},{"surfaceRays",surfaces},{"attenuatedRays",transmitted},{"rays",actual.size()/3}};
     }
+    // 并发修改几何时，已发布的旧页会先被撤回。仅允许失效页返回明确的缺页反馈，
+    // 仍可查询的结果和材质不得包含提交失败的候选值。稳定后再全量对比重建结果。
+    Json CheckWithdrawnPages(const std::vector<glm::vec4>& current,const std::vector<glm::vec4>& previous)
+    {
+        Check(current.size()==previous.size(),"Query size changed during rollback");
+        size_t withdrawn=0;
+        for (size_t i=0;i<current.size();++i)
+        {
+            const auto& value=current[i];
+            for (unsigned c=0;c<4;++c) Check(std::isfinite(value[c]),"Non-finite query during rollback");
+            if (i%3==2 && current[i-1].z==0.f) continue;
+            if (i%3!=2 && value.z==0.f)
+            {
+                Check(value.w==float(GIProbeVoxelPage),"Unexpected query failure during source invalidation");
+                ++withdrawn;
+            }
+            else Check(value==previous[i],"Failed submission changed a published query");
+        }
+        Check(withdrawn>0,"Expected a pending source invalidation");
+        return {{"queries",current.size()/3*2},{"withdrawn",withdrawn},{"unchanged",current.size()/3*2-withdrawn}};
+    }
     void Run(VansVKDevice& device,const Json& fixture,const std::filesystem::path& output,Json& report)
     {
         auto& profiler=Vans::VansProfiler::Get();profiler.SetCaptureEnabled(true);profiler.RegisterCurrentThread("ForestSource");
         Workers workers;auto& command=device.GetImmediateGraphicsCommandBuffer();
         std::map<std::string,std::unique_ptr<VansTexture>> textures;
         std::map<std::string,std::unique_ptr<VansMesh>> meshes;
-        std::map<std::string,std::unique_ptr<VansPBRMaterial>> materials;
+        std::map<std::string,std::unique_ptr<VansMaterial>> materials;
         auto plant=std::make_shared<Vans::VansPlantTypeAsset>();std::string error;
         Check(Vans::VansPlantTypeAssetStorage::Load(fixture.at("plant").get<std::string>(),*plant,error),error);
         const auto variants=fixture.at("variants").get<std::vector<std::string>>();Check(variants.size()==2,"Fixture requires two variants");
@@ -204,16 +232,35 @@ namespace
             if(mesh->m_IsMultiMesh)for(auto* part:mesh->m_SubMeshes)count(part);else count(mesh.get());
             meshes.emplace(input.at("guid"),std::move(mesh));
         }
-        for(const auto& input:fixture.at("materials"))
+        VansScene scene;
+        // 夹具只指定资产。GI 读取和场景相同的 Lit 参数与基础图，不能另填一组数值。
+        const auto definition = ForestTests::SurfaceDefinition("Lit");
+        for (const auto& input : fixture.at("materials"))
         {
-            auto material=std::make_unique<VansPBRMaterial>();material->m_MaterialType=VansMaterialType::VAN_PBR;material->SetName(input.at("guid"));
-            const auto color=input.at("albedo").get<std::array<float,3>>();material->m_BasePBRParam.m_albedo={color[0],color[1],color[2]};
-            material->m_BasePBRParam.m_metallic=input.at("metallic");material->m_BasePBRParam.m_roughness=input.at("roughness");
-            material->m_AlphaTestEnabled=input.at("alphaTest");material->m_AlphaCutoff=input.at("alphaCutoff");
-            material->m_BaseColorTexture=textures.at(input.at("texture")).get();materials.emplace(input.at("guid"),std::move(material));
+            Vans::VansMaterialAuthoringAsset asset;
+            Check(Vans::VansMaterialAuthoringAssetStorage::Load(input.at("source").get<std::string>(), asset, error), error);
+            auto material = std::make_unique<VansMaterial>();
+            auto& config = material->m_Config;
+            config.shaderGuid = asset.ShaderGuid();
+            Check(asset.guid == input.at("guid") && Vans::VansAssetGuid::TryParse(asset.guid, config.guid) &&
+                config.shaderGuid.ToString() == Vans::VansBuiltInAssetCatalog::LitShader, "Expected the referenced Lit material");
+            config.definition = definition;
+            Vans::VansMaterialValues values;
+            Check(Vans::ResolveMaterialValues(*definition, asset, values, error), error);
+            const auto* base = Vans::FindObjectField(values.textures, "BaseMap");
+            Check(base != nullptr, "GI tree fixture requires a base texture");
+            material->SetName(asset.guid);
+            ForestTests::BindLitGBuffer(*material);
+            material->m_Lit = std::make_unique<VansLitInputs>(*material);
+            material->m_Lit->m_BaseColorTexture = textures.at(Vans::ReadSerializedStringField(*base, "guid")).get();
+            config.values.textures = std::move(values.textures);
+            Check(scene.GetMaterialManager()->ApplyMaterialParameters(*material, values.parameters, error), error);
+            materials.emplace(asset.guid, std::move(material));
         }
         report["loaded"]={{"models",meshes.size()},{"materials",materials.size()},{"textures",textures.size()},{"verticesIncludingDrawLods",vertices},{"trianglesIncludingDrawLods",indices/3}};
-        VansScene scene;for(auto& item:meshes)scene.AddMeshAsset(item.second.get());for(auto& item:materials)scene.AddMaterialAsset(item.second.get());
+        for (auto& item : textures) scene.AddTextureAsset(item.second.get(), item.first);
+        for (auto& item : meshes) scene.AddMeshAsset(item.second.get());
+        for (auto& item : materials) scene.AddMaterialAsset(item.second.get());
         scene.SetVegetationCollection(std::make_unique<VansVegetationCollection>());
         GIWorldSettings settings;settings.enabled=true;settings.voxelSize=.25f;settings.levelCount=5;settings.maxBricks=1024;
         settings.bricksPerFrame=64;settings.coverageDistance=128;settings.maxTraceSteps=256;
@@ -223,7 +270,6 @@ namespace
         report["enqueues"]=Json::array();auto& enqueues=report["enqueues"];
         scene.GetGIVoxelSourceManager().Bind([&](GIVoxelSourceChanges changes)
         {
-            CaptureProfile profile;
             const auto start=Clock::now();EnqueueObserver observer;
             const size_t updated=changes.updated.size(),removed=changes.removed.size();
             const bool accepted=world.QueueSourceChanges(std::move(changes));
@@ -232,7 +278,7 @@ namespace
                 {"shaderModules",observer.shaderModules},{"accepted",accepted}});
             Check(accepted&&observer.waits==0&&observer.idles==0,"Forest capture blocked or rejected incrementality");
             Check(observer.shaderModules==0,"Source enqueue rebuilt its prepared shader");
-            profile.Finish(report);return accepted;
+            return accepted;
         });
         struct SourceBinding
         {
@@ -240,9 +286,10 @@ namespace
             ~SourceBinding(){scene.GetGIVoxelSourceManager().Clear();}
         } binding{scene};
         auto checkpoint=[&](){return VansVKMemoryAllocator::Get().QueryMemorySnapshot().allocationBytes;};
+        size_t profiledSubmissions=0;
         auto pump=[&](VansGIWorld& field,Json& metrics)
         {
-            CaptureProfile profile;
+            CaptureProfile profile(report,profiledSubmissions);
             if(metrics.is_null())metrics=Json::object();
             auto start=Clock::now();field.PrepareUpdates();metrics["maximumPrepareMs"]=std::max(metrics.value("maximumPrepareMs",0.0),Milliseconds(start));
             Check(command.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT),"World recording failed");
@@ -256,7 +303,6 @@ namespace
             metrics["uploadedBricks"]=metrics.value("uploadedBricks",uint64_t(0))+work.uploadedBricks;
             metrics["uploadBytes"]=metrics.value("uploadBytes",uint64_t(0))+work.UploadBytes();Submit(device,command);
             metrics["observedAllocationPeakBytes"]=std::max(metrics.value("observedAllocationPeakBytes",uint64_t(0)),checkpoint());
-            profile.Finish(report);
         };
         auto drain=[&](VansGIWorld& field,Json& metrics)
         {
@@ -265,7 +311,10 @@ namespace
             {
                 pump(field,metrics);++frames;
                 Check(!field.SourcesDirty(),"Forest source update requested an unexpected full rebuild");
-                if(!metrics.contains("firstPublicationMs")&&field.QueryPublication().sequence!=sequence)
+                // 移除旧页会先发布无效区，不代表新模板已可见。任何新砖上传都必须等整批就绪。
+                if (field.QueryPublication().sequence!=sequence && !metrics.contains("firstQueryChangeMs"))
+                    metrics["firstQueryChangeMs"]=Milliseconds(start);
+                if (!metrics.contains("firstPublicationMs") && metrics.value("uploadedBricks",uint64_t(0))!=0)
                 {
                     Check(field.CpuWorkStats().templateBakes>=metrics.value("requiredBakesAtPublication",uint64_t(0)),
                         "A source batch published before all required templates were prepared");
@@ -278,6 +327,8 @@ namespace
         };
         auto apply=[&](std::vector<std::pair<uint32_t,float>> trees,std::shared_ptr<const Vans::VansPlantTypeAsset> definition)
         {
+            // 同一调用栈继承最外层逻辑帧，需在植被更新进入分析作用域之前建立帧。
+            CaptureProfile profile(report,profiledSubmissions);
             Vans::VansPcgBatchUpdate update;update.region="forest-contract";update.layer="trees";update.replaceAll=true;update.cellSize=16;
             for(size_t i=0;i<trees.size();++i)
             {
@@ -286,7 +337,12 @@ namespace
                 Vans::VansPcgPoint point;point.id=i+1;point.position={trees[i].second,0,0};point.scale={1,1,1};point.rotation={0,0,0,1};batch->points.Reset({point});
                 update.batches.emplace(batch->key,batch);
             }
-            const auto start=Clock::now();Check(scene.GetVegetationCollection()->Apply(scene,device,update,error),error);return Milliseconds(start);
+            const auto start=Clock::now();
+            auto& vegetation=*scene.GetVegetationCollection();
+            Check(vegetation.Apply(scene,device,update,error),error);
+            // 运行时由相机驻留更新提交近景 GI。相机覆盖所有编辑位置，远景树冠不参与这个对照。
+            Check(vegetation.UpdateResidency(scene,device,{18,0,0},glm::mat4(1.f),0,error),error);
+            return Milliseconds(start);
         };
         auto verify=[&](const std::string& name)
         {
@@ -309,41 +365,59 @@ namespace
         {
             const std::string name=phase?"replace":"add";auto& metrics=report["stages"][name];
             const auto previous=Query(device,world);
-            metrics["baselineAllocationBytes"]=checkpoint();metrics["applyMilliseconds"]=apply({{phase,0},{0,36}},plant);
+            metrics["baselineAllocationBytes"]=checkpoint();metrics["applyMilliseconds"]=apply({{phase,0.f},{0,36.f}},plant);
             metrics["afterApplyAllocationBytes"]=checkpoint();Check(Query(device,world)==previous,"Unpublished edit changed old field");
             drain(world,metrics);verify(name);
         }
         auto& edits=report["stages"]["continuous"];edits=Json::object();
-        for(uint32_t i=1;i<=12;++i){edits["applyMilliseconds"]=edits.value("applyMilliseconds",0.0)+apply({{1,float(i)},{0,36}},plant);pump(world,edits);std::this_thread::sleep_for(std::chrono::milliseconds(16));}
+        for(uint32_t i=1;i<=12;++i){edits["applyMilliseconds"]=edits.value("applyMilliseconds",0.0)+apply({{1,float(i)},{0,36.f}},plant);pump(world,edits);std::this_thread::sleep_for(std::chrono::milliseconds(16));}
         drain(world,edits);const auto latest=verify("continuous");
         auto clone=std::make_shared<Vans::VansPlantTypeAsset>(*plant);
         auto& multi=report["stages"]["multi-template"];
-        multi["requiredBakesAtPublication"]=4;multi["applyMilliseconds"]=apply({{1,24},{0,48}},clone);
+        // 真实近景代理已大幅缩减。仅为拆批和失败注入在内存中重复代理几何，保留材质、贴图与原始绘制 LOD。
+        // 两个模板各自须能放进 80 MiB，合起来须强制分两批，由提交数和峰值断言验证。
+        for (size_t i=0; i<variants.size(); ++i)
+        {
+            auto selected=std::find_if(clone->variants.begin(),clone->variants.end(),
+                [&](const auto& v){ return v.id==variants[i]; });
+            Check(selected!=clone->variants.end(),"Missing forest stress variant");
+            auto& parts=selected->giProxy.levels.at(0).parts;
+            const auto prototype=parts;
+            const size_t copies=i==0?6:14;
+            for (size_t c=1;c<copies;++c) parts.insert(parts.end(),prototype.begin(),prototype.end());
+            multi["proxyCopies"][variants[i]]=copies;
+        }
+        multi["requiredBakesAtPublication"]=4;multi["applyMilliseconds"]=apply({{1,24.f},{0,48.f}},clone);
         Check(Query(device,world)==latest,"Queued multi-template update changed the published field");
-        drain(world,multi);const auto multiLatest=verify("multi-template");
+        drain(world,multi);
+        Check(multi.contains("firstPublicationMs"),"The two-template scene never uploaded its new pages");
+        const auto multiLatest=verify("multi-template");
         Check(world.CpuWorkStats().captureSubmissions==4&&world.CpuWorkStats().captureDecodes==4,
             "The large two-template source update was not split into bounded submissions");
         auto cancelledClone=std::make_shared<Vans::VansPlantTypeAsset>(*plant);const auto beforeCancel=world.CpuWorkStats();
         auto& cancel=report["stages"]["cancel"];
-        const auto clonedApply=apply({{1,24},{0,48}},cancelledClone);
-        cancel["applyMilliseconds"]=clonedApply+apply({{1,24},{0,48}},clone);drain(world,cancel);
+        const auto clonedApply=apply({{1,24.f},{0,48.f}},cancelledClone);
+        cancel["applyMilliseconds"]=clonedApply+apply({{1,24.f},{0,48.f}},clone);drain(world,cancel);
         Check(world.CpuWorkStats().captureDecodes==beforeCancel.captureDecodes&&world.CpuWorkStats().templateBakes==beforeCancel.templateBakes,"Cancelled forest batch was decoded or baked");
         Compare(Query(device,world),multiLatest);verify("cancel");
         auto& removed=report["stages"]["remove"];removed["applyMilliseconds"]=apply({},plant);drain(world,removed);Compare(Query(device,world),empty);
         const auto cpu=world.CpuWorkStats();Check(cpu.templateBakes==4&&cpu.captureDecodes==4&&cpu.submissionThreadTemplateBakes==0&&cpu.submissionThreadCaptureDecodes==0,"Forest template work was duplicated or ran inline");
-        Check(report["captureSetupMilliseconds"].size()==cpu.captureSubmissions,"Capture setup profiling missed or repeated a submission");
+        { CaptureProfile flush(report,profiledSubmissions); }
+        Check(profiledSubmissions==cpu.captureSubmissions,"Capture setup profiling missed or repeated a submission");
         Check(cpu.peakCaptureInputBytes<=80u*1024u*1024u,"Active capture inputs exceeded the fixed budget");
         report["cpuWork"]={{"templateBakes",cpu.templateBakes},{"captureDecodes",cpu.captureDecodes},{"bakeMilliseconds",cpu.templateBakeMilliseconds},
             {"decodeMilliseconds",cpu.captureDecodeMilliseconds},{"captureSubmissions",cpu.captureSubmissions},{"peakCaptureInputBytes",cpu.peakCaptureInputBytes}};
         report["worldBufferCapacityBytes"]=bytes;report["fixedResources"]=true;
         // 两个真实模板超过单批预算，拒绝第二批，验证已经烘焙的第一候选也一并撤回。
         auto& rollbackSetup=report["stages"]["coverage-rollback-setup"];
-        apply({{1,24},{0,48},{0,-12}},clone);drain(world,rollbackSetup);
+        apply({{1,24.f},{0,48.f},{0,-12.f}},clone);drain(world,rollbackSetup);
         const auto originalMaterials=scene.GetMaterialManager()->GetGIVoxelMaterialInputs();
         std::vector<std::shared_ptr<const VansTextureReference>> bindings;
         for(const auto& item:*originalMaterials)bindings.push_back(item.second.baseColorTexture);
-        Check(bindings.size()==3 && std::set<std::shared_ptr<const VansTextureReference>>(bindings.begin(),bindings.end()).size()==3,
-            "Coverage rollback fixture requires three distinct existing texture bindings");
+        Check(bindings.size()==materials.size() && bindings.size()>=3 &&
+              std::find(bindings.begin(),bindings.end(),nullptr)==bindings.end() &&
+              std::set<std::shared_ptr<const VansTextureReference>>(bindings.begin(),bindings.end()).size()==bindings.size(),
+            "Coverage rollback fixture requires distinct existing texture bindings for all materials");
         const auto changedBindings=[&](uint32_t shift)
         {
             auto input=std::make_shared<VansGIVoxelMaterialInputs>(*originalMaterials);size_t index=0;
@@ -359,7 +433,7 @@ namespace
             world.ApplyMaterials(changedBindings(edit+1));pump(world,metrics);
             Check(world.CpuWorkStats().captureSubmissions==before.captureSubmissions+1,
                 "Coverage rollback fixture did not submit its first batch");
-            if(edit)apply({{1,25},{0,49},{1,8}},clone);
+            if(edit)apply({{1,25.f},{0,49.f},{1,8.f}},clone);
             uint32_t rejected=0;const auto start=Clock::now();
             while(!rejected)
             {
@@ -376,7 +450,9 @@ namespace
             }
             Check(rejected==1 && world.CpuWorkStats().templateBakes==before.templateBakes+1,
                 "Coverage rollback did not exercise a previously baked candidate");
-            Compare(Query(device,world),previous);drain(world,metrics);
+            if(edit)metrics["invalidation"]=CheckWithdrawnPages(Query(device,world),previous);
+            else Compare(Query(device,world),previous);
+            drain(world,metrics);
             Check(world.SourceTemplateCount()==templateCount && world.CpuWorkStats().captureSubmissions==before.captureSubmissions+1,
                 "Failed coverage accumulated templates or retried without another edit");
             if(!edit)Check(world.QueryPublication().sequence==sequence && world.CpuWorkStats().pagePlanJobs==before.pagePlanJobs,
@@ -409,7 +485,7 @@ namespace
         {
             auto& material=*item.second;
             auto* manager=scene.GetMaterialManager();
-            material.m_BaseColorTexture=retryInput->at(&material).baseColorTexture->Resolve();manager->FlushMaterialPayload(material);
+            material.m_Lit->m_BaseColorTexture=retryInput->at(&material).baseColorTexture->Resolve();manager->FlushMaterialPayload(material);
         }
         world.ApplyMaterials(scene.GetMaterialManager()->GetGIVoxelMaterialInputs());
         drain(world,report["stages"]["coverage-rollback-retry"]);verify("coverage-rollback-retry");
@@ -421,7 +497,7 @@ namespace
             scene.GetGIVoxelSourceManager().Bind([&](GIVoxelSourceChanges changes){return failed.QueueSourceChanges(std::move(changes));});
             SourceBinding failedBinding{scene};
             auto& metrics=report["stages"]["queued-submit-failure"];
-            metrics["applyMilliseconds"]=apply({{1,24},{0,48}},std::make_shared<Vans::VansPlantTypeAsset>(*plant));
+            metrics["applyMilliseconds"]=apply({{1,24.f},{0,48.f}},std::make_shared<Vans::VansPlantTypeAsset>(*clone));
             Check(failed.CpuWorkStats().captureSubmissions==1,"Failure fixture did not submit its first batch");
             const auto start=Clock::now();uint32_t rejected=0;
             while(!failed.SourcesDirty())
@@ -441,8 +517,9 @@ namespace
             }
             Check(rejected==1 && failed.CpuWorkStats().captureSubmissions==1 && failed.Descriptor()==failedDescriptor &&
                 failed.QueryPublication().generation==failedGeneration,"Queued failure rebuilt or partially submitted the world");
-            metrics["equivalence"]=Compare(Query(device,failed),previous);metrics["rejectedSubmissions"]=rejected;
-            metrics["sourceRebuildRequested"]=true;metrics["previousFieldRetained"]=true;
+            metrics["invalidation"]=CheckWithdrawnPages(Query(device,failed),previous);
+            metrics["rejectedSubmissions"]=rejected;
+            metrics["sourceRebuildRequested"]=true;
         }
         Check(device.DrainDeferredDeletesAfterDeviceIdle(),"Forest draw resource retirement failed");
     }
@@ -470,7 +547,12 @@ bool TestGIWorldForestSourceGpuContract(const char* fixturePath,const char* outp
         info.messageType=VK_DEBUG_UTILS_MESSAGE_TYPE_GENERAL_BIT_EXT|VK_DEBUG_UTILS_MESSAGE_TYPE_VALIDATION_BIT_EXT;info.pfnUserCallback=Validate;
         Check(create(messenger.instance,&info,nullptr,&messenger.handle)==VK_SUCCESS,"Validation messenger failed");report["validationEnabled"]=true;
 #endif
-        auto& shaders=VansShaderManager::Get();shaders.RegisterComputeShader("GIPointLight","EngineAssets/Shaders/GIPointLight",sizeof(VansGIProbeDispatchParameters));
+        auto& shaders=VansShaderManager::Get();
+        VisitBuiltInShaderPrograms(VansWindowsShaderTarget, VansBuiltInShaderSet::Startup, [&](VansShaderEntry&& entry) {
+            if (entry.name == "GIPointLight" || entry.name.rfind("Tree", 0) == 0)
+                shaders.RegisterShader(std::move(entry));
+        });
+        ForestTests::RegisterLitProgram(VansGraphics::VansPass::GBUFFER);
         Check(shaders.LoadAll(std::filesystem::current_path().generic_string()+"/",std::filesystem::current_path()/"Library/Artifacts/Shaders",device->GetLogicDevice()),"GI shader bootstrap failed");
         Run(*device,fixture,output,report);Check(validationErrors==0,"Forest source validation errors");
         if(messenger.handle){messenger.destroy(messenger.instance,messenger.handle,nullptr);messenger.handle=VK_NULL_HANDLE;}

@@ -1,3 +1,4 @@
+#include "../../AssetCore/VansBuiltInAssetCatalog.h"
 #include "EngineAPIImpl.h"
 #include "AnimationAuthoringBridge.h"
 #include "../../ParticleCore/Authoring/VansParticleAuthoringSchema.h"
@@ -129,8 +130,7 @@ namespace Vans::EditorAPI
 		}
 		snapshot.available = true;
 		snapshot.generation = handle.generation;
-		snapshot.parametersCanonicalJson =
-			Vans::EncodeSerializedValueJson<nlohmann::ordered_json>(asset->parameters).dump();
+		snapshot.definition = asset;
 		return snapshot;
 	}
 
@@ -282,9 +282,7 @@ namespace Vans::EditorAPI
 				[](const auto&, VansAssetGuid guid, auto& source, auto&) {
 					VansMaterialAuthoringAsset asset;
 					asset.guid = guid.ToString();
-					asset.materialType = "cloth";
-					asset.parameters = WriteClothMaterialParameters({});
-					asset.textures = VansSerializedValue::Object({});
+					asset.SetShader(VansBuiltInAssetCatalog::ClothShader);
 					source = WriteMaterialAuthoringAssetRoot(asset);
 					return true;
 				});

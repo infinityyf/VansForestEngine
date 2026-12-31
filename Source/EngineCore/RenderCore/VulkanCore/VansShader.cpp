@@ -1,3 +1,4 @@
+#include "../../AssetCore/VansShaderAuthoringAsset.h"
 #include "../../Util/VansJobSystem.h"
 #include <stdexcept>
 #include "../../../Graphics/Vulkan/VansVKFunctions.h"
@@ -214,10 +215,10 @@ std::string BuildStableUnmanagedProgramId(const std::string& shaderFolder)
 
 bool CompileShaderModuleData(
 	const std::string& shader_folder,
-	VansGraphics::ShaderType shaderType,
+	Vans::VansShaderProgramKind shaderType,
 	const std::map<VkShaderStageFlagBits, std::string>& explicitStageFiles,
 	const std::string& programId,
-	const std::filesystem::path& artifactRoot,
+	const std::filesystem::path& artifactRoot, const std::filesystem::path& definitionPath,
 	std::map<VkShaderStageFlagBits, VansGraphics::ShaderModuleData>& outModuleData,
 	Vans::VansShaderArtifactPrepareResult& outPrepared, bool allowFallback)
 {
@@ -226,12 +227,14 @@ bool CompileShaderModuleData(
 	request.programId = programId.empty() ? shader_folder : programId;
 	request.sourceFolder = shader_folder;
 	request.artifactRoot = artifactRoot;
+    request.definitionPath = definitionPath;
 	const auto resolveStage = [shaderType](const std::string& name)
 	{
 		const auto stage = VansGraphics::ResolveVulkanShaderStage(name);
 		const bool rayTracingStage = (stage & (VK_SHADER_STAGE_ALL_GRAPHICS | VK_SHADER_STAGE_COMPUTE_BIT)) == 0;
-		return rayTracingStage == (shaderType == VansGraphics::ShaderType::RayTracing)
-			? stage : static_cast<VkShaderStageFlagBits>(0);
+		const auto kind = rayTracingStage ? Vans::VansShaderProgramKind::RayTracing :
+			stage == VK_SHADER_STAGE_COMPUTE_BIT ? Vans::VansShaderProgramKind::Compute : Vans::VansShaderProgramKind::Graphics;
+		return kind == shaderType ? stage : static_cast<VkShaderStageFlagBits>(0);
 	};
 	const bool cookedRuntime = Vans::VansShaderArtifactCache::IsCookedOnlyMode();
 	if (!cookedRuntime)
@@ -241,7 +244,9 @@ bool CompileShaderModuleData(
 		files.reserve(explicitStageFiles.size());
 		for (const auto& entry : explicitStageFiles) files.emplace_back(entry.second);
 		std::string error;
-		if (!Vans::VansShaderCompiler::ResolveProgramStages(request.sourceFolder, files, request.stages, error))
+		if (!definitionPath.empty() && files.empty() && shaderType == Vans::VansShaderProgramKind::Compute)
+            request.stages.push_back({"comp", definitionPath, "main"});
+        else if (!Vans::VansShaderCompiler::ResolveProgramStages(request.sourceFolder, files, request.stages, error))
 		{
 			VANS_LOG_ERROR("[ShaderArtifact] " << request.programId << ": " << error);
 			return false;
@@ -262,7 +267,7 @@ bool CompileShaderModuleData(
 	}
 
 	auto& cache = Vans::VansShaderArtifactCache::Get();
-	outPrepared = cookedRuntime ? cache.LoadCooked(request) : cache.Prepare(request, allowFallback);
+	outPrepared = cookedRuntime ? cache.LoadCooked(request) : cache.Prepare(request, allowFallback && definitionPath.empty());
 	for (const std::string& diagnostic : outPrepared.compileResult.diagnostics)
 	{
 		if (outPrepared.success)
@@ -349,12 +354,10 @@ bool VansGraphics::VansShader::InitShader(VkDevice& logic_device, const std::str
 	const std::map<VkShaderStageFlagBits, std::string>& stageFiles, Vans::VansShaderArtifactSelection* deferredArtifact)
 {
 	m_ShaderFolder = shader_folder;
-	m_ShaderType = ShaderType::Normal;
 	m_ExplicitStageFiles = stageFiles;
 	m_PipelineProgramDesc.name = m_PipelineProgramDesc.name.empty()
 		? BuildStableUnmanagedProgramId(shader_folder) : m_PipelineProgramDesc.name;
 	m_PipelineProgramDesc.shaderPath = shader_folder;
-	m_PipelineProgramDesc.kind = VansPipelineProgramKind::Graphics;
 	m_PipelineProgramDesc.stages = VansPipelineDescriptorBuilder::BuildStageFiles(
 		shader_folder,
 		m_PipelineProgramDesc.kind,
@@ -365,8 +368,8 @@ bool VansGraphics::VansShader::InitShader(VkDevice& logic_device, const std::str
 	std::map<VkShaderStageFlagBits, ShaderModuleData> moduleData;
 	Vans::VansShaderArtifactPrepareResult prepared;
 	bool result = CompileShaderModuleData(
-		m_ShaderFolder, m_ShaderType, m_ExplicitStageFiles,
-		m_PipelineProgramDesc.name, m_ArtifactRoot, moduleData, prepared, deferredArtifact == nullptr);
+		m_ShaderFolder, m_PipelineProgramDesc.kind, m_ExplicitStageFiles,
+		m_PipelineProgramDesc.name, m_ArtifactRoot, m_DefinitionPath, moduleData, prepared, deferredArtifact == nullptr);
 	if (!result)
 	{
 		VANS_LOG_ERROR("shader translation failed");
@@ -398,10 +401,13 @@ bool VansGraphics::VansShader::InitShader(VkDevice& logic_device, const std::str
 	return true;
 }
 
-bool VansGraphics::VansShader::ReplaceShaderModulesFromSPIRV(
-	const std::map<VkShaderStageFlagBits, std::vector<std::uint32_t>>& stageSpirv,
-	bool preserveMaterialPassInterface,
-	std::string& error)
+VansGraphics::VansPreparedShaderModules::~VansPreparedShaderModules()
+{
+    DestroyShaderModuleData(device, modules);
+}
+
+bool VansGraphics::VansShader::PrepareShaderModules(const VansStageBinaries& stageSpirv,
+    bool preserveMaterialPassInterface, VansPreparedShaderModules& pending, std::string& error) const
 {
 	if (stageSpirv.empty())
 	{
@@ -409,7 +415,8 @@ bool VansGraphics::VansShader::ReplaceShaderModulesFromSPIRV(
 		return false;
 	}
 
-	std::map<VkShaderStageFlagBits, ShaderModuleData> candidate;
+    pending.device = m_LogicDevice;
+    auto& candidate = pending.modules;
 	for (const auto& [stage, words] : stageSpirv)
 	{
 		if (words.empty() || words.front() != 0x07230203u)
@@ -440,8 +447,12 @@ bool VansGraphics::VansShader::ReplaceShaderModulesFromSPIRV(
 		return false;
 	}
 
-	DestroyShaderModuleData(m_LogicDevice, m_ShaderModuleDataMap);
-	m_ShaderModuleDataMap = std::move(candidate);
+    return true;
+}
+
+void VansGraphics::VansShader::PublishShaderModules(VansPreparedShaderModules& pending)
+{
+    m_ShaderModuleDataMap.swap(pending.modules);
 
 	std::uint64_t binaryHash = 14695981039346656037ull;
 	for (const auto& [stage, module] : m_ShaderModuleDataMap)
@@ -460,8 +471,6 @@ bool VansGraphics::VansShader::ReplaceShaderModulesFromSPIRV(
 		}
 	}
 	m_PipelineProgramDesc.shaderBinaryHash = binaryHash == 0 ? 1 : binaryHash;
-	error.clear();
-	return true;
 }
 
 bool VansGraphics::VansShader::InitRayTracingShader(VkDevice& logic_device, const std::string& shader_folder,
@@ -469,12 +478,11 @@ bool VansGraphics::VansShader::InitRayTracingShader(VkDevice& logic_device, cons
 {
 	std::string shader_folder_string = shader_folder;
 	m_ShaderFolder = shader_folder;
-	m_ShaderType = ShaderType::RayTracing;
 	m_ExplicitStageFiles = stageFiles;
 	m_PipelineProgramDesc.name = m_PipelineProgramDesc.name.empty()
 		? BuildStableUnmanagedProgramId(shader_folder) : m_PipelineProgramDesc.name;
 	m_PipelineProgramDesc.shaderPath = shader_folder;
-	m_PipelineProgramDesc.kind = VansPipelineProgramKind::RayTracing;
+	m_PipelineProgramDesc.kind = Vans::VansShaderProgramKind::RayTracing;
 	m_PipelineProgramDesc.stages = VansPipelineDescriptorBuilder::BuildStageFiles(
 		shader_folder,
 		m_PipelineProgramDesc.kind,
@@ -482,8 +490,8 @@ bool VansGraphics::VansShader::InitRayTracingShader(VkDevice& logic_device, cons
 	std::map<VkShaderStageFlagBits, ShaderModuleData> moduleData;
 	Vans::VansShaderArtifactPrepareResult prepared;
 	bool result = CompileShaderModuleData(
-		shader_folder_string, ShaderType::RayTracing, m_ExplicitStageFiles,
-		m_PipelineProgramDesc.name, m_ArtifactRoot, moduleData, prepared, deferredArtifact == nullptr);
+		shader_folder_string, m_PipelineProgramDesc.kind, m_ExplicitStageFiles,
+		m_PipelineProgramDesc.name, m_ArtifactRoot, m_DefinitionPath, moduleData, prepared, deferredArtifact == nullptr);
 	if (!result)
 	{
 		VANS_LOG_ERROR("shader translation failed");
@@ -536,11 +544,17 @@ bool VansGraphics::VansGraphicsShader::CanReplaceMaterialPass(const VansGraphics
 
 const VansGraphics::VansMaterialPassBinding& VansGraphics::VansGraphicsShader::PublishMaterialPassBinding()
 {
-    const bool builtin=m_AssetName=="Shadow";
-    const bool eligible=GetPushConstantSize()==0;
-    const bool shadowPosition=!GetPipelineProgramDesc().graphicsState.depthClamp &&
-        VansShaderManager::Get().MatchesRegisteredVertexProgram(*this,
-            {"PunctualShadow","PunctualShadowAlphaTest","HairPunctualShadow","Shadow","ShadowAlphaTest","HairShadow"});
+    const auto* record = VansShaderManager::Get().FindShaderEntry(m_AssetName);
+    const auto* definition = record ? record->definition.get() : nullptr;
+    const bool surface = definition && !definition->surface.empty();
+    const bool eligible = surface && definition->surface != "Grass" && definition->surface != "Decal" &&
+        GetPushConstantSize() == 0;
+    const bool shadowPosition = eligible && !GetPipelineProgramDesc().graphicsState.depthClamp &&
+        (record->usage == VansPass::SHADOW || record->usage == VansPass::PUNCTUAL_SHADOW);
+    const auto* program = shadowPosition ? definition->FindProgram(record->usage) : nullptr;
+    // 固定深度路径只接受没有 Coverage、没有动态遮罩的模板。
+    const bool builtin = program && (program->prototype == "Shadow" ||
+        (program->prototype == "LitShadow" && definition->standardCoverage));
     if(m_MaterialPassBinding)
     {
         if(m_MaterialPassBinding->builtinStaticShadow==builtin && m_MaterialPassBinding->instancedDrawEligible==eligible &&
@@ -723,7 +737,7 @@ VansGraphics::VansVKGraphicsPipeline* VansGraphics::VansGraphicsShader::GetGraph
 	const std::vector<VkDescriptorSetLayout>& descriptorset_layouts, VansPipelineBuild* prewarm)
 {
 	std::lock_guard<std::mutex> lock(m_GraphicsPipelineMutex);
-	m_PipelineProgramDesc.kind = VansPipelineProgramKind::Graphics;
+	m_PipelineProgramDesc.kind = Vans::VansShaderProgramKind::Graphics;
 	m_PipelineProgramDesc.pushConstantSize = m_PushConstantSize;
 	const uint32_t pushConstantSize = m_PushConstantSize > 0
 		? static_cast<uint32_t>(m_PushConstantSize) : 0;
@@ -1187,7 +1201,7 @@ void VansGraphics::VansGraphicsShader::RetireRenderPassPipelineVariants(VkRender
 VansGraphics::VansVKComputePipeline* VansGraphics::VansComputeShader::GetComputePipeline(VkDevice& logic_device,
 	const std::vector<VkDescriptorSetLayout>& descriptorset_layouts, VansPipelineBuild* prewarm)
 {
-	m_PipelineProgramDesc.kind = VansPipelineProgramKind::Compute;
+	m_PipelineProgramDesc.kind = Vans::VansShaderProgramKind::Compute;
 	m_PipelineProgramDesc.pushConstantSize = m_PushConstantSize;
 	const uint32_t pushConstantSize = m_PushConstantSize > 0
 		? static_cast<uint32_t>(m_PushConstantSize) : 0;
@@ -1276,7 +1290,7 @@ VansGraphics::VansVKComputePipeline* VansGraphics::VansComputeShader::GetCompute
 VansGraphics::VansVKRayTracingPipeline* VansGraphics::VansRayTracingShader::GetRayTracingPipeline(VansVKDevice* device, const std::vector<VkDescriptorSetLayout>& descriptorset_layouts)
 {
     m_LogicDevice=device->GetLogicDevice();
-    m_PipelineProgramDesc.kind=VansPipelineProgramKind::RayTracing;
+    m_PipelineProgramDesc.kind=Vans::VansShaderProgramKind::RayTracing;
     m_PipelineProgramDesc.pushConstantSize=m_PushConstantSize;
     const auto pushSize=m_PushConstantSize>0?static_cast<std::uint32_t>(m_PushConstantSize):0;
     const auto hash=VansPipelineDescriptorBuilder::BuildVariantHash(m_PipelineProgramDesc,VK_NULL_HANDLE,0,
@@ -1418,7 +1432,7 @@ std::shared_ptr<VansGraphics::VansVKRayTracingPipeline> VansGraphics::VansRayTra
 		hitGroup.intersectionShader = intersectionIt->second;
 	shaderGroupCreateInfo.push_back(hitGroup);
 
-	m_PipelineProgramDesc.kind = VansPipelineProgramKind::RayTracing;
+	m_PipelineProgramDesc.kind = Vans::VansShaderProgramKind::RayTracing;
 	m_PipelineProgramDesc.pushConstantSize = m_PushConstantSize;
 
 	const VansPipelineRuntimeDesc runtimeDesc = VansPipelineDescriptorBuilder::BuildRuntimeDesc(

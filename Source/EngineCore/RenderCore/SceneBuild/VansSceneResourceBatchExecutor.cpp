@@ -224,7 +224,7 @@ bool VansSceneResourceBatchExecutor::ExecuteBatch(VansScene& scene,
 			shaders.erase(std::remove_if(shaders.begin(), shaders.end(), [&](const auto& entry)
 			{
 				return std::any_of(shaderChanges.begin(), shaderChanges.end(),
-					[&](const auto& change) { return change.assetGuid == entry.assetGuid; });
+					[&](const auto& change) { return change.name == entry.name; });
 			}), shaders.end());
 		}
 		if (!shaderRegistry.InstallProjectShaderPrograms(shaders, nativeDevice,

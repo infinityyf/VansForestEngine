@@ -1,7 +1,7 @@
 #pragma once
 #include "vulkan/vulkan.h"
 #include "glm/glm.hpp"
-#include "VansWaterMaterial.h"
+#include "VansWaterConfig.h"
 #include "VansWaterConfig.h"
 #include "VansRiverWaveSimulation.h"
 #include "VansWaterGeometryClipmap.h"
@@ -188,7 +188,7 @@ namespace VansGraphics
 
         // ── 参数 ─────────────────────────────────────────────────
         float GetWaterLevel() const { return m_WaterLevel; }
-        void SetWaterMaterial(VansWaterMaterial* mat)      { m_WaterMaterial = mat; }
+        void SetWaterConfig(const VansWaterConfig* mat)      { m_WaterConfig = mat; }
         void SetSplineFields(VansPcgSplineFieldResources* fields) { m_SplineFields = fields; }
         void SetWaterLevel(float waterLevel) { m_WaterLevel = waterLevel; }
         bool  IsInitialized() const                        { return m_Initialized; }
@@ -243,7 +243,7 @@ namespace VansGraphics
 
         // ── 引擎设备 ──────────────────────────────────────────────
         VansVKDevice*      m_Device        = nullptr;
-        VansWaterMaterial* m_WaterMaterial = nullptr;
+        const VansWaterConfig* m_WaterConfig = nullptr;
         VansTexture* m_DetailNormalTexture = nullptr;
         VansTexture* m_NeutralNormalTexture = nullptr;
         VkSampler m_DetailNormalSampler = VK_NULL_HANDLE;

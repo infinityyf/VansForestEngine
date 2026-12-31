@@ -47,7 +47,7 @@ void VansValidateTimelineExtensionSchema(
 			bool declared = false;
 			for (const VansTimelineChannelSchema& expected : schema.channels)
 				if (expected.name == channel.name &&
-					VansTimelineResolveChannelType(expected, effectiveData) == channel.type)
+					(expected.typeFromBinding || VansTimelineResolveChannelType(expected, effectiveData) == channel.type))
 				{ declared = true; break; }
 			if (!declared && !schema.allowAdditionalChannels)
 					diagnostics.push_back({ VansTimelineDiagnosticSeverity::Error,

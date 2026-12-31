@@ -325,18 +325,30 @@ void VansSmokeShadowSystem::Prepare(VansVKDevice& device,const VansSmokeShadowQu
             slot.media.UpdateMapped(media.data(),0,bytes);
         }
     }
-    else if (slot.atlas.HasResources() && ++slot.idle>120) slot.DropMaps(state.device);
+    else if (slot.atlas.HasResources() && slot.atlas.GetImageDimension().width>1 &&
+        (slot.atlas.GetImageLayout()==VK_IMAGE_LAYOUT_UNDEFINED || ++slot.idle>120))
+        slot.DropMaps(state.device);
+
+    // 即使当前帧没有遮挡体，接收端也会引用矩图的描述符。空闲帧槽只保留两层零值纹理。
+    if (!slot.atlas.HasResources())
+    {
+        if (!slot.atlas.CreateVulkanImage(state.device,{1,1,1},VK_FORMAT_R8G8B8A8_UNORM,1,2,
+            VK_IMAGE_TYPE_2D,VK_IMAGE_USAGE_TRANSFER_DST_BIT|VK_IMAGE_USAGE_SAMPLED_BIT,
+            VK_SAMPLE_COUNT_1_BIT,false,false,true,VK_SAMPLER_ADDRESS_MODE_CLAMP_TO_EDGE))
+            throw std::runtime_error("Could not create empty smoke moments");
+        slot.atlas.SetAllocationDiagnosticName("Smoke/EmptyMoments");
+    }
 
     auto* manager=VansVKDescriptorManager::GetInstance();
     slot.params.UpdateMapped(&slot.frame,0,sizeof(slot.frame));
     const VkDescriptorBufferInfo params{slot.params.GetNativeBuffer(),0,sizeof(slot.frame)};
     manager->BeginDescriptorUpdate();
     manager->WriteBufferDescriptor(global,GLOBAL_BINDING_SMOKE_VIEWS,VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,{params});
+    const auto atlas=slot.atlas.GetImageView();
+    manager->WriteImageDescriptor(global,GLOBAL_BINDING_SMOKE_MOMENTS,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+        {{slot.atlas.GetSampler(),atlas,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}});
     if (slot.frame.counts.w)
     {
-        const auto atlas=slot.atlas.GetImageView();
-        manager->WriteImageDescriptor(global,GLOBAL_BINDING_SMOKE_MOMENTS,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
-            {{slot.atlas.GetSampler(),atlas,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}});
         for (const auto* item:state.casters)
         {
             const auto set=slot.sets[slot.draws.size()];
@@ -362,13 +374,18 @@ void VansSmokeShadowSystem::Prepare(VansVKDevice& device,const VansSmokeShadowQu
     state.casters.clear();
 }
 
+void VansSmokeShadowSystem::DiscardFrame(uint32_t index)
+{
+    // 录制不等于提交。槽位退役后不能沿用被取消的布局迁移。
+    if (m_State) m_State->slots.at(index).atlas.SetTrackedImageLayout(VK_IMAGE_LAYOUT_UNDEFINED);
+}
+
 void VansSmokeShadowSystem::Record(VansVKCommandBuffer& command,uint32_t index)
 {
     if (!m_State) return;
     auto& slot=m_State->slots.at(index);
-    if (slot.draws.empty()) return;
-    VANS_GPU_SCOPE(command.GetVKCommandBuffer(),"Smoke Moments");
     auto& image=slot.atlas;
+    if (slot.draws.empty() && image.GetImageLayout()==VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL) return;
     const auto transition=[&](VkImageLayout from,VkImageLayout to,VkPipelineStageFlags producer,
         VkPipelineStageFlags consumer,VkAccessFlags src,VkAccessFlags dst)
     {
@@ -383,6 +400,18 @@ void VansSmokeShadowSystem::Record(VansVKCommandBuffer& command,uint32_t index)
         command.PipelineBarrier(producer,consumer,{},{},{barrier});
     };
     constexpr auto compute=VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
+    if (slot.draws.empty())
+    {
+        transition(VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+            VK_PIPELINE_STAGE_TRANSFER_BIT,0,VK_ACCESS_TRANSFER_WRITE_BIT);
+        command.ClearColorImage(image,VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VkClearColorValue{},2u,1u);
+        transition(VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL,VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL,
+            VK_PIPELINE_STAGE_TRANSFER_BIT,compute|VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
+            VK_ACCESS_TRANSFER_WRITE_BIT,VK_ACCESS_SHADER_READ_BIT);
+        image.SetTrackedImageLayout(VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL);
+        return;
+    }
+    VANS_GPU_SCOPE(command.GetVKCommandBuffer(),"Smoke Moments");
     transition(VK_IMAGE_LAYOUT_UNDEFINED,VK_IMAGE_LAYOUT_GENERAL,VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
         compute,0,VK_ACCESS_SHADER_WRITE_BIT);
     for (size_t i=0;i<slot.draws.size();++i)

@@ -1,4 +1,7 @@
 #define VK_NO_PROTOTYPES
+#include "MaterialTestSurface.h"
+#include "../EngineCore/RenderCore/SceneBuild/VansSceneMaterialBuilder.h"
+#include "../EngineCore/AssetCore/VansBuiltInAssetCatalog.h"
 #include "../Graphics/Vulkan/VansVKFunctions.h"
 #include "../EngineCore/RenderCore/VulkanCore/VansVKDevice.h"
 #include "../EngineCore/RenderCore/VulkanCore/VansVKDescriptorManager.h"
@@ -120,14 +123,14 @@ class NoMaterialFrameSource final : public IVansRenderFrameSource
 class ClothDescriptorBuildTransaction final : public IVansRenderThreadTransaction
 {
 public:
-    explicit ClothDescriptorBuildTransaction(VansClothMaterial& material) : material(material) {}
+    explicit ClothDescriptorBuildTransaction(VansClothInputs& material) : material(material) {}
     bool Execute(VansGraphicsDevice&) override
     {
         material.BuildClothTextureDescriptors();
         return material.m_ClothOwnedLayout!=VK_NULL_HANDLE&&material.m_ClothOwnedDescSets.size()==1;
     }
 private:
-    VansClothMaterial& material;
+    VansClothInputs& material;
 };
 PFN_vkDeviceWaitIdle materialOriginalWaitIdle=nullptr;
 PFN_vkUpdateDescriptorSets materialOriginalUpdateDescriptors=nullptr;
@@ -420,17 +423,29 @@ bool TestClothMaterialLiveEditGpuContract(const char* projectPath,const char* re
         for(size_t i=0;i<defaultNames.size();++i) defaults[i]=makeTexture(defaultNames[i],i==0);
         // sheenMask intentionally shares the engine's neutral AO fallback.
         defaults[4]=defaults[3];
-        VansClothMaterial cloth;cloth.m_AssetName=materialRecord.guid.ToString();cloth.m_MaterialIndex=0;
-        cloth.m_MaterialType=VAN_CLOTH;
+        VansMaterial owner;
+        ForestTests::InitSurface(owner,"Cloth");
+        owner.m_Config.guid=materialRecord.guid;
+        VansAssetGuid::TryParse(VansBuiltInAssetCatalog::ClothShader,owner.m_Config.shaderGuid);
+        owner.m_AssetName=materialRecord.guid.ToString();owner.SetGlobalMaterialIndex(0);
+        auto& cloth=*owner.m_Cloth;
         cloth.m_BaseColorTexture=defaults[0];cloth.m_NormalTexture=defaults[1];
         cloth.m_RoughnessTexture=defaults[2];cloth.m_AoTexture=defaults[3];cloth.m_SheenMaskTexture=defaults[4];
-        VansScene scene;scene.AddMaterialAsset(&cloth);
+        VansScene scene;scene.AddMaterialAsset(&owner);
         for(size_t i=0;i<assigned.size();++i) scene.AddTextureAsset(assigned[i],records[i].guid.ToString());
         for(size_t i=assigned.size();i<textures.size();++i) scene.AddTextureAsset(textures[i].get());
         auto* manager=scene.GetMaterialManager();
         manager->m_GlobalPBRParamData.resize(1);manager->m_GlobalClothParamData.resize(1);
-        manager->InitializeGlobalTextureBindings({defaults[0],defaults[1],defaults[0],defaults[2],defaults[3]});
-        Require(manager->FlushMaterialPayload(cloth),"initial Cloth CPU payload");
+        for (const auto& field : owner.m_Config.definition->fields)
+        {
+            if (!field.IsTexture()) continue;
+            VansTexture* texture=nullptr;
+            for (size_t i=0;i<defaults.size();++i)
+                if (field.semantic==VansClothTextureSlots[i]) texture=defaults[i];
+            owner.m_FieldTextures[field.key]={texture};
+        }
+        manager->InitializeGlobalTextureBindings({&owner},{defaults[0],defaults[1],defaults[0],defaults[2],defaults[3]});
+        Require(manager->FlushMaterialPayload(owner),"initial Cloth CPU payload");
         auto instance=GIInstanceMaterialGPU::ResolveCloth(0,false,.5f,false,{1,1,1},1);
         instance.clothMaterialIndex=0;
         VansRayTracingMaterialBindings bindings;
@@ -456,11 +471,12 @@ bool TestClothMaterialLiveEditGpuContract(const char* projectPath,const char* re
         } idleHook;
         materialTrackedSet=cloth.m_ClothOwnedDescSets[0];
         auto root=VansSerializedValue::Object({
-            {"guid",VansSerializedValue::String(cloth.m_AssetName)},
-            {"materialType",VansSerializedValue::String("cloth")},
+            {"guid",VansSerializedValue::String(owner.m_AssetName)},
+            {"schemaVersion",VansSerializedValue::Int(2)},
+            {"shader",VansSerializedValue::Object({{"guid",VansSerializedValue::String(VansBuiltInAssetCatalog::ClothShader)}})},
             {"parameters",WriteClothMaterialParameters(cloth.m_Params)},
             {"textures",VansSerializedValue::Object({})}});
-        auto metaRoot=VansSerializedValue::Object({{"guid",VansSerializedValue::String(cloth.m_AssetName)},
+        auto metaRoot=VansSerializedValue::Object({{"guid",VansSerializedValue::String(owner.m_AssetName)},
             {"importer",VansSerializedValue::String(VansAssetDatabase::ImporterFor(VansAssetType::Material))},
             {"settings",VansSerializedValue::Object({})}});
         auto documents=VansAssetDocumentRegistry::Get().CreateInMemory(path,root,metaRoot,false,error);
@@ -472,11 +488,33 @@ bool TestClothMaterialLiveEditGpuContract(const char* projectPath,const char* re
         parameters.sheenWeight=.63f;parameters.anisotropy=.4f;
         SetSerializedObjectField(mask,"parameters",WriteClothMaterialParameters(parameters));
         auto slots=VansSerializedValue::Object({});
-        for(size_t i=0;i<records.size();++i) SetSerializedObjectField(slots,VansClothTextureSlots[i],
-            VansSerializedValue::Object({{"guid",VansSerializedValue::String(records[i].guid.ToString())}}));
+        const auto& definition=*owner.m_Config.definition;
+        for (const auto& field : definition.fields)
+        {
+            if (!field.IsTexture()) continue;
+            const auto entry=std::find(VansClothTextureSlots.begin(),VansClothTextureSlots.end(),field.semantic);
+            Require(entry != VansClothTextureSlots.end(),"Cloth field has no matching semantic");
+            auto& record=records[entry-VansClothTextureSlots.begin()];
+            SetSerializedObjectField(slots,field.key,VansSerializedValue::Object({{"guid",VansSerializedValue::String(record.guid.ToString())}}));
+        }
         SetSerializedObjectField(mask,"textures",slots);
-        VansSerializedValue prepared;Require(PrepareClothMaterialAuthoringEdit(api,mask,prepared,error),"valid seven-slot Mask preparation");
-        Require(bool(VansAssetDocumentEditService::ReplaceRoot(documents->sourceDocument,prepared)),
+        const auto valid=[&](const VansSerializedValue& candidate) {
+            VansMaterialAuthoringAsset asset;
+            return ReadMaterialAuthoringAsset(candidate,asset,error) && ValidateMaterialEdit(api,asset,definition,error);
+        };
+        const auto commit=[&]() {
+            VansMaterialAuthoringAsset asset;
+            auto next=owner.m_Config;
+            if (!ReadMaterialAuthoringAsset(documents->sourceDocument.SerializedRootSnapshot(),asset,error) ||
+                !ResolveMaterialValues(definition,asset,next.values,error)) return false;
+            if (SerializedValuesEqual(next.values.textures,owner.m_Config.values.textures))
+                return VansSceneMaterialBuilder::ApplySharedParameters(scene,owner.m_Config,next,error);
+            std::unordered_set<std::string> resources;
+            auto transaction=VansSceneMaterialBuilder::PrepareTextureBindings(scene,owner.m_Config,next,resources,error);
+            return transaction && renderSystem.ExecuteRenderThreadTransaction(std::move(transaction));
+        };
+        Require(valid(mask),"valid seven-slot Mask preparation");
+        Require(bool(VansAssetDocumentEditService::ReplaceRoot(documents->sourceDocument,mask)),
             "Mask authoring edit");
         const auto apply=[&](bool masked)
         {
@@ -484,8 +522,7 @@ bool TestClothMaterialLiveEditGpuContract(const char* projectPath,const char* re
             materialDescriptorViews.fill(VK_NULL_HANDLE);materialDescriptorWrites=0;
             const auto previousSet=cloth.m_ClothOwnedDescSets[0];
             const auto previousLayout=cloth.m_ClothOwnedLayout;
-            const auto change=BuildRuntimeMaterialPreviewChange(path,documents->sourceDocument.SerializedRootSnapshot());
-            Require(api.ApplyRuntimeMaterialPreviewChange(change),"Cloth full runtime preview");
+            Require(commit(),"Cloth shared material transaction");
             Require(materialIdleCalls==1&&materialIdleThread!=std::this_thread::get_id(),"one Cloth batch wait on RenderThread");
             Require(scene.GetRayTracingGeometryRevision()==beforeRevision+1,"one Cloth visibility invalidation per texture batch");
             Require(cloth.m_ClothOwnedLayout==previousLayout&&cloth.m_ClothOwnedDescSets[0]==previousSet,
@@ -503,7 +540,7 @@ bool TestClothMaterialLiveEditGpuContract(const char* projectPath,const char* re
                 cloth.m_SheenMaskTexture==(masked?assigned[4]:defaults[4])&&
                 cloth.m_FiberDirectionTexture==(masked?assigned[5]:nullptr)&&
                 cloth.m_OpacityTexture==(masked?assigned[6]:nullptr),"seven Cloth texture pointers restored");
-            const auto snapshot=manager->CaptureRenderMaterialFrameData({&cloth});
+            const auto snapshot=manager->CaptureRenderMaterialFrameData({&owner});
             VansClothGPUParam snapshotParameters;
             Require(snapshot.cloth.bytes && snapshot.cloth.bytes->size()==sizeof(snapshotParameters),"Cloth snapshot byte count");
             std::memcpy(&snapshotParameters,snapshot.cloth.bytes->data(),sizeof(snapshotParameters));
@@ -516,8 +553,7 @@ bool TestClothMaterialLiveEditGpuContract(const char* projectPath,const char* re
         const auto firstMask=apply(true);
         const auto unchangedSet=cloth.m_ClothOwnedDescSets[0];
         materialIdleCalls=0;materialDescriptorWrites=0;
-        Require(api.ApplyRuntimeMaterialPreviewChange(BuildRuntimeMaterialPreviewChange(path,
-            documents->sourceDocument.SerializedRootSnapshot()))&&materialIdleCalls==1&&
+        Require(commit()&&materialIdleCalls==0&&
             cloth.m_ClothOwnedDescSets[0]==unchangedSet&&materialDescriptorWrites==0,"unchanged snapshot rebuilt Cloth descriptors");
         for(int iteration=0;iteration<3;++iteration)
         {
@@ -527,20 +563,18 @@ bool TestClothMaterialLiveEditGpuContract(const char* projectPath,const char* re
             Require(savedParameters.flags.x==1&&savedParameters.flags.z==1,"published snapshot was mutated");
             Require(bool(VansAssetDocumentEditService::Redo(documents->sourceDocument)),"Mask redo");apply(true);
         }
-        const auto beforeFailure=manager->CaptureRenderMaterialFrameData({&cloth});
+        const auto beforeFailure=manager->CaptureRenderMaterialFrameData({&owner});
         {
             auto gpuCandidate=mask;auto gpuParameters=parameters;gpuParameters.gpuSkinning=false;
             SetSerializedObjectField(gpuCandidate,"parameters",WriteClothMaterialParameters(gpuParameters));
-            VansSerializedValue preparedGpu;
-            Require(PrepareClothMaterialAuthoringEdit(api,gpuCandidate,preparedGpu,error),"GPU skin cache authoring preparation");
-            Require(bool(VansAssetDocumentEditService::ReplaceRoot(documents->sourceDocument,preparedGpu)),"GPU skin cache authoring edit");
+            Require(valid(gpuCandidate),"GPU skin cache authoring preparation");
+            Require(bool(VansAssetDocumentEditService::ReplaceRoot(documents->sourceDocument,gpuCandidate)),"GPU skin cache authoring edit");
             const auto applyGpu=[&](bool enabled)
             {
-                const auto before=manager->CaptureRenderMaterialFrameData({&cloth});
+                const auto before=manager->CaptureRenderMaterialFrameData({&owner});
                 const auto geometryRevision=scene.GetRayTracingGeometryRevision();materialDescriptorWrites=0;
-                Require(api.ApplyRuntimeMaterialPreviewChange(BuildRuntimeMaterialPreviewChange(path,
-                    documents->sourceDocument.SerializedRootSnapshot())),"GPU skin cache runtime preview");
-                const auto after=manager->CaptureRenderMaterialFrameData({&cloth});
+                Require(commit(),"GPU skin cache runtime preview");
+                const auto after=manager->CaptureRenderMaterialFrameData({&owner});
                 Require(cloth.m_Params.gpuSkinning==enabled && before.cloth.bytes && after.cloth.bytes && *before.cloth.bytes==*after.cloth.bytes &&
                     before.clothLightingRevision==after.clothLightingRevision && geometryRevision==scene.GetRayTracingGeometryRevision() &&
                     materialDescriptorWrites==0,"GPU skin cache policy changed lighting or rebuilt material descriptors");
@@ -551,23 +585,27 @@ bool TestClothMaterialLiveEditGpuContract(const char* projectPath,const char* re
             Require(bool(VansAssetDocumentEditService::Undo(documents->sourceDocument)),"GPU skin cache restore");applyGpu(true);
         }
         const auto beforeGeometry=scene.GetRayTracingGeometryRevision();
-        RuntimeMaterialPreviewChange invalid;invalid.assetPath=path.string();
-        invalid.parameters={{"alphaMode",std::string("opaque")},{"roughness",.25f}};
-        invalid.textures={{"normal",""},{"roughness",records[0].guid.ToString()}};
+        auto invalid=mask;
+        auto& values=*FindObjectField(invalid,"parameters");
+        SetSerializedObjectField(values,"roughness",VansSerializedValue::Float(.25));
+        auto& invalidTextures=*FindObjectField(invalid,"textures");
+        EraseSerializedObjectField(invalidTextures,"NormalMap");
+        SetSerializedObjectField(invalidTextures,"RoughnessMap",
+            VansSerializedValue::Object({{"guid",VansSerializedValue::String(records[0].guid.ToString())}}));
         materialIdleCalls=0;materialDescriptorWrites=0;
-        Require(!api.ApplyRuntimeMaterialPreviewChange(invalid),"invalid texture batch accepted");
-        const auto afterFailure=manager->CaptureRenderMaterialFrameData({&cloth});
+        Require(!valid(invalid),"invalid texture batch accepted");
+        const auto afterFailure=manager->CaptureRenderMaterialFrameData({&owner});
         Require(cloth.m_NormalTexture==assigned[1]&&cloth.m_Params.alphaMode==VansClothAlphaMode::Mask&&
-            cloth.m_Params.roughness==parameters.roughness&&materialIdleCalls==1&&materialDescriptorWrites==0&&
+            cloth.m_Params.roughness==parameters.roughness&&materialIdleCalls==0&&materialDescriptorWrites==0&&
             beforeFailure.clothLightingRevision==afterFailure.clothLightingRevision&&
             beforeGeometry==scene.GetRayTracingGeometryRevision(),"rejected Cloth batch partially changed live state");
-        invalid.textures={{"opacity",""}};
-        invalid.parameters={{"alphaMode",std::string("mask")}};
-        Require(!api.ApplyRuntimeMaterialPreviewChange(invalid)&&cloth.m_OpacityTexture==assigned[6],"Mask accepted opacity clear");
+        invalid=mask;
+        EraseSerializedObjectField(*FindObjectField(invalid,"textures"), "OpacityMap");
+        Require(!valid(invalid)&&cloth.m_OpacityTexture==assigned[6],"Mask accepted opacity clear");
         // The public lookup must expose the published working metadata, not its stale DB import copy.
         auto changedMeta=std::make_shared<VansAssetMeta>(*metadata[2]);changedMeta->SetStringSetting("colorSpace","sRGB");
         Require(repository.Publish<VansAssetMeta>(records[2].guid,VansAssetType::Texture,99,changedMeta,{},error).IsValid(),"working texture metadata publication");
-        Require(!PrepareClothMaterialAuthoringEdit(api,mask,prepared,error)&&error.find("roughness")!=std::string::npos,
+        Require(!valid(mask) && error.find("RoughnessMap")!=std::string::npos,
             "Cloth authoring validation read stale texture import metadata");
         const auto io=VansIOAudit::Snapshot();
         Require(std::none_of(io.begin(),io.end(),[](const auto& event){return event.operation==VansIOOperation::StageWrite;}),

@@ -1,3 +1,7 @@
+#include "../EngineCore/AssetCore/VansBuiltInAssetCatalog.h"
+#include "../EngineCore/AssetCore/VansShaderAuthoringAsset.h"
+#include "../EngineCore/AssetCore/VansMaterialAuthoringAsset.h"
+#include "../EngineCore/EditorCore/VansEditorMaterialSchemaService.h"
 #include "../EngineCore/EditorCore/VansEditorAssetSaveService.h"
 #include "../EngineCore/EditorCore/Windows/VansParticleGraphEditor.h"
 #include "TimelineRefactorContractTests.h"
@@ -2092,7 +2096,7 @@ static void TestComponentInspectorPresentationContract(Vans::EditorAPI::IEngineE
     std::cout << "EDITOR_COMPONENT_INSPECTOR_PASS types=" << inventory.size() << " scales=2 widths=4 heights=2 frames=" << draws << " authored_unchanged=1\n";
 }
 
-static void TestAssetInspectorContract(Vans::EditorAPI::IEngineEditorAPI& api, bool particlesOnly = false)
+static void TestAssetInspectorContract(Vans::EditorAPI::IEngineEditorAPI& api, bool particlesOnly = false, bool wetness = false)
 {
     using namespace Vans;
     using namespace VansGraphics;
@@ -2183,6 +2187,57 @@ static void TestAssetInspectorContract(Vans::EditorAPI::IEngineEditorAPI& api, b
         return ImHashStr(path.u8string().c_str(), 0, ImGui::FindWindowByName("Inspector")->ID);
     };
     using Value = VansSerializedValue;
+    const auto checkMaterialFields = [&] {
+        VansMaterialAuthoringAsset asset;
+        asset.guid = VansAssetGuid::New().ToString();
+        asset.SetShader(wetness ? "ac681341-3387-5905-8480-50e83ed1a74f" : VansBuiltInAssetCatalog::LitShader);
+        const auto snapshot = api.GetShaderAuthoringSchema(asset.ShaderGuid().ToString());
+        Check(snapshot.definition != nullptr, snapshot.message.c_str());
+        const auto& shader = *snapshot.definition;
+        if (wetness)
+        {
+            const auto* field = shader.FindField("Wetness");
+            Check(field && std::abs(ReadSerializedNumber(field->defaultValue) - .4) < 1.e-5,
+                "Wetness default is not reflected");
+            SetSerializedObjectField(asset.parameters, "Wetness", Value::Float(0.));
+        }
+        SetSerializedObjectField(asset.parameters, "alphaTest", Value::Bool(false));
+        openAsset("EditorTypedValues.mat", WriteMaterialAuthoringAssetRoot(asset));
+        const auto control = [&](const char* key, const char* caption) {
+            draw(nullptr, nullptr, ImHashStr(caption, 0, ImHashStr(key, 0, rootId())));
+        };
+        const auto read = [&] {
+            VansMaterialAuthoringAsset current;
+            Check(ReadMaterialAuthoringAsset(document->sourceDocument.SerializedRootSnapshot(), current, error), error.c_str());
+            return current;
+        };
+        if (wetness)
+        {
+            control("Wetness", u8"还原");
+            Check(!FindObjectField(read().parameters, "Wetness"), "Wetness reset was not drawn or did not remove override");
+            Check(VansAssetDocumentEditService::Undo(document->sourceDocument).success, "Wetness undo failed");
+            auto restored = read();
+            const auto* value = FindObjectField(restored.parameters, "Wetness");
+            Check(value && ReadSerializedNumber(*value) == 0.0, "Explicit zero lost after Undo");
+            const auto lit = api.GetShaderAuthoringSchema(VansBuiltInAssetCatalog::LitShader);
+            Check(lit.definition != nullptr, "Missing standard shader for transfer");
+            const auto dropped = ChangeMaterialShader(restored, shader, VansBuiltInAssetCatalog::LitShader, *lit.definition);
+            Check(dropped == std::vector<std::string>{"Wetness"}, "Shader change did not report unmatched overrides");
+            Check(!FindObjectField(restored.parameters, "Wetness") &&
+                FindObjectField(restored.parameters, "alphaTest") &&
+                !ReadSerializedBoolField(restored.parameters, "alphaTest", true), "Wrong cross-shader transfer");
+        }
+        control("alphaTest", shader.FindField("alphaTest")->label.c_str());
+        Check(ReadSerializedBoolField(read().parameters, "alphaTest", false) &&
+            !FindObjectField(read().parameters, "doubleSided"), "Independent boolean edit failed");
+        control("doubleSided", shader.FindField("doubleSided")->label.c_str());
+        Check(ReadSerializedBoolField(read().parameters, "doubleSided", false), "Second boolean edit failed");
+        Check(VansAssetDocumentEditService::Undo(document->sourceDocument).success, "Material Undo failed");
+        Check(!FindObjectField(read().parameters, "doubleSided") &&
+            ReadSerializedBoolField(read().parameters, "alphaTest", false), "Undo changed another field");
+        std::cout << "EDITOR_MATERIAL_FIELDS_PASS wetness=" << wetness << " independent=2 undo=1\n";
+    };
+    if (wetness) { checkMaterialFields(); return; }
     const auto particleSchema = api.GetParticleAuthoringSchema();
     const auto* particleDefault = FindObjectField(particleSchema.defaults, "asset");
     const auto* emitterDefault = FindObjectField(particleSchema.defaults, "emitter");
@@ -2520,55 +2575,7 @@ static void TestAssetInspectorContract(Vans::EditorAPI::IEngineEditorAPI& api, b
         "RenderPass shader Up did not restore the original order");
     std::cout << "EDITOR_RENDERPASS_STRUCTURES_PASS depth_usage=1 depth_enums=2 shader_order=2 history=1\n";
 
-    openAsset("EditorShaderSchema.vshader", Value::Object({{"name", Value::String("InspectorSchema")},
-        {"parameters", Value::Object({{"toggle", Value::Object({
-            {"type", Value::String("bool")}, {"default", Value::Bool(false)},
-            {"min", Value::Float(0)}, {"max", Value::Float(1)}})}})}}));
-    const auto shaderParameters = objectId(rootId(), "/asset/parameters");
-    const auto shaderToggle = objectId(shaderParameters, "/asset/parameters/toggle");
-    draw(nullptr, nullptr, ImHashStr("##value", 0,
-        ImHashStr("/asset/parameters/toggle/default", 0, shaderToggle)));
-    auto shaderRoot = document->sourceDocument.SerializedRootSnapshot();
-    const auto* declaration = FindSerializedPointer(shaderRoot, "/parameters/toggle");
-    Check(declaration && FindObjectField(*declaration, "default")->boolValue &&
-        !FindObjectField(*declaration, "value"),
-        "Shader schema editing changed a material value instead of its declared default");
-
-    const auto toggle = Value::Object({{"type", Value::String("bool")}, {"value", Value::Bool(false)}});
-    openAsset("EditorTypedValues.mat", Value::Object({{"materialType", Value::String("pbr")},
-        {"parameters", Value::Object({{"first", toggle}, {"second", toggle}})}}));
-    const auto materialParameters = objectId(rootId(), "/asset/parameters");
-    const auto firstId = ImHashStr("##value", 0, ImHashStr("/asset/parameters/first", 0, materialParameters));
-    const auto secondId = ImHashStr("##value", 0, ImHashStr("/asset/parameters/second", 0, materialParameters));
-    draw(nullptr, nullptr, firstId);
-    auto materialRoot = document->sourceDocument.SerializedRootSnapshot();
-    Check(FindSerializedPointer(materialRoot, "/parameters/first/value")->boolValue &&
-        !FindSerializedPointer(materialRoot, "/parameters/second/value")->boolValue,
-        "First typed material field shared input identity with another parameter");
-    draw(nullptr, nullptr, secondId);
-    materialRoot = document->sourceDocument.SerializedRootSnapshot();
-    Check(FindSerializedPointer(materialRoot, "/parameters/first/value")->boolValue &&
-        FindSerializedPointer(materialRoot, "/parameters/second/value")->boolValue,
-        "Second typed material field was not independently editable");
-    Check(VansAssetDocumentEditService::Undo(document->sourceDocument).success,
-        "Typed material value could not be undone");
-    materialRoot = document->sourceDocument.SerializedRootSnapshot();
-    Check(FindSerializedPointer(materialRoot, "/parameters/first/value")->boolValue &&
-        !FindSerializedPointer(materialRoot, "/parameters/second/value")->boolValue,
-        "Material field Undo affected more than its own parameter");
-    std::cout << "EDITOR_M6_ASSET_FIELDS_PASS shader_default=1 shader_schema_preserved=1 material_ids=2 material_undo=1\n";
-    for (const char* type : {"tree", "customShader", "post_process", "deferred"})
-    {
-        draw(nullptr, nullptr, ImHashStr("##value", 0, ImHashStr("/asset/materialType", 0, rootId())));
-        auto* popup = ImGui::FindWindowByName("##Combo_00");
-        Check(popup && popup->Active, "Material type menu did not open");
-        ImGui::SetScrollY(popup, popup->ScrollMax.y);
-        draw();
-        draw(nullptr, nullptr, ImHashStr(type, 0, popup->ID), popup);
-        Check(ReadSerializedStringField(document->sourceDocument.SerializedRootSnapshot(), "materialType") == type,
-            "Material type menu omitted a supported runtime material family");
-    }
-    std::cout << "EDITOR_M6_MATERIAL_TYPES_PASS restored_existing_families=4\n";
+    checkMaterialFields();
 
     const auto project = api.GetProjectConfigSnapshot();
     path = std::filesystem::path(project.projectRootPath) / project.assetsRoot / "AIInspectorContract.vaibehavior";
@@ -6854,6 +6861,43 @@ bool TestEditorGraphScaleContract(const char* fixturePath)
     catch(const std::exception& error){std::cerr<<"EDITOR_GRAPH_SCALE_FAIL "<<error.what()<<'\n';return false;}
 }
 
+bool TestMaterialInspectorContract(const char* projectPath)
+{
+    try
+    {
+        using namespace Vans;
+        VANS_INIT_MAIN_THREAD();
+        VANS_SET_FRAME_PHASE(VansFramePhase::GameLogic);
+        auto& project = VansProjectManager::Get();
+        Check(!project.IsProjectLoaded(), "Inspector contract needs a separate process");
+        std::string error;
+        Check(project.ConfigureEngineRoot(std::filesystem::path(__FILE__).parent_path().parent_path().parent_path(), error),
+            error.c_str());
+        struct Close
+        {
+            ~Close()
+            {
+                VansAssetDocumentRegistry::Get().Clear();
+                auto& manager = VansProjectManager::Get();
+                if (manager.IsProjectLoaded()) manager.CloseProject();
+            }
+        } close;
+        VansProjectOpenRequest request;
+        request.m_ProjectRootPath = projectPath;
+        request.m_Options.m_UpdateRecentProjects = false;
+        const auto opened = project.OpenProject(request);
+        Check(opened.m_Opened, opened.m_Message.c_str());
+        EditorAPI::EngineAPIImpl api;
+        TestAssetInspectorContract(api, false, true);
+        return true;
+    }
+    catch (const std::exception& issue)
+    {
+        std::cerr << "EDITOR_MATERIAL_FIELDS_FAIL " << issue.what() << '\n';
+        return false;
+    }
+}
+
 bool TestEditorInspectorScaleContract(const char* projectPath)
 {
     try
@@ -9384,7 +9428,7 @@ bool TestEditorSceneInteractionContract()
 			countText(giApiHeader, "virtual ") == 10 &&
 			countText(waterApiHeader, "virtual ") == 4 &&
 			editorApiHeader.find("QueryShaderProgramSources(") == std::string::npos &&
-			editorApiHeader.find("ApplyShaderCandidateAtRenderSafePoint(") == std::string::npos &&
+			editorApiHeader.find("ApplyShaderUpdatesAtRenderSafePoint(") == std::string::npos &&
 			editorApiHeader.find("AdoptReflectionProbePlacement(") == std::string::npos &&
 			editorApiHeader.find("GetReflectionProbeSettings(") == std::string::npos &&
 			editorApiHeader.find("ApplyReflectionProbeSettings(") == std::string::npos &&

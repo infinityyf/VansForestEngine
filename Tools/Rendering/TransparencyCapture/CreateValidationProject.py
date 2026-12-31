@@ -2,7 +2,6 @@
 import argparse
 import copy
 import json
-import os
 from pathlib import Path
 import shutil
 import struct
@@ -33,38 +32,14 @@ def png(path, color):
     png_rows(path, [bytes(color)*8]*8)
 
 
-def add_display_node(root, scene, fullscreen_guid, make_entity):
-    """Use the ordinary scene-owned display pass so HDR fixtures reach Present."""
-    assert not any(c.get('type') == 'ModelRenderer' and c['data'].get('renderType') == 'post_process'
-        for e in scene['entities'] for c in e['components']), 'Display node already exists'
-    guid = identifier()
-    write_json(root/'Assets/Materials/ValidationPostprocess.mat', dict(schemaVersion=1, guid=guid,
-        materialType='post_process', parameters={}, textures={}))
-    write_json(root/'Assets/Materials/ValidationPostprocess.mat.meta',
-        dict(guid=guid, importer='MaterialImporter', version=1, settings={}))
-    scene['entities'].append(make_entity('ValidationPostprocess', [0,0,0], [0,0,0,1],
-        dict(id=identifier(), type='ModelRenderer', version=1, enabled=True, data=dict(
-            model={'guid': fullscreen_guid}, castShadows=False, receiveShadows=False,
-            rayTracingMode='off', visibilityMask=4294967295,
-            materialOverrides={'default': {'guid': guid}}, submeshMaterialOverrides={'0': {'guid': guid}},
-            orphanOverrides={}, sourceNode=None, renderType='post_process', renderRole='post_process',
-            shadowCasterMask=4294967295))))
-
-
 def add_custom_surfaces(root):
     """Load the shipped custom material/pass assets through the project index."""
     engine = Path(__file__).resolve().parents[3]
     template = engine/'Source/Tests/Fixtures/TransparencyCustom'
     shaders = root/'Assets/Shaders/CustomTransparent'
     shaders.mkdir(parents=True)
-    for name in ['Forward', 'Capture']:
-        filename = 'CustomTransparent'+name+'.vshader'
-        shader = json.loads((template/filename).read_text(encoding='utf-8'))
-        shader['source'] = Path(os.path.relpath(engine/'EngineAssets/Shaders/CustomTransparent', root)).as_posix()
-        shader['vertex'] = '../Common/DeformedSurface.vert'
-        shader['fragment'] = 'CustomTransparent'+('Capture' if name=='Capture' else '')+'.frag'
-        write_json(shaders/filename, shader)
-        shutil.copy2(template/(filename+'.meta'), shaders/(filename+'.meta'))
+    for filename in ('CustomTransparent.vshader', 'CustomTransparent.vshader.meta'):
+        shutil.copy2(template/filename, shaders/filename)
     material = json.loads((template/'CustomTransparent.mat').read_text(encoding='utf-8'))
     expected = []
     for name, color, opacity in [('Red', [0.9,0.08,0.02], 0.65), ('Green', [0.02,0.75,0.15], 0.4)]:
@@ -72,8 +47,8 @@ def add_custom_surfaces(root):
         original = json.loads(path.read_text(encoding='utf-8'))
         instance = copy.deepcopy(material)
         instance['guid'] = original['guid']
-        instance['parameters']['tint']['value'] = color
-        instance['parameters']['opacity']['value'] = opacity
+        instance['parameters']['tint'] = color
+        instance['parameters']['opacity'] = opacity
         write_json(path, instance)
         expected.append(dict(radiance=[c*opacity for c in color],
             transmittance=[1-opacity]*3, coverage=opacity))
@@ -104,9 +79,9 @@ def add_particle_grid(root, scene, quad_guid, baseline_scene, make_entity):
     png(root/'Assets/Textures/Background.png', (90, 120, 200, 255))
     texture_meta['guid'] = blue
     write_json(root/'Assets/Textures/Background.png.meta', texture_meta)
-    write_json(root/'Assets/Materials/Background.mat', dict(schemaVersion=1, guid=material, materialType='pbr_emissive',
+    write_json(root/'Assets/Materials/Background.mat', dict(schemaVersion=2, guid=material, shader=dict(guid='b1f770e9-f20c-5e2e-88b0-35181b29f752'),
         parameters=dict(albedo=[1,1,1], metallic=0, roughness=1, ao=1, emissive_intensity=1),
-        textures={'basecolor': {'guid': blue}, 'emissive': {'guid': blue}}))
+        textures={'BaseMap': {'guid': blue}, 'EmissionMap': {'guid': blue}}))
     write_json(root/'Assets/Materials/Background.mat.meta',
         dict(guid=material, importer='MaterialImporter', version=1, settings={}))
     # Both windings make this a reliable opaque endpoint for the existing back-face culling rule.
@@ -193,10 +168,10 @@ def add_hair_layers(root, scene, quad_guid, baseline_scene, make_entity, lightin
     alpha = texture('HairCoverage', (120, 120, 120, 255))
     background_texture = texture('HairBackground', (35, 50, 90, 255))
     background_material = identifier()
-    write_json(root/'Assets/Materials/HairBackground.mat', dict(schemaVersion=1, guid=background_material,
-        materialType='pbr_emissive',
+    write_json(root/'Assets/Materials/HairBackground.mat', dict(schemaVersion=2, guid=background_material,
+        shader=dict(guid='b1f770e9-f20c-5e2e-88b0-35181b29f752'),
         parameters=dict(albedo=[1, 1, 1], metallic=0, roughness=1, ao=1, emissive_intensity=1),
-        textures=dict(basecolor=background_texture, emissive=background_texture)))
+        textures=dict(BaseMap=background_texture, EmissionMap=background_texture)))
     write_json(root/'Assets/Materials/HairBackground.mat.meta',
         dict(guid=background_material, importer='MaterialImporter', version=1, settings={}))
     project = json.loads((root/'ForestProject.json').read_text(encoding='utf-8'))
@@ -214,11 +189,11 @@ def add_hair_layers(root, scene, quad_guid, baseline_scene, make_entity, lightin
     for index, color in enumerate(colors):
         material = identifier()
         name = 'HairLayer'+str(index)
-        write_json(root/('Assets/Materials/'+name+'.mat'), dict(guid=material, materialType='hair',
+        write_json(root/('Assets/Materials/'+name+'.mat'), dict(schemaVersion=2, guid=material, shader=dict(guid='7764c1f6-d0c8-537d-bc3b-18327fa6cdc1'),
             parameters=dict(longitudinalRoughness=0.21, azimuthalRoughness=0.3,
                 cuticleTiltDegrees=2, normalScale=0, aoStrength=0, coverageCutoff=0,
                 coverageScale=1, flowStrength=0, castShadows=False),
-            textures=dict(basecolor=texture(name, color), alpha=alpha)))
+            textures=dict(BaseMap=texture(name, color), AlphaMap=alpha)))
         write_json(root/('Assets/Materials/'+name+'.mat.meta'),
             dict(guid=material, importer='MaterialImporter', version=1, settings={}))
         data = copy.deepcopy(template)
@@ -281,9 +256,9 @@ def add_glass_grid(root, scene, baseline_scene, make_entity, layers):
     meta['guid'] = texture
     write_json(root/'Assets/Textures/GlassBackground.png.meta', meta)
     background = identifier()
-    write_json(root/'Assets/Materials/GlassBackground.mat', dict(schemaVersion=1, guid=background,
-        materialType='pbr_emissive', parameters=dict(albedo=[1,1,1], metallic=0, roughness=1,
-        ao=1, emissive_intensity=1), textures={'basecolor': {'guid': texture}, 'emissive': {'guid': texture}}))
+    write_json(root/'Assets/Materials/GlassBackground.mat', dict(schemaVersion=2, guid=background,
+        shader=dict(guid='b1f770e9-f20c-5e2e-88b0-35181b29f752'), parameters=dict(albedo=[1,1,1], metallic=0, roughness=1,
+        ao=1, emissive_intensity=1), textures={'BaseMap': {'guid': texture}, 'EmissionMap': {'guid': texture}}))
     write_json(root/'Assets/Materials/GlassBackground.mat.meta',
         dict(guid=background, importer='MaterialImporter', version=1, settings={}))
     # The opaque endpoint is visible for either existing winding convention.
@@ -302,13 +277,13 @@ def add_glass_grid(root, scene, baseline_scene, make_entity, layers):
     for index in range(6):
         mode = index % 3
         guid = identifier()
-        parameters = dict(baseColor=[0.9,0.97,1], alphaCoverage=0.8 if index<3 else 1,
+        parameters = dict(albedo=[0.9,0.97,1], alphaCoverage=0.8 if index<3 else 1,
             roughness=0.06 if index<3 else 0.35, transmission=0.82, ior=1.5,
             thickness=0.08, attenuationColor=[0.88,0.96,1], attenuationDistance=2,
             normalScale=1, refractionStrength=0.6, refractionMode=mode, reflectionStrength=0.5,
             scatteringColor=[0.72,0.92,1], scatteringStrength=0.18)
-        write_json(root/f'Assets/Materials/Glass{index}.mat', dict(schemaVersion=1, guid=guid,
-            materialType='pbr_transmission', parameters=parameters, textures={}))
+        write_json(root/f'Assets/Materials/Glass{index}.mat', dict(schemaVersion=2, guid=guid,
+            shader=dict(guid='67ae9e05-f588-5c38-adfe-d39618b45efe'), parameters=parameters, textures={}))
         write_json(root/f'Assets/Materials/Glass{index}.mat.meta',
             dict(guid=guid, importer='MaterialImporter', version=1, settings={}))
         position = [-1.4+(index%3)*1.4, 0.7 if index<3 else -0.7, -0.4]
@@ -381,7 +356,8 @@ def main():
     baseline_scene = json.loads((source / original['defaultScene']).read_text(encoding='utf-8'))
     scene_settings = copy.deepcopy(baseline_scene['settings'])
     scene_settings['globalIllumination']['regions'] = []
-    scene_settings['reflectionProbes']['probes'] = []
+    if 'reflectionProbes' in scene_settings:
+        scene_settings['reflectionProbes']['partitions'] = []
     scene_settings.pop('terrain', None)
     scene_settings.pop('water', None)
     scene_settings.pop('vegetation', None)
@@ -421,10 +397,8 @@ def main():
         metadata = copy.deepcopy(texture_metadata)
         metadata['guid'] = texture_guid
         write_json(texture.with_name(texture.name + '.meta'), metadata)
-        write_json(root / ('Assets/Materials/' + name + '.mat'), {'schemaVersion': 1, 'guid': material_guid,
-            'materialType': 'transparent', 'parameters': {}, 'textures': [
-                {'slot': 'diffuse', 'texture': {'guid': texture_guid}},
-                {'slot': 'opacity', 'texture': {'guid': texture_guid}}]})
+        write_json(root / ('Assets/Materials/' + name + '.mat'), dict(schemaVersion=2, guid=material_guid,
+            shader=dict(guid='3a27d558-3a9a-5424-bd1b-823451d36e39'), parameters={}, textures=dict(Diffuse=dict(guid=texture_guid))))
         write_json(root / ('Assets/Materials/' + name + '.mat.meta'),
             {'guid': material_guid, 'importer': 'MaterialImporter', 'version': 1, 'settings': {}})
         scene['entities'].append(entity(name, [0, 0, 0], [0, angle, 0, 0.9238795325112867],
@@ -438,17 +412,6 @@ def main():
     if args.hair: add_hair_layers(root, scene, quad_guid, baseline_scene, entity, args.hair)
     if args.deep_layers: add_deep_layers(root, scene, args.deep_layers)
     if args.custom: add_custom_surfaces(root)
-    # Display geometry is fixture-owned; source projects need not publish this
-    # mesh as a runtime primitive binding.
-    display_guid = identifier()
-    display_quad = root/'Assets/Models/ValidationFullscreen.obj'
-    display_quad.write_text('o Display\nv -1 1 1\nv 1 1 1\nv 1 -1 1\nv -1 -1 1\n'
-        'vt 0 1\nvt 1 1\nvt 1 0\nvt 0 0\nvn 0 1 0\n'
-        'f 1/1/1 2/2/1 3/3/1\nf 1/1/1 3/3/1 4/4/1\n', encoding='utf-8')
-    display_metadata = copy.deepcopy(quad_metadata)
-    display_metadata['guid'] = display_guid
-    write_json(display_quad.with_name(display_quad.name+'.meta'), display_metadata)
-    add_display_node(root, scene, display_guid, entity)
     write_json(root / project['defaultScene'], scene)
     print(root)
 

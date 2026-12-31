@@ -7,16 +7,6 @@
 
 namespace VansGraphics
 {
-class VansGraphicsShader;
-
-struct VansProjectedSplineDecalPrograms
-{
-    const VansGraphicsShader* road;
-    const VansGraphicsShader* spline;
-
-    static VansProjectedSplineDecalPrograms ResolveBuiltIns();
-};
-
 struct VansProjectedSplineDecalSource
 {
     std::shared_ptr<const Vans::VansPcgSplineSurface> spline;

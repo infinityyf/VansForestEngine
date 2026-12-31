@@ -1,3 +1,5 @@
+#include "../AssetCore/VansShaderAuthoringAsset.h"
+#include "../AssetCore/VansShaderUsage.h"
 #include "VansPcgSplineField.h"
 #include "VansPcgRoadJunction.h"
 #include "Serialization/VansPcgSplineAssetCodec.h"
@@ -695,4 +697,17 @@ std::shared_ptr<const VansPcgSplineFieldSnapshot> VansPcgSplineFieldBuilder::Bui
     else output->effectiveTerrain=std::move(effective);
     return output;
 }
+}
+
+bool Vans::ValidateSplineSurface(const VansShaderAuthoringAsset* shader, const VansAssetGuid& guid,
+    VansPcgSplineSurfaceMode mode, std::string& error)
+{
+    namespace Use = VansGraphics::VansPass;
+    const auto* usage = mode == VansPcgSplineSurfaceMode::MaterialDecal ? Use::SPLINE_DECAL_MODIFIER :
+        mode == VansPcgSplineSurfaceMode::RoadDecal ? Use::ROAD_DECAL_MODIFIER : Use::GBUFFER;
+    const auto* program = shader ? shader->FindProgram(usage) : nullptr;
+    if (program && (mode != VansPcgSplineSurfaceMode::RoadMesh || program->instanceLayout == "MeshInstance") &&
+        (mode != VansPcgSplineSurfaceMode::RoadDecal || shader->fixedSurface)) return true;
+    error = "Spline material " + guid.ToString() + " cannot supply " + usage + " for the selected geometry";
+    return false;
 }

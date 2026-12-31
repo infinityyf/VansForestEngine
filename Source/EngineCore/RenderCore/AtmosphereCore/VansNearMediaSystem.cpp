@@ -213,7 +213,6 @@ bool VansLocalFogFieldResourceTable::Initialize(
 	}
 
 	m_NeutralTexture = new VansTexture();
-	m_NeutralTexture->m_TextureType = TEXTURE_2D;
 	m_NeutralTexture->SetName("__LocalFogNeutralField");
 	const std::array<std::uint8_t, 4> neutralPixel{ 255u, 255u, 128u, 128u };
 	m_NeutralTexture->LoadFromMemory(

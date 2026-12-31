@@ -15,6 +15,10 @@ namespace Vans
 	struct VansMaterialAuthoringAsset;
 	struct VansPcgResourcePlan;
 
+    void AppendShaderPrograms(const std::shared_ptr<const VansShaderAuthoringAsset>& shader,
+        const VansAssetRecord& record, const std::filesystem::path& artifactRoot,
+        VansSceneResourceBuildPlan& plan);
+
 	struct VansSceneMaterialPlanCandidate
 	{
 		VansAssetGuid guid;

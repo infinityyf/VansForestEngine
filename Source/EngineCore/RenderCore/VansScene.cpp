@@ -69,6 +69,7 @@
 #include "../AnimationCore/VansSkinnedMeshLoader.h"
 #include "../TimelineRuntime/VansTimelineRuntimeSystem.h"
 #include "../ScriptCore/VansScriptContext.h"
+#include "VulkanCore/VansGpuCommands.h"
 #include "../VansTimer.h"
 
 #include "../AssetCore/VansAssetGuid.h"
@@ -288,7 +289,14 @@ std::uint32_t VansGraphics::VansScene::ResolveRuntimeEntityTransformId(
 
 VansGraphics::VansScene::VansScene()
 {
+    m_MaterialManager.m_OwnerScene = this;
 	m_TransformGraph.SetAnchorProvider(&m_SkeletonAnchorRegistry);
+}
+
+VansGraphics::VansGpuCommands& VansGraphics::VansScene::GpuCommands()
+{
+    if (!m_GpuCommands) m_GpuCommands = std::make_unique<VansGpuCommands>(*this);
+    return *m_GpuCommands;
 }
 
 VansGraphics::VansScene::~VansScene()
@@ -555,7 +563,8 @@ void VansGraphics::VansScene::CommitResidentTextureAtIdle(VansTexture& texture, 
 void VansGraphics::VansScene::AddMaterialAsset(VansAsset* asset)
 {
 	m_AssetRegistry.AddMaterial(asset);
-    if(auto* pbr=dynamic_cast<VansPBRMaterial*>(asset))m_MaterialManager.RegisterGIVoxelMaterial(*pbr);
+    if (auto* material = dynamic_cast<VansMaterial*>(asset); material && material->m_Lit)
+        m_MaterialManager.RegisterGIVoxelMaterial(*material->m_Lit);
 }
 
 bool VansGraphics::VansScene::AdoptNodeMaterial(VansRenderNode& node,
@@ -569,7 +578,7 @@ bool VansGraphics::VansScene::AdoptNodeMaterial(VansRenderNode& node,
         error = "Render node already owns a material: " + node.m_NodeName;
         return false;
     }
-    auto* pbr = dynamic_cast<VansPBRMaterial*>(material.get());
+    auto* pbr = material->m_Lit.get();
     try
     {
         if (IsSceneReady() && pbr && !m_MaterialManager.AcquirePbrMaterialSlot(*pbr))
@@ -699,9 +708,6 @@ void VansGraphics::VansScene::RegistRenderNode(VansRenderNode* renderNode, Rende
     case TERRAIN_NODE:
         m_TerrainRenderNode = renderNode;
 		break;
-    case WATER_NODE:
-        m_WaterRenderNode = renderNode;
-        break;
     case TRANSPARENT_NODE:
 		m_TransParentRenderNodes.push_back(renderNode);
 		m_MainRenderProxySourcesDirty = true;
@@ -744,10 +750,6 @@ void VansGraphics::VansScene::CreateNodeDescriptorSets()
     if (m_TerrainRenderNode != nullptr)
     {
         m_TerrainRenderNode->CreateDescriptorSets(m_Camera, m_LightManager, m_MaterialManager);
-    }
-    if (m_WaterRenderNode != nullptr)
-    {
-        m_WaterRenderNode->CreateDescriptorSets(m_Camera, m_LightManager, m_MaterialManager);
     }
     if (m_VegetationRenderNode != nullptr)
     {
@@ -1193,7 +1195,6 @@ bool VansGraphics::VansScene::BindFrameDescriptorSetsForSlot(
 	bindNode(m_DeferredNode);
 	bindNode(m_TerrainRenderNode);
 	bindNode(m_VegetationRenderNode);
-	bindNode(m_WaterRenderNode);
 	for (VansRenderNode* node : m_OpaqueRenderNodes) bindNode(node);
 	for (VansRenderNode* node : m_HairRenderNodes) bindNode(node);
 	for (VansRenderNode* node : m_TransParentRenderNodes) bindNode(node);
@@ -1210,24 +1211,20 @@ bool VansGraphics::VansScene::BindFrameDescriptorSetsForSlot(
 	return true;
 }
 
-void VansGraphics::VansScene::SetWaterRuntimeConfig(const VansWaterConfig& config, VansWaterMaterial* material)
+void VansGraphics::VansScene::SetWaterRuntimeConfig(const VansWaterConfig& config)
 {
-    m_WaterMaterial = material;
-    if (m_WaterMaterial)
-        m_WaterMaterial->m_Config = config;
-    m_HasWater = material != nullptr;
+    m_WaterConfig = config;
+    m_HasWater = true;
 }
 
 const VansGraphics::VansWaterConfig& VansGraphics::VansScene::GetWaterConfig() const
 {
-    static const VansWaterConfig defaultConfig;
-    return m_WaterMaterial ? m_WaterMaterial->m_Config : defaultConfig;
+    return m_WaterConfig;
 }
 
 VansGraphics::VansWaterConfig& VansGraphics::VansScene::EditWaterConfig()
 {
-    static VansWaterConfig fallbackConfig;
-    return m_WaterMaterial ? m_WaterMaterial->m_Config : fallbackConfig;
+    return m_WaterConfig;
 }
 
 bool VansGraphics::VansScene::SetTerrainInteraction(const Vans::VansTerrainInteraction& input, std::string& error)
@@ -1286,6 +1283,7 @@ void VansGraphics::VansScene::AdvanceCameraRuntime(double deltaSeconds)
 
 void VansGraphics::VansScene::UpdateActionsEarly(double deltaSeconds)
 {
+    if (m_GpuCommands) m_GpuCommands->Poll();
 	if (!m_GameplayRuntime || !m_RuntimeWorld || !m_GameplayRuntime->IsInitialized())
 		return;
 	m_GameplayRuntime->SynchronizeHostEnablement(*m_RuntimeWorld);
@@ -1399,6 +1397,8 @@ void VansGraphics::VansScene::UnloadScene(VansVKDevice* device)
 	m_GIVoxelSourceManager.Clear();
 	++m_RenderSceneEpoch;
 	m_ProjectRenderPasses.ResetForScene();
+    m_FrameDraws = {};
+    m_PreparedFrameDraws.clear();
 	m_TerrainInteraction = {};
 
 	VANS_LOG("[VansScene] UnloadScene started");
@@ -1609,9 +1609,7 @@ void VansGraphics::VansScene::UnloadScene(VansVKDevice* device)
 	deleteRenderNode(m_TerrainRenderNode);
 	m_TerrainRenderNode = nullptr;
 
-	deleteRenderNode(m_WaterRenderNode);
-	m_WaterRenderNode = nullptr;
-	m_WaterMaterial   = nullptr; // Material ownership is released with the scene material registry.
+    m_WaterConfig = {};
 
 	// 释放水面系统（VansWaterSystem 管理 Wave/GBuf/Compute/Composite GPU 资源）
 	if (m_WaterSystem)
@@ -1667,7 +1665,8 @@ void VansGraphics::VansScene::UnloadScene(VansVKDevice* device)
 		if (mat)
 		{
 			auto* realMat = static_cast<VansMaterial*>(mat);
-			VANS_LOG("[VansScene] Step 11: 鍒犻櫎鏉愯川 [" << i << "] type=" << realMat->m_MaterialType << " name=" << mat->m_AssetName);
+
+            VANS_LOG("[VansScene] Release material [" << i << "] " << mat->m_AssetName);
 			delete mat;
 		}
 	}
@@ -1680,6 +1679,7 @@ void VansGraphics::VansScene::UnloadScene(VansVKDevice* device)
     VANS_UNLOAD_STEP(12, "娓呯悊鍏ㄥ眬 PBR 鏁版嵁鍜?descriptor");
 	m_SkyLighting.Destroy(nativeDevice);
 	m_MaterialManager.ClearScenePBRData(nativeDevice);
+    m_GpuCommands.reset();
 
 	// ── 13. 清理 Main-owned 灯光输入；backend 通过 scene epoch 重置阴影状态 ──
 	VANS_UNLOAD_STEP(13, "娓呯悊鐏厜 CPU 鏁版嵁");
@@ -1798,6 +1798,7 @@ void VansGraphics::VansScene::UnloadProjectResources(VansVKDevice* device)
     VANS_ASSERT_MAIN_THREAD();
     // 项目关闭释放 CPU 缓存持有的几何/地形/模板租约，普通场景重载不清理。
     if (device) device->GetRayTracingContext().SetFixedWorldLayoutReuse(false);
+    m_GpuCommands.reset();
     m_ProjectRenderPasses.Clear();
 	// GPU/RenderThread barrier 由上层场景切换或关闭编排统一建立。Scene 只负责
 	// 项目资源所有权释放，不能绕过 VansRenderSystem 再制造 device-wide stall。
@@ -2620,7 +2621,6 @@ void VansGraphics::VansScene::UpdateRenderNodesDataBeforeRecord(
 			terrain->Update(frameSlot, view.position, view.projection * view.view, {view.viewportWidth,view.viewportHeight});
 		}
 	}
-    updateNode(m_WaterRenderNode);
     updateNode(m_VegetationRenderNode);
     }
 
@@ -2660,7 +2660,6 @@ void VansGraphics::VansScene::MarkRenderNodeDescriptorSetsDirty()
 
 	markNode(m_DeferredNode);
 	markNode(m_TerrainRenderNode);
-	markNode(m_WaterRenderNode);
 	markNode(m_VegetationRenderNode);
 
 	for (auto* node : m_OpaqueRenderNodes)
@@ -2736,6 +2735,44 @@ bool VansGraphics::VansScene::ReplaceRayTracingGeometry(const VansRayTracingGeom
     return applied;
 }
 
+namespace VansGraphics
+{
+static VansRayTracingEmission BuildRayEmission(const VansRayTracingGeometry& geometry,
+    const VansAsset* white, const VansEmissionInputs* proposed = nullptr)
+{
+    VansRayTracingEmission lighting;
+    lighting.emission.resize(geometry.instanceNodes.size(), glm::vec4(0.f));
+    for (const auto index : geometry.emissiveInstances)
+    {
+        const auto* node = geometry.instanceNodes.at(index);
+        const auto* source = proposed && node->m_Material == &proposed->owner ?
+            proposed : node->m_Material->m_Emission.get();
+        const auto& row = source->m_BasePBRParam;
+        const auto rgb = source->lit ? glm::vec3(std::max(row.padding, 0.f)) :
+            row.m_albedo * std::max(row.m_roughness, 0.f);
+        lighting.emission[index] = glm::vec4(rgb, 0.f);
+        auto* texture = source->m_EmissiveTexture;
+        // 单样本不能代表纹理遮罩或视频发光体。
+        if (texture && (texture == white || (texture->GetWidth() == 1 && texture->GetHeight() == 1)))
+            lighting.CollectEmitter(*node->m_Mesh, node->GetTransformMatrix(), index);
+    }
+    return lighting;
+}
+
+bool VansScene::RefreshRayEmissionAtIdle(const VansEmissionInputs& proposed)
+{
+    VANS_ASSERT_RENDER_THREAD();
+    auto& geometry = *m_RayTracingGeometry;
+    if (std::none_of(geometry.emissiveInstances.begin(), geometry.emissiveInstances.end(),
+        [&](auto index) { return geometry.instanceNodes[index]->m_Material == &proposed.owner; })) return true;
+    auto lighting = BuildRayEmission(geometry, GetTextureAsset("defaultAlbedo"), &proposed);
+    auto* device = static_cast<VansVKDevice*>(m_GraphicsDevice);
+    if (!device->GetRayTracingContext().ApplyEmissionAtIdle(lighting)) return false;
+    geometry.lighting = std::move(lighting);
+    return true;
+}
+}
+
 std::unique_ptr<VansGraphics::VansRayTracingGeometry> VansGraphics::VansScene::PrepareRayTracingGeometry(
     VansVKDevice* vans_device,VansVKCommandBuffer* vans_commandBuffer,const VansRayTracingGeometryEdits& edits)
 {
@@ -2765,8 +2802,7 @@ std::unique_ptr<VansGraphics::VansRayTracingGeometry> VansGraphics::VansScene::P
 			!node->m_Mesh->m_SupportRayTracing || excludesCloth(node))
 			continue;
 		const auto* material = materialFor(*node);
-		if (material && (material->m_MaterialType == VAN_TRANSPARENT ||
-			material->m_MaterialType == VAN_PBR_TRANSMISSION))
+		if (material && material->HasPass(VansPass::FORWARD_TRANSPARENT))
 			continue;
 		if (giEligibleMeshSet.insert(node->m_Mesh).second)
 			giEligibleMeshes.push_back(node->m_Mesh);
@@ -2825,8 +2861,7 @@ std::unique_ptr<VansGraphics::VansRayTracingGeometry> VansGraphics::VansScene::P
             continue;
         }
 		const auto* material = materialFor(*node);
-		if (material && (material->m_MaterialType == VAN_TRANSPARENT ||
-			material->m_MaterialType == VAN_PBR_TRANSMISSION))
+		if (material && material->HasPass(VansPass::FORWARD_TRANSPARENT))
 		{
 			++skippedTransparentMaterial;
 			++nodeIdx;
@@ -2842,13 +2877,13 @@ std::unique_ptr<VansGraphics::VansRayTracingGeometry> VansGraphics::VansScene::P
         instance.mask = node->IsEnabled() ? 0xFF : 0;
         instance.instanceShaderBindingTableRecordOffset = 0;
         // BLAS 保持 mesh 级不透明标记；实例材质按需覆盖，兼容同网格不同材质。
-        const auto* alphaMaterial = material && material->m_MaterialType == VAN_PBR
-            ? static_cast<const VansPBRMaterial*>(material) : nullptr;
+        const auto* alphaMaterial = material && material->m_Lit
+            ? material->m_Lit.get() : nullptr;
         GIInstanceMaterialGPU instanceMaterial = GIInstanceMaterialGPU::Resolve(0xffffffffu,
             alphaMaterial && alphaMaterial->m_AlphaTestEnabled,
             alphaMaterial ? alphaMaterial->m_AlphaCutoff : 0.0f);
-        const auto* clothMaterial = material && material->m_MaterialType == VAN_CLOTH
-            ? static_cast<const VansClothMaterial*>(material) : nullptr;
+        const auto* clothMaterial = material && material->m_Cloth
+            ? material->m_Cloth.get() : nullptr;
         if (clothMaterial)
         {
             const auto& parameters = clothMaterial->m_Params;
@@ -2859,7 +2894,7 @@ std::unique_ptr<VansGraphics::VansRayTracingGeometry> VansGraphics::VansScene::P
             instanceMaterial = GIInstanceMaterialGPU::ResolveCloth(0,
                 parameters.alphaMode == Vans::VansClothAlphaMode::Mask,
                 parameters.alphaCutoff, parameters.doubleSided, reflectedDiffuse, parameters.roughness);
-            instanceMaterial.clothMaterialIndex = static_cast<uint32_t>(clothMaterial->GetGlobalMaterialIndex());
+            instanceMaterial.clothMaterialIndex = static_cast<uint32_t>(clothMaterial->owner.GetGlobalMaterialIndex());
         }
         instance.flags = instanceMaterial.InstanceFlags();
         if (instanceMaterial.alphaCutoff > 0.0f) ++alphaTestInstances;
@@ -2886,13 +2921,12 @@ std::unique_ptr<VansGraphics::VansRayTracingGeometry> VansGraphics::VansScene::P
 		constexpr uint32_t kGIPureEmissiveFlag = 0x40000000u;
 		constexpr uint32_t kGIPBREmissiveFlag = 0x80000000u;
 		uint32_t packedTextureIndex = kInvalidGITextureIndex;
-		glm::vec4 emissionScale(0.0f);
 		if (material)
 		{
-			const VansMaterialType materialType = material->m_MaterialType;
+			const auto* emission = material->m_Emission.get();
 			const bool isPBR = alphaMaterial != nullptr;
-			const bool isPureEmissive = materialType == VAN_EMISSIVE;
-			const bool isPBREmissive = materialType == VAN_PBR_EMISSIVE;
+			const bool isPureEmissive = emission && !emission->lit;
+			const bool isPBREmissive = emission && emission->lit;
 			if (isPBR || isPureEmissive || isPBREmissive || clothMaterial)
 			{
 				const auto [range, inserted] = materialTextureIndices.try_emplace(
@@ -2918,54 +2952,28 @@ std::unique_ptr<VansGraphics::VansRayTracingGeometry> VansGraphics::VansScene::P
 					}
 					else
 					{
-						auto* emissive = static_cast<const VansEmissiveMaterial*>(material);
-						if (isPureEmissive)
-						{
-							for (uint32_t slot = 0u; slot < 5u; ++slot)
-								candidate->textureBindings.push_back(emissive->m_EmissiveTexture);
-						}
-						else
-						{
-							candidate->textureBindings.push_back(emissive->m_BaseColorTexture);
-							candidate->textureBindings.push_back(emissive->m_NormalTexture);
-							candidate->textureBindings.push_back(emissive->m_MetalTexture);
-							candidate->textureBindings.push_back(emissive->m_RoughnessTexture);
-							candidate->textureBindings.push_back(emissive->m_EmissiveTexture);
-						}
+                        // 两类发光的五图布局由材质固定槽发布，换图跟随源槽。
+                        const auto index = material->GetGlobalMaterialIndex();
+                        if (index < 0 || size_t(index) * 5 + 5 > MAX_BINDLESS_TEXTURES)
+                            throw std::runtime_error("Missing published emissive texture range");
+                        for (uint32_t slot = 0; slot < 5; ++slot)
+                            candidate->textureBindings.emplace_back(uint32_t(index) * 5 + slot);
 					}
 				}
 				packedTextureIndex = textureIndex & kGITextureIndexMask;
 				if (clothMaterial)
 					packedTextureIndex |= instanceMaterial.packedTextureIndex & ~kGITextureIndexMask;
-				if (isPureEmissive)
-				{
-					auto* emissive = static_cast<const VansEmissiveMaterial*>(material);
-					packedTextureIndex |= kGIPureEmissiveFlag;
-					emissionScale = glm::vec4(emissive->m_BasePBRParam.m_albedo *
-						std::max(emissive->m_BasePBRParam.m_roughness, 0.0f), 1.0f);
-				}
-				else if (isPBREmissive)
-				{
-					auto* emissive = static_cast<const VansEmissiveMaterial*>(material);
-					packedTextureIndex |= kGIPBREmissiveFlag;
-					emissionScale = glm::vec4(std::max(emissive->m_BasePBRParam.padding, 0.0f));
-				}
-			}
-		}
-		instanceMaterial.packedTextureIndex = packedTextureIndex;
-		candidate->materials.push_back(instanceMaterial);
-		candidate->emission.emplace_back(glm::vec3(emissionScale), 0.0f);
-        if (material && (material->m_MaterialType == VAN_EMISSIVE || material->m_MaterialType == VAN_PBR_EMISSIVE))
-        {
-            auto* texture = static_cast<const VansEmissiveMaterial*>(material)->m_EmissiveTexture;
-            // A single visible texel cannot estimate a masked, video or textured emitter.
-            if (texture && (texture == GetTextureAsset("defaultAlbedo") ||
-                (texture->GetWidth() == 1 && texture->GetHeight() == 1)))
-                candidate->CollectEmitter(*node->m_Mesh, transformMatrix, uint32_t(instances.size() - 1));
+                if (isPureEmissive) packedTextureIndex |= kGIPureEmissiveFlag;
+                if (isPBREmissive) packedTextureIndex |= kGIPBREmissiveFlag;
+                if (emission) candidate->emissiveInstances.push_back(uint32_t(instances.size() - 1));
+            }
         }
+        instanceMaterial.packedTextureIndex = packedTextureIndex;
+        candidate->materials.push_back(instanceMaterial);
 		++nodeIdx;
     }
 
+    candidate->lighting = BuildRayEmission(*candidate, GetTextureAsset("defaultAlbedo"));
     uint32_t countInstance = static_cast<uint32_t>(instances.size());
 
     VANS_LOG("[BuildRayTracingAS] TLAS instance collection complete (instances=" << countInstance
@@ -2976,7 +2984,7 @@ std::unique_ptr<VansGraphics::VansRayTracingGeometry> VansGraphics::VansScene::P
 		<< ", skippedTransparentMaterial=" << skippedTransparentMaterial
 		<< ", alphaTestInstances=" << alphaTestInstances
 		<< ", opaqueInstances=" << countInstance - alphaTestInstances
-        << ", projectedEmitters=" << candidate->emitterTable.size() / GI_EMITTER_WORDS << ")");
+        << ", projectedEmitters=" << candidate->lighting.emitterTable.size() / GI_EMITTER_WORDS << ")");
 
     // No RT instances to build — skip TLAS entirely
     if (countInstance == 0)
@@ -3011,8 +3019,8 @@ void VansGraphics::VansScene::PublishRayTracingMaterialBindings(VansRayTracingMa
 {
     m_RayTracingGeometry->materials = std::move(bindings.instances);
     m_RayTracingGeometry->textureBindings = std::move(bindings.textures);
-    if (bindings.coverageChanged)
-        ++m_RayTracingGeometryRevision;
+    // 两个不裁剪的材质也可能使用不同的参数行和纹理区间。
+    NotifyRayMaterialStructureChanged();
 }
 
 void VansGraphics::VansScene::ReleaseASTempBuffer(VansVKDevice* vans_device)
@@ -3071,12 +3079,12 @@ uint32_t VansGraphics::VansScene::AllocateTransformSlot()
 bool VansGraphics::VansScene::CreateInstanceTransformBuffer(VkDevice& device, VkDeviceSize size, uint32_t framesInFlight)
 {
     const auto slots = size / sizeof(ModelDataStruct);
-    if (!slots || slots > UINT32_MAX || size % sizeof(ModelDataStruct) ||
+    if (!slots || slots > INT32_MAX - VansFrameDraws::Capacity || size % sizeof(ModelDataStruct) ||
         !VansCommandRecordingConfig::ValidFramesInFlight(framesInFlight)) return false;
     for (uint32_t i = 0; i < framesInFlight; ++i)
     {
         m_UploadedTransformPages[i].clear();
-        if (CreateTransformStorage(device, m_InstanceTransformDataBuffers[i], size)) continue;
+        if (CreateTransformStorage(device, m_InstanceTransformDataBuffers[i], size + sizeof(ModelDataStruct) * VansFrameDraws::Capacity)) continue;
         while (i) m_InstanceTransformDataBuffers[--i].DestroyVulkanBuffer(device);
         return false;
     }
@@ -3137,7 +3145,8 @@ bool VansGraphics::VansScene::GrowTransformBuffer(VkDevice& device, uint32_t new
 
     VANS_LOG("[Scene] GrowTransformBuffer: " << oldCapacity << " -> " << newCapacity);
 
-    const VkDeviceSize newSize = sizeof(ModelDataStruct) * newCapacity;
+    if (newCapacity > INT32_MAX - VansFrameDraws::Capacity) return false;
+    const VkDeviceSize newSize = sizeof(ModelDataStruct) * (newCapacity + VansFrameDraws::Capacity);
     std::array<VansVKBuffer, VansCommandRecordingConfig::MaximumFramesInFlight> newBuffers;
     const auto releaseNewBuffers = [&]()
     {
@@ -3210,7 +3219,7 @@ void VansGraphics::VansScene::DestroyRegisteredRenderNode(VansRenderNode* node)
 
     auto* material = owned->second;
     m_NodeMaterials.erase(owned);
-    if (auto* pbr = dynamic_cast<VansPBRMaterial*>(material))
+    if (auto* pbr = material ? material->m_Lit.get() : nullptr)
     {
         m_MaterialManager.UnregisterGIVoxelMaterial(*pbr);
         m_MaterialManager.ReleasePbrMaterialSlot(*pbr);

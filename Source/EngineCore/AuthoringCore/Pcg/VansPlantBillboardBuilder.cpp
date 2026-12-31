@@ -1,3 +1,6 @@
+#include "../../AssetCore/Storage/VansShaderAuthoringAssetStorage.h"
+#include "../../AssetCore/VansBuiltInAssetCatalog.h"
+#include "../../ProjectSystem/VansEnginePaths.h"
 #include "VansPlantBillboardBuilder.h"
 #include "../ModelLod/VansModelLodBuildData.h"
 #include "../../AssetCore/VansAssetDatabase.h"
@@ -376,19 +379,38 @@ bool CapturePlant(VansAssetDatabase& database,const VansPlantVariant& source,
             Part geometry;const bool multi=meta.ReadBoolSetting("loadMultiMesh",false);
             if(!ReadGeometry(model->sourcePath,meta.ReadFloatSetting("scaleFactor",1),multi?part.submesh:-1,multi,geometry,error))return false;parts.push_back(std::move(geometry));
             VansMaterialAuthoringAsset authored;if(!VansMaterialAuthoringAssetStorage::Load(record->sourcePath,authored,error))return false;
-            if(authored.materialType!="tree"&&authored.materialType!="pbr")throw std::runtime_error("Billboard capture requires a standard tree/PBR material.");
+            std::filesystem::path definitionPath;
+            if (const auto shader = database.Find(authored.ShaderGuid()))
+                definitionPath = shader->sourcePath;
+            else
+            {
+                std::string root;
+                if (!VansEnginePaths::DiscoverEngineRoot(root,error)) return false;
+                for (const auto& entry : VansBuiltInAssetCatalog::Entries())
+                    if (entry.type == VansAssetType::Shader && entry.guid == authored.ShaderGuid().ToString())
+                        definitionPath = std::filesystem::path(root) / entry.sourcePath;
+            }
+            if (definitionPath.empty()) throw std::runtime_error("Missing billboard Shader for " + authored.guid);
+            input(definitionPath);
+            input(definitionPath.u8string() + ".meta");
+            VansShaderAuthoringAsset shader;
+            VansMaterialValues values;
+            if (!VansShaderAuthoringAssetStorage::Load(definitionPath, shader, error) ||
+                !ResolveMaterialValues(shader, authored, values, error)) return false;
+            if (shader.surface != "PBR" || !shader.fixedSurface)
+                throw std::runtime_error("Billboard cannot encode surface of " + authored.guid);
             Material material;material.leaf=part.kind==VansPlantPartKind::Leaves;
-            material.roughness=Number(authored.parameters,"roughness",1);material.metallic=Number(authored.parameters,"metallic",0);material.ao=Number(authored.parameters,"ao",1);
-            if(const auto* color=FindObjectField(authored.parameters,"albedo");color&&color->arrayItems.size()==3)for(int i=0;i<3;++i)material.albedo[i]=float(ReadSerializedNumber(color->arrayItems[i],1));
-            if(const auto* leaf=FindObjectField(authored.parameters,"leaf"))if(!ReadTreeLeafMaterialParameters(*leaf,material.scattering,error))return false;
+            material.roughness=Number(values.parameters,"roughness",1);material.metallic=Number(values.parameters,"metallic",0);material.ao=Number(values.parameters,"ao",1);
+            if(const auto* color=FindObjectField(values.parameters,"albedo");color&&color->arrayItems.size()==3)for(int i=0;i<3;++i)material.albedo[i]=float(ReadSerializedNumber(color->arrayItems[i],1));
+            if (!ReadTreeLeafMaterialParameters(values.parameters, material.scattering, error)) return false;
             if(material.leaf){const auto value=EncodeSerializedValueJson<Json>(WriteTreeLeafMaterialParameters(material.scattering));
                 if(!leafParameters.is_null()&&leafParameters!=value)throw std::runtime_error("A billboard requires one shared leaf scattering model across its leaf parts.");leafParameters=value;leafSettings=material.scattering;}
-            constexpr const char* names[]={"basecolor","normal","metal","roughness","ao"};
+            constexpr const char* names[]={"BaseMap","NormalMap","MetalMap","RoughnessMap","AoMap"};
             constexpr const char* defaults[]={"defaultAlbedo","defaultNormal","defaultMetal","defaultRoughness","defaultAO"};
             for(int slot=0;slot<5;++slot)
             {
                 auto& image=material.textures[slot];const auto pixel=DefaultMaterialTexturePixel(defaults[slot]);image.pixels.assign(pixel.begin(),pixel.end());
-                const auto* binding=FindObjectField(authored.textures,names[slot]);if(!binding)continue;
+                const auto* binding=FindObjectField(values.textures,names[slot]);if(!binding)continue;
                 const auto text=ReadSerializedStringField(*binding,"guid");VansAssetGuid guid;if(text.empty())continue;
                 if(!VansAssetGuid::TryParse(text,guid))throw std::runtime_error("Invalid billboard texture reference.");
                 const auto texture=database.Find(guid);if(!texture)throw std::runtime_error("Billboard source texture is unavailable.");input(texture->sourcePath);input(texture->metaPath);
@@ -512,9 +534,13 @@ bool CapturePlant(VansAssetDatabase& database,const VansPlantVariant& source,
                 {"mipAtlasColumns",8},{"mipAtlasRows",8}});
         std::vector<Vertex> quad={{{-radius,-radius,0},{0,0,1},{0,1},{}},{{radius,-radius,0},{0,0,1},{1,1},{}},{{radius,radius,0},{0,0,1},{1,0},{}},{{-radius,radius,0},{0,0,1},{0,0},{}}};
         resource("Billboard.glb",EncodeGlb(quad,{0,1,2,0,2,3}),VansAssetType::Model,Json{{"loadMultiMesh",false},{"scaleFactor",1},{"generateTangents",true},{"buildRayTracingData",false},{"keepCpuMeshData",false}});
-        VansMaterialAuthoringAsset generated;generated.guid=built.material.ToString();generated.materialType="tree";generated.parameters=CreatePbrMaterialAuthoringParameters(1,1,1,1,1,1);
-        SetSerializedObjectField(generated.parameters,"leaf",WriteTreeLeafMaterialParameters(leafSettings));
-        generated.textures=DecodeSerializedValueJson(Json{{"basecolor",{{"guid",textures[0].ToString()}}},{"normal",{{"guid",textures[1].ToString()}}},{"metal",{{"guid",textures[2].ToString()}}},{"roughness",{{"guid",textures[2].ToString()}}},{"ao",{{"guid",textures[2].ToString()}}}});
+        VansMaterialAuthoringAsset generated;generated.guid=built.material.ToString();generated.SetShader(VansBuiltInAssetCatalog::LitShader);generated.parameters=CreatePbrMaterialAuthoringParameters(1,1,1,1,1,1);
+        for (auto& [key,value] : WriteTreeLeafMaterialParameters(leafSettings).objectFields)
+            SetSerializedObjectField(generated.parameters, key, std::move(value));
+        generated.textures=DecodeSerializedValueJson(Json{
+            {"BaseMap",{{"guid",textures[0].ToString()}}},{"NormalMap",{{"guid",textures[1].ToString()}}},
+            {"MetalMap",{{"guid",textures[2].ToString()}}},{"RoughnessMap",{{"guid",textures[2].ToString()}}},
+            {"AoMap",{{"guid",textures[2].ToString()}}}});
         resource("Billboard.mat",EncodeSerializedValueJson<Json>(WriteMaterialAuthoringAssetRoot(generated)).dump(2),VansAssetType::Material,Json::object());
         stage("build.json",Json{{"fingerprint",fingerprint},{"files",files},{"layout",built.layout},{"anchorRadius",built.anchorRadius},
             {"occlusion",{{"sites",sites.size()},{"raysPerSite",128},{"visibilityResolution",VisibilityAtlasSize},{"spatialResolution",128}}}}.dump(2));

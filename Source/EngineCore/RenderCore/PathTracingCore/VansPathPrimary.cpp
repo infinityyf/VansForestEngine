@@ -10,7 +10,7 @@ namespace VansGraphics
 void VansPathGBuffer::Prepare(VkDevice& device, GlobalStateData state, const VansRenderOpaqueDrawInput& input,
     const VansGraphicsShader* source, VansDrawPacket& packet)
 {
-    if (!(mode & Reuse) || !standard || source != standard || input.instanceData.vertexFeatureMask ||
+    if (!(mode & Reuse) || !source || source->GetPipelineProgramDesc().graphicsState.cullMode != VK_CULL_MODE_BACK_BIT || input.instanceData.vertexFeatureMask ||
         input.instanceData.passUser0 || packet.geometry.firstIndex || packet.geometry.vertexBase) return;
     const auto range = draws.equal_range(input.instanceData.transformIndex);
     const Entry* match = nullptr;

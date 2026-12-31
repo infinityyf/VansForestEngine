@@ -88,7 +88,6 @@ constexpr VansAssetExtensionAlias AssetExtensionAliases[] =
 	{ VansAssetType::Texture, ".hdr" },
 	{ VansAssetType::Texture, ".exr" },
 	{ VansAssetType::Texture, ".cubemap" },
-	{ VansAssetType::Shader, ".vshader.json" },
 	{ VansAssetType::Audio, ".mp3" },
 	{ VansAssetType::Audio, ".ogg" },
 	{ VansAssetType::Audio, ".flac" },

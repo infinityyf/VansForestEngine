@@ -11,9 +11,7 @@ layout(early_fragment_tests) in;
 #include "../../BRDF/BRDFData.glsl"
 
 layout(location = 0) in vec2 frag_uv;
-layout(location = 1) in vec3 normal_ws;
-layout(location = 2) in vec3 tangent_ws;
-layout(location = 3) in vec3 bitangent_ws;
+#include "../../Common/DeferredSurfaceFrame.glsl"
 layout(location = 4) in vec3 position_world;
 layout(location = 5) in vec4 motion_current_clip;
 layout(location = 6) in vec4 motion_previous_clip;
@@ -27,6 +25,8 @@ layout(location = 3) out vec4 outGBuffer2;  // .xyz = world pos, .w = -linearDep
 layout(location = 4) out vec2 outMotionVector;
 
 layout(location=5) out float outTreeLocalVisibility;
+#define FOREST_TEXTURE_TABLE
+// @ForestSurface
 void main()
 {
     outTreeLocalVisibility=1.0;
@@ -39,14 +39,17 @@ void main()
 
     vec3 albedo = texture(globalPBRTextures[nonuniformEXT(mi * 5 + 0)], frag_uv, MaterialMipBias).rgb;
     float thicknessMask = max(texture(globalPBRTextures[nonuniformEXT(mi * 5 + 2)], frag_uv, MaterialMipBias).r, 0.0);
-    float roughness = max(texture(globalPBRTextures[nonuniformEXT(mi * 5 + 3)], frag_uv, MaterialMipBias).r, 0.045);
-    float ao = 1.0;
+    SurfaceData data = ForestSurface(mi, frag_uv, position_world, albedo,
+        texture(globalPBRTextures[nonuniformEXT(mi * 5 + 3)], frag_uv, MaterialMipBias).r, 1.0, 1.0);
+    albedo = data.baseColor;
+    float roughness = data.roughness;
+    float ao = data.ao;
 
     vec3 normalSample = texture(globalPBRTextures[nonuniformEXT(mi * 5 + 1)], frag_uv, MaterialMipBias).rgb;
     normalSample = VansDecodeTangentNormal(normalSample);
 
-    mat3 TBN = mat3(normalize(tangent_ws), normalize(bitangent_ws), normalize(normal_ws));
-    vec3 normal = normalize(TBN * normalSample);
+    mat3 TBN = VansDeferredFrame();
+    vec3 normal = VansDeferredNormal(TBN, normalSample);
     float thicknessMM = thicknessScaleMM * thicknessMask;
 
     float linearDepth = (ViewMatrix * vec4(position_world, 1.0)).z;

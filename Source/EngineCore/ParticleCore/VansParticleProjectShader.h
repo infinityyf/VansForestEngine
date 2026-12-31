@@ -1,5 +1,5 @@
 #pragma once
-#include "../AssetCore/Serialization/VansSerializedValue.h"
+#include "../AssetCore/VansShaderAuthoringAsset.h"
 #include <array>
 #include <glm/glm.hpp>
 #include <string>
@@ -13,7 +13,7 @@ struct VansParticleProjectShader
     std::string forwardGuid, captureGuid, pathTracingGuid;
     std::string detailGuid,maskGuid;
     Vans::VansSerializedValue parameters=Vans::VansSerializedValue::Object({});
-    bool Pack(const Vans::VansSerializedValue& declarations, VansParticleShaderSlots& slots,
+    bool Pack(const Vans::VansShaderAuthoringAsset& shader, VansParticleShaderSlots& slots,
         std::string& error) const;
 };
 }

@@ -1,5 +1,4 @@
 #include "EngineAPIImpl.h"
-#include "VansMaterialLiveEditService.h"
 #include "../../AssetCore/VansAssetReference.h"
 #include "../../AssetCore/VansMaterialAuthoringAsset.h"
 #include "../../AssetCore/Serialization/VansSerializedValueAccess.h"
@@ -305,10 +304,9 @@ std::optional<AssetDocumentEditResult> EngineAPIImpl::PrepareMaterialAssetEdit(
         const auto* to = FindObjectField(after, name);
         return (!from && !to) || (from && to && SerializedValuesEqual(*from, *to));
     };
-    const bool shaderChanged = !unchanged("shader") || !unchanged("shaderPasses");
-    const bool typeChanged = !unchanged("materialType");
-    const bool texturesChanged = !unchanged("textures") || !unchanged("customTextures");
-    if (!shaderChanged && !typeChanged && !texturesChanged)
+    const bool shaderChanged = !unchanged("shader");
+    const bool texturesChanged = !unchanged("textures");
+    if (!shaderChanged && !texturesChanged && unchanged("parameters"))
         return std::nullopt;
 
     auto& project = VansProjectManager::Get();
@@ -324,60 +322,36 @@ std::optional<AssetDocumentEditResult> EngineAPIImpl::PrepareMaterialAssetEdit(
     const auto& repository = project.GetAssetObjectRepository();
     const auto current = repository.ResolveLatest<VansMaterialAuthoringAsset>(record->guid);
     const auto meta = repository.ResolveLatest<VansAssetMeta>(record->guid);
-    const auto standardPbr = [](const VansMaterialAuthoringAsset& asset)
-    {
-        const auto empty = [](const VansSerializedValue& v) {
-            return v.IsNull() || (v.kind == VansSerializedValue::Kind::Object && v.objectFields.empty());
-        };
-        return asset.materialType == "pbr" && empty(asset.shader) && empty(asset.shaderPasses) &&
-            empty(asset.customTextures);
-    };
     if (!current || !meta)
         return std::nullopt;
 
-    VansMaterialAuthoringAsset candidate;
+    VansMaterialAuthoringAsset original, candidate;
     std::string error;
-    if (!ReadMaterialAuthoringAsset(after, candidate, error))
+    if (!ReadMaterialAuthoringAsset(before, original, error) || !ReadMaterialAuthoringAsset(after, candidate, error))
         return AssetDocumentEditResult{false, std::move(error)};
     auto request = std::make_shared<RenderResourceApply>();
     auto& pending = *request;
-    if (typeChanged && current->materialType != candidate.materialType)
-        return AssetDocumentEditResult{false, "Changing the material type requires rebuilding its scene consumers"};
-    if (shaderChanged)
+    VansSceneMaterialConfig source, target;
+    if (!VansSceneRuntimeProjection::ProjectMaterial(record->guid, original, repository, source, error) ||
+        !VansSceneRuntimeProjection::ProjectMaterial(record->guid, candidate, repository, target, error))
+        return AssetDocumentEditResult{false, std::move(error)};
+    if (!shaderChanged && !texturesChanged)
     {
-        if (texturesChanged || !unchanged("parameters") || !unchanged("customParameters"))
-            return AssetDocumentEditResult{false, "Combined Shader and material payload changes require rebuilding its scene consumers"};
-        const auto addShader = [&](const VansSerializedValue& reference)
-        {
-            VansAssetGuid guid;
-            if (TryReadAssetGuidReference(reference, guid))
-                pending.bindingShaderGuids.insert(guid.ToString());
-        };
-        addShader(candidate.shader);
-        for (const auto& [pass, reference] : candidate.shaderPasses.objectFields)
-            addShader(reference);
-        publication.applyRuntimeStructure = [scene, guid = record->guid.ToString(),
-            source = VansSceneRuntimeProjection::ProjectMaterial(record->guid, *current, repository),
-            target = VansSceneRuntimeProjection::ProjectMaterial(record->guid, candidate, repository)](std::string& reason)
-        {
-            return VansGraphics::VansSceneMaterialBuilder::ApplyShaderBindings(*scene, guid, source, target, reason);
-        };
-    }
-    else if (standardPbr(*current) && standardPbr(candidate))
-    {
-        pending.bindingCommit = VansGraphics::VansSceneMaterialBuilder::PreparePbrTextureBindings(
-            *scene, record->guid.ToString(), VansSceneRuntimeProjection::ProjectMaterial(record->guid, *current, repository),
-            VansSceneRuntimeProjection::ProjectMaterial(record->guid, candidate, repository), pending.bindingTextureGuids);
-    }
-    else
-    {
-        pending.fixedBindingCommit = VansGraphics::VansMaterialLiveEditService::PrepareFixedTextureBindings(
-            *scene, record->guid.ToString(), *current, candidate, pending.bindingTextureGuids, error);
-        if (!error.empty())
+        if (!publication.current || !publication.current())
+            return AssetDocumentEditResult{false, "Material edit is no longer current"};
+        if (!VansGraphics::VansSceneMaterialBuilder::ApplySharedParameters(*scene, source, target, error))
             return AssetDocumentEditResult{false, std::move(error)};
-    }
-    if (!pending.bindingCommit && !pending.fixedBindingCommit && !publication.applyRuntimeStructure)
         return std::nullopt;
+    }
+    if (shaderChanged) pending.bindingShaderGuids.insert(target.shaderGuid.ToString());
+    auto update = VansGraphics::VansSceneMaterialBuilder::PrepareTextureBindings(
+        *scene, source, target, pending.bindingTextureGuids, error);
+    if (!update) return AssetDocumentEditResult{false, std::move(error)};
+    // 可流送图由同一事务绑定计划中的视图。固定消费者等驻留提交后再读取最终视图。
+    if (!shaderChanged && source.definition->surface == "PBR" && source.definition->fixedSurface)
+        pending.bindingCommit = std::move(update);
+    else
+        pending.fixedBindingCommit = std::move(update);
 
     if (!publication.current || !publication.publish || !publication.reject || !publication.current())
         return AssetDocumentEditResult{false, "Material edit is no longer current"};
@@ -489,8 +463,6 @@ bool EngineAPIImpl::PrepareRenderResourceUpdate(RenderResourceApply& pending, co
         {
             for (const auto& pass : dependencies.resourcePlan.projectRenderPasses)
             {
-                if (pass.definition.instanceMesh.IsValid())
-                    meshGuids.insert(pass.definition.instanceMesh.ToString());
                 for (const auto& guid : pass.definition.shaders)
                     shaderGuids.insert(guid.ToString());
                 for (const auto& texture : pass.definition.textures)

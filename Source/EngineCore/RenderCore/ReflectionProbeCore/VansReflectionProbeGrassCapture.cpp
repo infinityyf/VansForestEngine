@@ -74,7 +74,7 @@ namespace VansGraphics
     {
         for (const auto& part : geometry.parts)
         {
-            const auto* material = static_cast<const VansGrassMaterial*>(part.material);
+            const auto* material = part.material->m_Grass.get();
             if (m_MaterialSets.count(material)) continue;
             if (!material->m_AlbedoTexture || !material->m_NormalTexture || !material->m_RoughnessTexture ||
                 !material->m_TranslucencyTexture || !material->m_AOTexture) return false;
@@ -236,7 +236,7 @@ namespace VansGraphics
             for (const auto& part : draw.geometry->parts)
             {
                 if (part.lod != draw.lod) continue;
-                const auto* material = static_cast<const VansGrassMaterial*>(part.material);
+                const auto* material = part.material->m_Grass.get();
                 const auto& params = material->m_GrassParams;
                 const auto* reference = part.skinningSource ? part.skinningSource : part.mesh;
                 const float yMin = reference->GetLocalBoundsMin().y;

@@ -179,26 +179,29 @@ private:
             !ValidateRegisteredSceneShaderPrograms(programs, registry, candidate.error))
             return false;
 
-        auto required = candidate.consumers.requiredShaderGuids;
+        const auto& materials = candidate.consumers.requiredShaderGuids;
+        auto missing = materials;
+        std::unordered_set<std::string> requiredPrograms;
         if (candidate.passes)
-            for (const auto& pass : candidate.resources.projectRenderPasses)
-                for (const auto& shader : pass.definition.shaders)
-                    required.insert(shader.ToString());
+            for (const auto& pass : candidate.passes->Configuration()->passes)
+                requiredPrograms.insert(pass.shaderNames.begin(), pass.shaderNames.end());
 
         for (auto& entry : programs)
         {
-            if (!required.erase(entry.assetGuid))
-                continue;
-            if (entry.kind != VansManagedShaderKind::Graphics)
+            // 同一材质定义可能有多个用途和双面变体，必须整组提交。
+            if (!requiredPrograms.erase(entry.name) && !materials.count(entry.assetGuid)) continue;
+            missing.erase(entry.assetGuid);
+            if (entry.kind != Vans::VansShaderProgramKind::Graphics)
             {
                 candidate.error = "Material and project passes require a graphics Shader: " + entry.assetGuid;
                 return false;
             }
             candidate.preparedShaders.push_back(std::move(entry));
         }
-        if (!required.empty())
+        if (!requiredPrograms.empty() || !missing.empty())
         {
-            candidate.error = "A required graphics Shader is missing from the scene resource plan: " + *required.begin();
+            candidate.error = "A required graphics Shader is missing from the scene resource plan: " +
+                (requiredPrograms.empty() ? *missing.begin() : *requiredPrograms.begin());
             return false;
         }
         return true;
@@ -316,39 +319,8 @@ private:
 
     static bool PreparePasses(Request& candidate, VansVKDevice& backend)
     {
-        auto* device = &backend;
-        std::vector<std::unique_ptr<VansAsset>> newMeshes;
-        bool committed=false;
-        struct Rollback
-        {
-            std::function<void()> action;bool& committed;
-            ~Rollback(){if(!committed)action();}
-        } rollback{[&] {
-            device->WaitForDevice();
-            for(auto& mesh:newMeshes)candidate.scene->m_AssetRegistry.RemoveMesh(mesh.get());
-        },committed};
-        std::unordered_set<std::string> meshGuids;
-        for(const auto& pass:candidate.frame.configuration->passes)
-            if(pass.definition.instanceMesh.IsValid())meshGuids.insert(pass.definition.instanceMesh.ToString());
-        auto native=device->GetLogicDevice();
-        for(const auto& mesh:candidate.resources.meshes)
-        {
-            if(!meshGuids.count(mesh.assetGuid))continue;
-            const auto* existing = dynamic_cast<const VansMesh*>(candidate.scene->GetMeshAsset(mesh.name));
-            if (!existing || !existing->HasGpuGeometry())
-            {
-                const auto resolved=candidate.loadContext.ResolveMesh(mesh);
-                if(!resolved.artifactAvailable){candidate.error="Project mesh requires its prepared runtime artifact: "+mesh.assetGuid;return false;}
-                if(!VansSceneProjectResourceBuilder::LoadMeshes(*candidate.scene,{mesh},candidate.loadContext,native,device))
-                {candidate.error="Project Pass candidate mesh loading failed: "+mesh.assetGuid;return false;}
-                newMeshes.emplace_back(candidate.scene->GetMeshAsset(mesh.name));
-            }
-        }
-        if(!device->ProjectRenderPassRuntime().Prepare(*device,*candidate.scene,candidate.frame,device->GetEffectiveFramesInFlight(),
-            {candidate.width,candidate.height},candidate.epoch,candidate.error))return false;
-        for(auto& mesh:newMeshes)mesh.release();
-        committed=true;
-        return true;
+        return backend.ProjectRenderPassRuntime().Prepare(backend, *candidate.scene, candidate.frame,
+            backend.GetEffectiveFramesInFlight(), {candidate.width, candidate.height}, candidate.epoch, candidate.error);
     }
 
     std::shared_ptr<Request> m_Candidate;

@@ -89,33 +89,6 @@ std::array<float, 3> ProjectEntityRotationDegrees(
 	return degrees;
 }
 
-std::string LowerAsciiCopy(std::string value)
-{
-	std::transform(value.begin(), value.end(), value.begin(),
-		[](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-	return value;
-}
-
-std::string RuntimeAssetNameFromGuid(const std::string& guid, const VansAssetObjectRepository& repository)
-{
-	if (guid.empty())
-		return {};
-
-	VansAssetGuid parsedGuid;
-	if (!VansAssetGuid::TryParse(guid, parsedGuid))
-		return {};
-	if (const auto meta = repository.ResolveLatest<VansAssetMeta>(parsedGuid))
-	{
-		const std::string runtimeName = meta->ReadStringSetting("runtimeName");
-		if (!runtimeName.empty())
-			return runtimeName;
-	}
-	if (const auto shader = repository.ResolveLatest<VansShaderAuthoringAsset>(parsedGuid);
-		shader && !shader->name.empty())
-		return shader->name;
-	return guid;
-}
-
 bool ValidateTimelineAssetReference(
 	const std::string& guidText,
 	const VansSceneAssetRecordResolver& resolveAssetRecord,
@@ -154,15 +127,6 @@ bool ValidateTimelineAssetReference(
 	return true;
 }
 
-std::string RuntimeAssetNameFromGuidReference(
-	const VansSerializedValue& reference, const VansAssetObjectRepository& repository)
-{
-	VansAssetGuid guid;
-	if (!TryReadAssetGuidReference(reference, guid))
-		return {};
-	return RuntimeAssetNameFromGuid(guid.ToString(), repository);
-}
-
 std::string AssetGuidFromExactReference(const VansSerializedValue& reference)
 {
 	VansAssetGuid guid;
@@ -178,21 +142,11 @@ VansSerializedValue Vec3MaterialValue(const glm::vec3& value)
 	});
 }
 
-void SetSerializedObjectFieldIfMissing(
-	VansSerializedValue& object,
-	const std::string& name,
-	VansSerializedValue value)
-{
-	if (object.kind != VansSerializedValue::Kind::Object || FindObjectField(object, name) != nullptr)
-		return;
-	SetSerializedObjectField(object, name, std::move(value));
-}
-
 VansSerializedValue BuildSkinProfileMaterialParametersValue(const VansSkinProfile& profile)
 {
 	const std::string basePreset = profile.basePreset.empty() ? "custom" : profile.basePreset;
 	return VansSerializedValue::Object({
-		{ "skinProfile", VansSerializedValue::String(basePreset) },
+		{ "skinProfilePreset", VansSerializedValue::String(basePreset) },
 		{ "scatterColor", Vec3MaterialValue(profile.scatterColor) },
 		{ "scatterAmount", VansSerializedValue::Float(profile.scatterAmount) },
 		{ "roughness", VansSerializedValue::Float(profile.roughness) },
@@ -213,8 +167,8 @@ VansSerializedValue BuildSkinProfileMaterialParametersValue(const VansSkinProfil
 	});
 }
 
-bool TryMergeSkinProfileAsset(VansSerializedValue& material,
-	const VansSerializedValue& reference, const VansAssetObjectRepository& repository)
+bool TryMergeSkinProfileAsset(VansSerializedValue& material, const VansSerializedValue& authored,
+    const VansMaterialValues* session, const VansSerializedValue& reference, const VansAssetObjectRepository& repository)
 {
 	VansAssetGuid guid;
 	if (!TryReadAssetGuidReference(reference, guid))
@@ -229,269 +183,12 @@ bool TryMergeSkinProfileAsset(VansSerializedValue& material,
 	}
 
 	const VansSerializedValue profileParameters = BuildSkinProfileMaterialParametersValue(*profile);
-	std::vector<VansSerializedValue> inheritedFields;
 	for (const auto& [name, value] : profileParameters.objectFields)
 	{
-		if (name == "skinProfile")
-			continue;
-		if (material.kind == VansSerializedValue::Kind::Object && FindObjectField(material, name) == nullptr)
-		{
+		if (!FindObjectField(authored, name) && (!session || !FindObjectField(session->parameters, name)))
 			SetSerializedObjectField(material, name, value);
-			inheritedFields.push_back(VansSerializedValue::String(name));
-		}
 	}
-	SetSerializedObjectField(
-		material,
-		"skinProfile",
-		VansSerializedValue::String(profile->basePreset.empty() ? "custom" : profile->basePreset));
-	SetSerializedObjectField(material, "skinProfileAssetGuid", VansSerializedValue::String(guidText));
-	SetSerializedObjectField(material, "skinProfileInheritedFields", VansSerializedValue::Array(std::move(inheritedFields)));
 	return true;
-}
-
-VansSerializedValue RuntimeShaderAssetFromReference(
-	const VansSerializedValue& reference, const VansAssetObjectRepository& repository)
-{
-	if (reference.kind != VansSerializedValue::Kind::Object)
-		return VansSerializedValue::Object({});
-
-	VansAssetGuid guid;
-	if (!TryReadAssetGuidReference(reference, guid))
-		return VansSerializedValue::Object({});
-	const std::string guidText = guid.ToString();
-
-	const auto shader = repository.ResolveLatest<VansShaderAuthoringAsset>(guid);
-	if (!shader)
-	{
-		VANS_LOG_ERROR("[SceneRuntimeProjection] Shader asset is not loaded: " << guidText);
-		return VansSerializedValue::Object({});
-	}
-	return shader->root.kind == VansSerializedValue::Kind::Object
-		? shader->root
-		: VansSerializedValue::Object({});
-}
-
-VansSerializedValue SerializedObjectOrEmpty(const VansSerializedValue& value)
-{
-	return value.kind == VansSerializedValue::Kind::Object
-		? value
-		: VansSerializedValue::Object({});
-}
-
-VansSerializedValue MergeShaderParameterDefaults(
-	const VansSerializedValue& shader,
-	const VansSerializedValue& materialParameters)
-{
-	VansSerializedValue merged = VansSerializedValue::Object({});
-	if (const VansSerializedValue* parameters = FindObjectField(shader, "parameters");
-		parameters && parameters->kind == VansSerializedValue::Kind::Object)
-	{
-		merged = *parameters;
-	}
-
-	if (materialParameters.kind == VansSerializedValue::Kind::Object)
-	{
-		for (const auto& [name, value] : materialParameters.objectFields)
-		{
-			VansSerializedValue* existing = FindObjectField(merged, name);
-			if (existing && existing->kind == VansSerializedValue::Kind::Object &&
-				value.kind == VansSerializedValue::Kind::Object)
-			{
-				for (const auto& [field, overrideValue] : value.objectFields)
-					SetSerializedObjectField(*existing, field, overrideValue);
-			}
-			else
-			{
-				SetSerializedObjectField(merged, name, value);
-			}
-		}
-	}
-	return merged;
-}
-
-VansSerializedValue MergeShaderTextureDefaults(
-	const VansSerializedValue& shader,
-	const VansSerializedValue& materialTextures,
-	const VansAssetObjectRepository& repository)
-{
-	VansSerializedValue merged = VansSerializedValue::Object({});
-	if (const VansSerializedValue* textures = FindObjectField(shader, "textures");
-		textures && textures->kind == VansSerializedValue::Kind::Object)
-	{
-		merged = *textures;
-	}
-
-	if (materialTextures.kind == VansSerializedValue::Kind::Object)
-	{
-		for (const auto& [name, value] : materialTextures.objectFields)
-		{
-			VansSerializedValue* existing = FindObjectField(merged, name);
-			if (!existing || existing->kind != VansSerializedValue::Kind::Object)
-			{
-				SetSerializedObjectField(merged, name, VansSerializedValue::Object({}));
-				existing = FindObjectField(merged, name);
-			}
-			if (!existing)
-				continue;
-
-			if (value.kind == VansSerializedValue::Kind::Object && FindObjectField(value, "guid"))
-			{
-				SetSerializedObjectField(
-					*existing,
-					"value",
-					VansSerializedValue::String(RuntimeAssetNameFromGuidReference(value, repository)));
-			}
-		}
-	}
-	return merged;
-}
-
-std::string RuntimeTextureNameFromAssetReference(const VansSerializedValue& reference)
-{
-	VansAssetGuid guid;
-	return TryReadAssetGuidReference(reference, guid)
-		? guid.ToString()
-		: std::string{};
-}
-
-VansSerializedValue RuntimeMaterialShaderValue(
-	const VansSerializedValue& shader, const VansAssetObjectRepository& repository)
-{
-	if (shader.kind == VansSerializedValue::Kind::Object && FindObjectField(shader, "guid"))
-		return VansSerializedValue::String(RuntimeAssetNameFromGuidReference(shader, repository));
-	return VansSerializedValue::Null();
-}
-
-VansSceneMaterialConfig ProjectMaterialAsset(VansAssetGuid guid,
-	const VansMaterialAuthoringAsset& asset, const VansAssetObjectRepository& repository)
-{
-	const std::string materialType = MaterialAuthoringTypeOrDefault(asset.materialType);
-	const bool customShaderMaterial = IsCustomShaderMaterialAuthoringType(materialType);
-	const VansSerializedValue shaderAsset = asset.shader.IsNull()
-		? VansSerializedValue::Object({})
-		: RuntimeShaderAssetFromReference(asset.shader, repository);
-	VansSerializedValue material = customShaderMaterial
-		? VansSerializedValue::Object({})
-		: SerializedObjectOrEmpty(asset.parameters);
-    // Cloth 保留 typed 参数边界，不把身份、Shader 与纹理槽混进参数解析。
-    if (materialType == "cloth")
-        material = VansSerializedValue::Object({{"parameters", asset.parameters}});
-	SetSerializedObjectField(material, "name", VansSerializedValue::String(guid.ToString()));
-	SetSerializedObjectField(material, "type", VansSerializedValue::String(materialType));
-
-	if (!customShaderMaterial && LowerAsciiCopy(materialType) == "skin")
-	{
-		if (const VansSerializedValue* skinProfile = FindObjectField(material, "skinProfile"))
-		{
-			const VansSerializedValue skinProfileReference = *skinProfile;
-			TryMergeSkinProfileAsset(material, skinProfileReference, repository);
-		}
-		else if (const VansSerializedValue* skinProfilePreset =
-			FindObjectField(material, "skinProfilePreset");
-			skinProfilePreset && skinProfilePreset->kind == VansSerializedValue::Kind::String)
-		{
-			SetSerializedObjectField(material, "skinProfile", *skinProfilePreset);
-			EraseSerializedObjectField(material, "skinProfilePreset");
-		}
-	}
-
-	if (!asset.shader.IsNull())
-	{
-		VansSerializedValue shaderValue = RuntimeMaterialShaderValue(asset.shader, repository);
-		if (!shaderValue.IsNull())
-			SetSerializedObjectField(material, "shader", std::move(shaderValue));
-	}
-
-	if (asset.shaderPasses.kind == VansSerializedValue::Kind::Object)
-	{
-		VansSerializedValue shaderPasses = VansSerializedValue::Object({});
-		for (const auto& [passName, shaderRef] : asset.shaderPasses.objectFields)
-		{
-			if (shaderRef.kind == VansSerializedValue::Kind::Object && FindObjectField(shaderRef, "guid"))
-				SetSerializedObjectField(
-					shaderPasses,
-					passName,
-					VansSerializedValue::String(RuntimeAssetNameFromGuidReference(shaderRef, repository)));
-		}
-		SetSerializedObjectField(material, "shaderPasses", std::move(shaderPasses));
-	}
-
-	if (IsTransparentMaterialAuthoringType(materialType) && asset.textures.kind == VansSerializedValue::Kind::Array)
-	{
-		std::vector<VansSerializedValue> runtimeTextures;
-		for (const VansSerializedValue& entry : asset.textures.arrayItems)
-		{
-			if (entry.kind != VansSerializedValue::Kind::Object)
-				continue;
-
-			const std::string slot = ReadSerializedStringField(entry, "slot");
-			std::string textureName;
-			if (const VansSerializedValue* texture = FindObjectField(entry, "texture"))
-				textureName = RuntimeTextureNameFromAssetReference(*texture);
-			if (!slot.empty() && !textureName.empty())
-			{
-				runtimeTextures.push_back(VansSerializedValue::Object({
-					{ "slot", VansSerializedValue::String(slot) },
-					{ "texture", VansSerializedValue::String(textureName) }
-				}));
-			}
-		}
-		SetSerializedObjectField(material, "textures", VansSerializedValue::Array(std::move(runtimeTextures)));
-	}
-	else if (asset.textures.kind == VansSerializedValue::Kind::Object)
-	{
-		if (customShaderMaterial)
-		{
-			SetSerializedObjectField(
-				material,
-				"customTextures",
-				MergeShaderTextureDefaults(shaderAsset, asset.textures, repository));
-		}
-		else
-		{
-			for (const auto& [slot, reference] : asset.textures.objectFields)
-			{
-				const std::string textureName = RuntimeTextureNameFromAssetReference(reference);
-				if (!textureName.empty())
-					SetSerializedObjectField(
-						material,
-						slot + "_texture",
-						VansSerializedValue::String(textureName));
-			}
-		}
-	}
-
-	if (customShaderMaterial)
-	{
-		SetSerializedObjectField(
-			material,
-			"customParameters",
-			MergeShaderParameterDefaults(shaderAsset, asset.parameters));
-	}
-	else if (asset.customParameters.kind == VansSerializedValue::Kind::Object)
-	{
-		SetSerializedObjectField(material, "customParameters", asset.customParameters);
-	}
-
-	if (asset.customTextures.kind == VansSerializedValue::Kind::Object)
-	{
-		VansSerializedValue& customTextures = EnsureSerializedObjectField(material, "customTextures");
-
-		for (const auto& [slot, reference] : asset.customTextures.objectFields)
-		{
-			if (reference.kind == VansSerializedValue::Kind::Object && FindObjectField(reference, "guid"))
-			{
-				SetSerializedObjectField(
-					customTextures,
-					slot,
-					VansSerializedValue::String(RuntimeAssetNameFromGuidReference(reference, repository)));
-			}
-		}
-	}
-
-	VansSceneMaterialConfig config;
-	config.root = std::move(material);
-	return config;
 }
 
 bool IsLightComponentType(const std::string& type)
@@ -1804,11 +1501,35 @@ bool VansSceneRuntimeProjection::ProjectAuthoringEntity(
 	return true;
 }
 
-VansSceneMaterialConfig VansSceneRuntimeProjection::ProjectMaterial(
-	VansAssetGuid guid, const VansMaterialAuthoringAsset& asset,
-	const VansAssetObjectRepository& repository)
+bool VansSceneRuntimeProjection::ProjectMaterial(VansAssetGuid guid, const VansMaterialAuthoringAsset& asset,
+    const VansAssetObjectRepository& repository, VansSceneMaterialConfig& output,
+    std::string& error, const VansMaterialValues* session)
 {
-	return ProjectMaterialAsset(guid, asset, repository);
+    VansSceneMaterialConfig candidate;
+    candidate.guid = guid;
+    candidate.shaderGuid = asset.ShaderGuid();
+    candidate.definition = repository.ResolveLatest<VansShaderAuthoringAsset>(candidate.shaderGuid);
+    if (!candidate.definition || asset.guid != guid.ToString())
+    {
+        error = "Cannot resolve material " + guid.ToString() + " and Shader " + candidate.shaderGuid.ToString();
+        return false;
+    }
+    if (!ResolveMaterialValues(*candidate.definition, asset, candidate.values, error, session)) return false;
+    if (candidate.definition->surface == "Skin")
+    {
+        auto& parameters = candidate.values.parameters;
+        if (const auto* profile = FindObjectField(parameters, "skinProfile"))
+        {
+            const auto reference = *profile;
+            if (!TryMergeSkinProfileAsset(parameters, asset.parameters, session, reference, repository))
+            {
+                error = "Cannot resolve skin profile for material " + asset.guid;
+                return false;
+            }
+        }
+    }
+    output = std::move(candidate);
+    return true;
 }
 
 bool VansSceneRuntimeProjection::ProjectModelRenderer(const VansSerializedValue& sceneRoot,
@@ -1946,7 +1667,9 @@ bool VansSceneRuntimeProjection::BuildRuntimeSceneContentPlan(
 			outError = "Required scene material is not loaded: " + guidText;
 			return false;
 		}
-		outPlan.materials.push_back(ProjectMaterial(guid, *asset, repository));
+		VansSceneMaterialConfig config;
+        if (!ProjectMaterial(guid, *asset, repository, config, outError)) return false;
+        outPlan.materials.push_back(std::move(config));
 	}
 
 	if (!AppendAuthoringEntitiesToContentPlan(

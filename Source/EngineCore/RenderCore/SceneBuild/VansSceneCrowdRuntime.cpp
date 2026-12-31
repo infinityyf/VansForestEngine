@@ -92,8 +92,9 @@ bool VansScene::ConfigureCrowd(VansVKDevice& device, const Vans::VansSceneCrowdC
             auto& resolved = materials.emplace_back();
             for (const auto& guid : set)
             {
-                auto* material = dynamic_cast<VansPBRMaterial*>(FindMaterialAsset(guid.ToString()));
-                if (!material || material->m_MaterialType != VAN_PBR || material->m_AlphaTestEnabled)
+                auto* material = dynamic_cast<VansMaterial*>(FindMaterialAsset(guid.ToString()));
+                if (!material || !material->m_Lit || material->m_Lit->m_AlphaTestEnabled ||
+                    !material->m_Config.definition || !material->m_Config.definition->fixedSurface)
                 {
                     error = "Crowd requires opaque PBR materials: " + type.id + ": " + guid.ToString();
                     return false;

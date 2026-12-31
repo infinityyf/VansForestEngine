@@ -138,7 +138,8 @@ bool VansParticleSurfaceRenderer::BindProjectPrograms()
     const auto& author=*m_Config.m_ProjectShader;
     const auto resolve=[&](const std::string& guid,uint32_t slot,VansGraphicsShader*& bound) {
         const bool capture=slot==1;
-        const auto* entry=registry.FindProjectShaderEntryByAsset(guid);
+        const auto* entry=registry.FindProjectShaderEntry(guid, slot == 0 ? "ParticleForward" :
+            slot == 1 ? "ParticleCapture" : "ParticlePT");
         auto* shader=entry ? registry.FindGraphicsShader(entry->name) : nullptr;
         if (!shader || !entry || entry->assetGuid!=guid) throw std::runtime_error("Missing graphics shader "+guid);
         if (bound==shader && m_ProjectHashes[slot]==shader->GetShaderBinaryHash()) return;

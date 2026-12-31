@@ -35,6 +35,10 @@ struct VansPcgSplineFieldTile
 
 enum class VansPcgSplineSurfaceMode { RoadMesh, RoadDecal, MaterialDecal };
 
+struct VansShaderAuthoringAsset;
+bool ValidateSplineSurface(const VansShaderAuthoringAsset* shader, const VansAssetGuid& guid,
+    VansPcgSplineSurfaceMode mode, std::string& error);
+
 struct VansPcgSplineSurfaceVertex
 {
     glm::vec3 position{};

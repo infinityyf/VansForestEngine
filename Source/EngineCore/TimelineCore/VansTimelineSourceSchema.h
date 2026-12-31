@@ -27,6 +27,7 @@ struct VansTimelineChannelSchema
 	// Trigger while still resolving to a concrete Timeline value type.
 	std::string typeField;
 	std::vector<std::pair<std::string, VansTimelineValueType>> typeCases;
+    bool typeFromBinding = false;
 };
 
 struct VansTimelineSourceSchema

@@ -106,9 +106,9 @@ def main():
                "bones": [f"DEF_Fiber_{i:02d}" for i in range(25)], "rootUpAxisLocal": [1, 0, 0]}]}
     write(fiber / "Fiber_A.vanimrig", rig)
     metadata(fiber / "Fiber_A.vanimrig", "AnimationRigImporter", rig_guid)
-    material = {"schemaVersion": 1, "guid": guid("fiber-material"), "materialType": "pbr",
+    material = {"schemaVersion": 2, "guid": guid("fiber-material"), "shader": {"guid": "174db234-e121-565f-9639-c976e9427e87"},
                 "parameters": {"albedo": [1, 1, 1], "roughness": .48, "metallic": 0, "ao": 1},
-                "textures": {"basecolor": {"guid": guid("stripe-texture")}}}
+                "textures": {"BaseMap": {"guid": guid("stripe-texture")}}}
     write(fiber / "Fiber_A.mat", material)
     metadata(fiber / "Fiber_A.mat", "MaterialImporter", material["guid"])
     floor_material = copy.deepcopy(material)

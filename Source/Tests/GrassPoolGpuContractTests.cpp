@@ -1,4 +1,5 @@
 #define VK_NO_PROTOTYPES
+#include "MaterialTestSurface.h"
 #include "../Graphics/Vulkan/VansVKFunctions.h"
 #include "../EngineCore/RenderCore/VegetationCore/VansVegetationCollection.h"
 #include "../EngineCore/RenderCore/VegetationCore/VansVegetationSystem.h"
@@ -166,19 +167,23 @@ bool RunGrassPoolGpuContractTests()
             Require(create(messenger.instance, &info, nullptr, &messenger.handle) == VK_SUCCESS,
                 "Validation messenger creation failed");
         auto& shaders = VansShaderManager::Get();
-        shaders.RegisterComputeShader("GrassBoneSim", "EngineAssets/Shaders/GrassBoneSim", sizeof(GrassSimPushConstants));
-        shaders.RegisterComputeShader("GrassCull", "EngineAssets/Shaders/GrassCull", sizeof(GrassCullPushConstants));
-        shaders.RegisterComputeShaderFile("GrassCullNoHiZ", "EngineAssets/Shaders/GrassCull", "GrassCull.comp", sizeof(GrassCullNoHiZPushConstants));
+        VisitBuiltInShaderPrograms(VansWindowsShaderTarget, VansBuiltInShaderSet::Startup, [&](VansShaderEntry&& entry) {
+            if (entry.name.rfind("Grass", 0) == 0)
+                shaders.RegisterShader(std::move(entry));
+        });
         VansShaderEntry grassShader;
+        grassShader.definition = ForestTests::SurfaceDefinition("Grass");
+        grassShader.definitionPath = ForestTests::SurfaceSource("Grass");
+        grassShader.usage = VansPass::GBUFFER;
         grassShader.relativePath = "EngineAssets/Shaders/Grass/Deferred";
         grassShader.pushConstantSize = sizeof(GrassDrawPushConstants);
         shaders.RegisterGraphicsShader("GrassPoolContractDraw", grassShader);
         Require(shaders.LoadAll(std::filesystem::current_path().generic_string() + "/",
             std::filesystem::current_path()/"Library/Artifacts/Shaders", native), "Grass shaders failed to load");
         {
-            VansGrassMaterial material;
+            VansMaterial material;
             VansScene scene;
-            material.m_MaterialType = VansMaterialType::VAN_GRASS;
+            ForestTests::InitSurface(material, "Grass");
             material.SetName("789f5988-d5f0-4a02-b9d6-215a60d92b31");
             material.SetPassShader(VansPass::GBUFFER, shaders.FindGraphicsShader("GrassPoolContractDraw"));
             scene.AddMaterialAsset(&material);

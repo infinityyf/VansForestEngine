@@ -41,17 +41,14 @@ bool VansScene::UpdateSplineSurfaceRenderNodes(const Vans::VansPcgSplineFieldSna
     {
         if (!enabled(road)) continue;
         ++count;
-        if (!GetMaterialAsset(road->material.ToString()))
-        { error = "Spline surface material is not loaded: " + road->material.ToString(); return false; }
-        if (road->mode == Vans::VansPcgSplineSurfaceMode::MaterialDecal &&
-            static_cast<VansMaterial*>(GetMaterialAsset(road->material.ToString()))->m_MaterialType != VAN_DECAL)
-        { error = "Spline decal requires a Decal material: " + road->material.ToString(); return false; }
-        if (road->mode == Vans::VansPcgSplineSurfaceMode::RoadDecal)
+        using Mode = Vans::VansPcgSplineSurfaceMode;
+        const auto validate = [&](const Vans::VansAssetGuid& guid, Mode mode)
         {
-            const auto* material=static_cast<VansMaterial*>(GetMaterialAsset(road->roadDecalMaterial.ToString()));
-            if (!material || material->m_MaterialType!=VAN_PBR)
-            { error = "Road decal requires a loaded PBR surface material: " + road->roadDecalMaterial.ToString(); return false; }
-        }
+            const auto* material = static_cast<VansMaterial*>(FindMaterialAsset(guid.ToString()));
+            return Vans::ValidateSplineSurface(material ? material->m_Config.definition.get() : nullptr, guid, mode, error);
+        };
+        if (!validate(road->material, road->mode == Mode::MaterialDecal ? Mode::MaterialDecal : Mode::RoadMesh) ||
+            (road->mode == Mode::RoadDecal && !validate(road->roadDecalMaterial, Mode::RoadDecal))) return false;
         const auto old = m_SplineSurfaces.find(id);
         const bool isDecal = road->mode != Vans::VansPcgSplineSurfaceMode::RoadMesh;
         changed |= old == m_SplineSurfaces.end() || old->second.fingerprint != road->fingerprint ||

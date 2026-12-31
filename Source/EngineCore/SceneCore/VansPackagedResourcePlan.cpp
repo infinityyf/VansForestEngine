@@ -1,5 +1,6 @@
 #include "VansPackagedResourcePlan.h"
 #include "../AssetCore/VansAssetDatabase.h"
+#include "../AssetCore/VansShaderAuthoringAsset.h"
 #include "../AssetCore/Storage/VansAssetMetaStorage.h"
 #include "../AssetCore/Storage/VansFileStorage.h"
 #include "../AssetCore/Serialization/VansSerializedValueJsonAdapter.h"
@@ -280,58 +281,43 @@ namespace
 	Json EncodeShader(const VansSceneShaderResourceRequest& request)
 	{
 		Json json;
-		json["name"] = request.name;
 		json["assetGuid"] = request.assetGuid;
-		json["source"] = request.source;
+
 		json["kind"] = request.kind;
 		json["pushConstantSize"] = request.pushConstantSize;
 		json["depthTest"] = request.depthTest;
 		json["depthWrite"] = request.depthWrite;
-		json["depthCompare"] = request.depthCompare;
 		json["cull"] = request.cull;
 		json["alphaBlend"] = request.alphaBlend;
-		json["decalBlend"] = request.decalBlend;
-		json["additiveBlend"] = request.additiveBlend;
-		json["additiveBlendAttachmentMask"] = request.additiveBlendAttachmentMask;
-		json["premultipliedAlphaBlend"] = request.premultipliedAlphaBlend;
 		json["colorAttachmentCount"] = request.colorAttachmentCount;
 		json["colorAttachmentBlends"] = request.colorAttachmentBlends;
-		json["polygonMode"] = request.polygonMode;
 		json["frontFace"] = request.frontFace;
-		json["primitiveTopology"] = request.primitiveTopology;
-		json["patchControlPoints"] = request.patchControlPoints;
-		json["renderPath"] = request.renderPath;
-		json["stages"] = request.stages;
-		json["materialPasses"] = request.materialPasses;
+
+		json["usage"] = request.usage;
+		json["prototype"] = request.prototype;
 		return json;
 	}
 
 	VansSceneShaderResourceRequest DecodeShader(const Json& json)
 	{
 		VansSceneShaderResourceRequest request;
-		request.name = json.value("name", "");
-		request.assetGuid = json.at("assetGuid").get<std::string>();
-		request.source = json.value("source", "");
-		request.kind = json.value("kind", request.kind);
-		request.pushConstantSize = json.value("pushConstantSize", request.pushConstantSize);
-		request.depthTest = json.value("depthTest", request.depthTest);
-		request.depthWrite = json.value("depthWrite", request.depthWrite);
-		request.depthCompare = json.value("depthCompare", request.depthCompare);
-		request.cull = json.value("cull", request.cull);
-		request.alphaBlend = json.value("alphaBlend", request.alphaBlend);
-		request.decalBlend = json.value("decalBlend", request.decalBlend);
-		request.additiveBlend = json.value("additiveBlend", request.additiveBlend);
-		request.additiveBlendAttachmentMask = json.value("additiveBlendAttachmentMask", request.additiveBlendAttachmentMask);
-		request.premultipliedAlphaBlend = json.value("premultipliedAlphaBlend", request.premultipliedAlphaBlend);
-		request.colorAttachmentCount = json.value("colorAttachmentCount", request.colorAttachmentCount);
-		request.colorAttachmentBlends = json.value("colorAttachmentBlends", std::vector<std::string>{});
-		request.polygonMode = json.value("polygonMode", request.polygonMode);
-		request.frontFace = json.value("frontFace", request.frontFace);
-		request.primitiveTopology = json.value("primitiveTopology", request.primitiveTopology);
-		request.patchControlPoints = json.value("patchControlPoints", request.patchControlPoints);
-		request.renderPath = json.value("renderPath", request.renderPath);
-		request.stages = json.value("stages", request.stages);
-		request.materialPasses = json.value("materialPasses", request.materialPasses);
+		json.at("assetGuid").get_to(request.assetGuid);
+
+		json.at("kind").get_to(request.kind);
+        if (request.kind != VansShaderProgramKind::Graphics && request.kind != VansShaderProgramKind::Compute &&
+            request.kind != VansShaderProgramKind::RayTracing) throw std::runtime_error("Invalid Shader category");
+		json.at("pushConstantSize").get_to(request.pushConstantSize);
+		json.at("depthTest").get_to(request.depthTest);
+		json.at("depthWrite").get_to(request.depthWrite);
+		json.at("cull").get_to(request.cull);
+		json.at("alphaBlend").get_to(request.alphaBlend);
+		json.at("colorAttachmentCount").get_to(request.colorAttachmentCount);
+		json.at("colorAttachmentBlends").get_to(request.colorAttachmentBlends);
+		json.at("frontFace").get_to(request.frontFace);
+
+		json.at("usage").get_to(request.usage);
+		json.at("prototype").get_to(request.prototype);
+		request.name = ShaderProgramId(request.assetGuid, request.usage);
 		return request;
 	}
 
@@ -577,6 +563,9 @@ bool VansPackagedResourcePlanIO::PrepareRuntime(VansPackagedResourcePlan& plan,
                 record.artifactFormat = VansAssetArtifactFormat::Source;
                 record.sourcePath = record.artifactPath;
             }
+            else if (item.artifactFormat == "shader-layout" && record.type == VansAssetType::Shader &&
+                     record.artifactPath.extension() == ".fsl")
+                record.artifactFormat = VansAssetArtifactFormat::Cooked;
             else if (item.artifactFormat == "ui-cooked" && record.type == VansAssetType::UIXaml &&
                      record.artifactPath.extension() == ".fuib")
                 record.artifactFormat = VansAssetArtifactFormat::Cooked;

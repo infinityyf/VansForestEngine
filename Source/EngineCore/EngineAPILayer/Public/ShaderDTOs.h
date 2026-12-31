@@ -17,6 +17,7 @@ namespace Vans::EditorAPI
 	{
 		std::string programId;
 		std::string sourceFolder;
+        std::string definitionPath, publishedLayout;
 		std::string artifactRoot;
 		bool rayTracing = false;
 		std::vector<ShaderStageSourceSnapshot> stages;
@@ -32,16 +33,8 @@ namespace Vans::EditorAPI
 	struct ShaderCandidatePackage
 	{
 		std::string programId;
-		std::uint64_t sourceRevision = 0;
 		std::vector<ShaderCompiledStagePackage> stages;
 	};
 
-	struct ShaderCandidateApplyResult
-	{
-		bool applied = false;
-		std::string programId;
-		std::uint64_t sourceRevision = 0;
-		std::string error;
-	};
 
 }

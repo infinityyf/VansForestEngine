@@ -347,27 +347,6 @@ namespace Vans::EditorAPI
 		std::vector<std::string> enumOptions;
 	};
 
-	struct RuntimeMaterialParameterEdit
-	{
-		std::string parameterPath;
-		PropertyValue value;
-	};
-
-	struct RuntimeMaterialTextureEdit
-	{
-		std::string slot;
-		std::string textureGuid;
-	};
-
-	struct RuntimeMaterialPreviewChange
-	{
-		std::string assetPath;
-		std::vector<RuntimeMaterialParameterEdit> parameters;
-		std::vector<RuntimeMaterialTextureEdit> textures;
-
-		bool Empty() const { return assetPath.empty() || (parameters.empty() && textures.empty()); }
-	};
-
     struct EditorViewportCameraState
     {
         bool available = false;

@@ -1,6 +1,8 @@
 #include "../EngineCore/AuthoringCore/ModelLod/VansModelLodBuilder.h"
 #include "../EngineCore/AuthoringCore/Pcg/VansPlantLodOrchestrator.h"
 #include "../EngineCore/AssetCore/VansAssetDatabase.h"
+#include "../EngineCore/AssetCore/VansBuiltInAssetCatalog.h"
+#include "../EngineCore/AssetCore/Storage/VansMaterialAuthoringAssetStorage.h"
 #include "../EngineCore/AssetCore/VansDerivedArtifactLayout.h"
 #include "../EngineCore/AssetCore/Importers/VansAssimpFileReader.h"
 #include "../EngineCore/AssetCore/Storage/VansAssetMetaStorage.h"
@@ -142,7 +144,14 @@ bool RunModelLodContractTests()
             {"loadMultiMesh",VansSerializedValue::Bool(true)}}));
         check(VansAssetMetaStorage::SaveAtomic(VansAssetMeta::MetaPathFor(source),meta,error),error);
         const auto materialPath=root/"Assets/Surface.mat";
-        check(VansFileStorage::WriteAtomicBytes(materialPath,"{}",error),error);
+        VansMaterialAuthoringAsset surface;
+        surface.guid = material.ToString();
+        surface.SetShader(VansBuiltInAssetCatalog::LitShader);
+        VansStagedFile stage;
+        check(VansMaterialAuthoringAssetStorage::StageWrite(materialPath, surface, stage, error), error);
+        VansStagedFileTransaction transaction;
+        transaction.Add(std::move(stage));
+        check(transaction.Publish(error), error);
         meta=VansAssetMeta{};meta.guid=material;meta.importer="MaterialImporter";
         check(VansAssetMetaStorage::SaveAtomic(VansAssetMeta::MetaPathFor(materialPath),meta,error),error);
         VansAssetDatabase database(root/"Assets");

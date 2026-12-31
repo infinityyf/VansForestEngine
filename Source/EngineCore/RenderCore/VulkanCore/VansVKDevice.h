@@ -68,7 +68,7 @@
 #include <memory>
 #include <string>
 #include "VansVKGraphicsCheckpoints.h"
-namespace Vans { class VansAsyncIO; struct VansCompiledShaderStage; struct VansReadFileMetadata; }
+namespace Vans { class VansAsyncIO; struct VansReadFileMetadata; }
 namespace VansGraphics
 {
 	class VansReflectionProbePageUpload;
@@ -492,8 +492,8 @@ namespace VansGraphics
 		const VansVKDrawInstanceArena& GetDrawInstanceArena() const { return m_DrawInstanceArena; }
 		VansProjectRenderPassRuntime& ProjectRenderPassRuntime() { return m_ProjectRenderPassRuntime; }
 		const VansProjectRenderPassRuntime& ProjectRenderPassRuntime() const { return m_ProjectRenderPassRuntime; }
-		static bool SubmitShaderCandidate(IVansRenderThreadTransactionExecutor& executor,
-			std::string programId, std::vector<Vans::VansCompiledShaderStage> stages, std::string& error);
+		static bool SubmitShaderUpdate(IVansRenderThreadTransactionExecutor& executor,
+            VansShaderUpdate update, std::string& error);
 		bool ShouldDrawProjectPassProxy(VansRenderProxyHandle proxy) { return m_MainCameraVisibilityState.ShouldDraw(proxy); }
         VansRuntimeRenderTextureCatalog::BrowserSnapshot QueryRuntimeRenderTextures(std::uint32_t diagnosticGroups = 0)
         {
@@ -653,7 +653,16 @@ namespace VansGraphics
 		}
 
 		//获取graphics queue
-		VkQueue& GetGraphicsQueue() { return m_VansVKGraphicsQueue; };
+		void BindResourceSubmission(VansFrameSubmitOrchestrator& graph)
+        {
+            graph.Bind(m_VansVKLogicDevice, m_VansVKGraphicsQueue, m_VansVKComputeQueue);
+            if (m_FrameQueueTimelines.IsReady())
+            {
+                graph.SetQueueTimelines(&m_FrameQueueTimelines);
+                graph.SetCrossFrameResourceLedger(&m_CrossFrameResourceLedger);
+            }
+        }
+        VkQueue& GetGraphicsQueue() { return m_VansVKGraphicsQueue; };
         VansVKGraphicsCheckpoints& GraphicsCheckpoints() { return m_GraphicsCheckpoints; }
         void ReportGraphicsProgress(VkResult result, const char* operation);
         void MarkGraphics(VkCommandBuffer cmd, const char* boundary)
@@ -774,8 +783,6 @@ namespace VansGraphics
             const std::shared_ptr<const VansGIVoxelMaterialInputs>& materials);
 
 	private:
-		bool ApplyShaderCandidateAtIdle(const std::string& programId,
-			std::vector<Vans::VansCompiledShaderStage>& stages, std::string& error);
 
         VansVKSceneColorSnapshots m_SceneColorSnapshots;
 

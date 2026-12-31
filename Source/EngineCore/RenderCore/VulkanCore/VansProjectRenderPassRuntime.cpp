@@ -108,6 +108,7 @@ struct VansProjectRenderPassRuntime::Owner
     struct Slot
     {
         VansVKBuffer parameters;
+        std::vector<VkDescriptorSet> batchSets;
         std::vector<VansVKBuffer> inputs;
         std::vector<std::weak_ptr<const VansVKResourceLifetime>> sampledImages;
     };
@@ -135,7 +136,7 @@ struct VansProjectRenderPassRuntime::Owner
         std::uint32_t lastSubmittedSlot = UINT32_MAX;
         std::uint32_t previousSubmittedSlot = UINT32_MAX;
         std::uint32_t recordedTargetSlot = UINT32_MAX;
-        std::uint32_t parameterBytes = 16;
+        std::uint32_t parameterBytes = 16, parameterStride = 16;
         std::array<std::int64_t, 2> recordedWorldTexelOrigin{};
         std::optional<glm::vec4> recordedWorldRect;
         VansProjectRenderPassFrameDiagnostic diagnostic, pendingDiagnostic;
@@ -202,6 +203,7 @@ struct VansProjectRenderPassRuntime::Owner
             descriptors->ReleaseDescriptorSetLayout(pass.objectLayout);
             for (auto& slot : pass.slots)
             {
+                if (!slot.batchSets.empty()) descriptors->DestroyDescriptorSet(slot.batchSets);
                 slot.parameters.DestroyVulkanBuffer(device);
                 for (auto& buffer : slot.inputs) buffer.DestroyVulkanBuffer(device);
             }
@@ -237,7 +239,12 @@ struct VansProjectRenderPassRuntime::Owner
                 pass.extent.width > limits.maxImageDimension2D || pass.extent.height > limits.maxImageDimension2D) return fail(definition.passId + ": target extent exceeds device limits");
             pass.parameterBytes = static_cast<std::uint32_t>(frame.passes[pi].parameters.size());
             if (pass.parameterBytes > limits.maxUniformBufferRange) return fail(definition.passId + ": parameter UBO exceeds device limit");
-            std::uint64_t bytes = pass.parameterBytes;
+            const bool submitted = definition.source == Vans::VansRenderPassSource::Submitted;
+            const auto alignment = static_cast<unsigned>(limits.minUniformBufferOffsetAlignment);
+            pass.parameterStride = (pass.parameterBytes + alignment - 1) & ~(alignment - 1);
+            const std::uint64_t parameterCapacity = submitted ?
+                std::uint64_t(pass.parameterStride) * definition.maxDraws : pass.parameterBytes;
+            std::uint64_t bytes = parameterCapacity;
             for (const auto& buffer : definition.buffers)
             {
                 const auto count = std::uint64_t(buffer.stride) * buffer.maxElements;
@@ -255,12 +262,13 @@ struct VansProjectRenderPassRuntime::Owner
             pass.diagnostic.passId = definition.passId;
             pass.diagnostic.payloadBytes = bytes;
             const auto& shaderNames = configuration->passes[pi].shaderNames;
-            if (shaderNames.size() != definition.shaders.size()) return fail(definition.passId + ": resolved Shader list is inconsistent");
+            if (!submitted && shaderNames.size() != definition.shaders.size()) return fail(definition.passId + ": resolved Shader list is inconsistent");
             for (std::size_t shaderIndex = 0; shaderIndex < shaderNames.size(); ++shaderIndex)
             {
                 const auto& name = shaderNames[shaderIndex];
                 const auto* entry = VansShaderManager::Get().FindShaderEntry(name);
-                if (!entry || entry->assetGuid != definition.shaders[shaderIndex].ToString())
+                if (!entry || (submitted ? entry->usage != definition.usage :
+                    entry->assetGuid != definition.shaders[shaderIndex].ToString()))
                     return fail(definition.passId + ": Shader runtime name belongs to another asset: " + name);
                 auto* shader = VansShaderManager::Get().FindGraphicsShader(name);
                 VansProjectPassShaderSignature signature;
@@ -270,6 +278,9 @@ struct VansProjectRenderPassRuntime::Owner
             std::vector<VkDescriptorSetLayoutBinding> bindings{{0, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1, VK_SHADER_STAGE_ALL_GRAPHICS, nullptr}};
             for (const auto& input : definition.buffers) bindings.push_back({input.binding,
                 input.role == "uniformInput" ? VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER : VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_ALL_GRAPHICS, nullptr});
+            if (submitted)
+                for (unsigned k = 0; k < Vans::VansStampTextureSemantics.size(); ++k)
+                    bindings.push_back({2 + k, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_ALL_GRAPHICS, nullptr});
             const auto& textureNames = configuration->passes[pi].textureNames;
             if (textureNames.size() != definition.textures.size() || textureNames.size() > Vans::VansProjectRenderPassSampledTextureLimit)
                 return fail(definition.passId + ": resolved Texture list is inconsistent");
@@ -362,7 +373,7 @@ struct VansProjectRenderPassRuntime::Owner
             {
                 auto& slot = pass.slots[si]; slot.inputs.resize(definition.buffers.size());
                 slot.sampledImages.resize(textureNames.size());
-                if (!HostBuffer(device, slot.parameters, pass.parameterBytes, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)) return fail(definition.passId + ": UBO allocation failed");
+                if (!HostBuffer(device, slot.parameters, parameterCapacity, VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT)) return fail(definition.passId + ": UBO allocation failed");
                 std::vector<VkDescriptorBufferInfo> bufferInfos{{slot.parameters.GetNativeBuffer(),0,pass.parameterBytes}};
                 for (std::size_t i = 0; i < slot.inputs.size(); ++i)
                 {
@@ -382,23 +393,6 @@ struct VansProjectRenderPassRuntime::Owner
                 vkUpdateDescriptorSets(device, static_cast<std::uint32_t>(writes.size()), writes.data(), 0, nullptr);
             }
             // 已声明的项目几何在没有实例输入、Pass 禁用时也必须完成 Pipeline 验证。
-            if (definition.source == Vans::VansRenderPassSource::ProjectInstances)
-            {
-                auto* mesh = dynamic_cast<VansMesh*>(scene.GetMeshAsset(configuration->passes[pi].meshName));
-                if (!mesh) return fail(definition.passId + ": project instance geometry is unavailable");
-                GlobalStateData state;
-                state.currentRenderPass = pass.renderPasses[2].GetRenderPass();
-                state.viewport = {0,float(pass.extent.height),float(pass.extent.width),-float(pass.extent.height),0,1};
-                state.scissor = {{0,0},pass.extent};
-                state.vertexInputAttributeDescriptions = &mesh->m_VertexInputAttributeDescriptions;
-                state.vertexInputBindingDescriptions = &mesh->m_VertexInputBindingDescriptions;
-                for (std::size_t i=0;i<pass.shaders.size();++i)
-                {
-                    if (!ValidateGeometry(*mesh,pass.signatures[i])) return fail(definition.passId + ": vertex attributes do not match the Shader");
-                    auto* pipeline = pass.shaders[i]->GetGraphicsPipeline(device,state,{globalLayout,pass.passLayout});
-                    if (!pipeline || !pipeline->GetNativePipeline()) return fail(definition.passId + ": project Pipeline preparation failed");
-                }
-            }
         }
         return true;
     }
@@ -558,7 +552,7 @@ void VansProjectRenderPassRuntime::PublishSnapshot(const std::string& error)
             auto diagnostic = runtime.diagnostic;
             for (std::size_t si = 0; si < pass.shaderNames.size(); ++si)
                 if (diagnostic.shaderMask & (std::uint64_t(1) << si))
-                    diagnostic.shaders.push_back(pass.definition.shaders[si].ToString() + " (" + pass.shaderNames[si] + ")");
+                    diagnostic.shaders.push_back(pass.shaderNames[si]);
             state.draws += diagnostic.instances;
             state.passes.push_back(std::move(diagnostic));
         }
@@ -592,6 +586,30 @@ bool VansProjectRenderPassRuntime::ValidateShaderCandidate(const std::string& na
     }
     return true;
 }
+VansProjectRenderPassRuntime::ReadableOutput VansProjectRenderPassRuntime::AcquireReadableOutput(const std::string& key) const
+{
+    VANS_ASSERT_RENDER_THREAD();
+    if (!m_Owner) return {};
+    for (std::size_t i = 0; i < m_Owner->passes.size(); ++i)
+    {
+        const auto& config = m_Owner->configuration->passes[i];
+        auto& pass = m_Owner->passes[i];
+        if (pass.lastSubmittedSlot == UINT32_MAX) continue;
+        for (std::size_t j = 0; j < config.definition.targets.size(); ++j)
+        {
+            const auto& target = config.definition.targets[j];
+            if (target.exportChannel.empty() || target.lifetime != Vans::VansRenderTargetLifetime::Persistent ||
+                !(target.usage & Vans::RenderTargetTransferSource) || target.format == Vans::VansRenderTargetFormat::D32 ||
+                key != "project:" + config.guid.ToString() + "/" + target.name) continue;
+            // 只引用已成功提交的物理版本。未发布的写槽和内部附件均不开放。
+            auto& slot = pass.targetSlots[pass.lastSubmittedSlot];
+            if (!slot.initialized) return {};
+            return {m_Owner, m_Owner->generation, slot.targets[j].GetImage(), NativeFormat(target.format), pass.extent};
+        }
+    }
+    return {};
+}
+
 VansVKImage* VansProjectRenderPassRuntime::ResolveTarget(const std::string& key, std::uint64_t generation, std::uint32_t slot, bool requireInitialized)
 {
     VANS_ASSERT_RENDER_THREAD();
@@ -736,16 +754,24 @@ bool VansProjectRenderPassRuntime::Record(VansVKDevice& backend, VansScene& scen
         auto& slot = pass.slots[slotIndex];
         {
             VANS_PROFILE_SCOPE("ProjectPass::UploadInputs", Vans::ProfileCategory::RenderPrepare);
-            if (!slot.parameters.SetBufferData(input.parameters.data(), 0, input.parameters.size())) return fail(definition.passId + ": parameter upload failed");
-            diagnostic.uploadedBytes = input.parameters.size();
+            if (definition.source == Vans::VansRenderPassSource::Scene)
+            {
+                if (!slot.parameters.SetBufferData(input.parameters.data(), 0, input.parameters.size()))
+                    return fail(definition.passId + ": parameter upload failed");
+                diagnostic.uploadedBytes = input.parameters.size();
+            }
             for (std::size_t bi = 0; bi < slot.inputs.size(); ++bi)
             {
                 const auto& declared = definition.buffers[bi]; const auto& bytes = input.buffers[bi];
                 if (bytes.size() > slot.inputs[bi].GetBufferSize() || bytes.size() % declared.stride != 0) return fail(definition.passId + ": Buffer size/stride mismatch");
-                std::memset(slot.inputs[bi].GetMappedPtr(), 0, static_cast<std::size_t>(slot.inputs[bi].GetBufferSize()));
+                const auto upload = definition.source == Vans::VansRenderPassSource::Submitted ?
+                    bytes.size() : static_cast<std::size_t>(slot.inputs[bi].GetBufferSize());
+                if (upload == 0) continue;
+                if (upload > bytes.size())
+                    std::memset(static_cast<char*>(slot.inputs[bi].GetMappedPtr()) + bytes.size(), 0, upload - bytes.size());
                 if (!bytes.empty()) std::memcpy(slot.inputs[bi].GetMappedPtr(), bytes.data(), bytes.size());
-                slot.inputs[bi].FlushMappedRange(0, slot.inputs[bi].GetBufferSize());
-                diagnostic.uploadedBytes += slot.inputs[bi].GetBufferSize();
+                slot.inputs[bi].FlushMappedRange(0, upload);
+                diagnostic.uploadedBytes += upload;
             }
         }
         GlobalStateData state;
@@ -783,22 +809,62 @@ bool VansProjectRenderPassRuntime::Record(VansVKDevice& backend, VansScene& scen
             if (!VansDrawSubmission::Finalize(pass.drawArena, VansDrawSortPolicy::State, pass.submission)) return fail(definition.passId + ": draw arena capacity/upload failed");
             diagnostic.uploadedBytes += pass.submission.instanceData.size() * sizeof(VansDrawInstanceDataGPU);
         }
-        else if (input.instanceCount)
+        else if (input.instanceCount || !input.stamps.empty())
         {
-            auto* mesh = dynamic_cast<VansMesh*>(scene.GetMeshAsset(config.meshName));
-            const auto buffer = std::find_if(definition.buffers.begin(), definition.buffers.end(), [](const auto& b) { return b.role == "instanceInput"; });
-            if (buffer == definition.buffers.end() || input.instanceCount > buffer->maxElements ||
-                input.buffers[buffer - definition.buffers.begin()].size() != std::uint64_t(input.instanceCount) * sizeof(VansProjectDrawInstance) ||
-                !mesh || !ValidateGeometry(*mesh, pass.signatures[0])) return fail(definition.passId + ": project instance geometry/stream is incompatible");
-            VansDrawPacket packet;
-            if (!VansDrawSubmission::BuildGeometryPacket(device,*mesh,*pass.shaders[0],
-                {m_Owner->globalLayout,pass.passLayout}, {m_Owner->globalSets[slotIndex],pass.passSets[slotIndex]}, state,packet))
-                return fail(definition.passId + ": project instance pipeline failed");
-            pass.submission.batches.push_back({pass.submission.packets.size(),0,input.instanceCount});
-            pass.submission.packets.push_back(std::move(packet));
-            pass.submission.stats.packetCount = 1;
-            pass.submission.stats.instanceCount = input.instanceCount; pass.submission.stats.batchCount = 1;
-            diagnostic.shaderMask = 1;
+            if (input.instanceCount > definition.maxElements || input.stamps.size() > definition.maxDraws ||
+                input.buffers.size() != 1 || input.buffers.front().size() != std::uint64_t(input.instanceCount) * sizeof(VansStampInstanceGPU))
+                return fail(definition.passId + ": incompatible submitted instance stream");
+            if (slot.batchSets.size() < input.stamps.size())
+            {
+                std::vector<VkDescriptorSet> extra;
+                if (!VansVKDescriptorManager::GetInstance()->AllocateDescriptorSet(
+                    std::vector<VkDescriptorSetLayout>(input.stamps.size() - slot.batchSets.size(), pass.passLayout),
+                    extra, VansDescriptorLifetimeRole::PassPersistent)) return fail(definition.passId + ": batch descriptor allocation failed");
+                slot.batchSets.insert(slot.batchSets.end(), extra.begin(), extra.end());
+            }
+            std::uint32_t next = 0;
+            for (const auto& batch : input.stamps)
+            {
+                const auto found = std::find(pass.shaders.begin(), pass.shaders.end(), batch.shader);
+                const auto si = static_cast<size_t>(found - pass.shaders.begin());
+                if (found == pass.shaders.end() || !batch.mesh || !ValidateGeometry(*batch.mesh, pass.signatures[si]) ||
+                    !batch.count || batch.first != next || batch.count > input.instanceCount - next)
+                    return fail(definition.passId + ": invalid submitted geometry, material program or instance range");
+                const auto index = pass.submission.packets.size();
+                const auto set = slot.batchSets[index];
+                const VkDeviceSize offset = index * pass.parameterStride;
+                const std::array<glm::vec4, 4> values{*pass.recordedWorldRect, batch.uv, batch.shape,
+                    glm::vec4(1.0f / pass.extent.width, 1.0f / pass.extent.height, 0, 0)};
+                if (!slot.parameters.SetBufferData(values.data(), offset, sizeof(values)))
+                    return fail(definition.passId + ": uniform upload failed");
+                diagnostic.uploadedBytes += sizeof(values);
+                const VkDescriptorBufferInfo params{slot.parameters.GetNativeBuffer(), offset, sizeof(values)};
+                const VkDescriptorBufferInfo records{slot.inputs.front().GetNativeBuffer(), 0, input.buffers.front().size()};
+                std::array<VkWriteDescriptorSet, 8> writes{};
+                writes[0] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 0, 0, 1, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, nullptr, &params, nullptr};
+                writes[1] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 1, 0, 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, nullptr, &records, nullptr};
+                std::array<VkDescriptorImageInfo, 6> views{};
+                for (unsigned k = 0; k < views.size(); ++k)
+                {
+                    auto* texture = batch.textures[k];
+                    if (!texture || !texture->GetImage().GetImageView() || !texture->GetImage().GetSampler())
+                        return fail(definition.passId + ": missing " + Vans::VansStampTextureSemantics[k]);
+                    views[k] = {texture->GetImage().GetSampler(), texture->GetImage().GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL};
+                    writes[2+k] = {VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET, nullptr, set, 2+k, 0, 1,
+                        VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, &views[k], nullptr, nullptr};
+                }
+                vkUpdateDescriptorSets(device, static_cast<unsigned>(writes.size()), writes.data(), 0, nullptr);
+                auto& packet = pass.submission.packets.emplace_back();
+                if (!VansDrawSubmission::BuildGeometryPacket(device, *batch.mesh, *batch.shader,
+                    {m_Owner->globalLayout, pass.passLayout}, {m_Owner->globalSets[slotIndex], set}, state, packet))
+                    return fail(definition.passId + ": submitted draw pipeline failed");
+                pass.submission.batches.push_back({index, batch.first, batch.count});
+                next += batch.count;
+                diagnostic.shaderMask |= std::uint64_t(1) << si;
+            }
+            if (next != input.instanceCount) return fail(definition.passId + ": incomplete instance coverage");
+            pass.submission.stats.packetCount = pass.submission.stats.batchCount = static_cast<unsigned>(input.stamps.size());
+            pass.submission.stats.instanceCount = next;
         }
         diagnostic.batches = pass.submission.stats.batchCount; diagnostic.instances = pass.submission.stats.instanceCount;
         m_RecordedPasses.push_back(pi);

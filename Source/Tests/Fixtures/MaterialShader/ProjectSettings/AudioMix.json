@@ -1,0 +1,13 @@
+{
+  "displayName": "AnimationV2 Default Audio Mix",
+  "device": {
+    "hrtf": "enabled",
+    "outputDevice": "",
+    "masterGain": 1.0,
+    "sourceLimit": 128
+  },
+  "defaultSnapshot": "",
+  "buses": {},
+  "snapshots": {},
+  "ducking": []
+}

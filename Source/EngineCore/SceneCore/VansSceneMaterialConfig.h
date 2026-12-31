@@ -1,14 +1,17 @@
 #pragma once
 
-#include "../AssetCore/Serialization/VansSerializedValue.h"
-
-#include <vector>
+#include "../AssetCore/VansMaterialAuthoringAsset.h"
+#include "../AssetCore/VansShaderAuthoringAsset.h"
+#include <memory>
 
 namespace Vans
 {
 struct VansSceneMaterialConfig
 {
-	VansSerializedValue root;
+    VansAssetGuid guid;
+    VansAssetGuid shaderGuid;
+    std::shared_ptr<const VansShaderAuthoringAsset> definition;
+    VansMaterialValues values;
 };
 
 using VansSceneMaterialConfigs = std::vector<VansSceneMaterialConfig>;

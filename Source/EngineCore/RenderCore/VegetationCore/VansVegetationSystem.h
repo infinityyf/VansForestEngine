@@ -787,7 +787,6 @@ namespace VansGraphics
 		VkDescriptorSetLayout m_TreeCullLayout = VK_NULL_HANDLE;
 		std::vector<VkDescriptorSet> m_TreeCullDescSets;
 		VansGraphicsShader* m_GrassShadowShader = nullptr;
-		VansGraphicsShader* m_GrassGBufferShader = nullptr;
 		VansGraphicsShader* m_GrassDepthShader = nullptr;
 		VansGraphicsShader* m_GrassVisibleShader = nullptr;
         float m_TreeMaximumRenderDistance=0;

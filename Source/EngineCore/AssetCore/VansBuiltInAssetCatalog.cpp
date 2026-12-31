@@ -6,6 +6,17 @@ namespace Vans
 const std::vector<VansBuiltInAssetEntry>& VansBuiltInAssetCatalog::Entries(bool waterEnabled, bool skinEnabled, bool weatherEnabled)
 {
 	static const std::vector<VansBuiltInAssetEntry> entries = {
+        {nullptr, LitShader, "EngineAssets/Shaders/Surfaces/Lit.vshader", VansAssetType::Shader},
+        {nullptr, SkinShader, "EngineAssets/Shaders/Surfaces/Skin.vshader", VansAssetType::Shader},
+        {nullptr, ClothShader, "EngineAssets/Shaders/Surfaces/Cloth.vshader", VansAssetType::Shader},
+        {nullptr, HairShader, "EngineAssets/Shaders/Surfaces/Hair.vshader", VansAssetType::Shader},
+        {nullptr, SubsurfaceShader, "EngineAssets/Shaders/Surfaces/Subsurface.vshader", VansAssetType::Shader},
+        {nullptr, GlassShader, "EngineAssets/Shaders/Surfaces/Glass.vshader", VansAssetType::Shader},
+        {nullptr, SimpleColorShader, "EngineAssets/Shaders/Surfaces/SimpleColor.vshader", VansAssetType::Shader},
+        {nullptr, EmissiveShader, "EngineAssets/Shaders/Surfaces/Emissive.vshader", VansAssetType::Shader},
+        {nullptr, PBREmissiveShader, "EngineAssets/Shaders/Surfaces/PBREmissive.vshader", VansAssetType::Shader},
+        {nullptr, GrassShader, "EngineAssets/Shaders/Surfaces/Grass.vshader", VansAssetType::Shader},
+        {nullptr, DecalShader, "EngineAssets/Shaders/Surfaces/Decal.vshader", VansAssetType::Shader},
         {
             "particleWhite",
             "34a4e372-93c5-44a1-a985-768a099c3c95",

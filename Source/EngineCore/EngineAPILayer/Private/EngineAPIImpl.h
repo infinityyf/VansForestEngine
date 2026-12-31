@@ -230,8 +230,8 @@ namespace Vans::EditorAPI
 		EditorTextureHandle GetUIPreviewTexture(UIPreviewId id) const override;
 		std::vector<ShaderProgramSourceSnapshot> QueryShaderProgramSources() const override;
 		std::uint64_t GetShaderProgramSourceRevision() const override;
-		ShaderCandidateApplyResult ApplyShaderCandidateAtRenderSafePoint(
-			const ShaderCandidatePackage& package) override;
+		bool ApplyShaderUpdatesAtRenderSafePoint(
+            std::vector<ShaderCandidatePackage> packages, std::string& error) override;
 		void AdoptReflectionProbePlacement() override;
 		ReflectionProbeSettingsSnapshot GetReflectionProbeSettings() const override;
 		bool ApplyReflectionProbeSettings(const ReflectionProbeSettingsSnapshot& settings) override;
@@ -380,7 +380,6 @@ namespace Vans::EditorAPI
 		TerrainEditorOperationResult RevertTerrainEdits() override;
 		TerrainEditorOperationResult SaveTerrainAsset() override;
 		bool ApplyRuntimeEntityPreviewChange(const RuntimeEntityPreviewChange& change) override;
-		bool ApplyRuntimeMaterialPreviewChange(const RuntimeMaterialPreviewChange& change) override;
 
 		LightingSettingsSnapshot GetLightingSettings() const override;
 		void ApplyLightingSettings(const LightingSettingsSnapshot& settings) override;

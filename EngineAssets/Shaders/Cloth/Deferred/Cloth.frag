@@ -1,4 +1,5 @@
 #version 450
+#extension GL_EXT_nonuniform_qualifier : require
 #extension GL_GOOGLE_include_directive : require
 // Mask 在深度写入前裁剪；不强制 early_fragment_tests。
 #include "../../Common/CameraData.glsl"
@@ -10,9 +11,7 @@
 #include "../ClothSurface.glsl"
 
 layout( location = 0 ) in vec2 frag_uv;
-layout( location = 1 ) in vec3 normal_ws;
-layout( location = 2 ) in vec3 tangent_ws;
-layout( location = 3 ) in vec3 bitangent_ws;
+#include "../../Common/DeferredSurfaceFrame.glsl"
 layout( location = 4 ) in vec3 position_world;
 layout( location = 5 ) in vec4 motion_current_clip;
 layout( location = 6 ) in vec4 motion_previous_clip;
@@ -25,6 +24,7 @@ layout (location = 3) out vec4 outGBuffer2; // .xyz = world pos,     .w = linear
 layout (location = 4) out vec2 outMotionVector;
 
 layout(location=5) out float outTreeLocalVisibility;
+// @ForestSurface
 void main()
 {
     outTreeLocalVisibility=1.0;
@@ -33,8 +33,13 @@ void main()
     MaterialPayload mat = materialDataBuffer.materials[mi];
     ClothMaterialPayload cloth = GetClothMaterialPayload(mi);
     ClothSampledSurface surface = SampleClothSurface(mat.albedo, mat.roughness, mat.ao,
-        cloth, frag_uv, MaterialMipBias, normal_ws, tangent_ws, bitangent_ws,
+        cloth, frag_uv, MaterialMipBias, modelOrientation * normal_ws, tangent_ws, bitangent_ws,
         gl_FrontFacing, vec3(0.0));
+    SurfaceData data = ForestSurface(mi, frag_uv, position_world, surface.shading.albedo,
+        surface.shading.roughness, 1.0, surface.ao);
+    surface.shading.albedo = data.baseColor;
+    surface.shading.roughness = data.roughness;
+    surface.ao = data.ao;
     float tangentAngle = EncodeClothTangentAngle(surface.shading.normal, surface.tangent);
 
     float linearDepth = (ViewMatrix * vec4(position_world, 1.0)).z;

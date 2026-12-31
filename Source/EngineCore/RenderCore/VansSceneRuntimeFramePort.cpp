@@ -24,6 +24,7 @@ void VansSceneRuntimeFramePort::SyncPhysicsTransforms(const VansRuntimeFrameCont
 
 void VansSceneRuntimeFramePort::UpdateNonCameraScripts(const VansRuntimeFrameContext&)
 {
+    m_Scene->BeginDrawFrame();
     VANS_PROFILE_SCOPE("Script::Update", ProfileCategory::Script);
     if (m_ScriptContext)
         m_ScriptContext->VansScriptUpdateNonCameraScripts();

@@ -252,7 +252,7 @@ namespace VansGraphics
         std::unordered_map<std::uint64_t,std::function<void()>> observers;
     };
 
-    VansTexture::VansTexture() : m_ContentPublication(std::make_shared<VansTextureContentPublication>()) {}
+    VansTexture::VansTexture() : m_TextureType(TEXTURE_2D), m_ContentPublication(std::make_shared<VansTextureContentPublication>()) {}
     VansTextureContentSubscription::VansTextureContentSubscription(std::shared_ptr<VansTextureContentPublication> publication,std::uint64_t token)
         :m_Publication(std::move(publication)),m_Token(token) {}
     VansTextureContentSubscription::~VansTextureContentSubscription()

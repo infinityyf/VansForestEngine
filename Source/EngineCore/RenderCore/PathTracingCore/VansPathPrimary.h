@@ -39,7 +39,6 @@ public:
     struct Entry { const VansMesh* mesh; unsigned instance; int material; unsigned indices; };
     std::unordered_multimap<int,Entry> draws;
     std::unique_ptr<VansGraphicsShader> shader;
-    VansGraphicsShader* standard = nullptr;
     VansVKBuffer queue;
     std::unique_ptr<VansComputeShader> resume, resolve;
     void Prepare(VkDevice& device, GlobalStateData state, const VansRenderOpaqueDrawInput& input,

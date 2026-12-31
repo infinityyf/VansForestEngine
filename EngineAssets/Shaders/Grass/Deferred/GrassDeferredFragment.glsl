@@ -32,7 +32,14 @@ void main()
     mat3 frame=GrassTangentFrame(normal_ws,dpdx,dpdy,dFdx(frag_uv),dFdy(frag_uv));
     bool backFace=GrassIsBackFace(frame[2],dpdx,dpdy,cameraPosition.xyz-position_world);
     vec3 N=GrassMappedNormal(frame,texture(grassNormal,frag_uv,MaterialMipBias).rgb,pc.normalStrength,backFace);
-    float roughness=clamp(texture(grassRoughness,frag_uv,MaterialMipBias).r,0.045,1.0);
+    float roughness=texture(grassRoughness,frag_uv,MaterialMipBias).r;
+#ifdef FOREST_GRASS_SURFACE
+    SurfaceData data = ForestSurface(pc.materialIndex, frag_uv, position_world, color.rgb, roughness, color.a, 1.0);
+    color.rgb = data.baseColor;
+    roughness = data.roughness;
+#else
+    roughness = clamp(roughness, 0.045, 1.0);
+#endif
     // 法线方差进入微表面宽度；保持远处成簇高光，避免窄亮点闪烁。
     float variance=0.5*(dot(dFdx(N),dFdx(N))+dot(dFdy(N),dFdy(N)));
     roughness=sqrt(clamp(roughness*roughness+min(variance,0.18),0.002025,1.0));

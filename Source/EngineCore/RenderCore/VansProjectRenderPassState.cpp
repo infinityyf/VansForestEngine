@@ -9,20 +9,12 @@ namespace VansGraphics
 {
 namespace
 {
-bool Error(std::string& error, const char* message) { error = message; return false; }
-bool Finite(const VansProjectDrawInstance& instance)
-{
-    for (int column = 0; column < 4; ++column) for (int row = 0; row < 4; ++row)
-        if (!std::isfinite(instance.model[column][row])) return false;
-    for (int component = 0; component < 4; ++component)
-        if (!std::isfinite(instance.color[component]) || !std::isfinite(instance.data[component])) return false;
-    return true;
-}
+bool Error(std::string& error, const std::string& message) { error = message; return false; }
 VansProjectRenderPassFrameInput::Pass InitialInput(const Vans::VansRenderPassAsset& definition)
 {
     VansProjectRenderPassFrameInput::Pass input;
     input.enabled = definition.enabled;
-    std::size_t parameterSize = 16;
+    std::size_t parameterSize = definition.source == Vans::VansRenderPassSource::Submitted ? 64 : 16;
     for (const auto& parameter : definition.parameters)
         parameterSize = std::max(parameterSize, parameter.offset + parameter.initialValue.size() * sizeof(float));
     input.parameters.resize((parameterSize + 15) & ~std::size_t(15));
@@ -48,11 +40,12 @@ bool VansProjectRenderPassState::Configure(const Vans::VansSceneResourceBuildPla
             !ids.insert(pass.definition.passId).second || !guids.insert(pass.guid.ToString()).second) return Error(error, "Invalid project Pass definition or duplicate passId");
         for (const auto& shader : pass.definition.shaders)
         {
-            const auto found = std::find_if(resources.shaders.begin(), resources.shaders.end(), [&](const auto& s) { return s.assetGuid == shader.ToString(); });
-            if (found == resources.shaders.end() || found->kind != "graphics" || found->pushConstantSize != 0)
+            const auto found = std::find_if(resources.shaders.begin(), resources.shaders.end(), [&](const auto& s) { return s.assetGuid == shader.ToString() && s.usage == "Scene"; });
+            if (found == resources.shaders.end() || found->kind != Vans::VansShaderProgramKind::Graphics || found->pushConstantSize != 0)
                 return Error(error, "Project Pass requires a resolved graphics Shader without push constants");
-            if (found->name.empty())
-                return Error(error, "Project Shader requires a runtime program name");
+            if (found->name.empty() || std::any_of(std::next(found), resources.shaders.end(),
+                [&](const auto& other) { return other.assetGuid == found->assetGuid && other.usage == found->usage; }))
+                return Error(error, "Project Pass requires a unique Scene entry for " + shader.ToString());
             pass.shaderNames.push_back(found->name);
         }
         for (const auto& texture : pass.definition.textures)
@@ -65,11 +58,12 @@ bool VansProjectRenderPassState::Configure(const Vans::VansSceneResourceBuildPla
                 return Error(error, "Project Pass requires a uniquely resolved 2D Texture");
             pass.textureNames.push_back(found->name);
         }
-        if (pass.definition.source == Vans::VansRenderPassSource::ProjectInstances)
+        if (pass.definition.source == Vans::VansRenderPassSource::Submitted)
         {
-            const auto mesh = std::find_if(resources.meshes.begin(), resources.meshes.end(), [&](const auto& m) { return m.assetGuid == pass.definition.instanceMesh.ToString(); });
-            if (mesh == resources.meshes.end() || mesh->loadMultiMesh) return Error(error, "Project instances require one resolved mesh geometry");
-            pass.meshName = mesh->name;
+            for (const auto& program : resources.shaders)
+                if (program.usage == pass.definition.usage && program.kind == Vans::VansShaderProgramKind::Graphics)
+                    pass.shaderNames.push_back(program.name);
+            if (pass.shaderNames.size() > 64) return Error(error, "More than 64 programs match submitted draws");
         }
         for (const auto& target : pass.definition.targets)
             if (!target.exportChannel.empty() && (!channels.insert(target.exportChannel).second || !exportSlots.insert(target.exportSlot).second))
@@ -140,23 +134,6 @@ bool VansProjectRenderPassState::SetBuffer(const std::string& id, const std::str
     if (b == buffers.end() || b->role == "instanceInput" || bytes.size() % b->stride != 0 || bytes.size() / b->stride > b->maxElements)
         return Error(error, "Input buffer must match declared stride/capacity and role");
     m_Inputs[i].buffers[b - buffers.begin()] = bytes;
-    error.clear(); return true;
-}
-bool VansProjectRenderPassState::SubmitInstances(const std::string& id, const std::vector<VansProjectDrawInstance>& instances, std::string& error)
-{
-    VANS_ASSERT_MAIN_THREAD();
-    const auto i = FindPass(id);
-    if (i == SIZE_MAX) return Error(error, "Unknown project Pass");
-    const auto& pass = m_Configuration->passes[i].definition;
-    const auto b = std::find_if(pass.buffers.begin(), pass.buffers.end(), [](const auto& value) { return value.role == "instanceInput"; });
-    if (pass.source != Vans::VansRenderPassSource::ProjectInstances || b == pass.buffers.end() ||
-        instances.size() > b->maxElements - m_Inputs[i].instanceCount ||
-        std::any_of(instances.begin(), instances.end(), [](const auto& value) { return !Finite(value); })) return Error(error, "Instance stream unavailable, nonfinite or capacity exceeded (rejectNew)");
-    auto& bytes = m_Inputs[i].buffers[b - pass.buffers.begin()];
-    const auto offset = bytes.size();
-    bytes.resize(offset + instances.size() * sizeof(VansProjectDrawInstance));
-    if (!instances.empty()) std::memcpy(bytes.data() + offset, instances.data(), instances.size() * sizeof(VansProjectDrawInstance));
-    m_Inputs[i].instanceCount += static_cast<std::uint32_t>(instances.size());
     error.clear(); return true;
 }
 VansProjectRenderPassFrameInput VansProjectRenderPassState::CaptureFrame(const glm::vec3& cameraPosition)

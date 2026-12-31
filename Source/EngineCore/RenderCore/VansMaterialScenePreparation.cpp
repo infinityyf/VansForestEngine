@@ -100,16 +100,8 @@ namespace VansGraphics
         const auto& materials = assets.GetMaterials();
         int materialCount = static_cast<int>(materials.size());
         int pbrMaterialIndex = 0;
-        struct PendingCustomTexture
-        {
-            int payloadIndex = -1;
-            int textureSlot = -1;
-            VansTexture* texture = nullptr;
-            VansMaterial* material = nullptr;
-        };
-        std::vector<PendingCustomTexture> pendingCustomTextures;
         std::vector<VansTexture*> textureBindings;
-        std::vector<std::pair<int, VansSkinMaterial*>> skinMaterialPayloads;
+        std::vector<std::pair<int, VansSkinInputs*>> skinMaterialPayloads;
         const auto appendMaterial = [&](const VansBasePBRParam& base, const VansTreeLeafParamsGPU& leaf = {},
             const VansClothGPUParam& cloth = {}, const VansSkinGPUParam& skin = {}) {
             m_GlobalPBRParamData.push_back(base);
@@ -171,37 +163,25 @@ namespace VansGraphics
         auto appendCustomMaterialData = [&](VansMaterial* material)
         {
             const int payloadIndex = static_cast<int>(m_GlobalCustomMaterialParamData.size());
-            if (material->m_MaterialType == VansMaterialType::VAN_CUSTOM_SHADER ||
-                material->m_MaterialType == VansMaterialType::VAN_PBR_TRANSMISSION ||
-                material->m_MaterialType == VansMaterialType::VAN_DECAL)
-                material->m_MaterialIndex = payloadIndex;
-            VansCustomMaterialPayload payload = material->m_CustomMaterialPayload;
+            material->SetGlobalMaterialIndex(payloadIndex);
+            auto payload = material->m_CustomMaterialPayload;
             payload.textureIndices = glm::ivec4(-1);
-            for (const auto& [slotName, slotIndex] : material->m_CustomTextureSlots)
-            {
-                if (slotIndex < 0 || slotIndex >= VANS_CUSTOM_MATERIAL_TEXTURE_COUNT)
-                    continue;
-                auto textureIt = material->m_CustomTextures.find(slotName);
-                if (textureIt == material->m_CustomTextures.end() || !textureIt->second)
-                    continue;
-                pendingCustomTextures.push_back({ payloadIndex, slotIndex, textureIt->second,material });
-            }
             m_GlobalCustomMaterialParamData.push_back(payload);
         };
         for (int materialIndex = 0; materialIndex < materialCount; ++materialIndex)
         {
             auto material = static_cast<VansMaterial*>(materials[materialIndex]);
             material->SetSampledTextureDependencies(VansMaterialTextureDomain::Bindless,{});
-            if (material->m_MaterialType == VansMaterialType::VAN_HAIR)
+            if (material->m_Hair)
             {
                 material->m_MaterialIndex = static_cast<int>(m_GlobalHairParamData.size());
-                m_GlobalHairParamData.push_back(static_cast<VansHairMaterial*>(material)->BuildGPUParams());
+                m_GlobalHairParamData.push_back(material->m_Hair.get()->BuildGPUParams());
             }
-            else if (material->m_MaterialType == VansMaterialType::VAN_PBR)
+            else if (material->m_Lit)
             {
-                VansPBRMaterial* pbr = static_cast<VansPBRMaterial*>(material);
+                VansLitInputs* pbr = material->m_Lit.get();
                 int index = pbrMaterialIndex++;
-                pbr->m_MaterialIndex = index;
+                material->m_MaterialIndex = index;
                 appendMaterial(pbr->m_BasePBRParam, pbr->m_TreeLeafParams);
                 appendTextureSlot(*material, "baseColor", pbr->m_BaseColorTexture, albedoFallback);
                 appendTextureSlot(*material, "normal", pbr->m_NormalTexture, normalFallback);
@@ -209,19 +189,19 @@ namespace VansGraphics
                 appendTextureSlot(*material, "roughness", pbr->m_RoughnessTexture, roughnessFallback);
                 appendTextureSlot(*material, "ao", pbr->m_AoTexture, aoFallback);
             }
-            else if (material->m_MaterialType == VansMaterialType::VAN_EMISSIVE)
+            else if (material->m_Emission && !material->m_Emission->lit)
             {
-                VansEmissiveMaterial* emissive = static_cast<VansEmissiveMaterial*>(material);
-                emissive->m_MaterialIndex = pbrMaterialIndex++;
+                VansEmissionInputs* emissive = material->m_Emission.get();
+                material->m_MaterialIndex = pbrMaterialIndex++;
                 appendMaterial(emissive->m_BasePBRParam);
 
                 // Slots 1-4: not used by Emissive.frag but must be present to keep the 5-slot stride intact
                 appendTextureSlot(*material, "emissive", emissive->m_EmissiveTexture, albedoFallback, 5);
             }
-            else if (material->m_MaterialType == VansMaterialType::VAN_PBR_EMISSIVE)
+            else if (material->m_Emission)
             {
-                VansEmissiveMaterial* emissive = static_cast<VansEmissiveMaterial*>(material);
-                emissive->m_MaterialIndex = pbrMaterialIndex++;
+                VansEmissionInputs* emissive = material->m_Emission.get();
+                material->m_MaterialIndex = pbrMaterialIndex++;
                 appendMaterial(emissive->m_BasePBRParam);
                 appendTextureSlot(*material, "baseColor", emissive->m_BaseColorTexture, albedoFallback);
                 appendTextureSlot(*material, "normal", emissive->m_NormalTexture, normalFallback);
@@ -229,20 +209,14 @@ namespace VansGraphics
                 appendTextureSlot(*material, "roughness", emissive->m_RoughnessTexture, roughnessFallback);
                 appendTextureSlot(*material, "emissive", emissive->m_EmissiveTexture, albedoFallback);
             }
-            else if (material->m_MaterialType == VansMaterialType::VAN_DECAL)
+            else if (material->m_Glass || material->HasPass(VansPass::DECAL_MODIFIER))
             {
                 appendCustomMaterialData(material);
             }
-            else if (material->m_MaterialType == VansMaterialType::VAN_SUBSURFACE)
+            else if (material->m_Subsurface)
             {
-                VansSubsurfaceMaterial* sss = static_cast<VansSubsurfaceMaterial*>(material);
-                sss->m_MaterialIndex = pbrMaterialIndex++;
-                sss->m_BasePBRParam.m_albedo = sss->m_SubsurfaceColor;
-                sss->m_BasePBRParam.m_roughness = sss->m_SubsurfacePower;
-                sss->m_BasePBRParam.m_metallic = sss->m_Thickness;
-                sss->m_BasePBRParam.m_ao = sss->m_SubsurfaceAmount;
-                sss->m_BasePBRParam.padding = sss->m_IOR;
-
+                VansSubsurfaceInputs* sss = material->m_Subsurface.get();
+                material->m_MaterialIndex = pbrMaterialIndex++;
                 appendMaterial(sss->m_BasePBRParam);
                 appendTextureSlot(*material, "baseColor", sss->m_BaseColorTexture, albedoFallback);
                 appendTextureSlot(*material, "normal", sss->m_NormalTexture, normalFallback);
@@ -250,15 +224,15 @@ namespace VansGraphics
                 appendTextureSlot(*material, "roughness", sss->m_RoughnessTexture, roughnessFallback);
                 appendTextureSlot(*material, "baseColor", sss->m_BaseColorTexture, albedoFallback);
             }
-            else if (material->m_MaterialType == VansMaterialType::VAN_CLOTH)
+            else if (material->m_Cloth)
             {
-                VansClothMaterial* cloth = static_cast<VansClothMaterial*>(material);
+                VansClothInputs* cloth = material->m_Cloth.get();
                 // Binary16 represents every integer through 2048 exactly. Reject only
                 // Cloth indices outside that continuous range, before publishing them.
                 if (pbrMaterialIndex > 2048)
-                    throw std::runtime_error("Cloth material '" + cloth->m_AssetName +
+                    throw std::runtime_error("Cloth material '" + material->m_AssetName +
                         "' exceeds the exact GBuffer R16F material index range [0, 2048]");
-                cloth->m_MaterialIndex = pbrMaterialIndex++;
+                material->m_MaterialIndex = pbrMaterialIndex++;
                 appendMaterial(cloth->BuildBasePBRParam(), {}, cloth->BuildGPUParam());
                 appendTextureSlot(*material, "baseColor", cloth->m_BaseColorTexture, albedoFallback);
                 appendTextureSlot(*material, "normal", cloth->m_NormalTexture, normalFallback);
@@ -266,12 +240,16 @@ namespace VansGraphics
                 appendTextureSlot(*material, "roughness", cloth->m_RoughnessTexture, roughnessFallback);
                 appendTextureSlot(*material, "ao", cloth->m_AoTexture, aoFallback);
             }
-            else if (material->m_MaterialType == VansMaterialType::VAN_SKIN)
+            else if (material->m_Skin)
             {
-                VansSkinMaterial* skin = static_cast<VansSkinMaterial*>(material);
-                skin->m_MaterialIndex = pbrMaterialIndex++;
+                VansSkinInputs* skin = material->m_Skin.get();
+                // 没有持久节点的共享材质也可在脚本帧提交。纹理集只在资源准备期创建。
+                if (!skin->m_SkinOwnedLayout) skin->BuildSkinTextureDescriptors();
+                if (!skin->m_SkinOwnedLayout || skin->m_SkinOwnedDescSets.empty())
+                    throw std::runtime_error("Skin texture descriptors unavailable: " + material->m_AssetName);
+                material->m_MaterialIndex = pbrMaterialIndex++;
                 appendMaterial(skin->m_BasePBRParam, {}, {}, skin->BuildGPUParam());
-                skinMaterialPayloads.push_back({ skin->m_MaterialIndex, skin });
+                skinMaterialPayloads.push_back({ material->m_MaterialIndex, skin });
 
                 // Skin samples its dedicated Set 4 textures, but still reserves the
                 // standard 5 bindless slots so later materialIndex * 5 lookups stay aligned.
@@ -281,56 +259,17 @@ namespace VansGraphics
                 appendTextureSlot(*material, "roughness", skin->m_RoughnessTexture, roughnessFallback);
                 appendTextureSlot(*material, "scatterMask", skin->m_ScatterMaskTexture, scatterFallback);
             }
-            else if (material->m_MaterialType == VansMaterialType::VAN_CUSTOM_SHADER)
-            {
-                appendCustomMaterialData(material);
-            }
-            else if (material->m_MaterialType == VansMaterialType::VAN_PBR_TRANSMISSION)
-            {
-                appendCustomMaterialData(material);
-            }
         }
 
-        const std::size_t occupiedTextureDescriptors =
-            textureBindings.size() + pendingCustomTextures.size();
-        const std::size_t availableTextureDescriptors = occupiedTextureDescriptors < MAX_BINDLESS_TEXTURES
-            ? MAX_BINDLESS_TEXTURES - occupiedTextureDescriptors : 0;
+        const std::size_t occupied = textureBindings.size() + AdditionalSurfaceSlots(materials);
+        if (occupied > MAX_BINDLESS_TEXTURES)
+            throw std::runtime_error("Material texture heap overflow: " + std::to_string(occupied));
         VansTexture* runtimeFallback = albedoFallback.texture;
-        const std::size_t runtimePBRCapacity = runtimeFallback
-            ? std::min(runtimeInstanceCapacity, availableTextureDescriptors / 5u) : 0u;
-        InitializeRuntimeMaterialPools(
-            runtimePBRCapacity,
-            runtimeInstanceCapacity,
-            runtimeFallback);
+        const auto runtimePBRCapacity = runtimeFallback
+            ? std::min(runtimeInstanceCapacity, (MAX_BINDLESS_TEXTURES - occupied) / 5u) : 0u;
+        ReserveGeneratedPbrRows(runtimePBRCapacity, runtimeFallback);
         textureBindings.resize(textureBindings.size() + runtimePBRCapacity * 5, runtimeFallback);
 
-        for (const PendingCustomTexture& pendingTexture : pendingCustomTextures)
-        {
-            const int globalTextureIndex = static_cast<int>(textureBindings.size());
-            auto& payload = m_GlobalCustomMaterialParamData[pendingTexture.payloadIndex];
-            if (pendingTexture.textureSlot < 4)
-                payload.textureIndices[pendingTexture.textureSlot] = globalTextureIndex;
-            else
-                payload.values[5][pendingTexture.textureSlot - 4] = static_cast<float>(globalTextureIndex);
-            appendTextureSlot(*pendingTexture.material, "custom", pendingTexture.texture, albedoFallback);
-        }
-        if (!IsBindlessTextureCountSupported(textureBindings.size()))
-        {
-            VANS_LOG_ERROR("[PreparePBRMaterialData] Bindless texture heap overflow: requested="
-                << textureBindings.size() << ", capacity="
-                << MAX_BINDLESS_TEXTURES << ". Excess descriptors will not be submitted.");
-            textureBindings.resize(MAX_BINDLESS_TEXTURES);
-        }
-
-        for (auto* rawMaterial : materials)
-        {
-            auto* material = static_cast<VansMaterial*>(rawMaterial);
-            if (material->m_MaterialType == VAN_DECAL)
-            {
-                material->m_CustomMaterialPayload.textureIndices =
-                    m_GlobalCustomMaterialParamData[material->m_MaterialIndex].textureIndices;
-            }
-        }
         const auto aligned = [&](bool enabled, const auto& data) {
             return data.size() == (enabled ? m_GlobalPBRParamData.size() : 0u);
         };
@@ -353,15 +292,17 @@ namespace VansGraphics
                 ResolveSkinProfileLUTForMaterial(*skin, payload, &maintenance);
             }
         }
+        if (std::find(textureBindings.begin(), textureBindings.end(), nullptr) != textureBindings.end())
+            throw std::runtime_error("Bindless material texture has no usable fallback");
+        InitializeGlobalTextureBindings(materials, std::move(textureBindings));
         VANS_LOG("[PreparePBRMaterialData] assets=" << materialCount
             << ", pbrPayloads=" << m_GlobalPBRParamData.size()
             << ", skinPayloads=" << m_GlobalSkinParamData.size()
-            << ", bindlessTextures=" << textureBindings.size()
+            << ", bindlessTextures=" << m_GlobalBindlessTable.Textures().size()
+            << ", generatedReserve=" << runtimePBRCapacity
+            << ", surfaceBytes=" << m_SurfaceFields.size() * sizeof(std::uint32_t)
             << ", customPayloads=" << m_GlobalCustomMaterialParamData.size());
 
-        if (std::find(textureBindings.begin(), textureBindings.end(), nullptr) != textureBindings.end())
-            throw std::runtime_error("Bindless material texture has no usable fallback");
-        InitializeGlobalTextureBindings(std::move(textureBindings));
         if (!GrowFramesAtIdle(device, framesInFlight, assets))
             throw std::runtime_error("Failed to create material frame buffers");
     }
@@ -384,7 +325,9 @@ namespace VansGraphics
                 auto& buffer = frame.*field;
                 const VkDeviceSize bytes = extending ? old.GetBufferSize() : source.size() * sizeof(source.front());
                 const void* data = extending ? old.GetMappedPtr() : static_cast<const void*>(source.data());
-                return buffer.CreatVulkanBuffer(device, std::max<VkDeviceSize>(bytes, sizeof(source.front())),
+                return buffer.CreatVulkanBuffer(device, std::max<VkDeviceSize>(
+                        !extending && field == &FrameMaterialBuffers::surfaceFields ?
+                            std::min<VkDeviceSize>(128ull << 20, bytes + 65536) : bytes, sizeof(source.front())),
                     VK_FORMAT_R32_SFLOAT, usage, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) &&
                     buffer.PersistentMap() && (!bytes || buffer.SetBufferData(data, 0, bytes));
             };
@@ -393,13 +336,14 @@ namespace VansGraphics
                 ((!extending && m_GlobalHairParamData.empty()) || seed(&FrameMaterialBuffers::hair, m_GlobalHairParamData, storage)) &&
                 (!m_LeafPayloads || seed(&FrameMaterialBuffers::treeLeaf, m_GlobalTreeLeafParamData, extension)) &&
                 (!m_LightingFeatures.skin || seed(&FrameMaterialBuffers::skin, m_GlobalSkinParamData, extension)) &&
-                seed(&FrameMaterialBuffers::custom, m_GlobalCustomMaterialParamData, material)) continue;
+                seed(&FrameMaterialBuffers::custom, m_GlobalCustomMaterialParamData, material) &&
+                seed(&FrameMaterialBuffers::surfaceFields, m_SurfaceFields, storage)) continue;
             TrimFramesAtIdle(device, extending ? i : 0);
             return false;
         }
         if (extending && first.hair.GetNativeBuffer())
             for (auto* asset : assets.GetMaterials())
-                if (auto* hair = dynamic_cast<VansHairMaterial*>(asset)) hair->BindFrameBuffers(*this);
+                if (auto* hair = static_cast<VansMaterial*>(asset)->m_Hair.get()) hair->BindFrameBuffers(*this);
         return true;
     }
 
@@ -409,7 +353,7 @@ namespace VansGraphics
         {
             auto& frame = m_FrameMaterialBuffers[i];
             frame.uploaded = {};
-            for (auto* buffer : { &frame.pbr, &frame.cloth, &frame.hair, &frame.treeLeaf, &frame.skin, &frame.custom })
+            for (auto* buffer : { &frame.pbr, &frame.cloth, &frame.hair, &frame.treeLeaf, &frame.skin, &frame.custom, &frame.surfaceFields })
                 if (buffer->GetNativeBuffer()) buffer->DestroyVulkanBuffer(device);
         }
     }
@@ -425,6 +369,7 @@ namespace VansGraphics
         };
         writeBuffer(GLOBAL_BINDING_MATERIAL_SSBO, frame.pbr);
         writeBuffer(GLOBAL_BINDING_CUSTOM_MATERIAL_SSBO, frame.custom);
+        writeBuffer(GLOBAL_BINDING_SURFACE_FIELDS, frame.surfaceFields);
         if (m_LightingFeatures.cloth) writeBuffer(GLOBAL_BINDING_CLOTH_MATERIAL_SSBO, frame.cloth);
         if (m_LeafPayloads) writeBuffer(GLOBAL_BINDING_TREE_LEAF_MATERIAL_SSBO, frame.treeLeaf);
         if (m_LightingFeatures.skin) writeBuffer(GLOBAL_BINDING_SKIN_MATERIAL_SSBO, frame.skin);

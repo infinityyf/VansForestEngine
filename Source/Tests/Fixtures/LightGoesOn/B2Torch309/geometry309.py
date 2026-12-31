@@ -98,7 +98,7 @@ def collect(project):
    row=dict(name=e['name'],id=e['id'],component=c['id'],tri=tri,half=tri.astype(np.float16).astype(float),min=tri.min((0,1)),max=tri.max((0,1)),path=str(p.relative_to(project)),transparent=False,material='')
    if c['type']=='ModelRenderer':
     bindings=d.get('submeshMaterialOverrides')or d.get('materialOverrides',{});mp=next((index.get(x.get('guid'))for x in bindings.values()if isinstance(x,dict)),None)
-    mat=load(mp)if mp else {};row['material']=mat.get('materialType','');row['transparent']=row['material']in ['pbr_transmission','transmission','glass'];row['castShadows']=d.get('castShadows',True);row['materialPath']=str(mp.relative_to(project))if mp else None
+    mat=load(mp)if mp else {};row['material']=mat.get('shader',{}).get('guid','');row['transparent']=row['material']=='67ae9e05-f588-5c38-adfe-d39618b45efe';row['castShadows']=d.get('castShadows',True);row['materialPath']=str(mp.relative_to(project))if mp else None
     if mp:inputs[str(mp.relative_to(project))]=sha(mp)
     render.append(row)
    else:physics.append(row)

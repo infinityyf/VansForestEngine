@@ -17,6 +17,9 @@ bool ValidateProjectPassShaderSpirv(const Vans::VansRenderPassAsset& definition,
         [](const auto& target) { return target.format != Vans::VansRenderTargetFormat::D32; }));
     if (colors && !stages.count(VK_SHADER_STAGE_FRAGMENT_BIT)) return fail("Color attachments require fragment SPIR-V");
     VansProjectPassShaderSignature parsed;
+    const bool submitted = definition.source == Vans::VansRenderPassSource::Submitted;
+    unsigned stampTextures = 0;
+    bool hasStream = false, hasWindow = false;
     const auto globalBindings = VansDescriptorSetLayoutFactory::GlobalBindings();
     try
     {
@@ -33,6 +36,7 @@ bool ValidateProjectPassShaderSpirv(const Vans::VansRenderPassAsset& definition,
             const auto validateResource = [&](const auto& resource, VkDescriptorType type) {
                 const auto set = compiler.get_decoration(resource.id, spv::DecorationDescriptorSet);
                 const auto binding = compiler.get_decoration(resource.id, spv::DecorationBinding);
+                if (submitted && set != DS_PASS) return false;
                 if (set == DS_GLOBAL)
                 {
                     // Tile-light, atmosphere, cloud, screen-space and probe-index results are produced after this stage.
@@ -65,10 +69,31 @@ bool ValidateProjectPassShaderSpirv(const Vans::VansRenderPassAsset& definition,
                         const auto texture = std::find_if(definition.textures.begin(), definition.textures.end(),
                             [&](const auto& t) { return t.binding == binding; });
                         const auto& image = variableType.image;
-                        return texture != definition.textures.end() && image.dim == spv::Dim2D &&
+                        if (submitted)
+                        {
+                            if (binding < 2 || binding >= Vans::VansStampTextureSemantics.size() + 2 ||
+                                resource.name != Vans::VansStampTextureSemantics[binding - 2]) return false;
+                            stampTextures |= 1u << (binding - 2);
+                        }
+                        return (submitted || texture != definition.textures.end()) && image.dim == spv::Dim2D &&
                             !image.arrayed && !image.ms && !image.depth &&
                             compiler.get_type(image.type).basetype == spirv_cross::SPIRType::Float &&
                             compiler.get_type(image.type).width == 32;
+                    }
+                    if (binding == 0 && submitted)
+                    {
+                        const auto& block = compiler.get_type(resource.base_type_id);
+                        if (type != VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER || parameterBytes != 64 ||
+                            block.member_types.size() != 4 || compiler.get_declared_struct_size(block) != 64) return false;
+                        for (unsigned i = 0; i < 4; ++i)
+                        {
+                            const auto& field = compiler.get_type(block.member_types[i]);
+                            if (field.width != 32 || field.basetype != spirv_cross::SPIRType::Float ||
+                                field.vecsize != 4 || field.columns != 1 || !field.array.empty() ||
+                                compiler.type_struct_member_offset(block, i) != 16 * i) return false;
+                        }
+                        hasWindow = true;
+                        return true;
                     }
                     if (binding == 0) return type == VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER &&
                         compiler.get_declared_struct_size(compiler.get_type(resource.base_type_id)) <= parameterBytes;
@@ -88,8 +113,9 @@ bool ValidateProjectPassShaderSpirv(const Vans::VansRenderPassAsset& definition,
                     }
                     if (buffer->role == "instanceInput")
                     {
+                        hasStream = true;
                         if (block.member_types.size() != 1 || compiler.type_struct_member_offset(block, 0) != 0 ||
-                            compiler.type_struct_member_array_stride(block, 0) != sizeof(VansProjectDrawInstance)) return false;
+                            compiler.type_struct_member_array_stride(block, 0) != sizeof(VansStampInstanceGPU)) return false;
                         const auto& records = compiler.get_type(block.member_types[0]);
                         if (records.array.empty() || records.array.back() != 0) return false;
                         const auto& instance = compiler.get_type(records.self);
@@ -147,6 +173,8 @@ bool ValidateProjectPassShaderSpirv(const Vans::VansRenderPassAsset& definition,
         }
     }
     catch (const std::exception& exception) { error = definition.passId + ": SPIR-V reflection failed: " + exception.what(); return false; }
+    if (submitted && (!hasStream || !hasWindow || stampTextures != 0x3fu))
+        return fail("SurfaceStamp requires its instance stream, 64-byte uniform block and six named textures");
     signature = std::move(parsed); error.clear(); return true;
 }
 bool ValidateProjectPassShader(const Vans::VansRenderPassAsset& definition,

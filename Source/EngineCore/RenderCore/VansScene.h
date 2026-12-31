@@ -35,6 +35,7 @@
 #include "SkyLightingCore/VansSkyLighting.h"
 #include "BRDFData/VansRectLightRenderResources.h"
 #include "VansProjectRenderPassState.h"
+#include "VansFrameDraws.h"
 
 #include "VansSceneAssetRegistry.h"
 
@@ -63,11 +64,10 @@ namespace VansGraphics
 	class VansImpactDecalSystem;
 	class VansTerrainRvtDecals;
 	class VansTerrainRvtFeedback;
-	struct VansProjectedSplineDecalPrograms;
 	struct VansProjectedSplineDecalSource;
 	struct TerrainRvtDiagnostics;
 }
-namespace VansGraphics { class VansSceneAssembly; }
+namespace VansGraphics { class VansGpuCommands; class VansSceneAssembly; }
 namespace VansGraphics { struct VansSceneHairPhysicsRuntime; struct VansHairPhysicsStatus; }
 namespace VansGraphics { struct VansSceneClothRuntime; struct VansClothStatus; struct VansClothComponentUpdate; struct VansClothSurfaceSnapshot; }
 
@@ -77,7 +77,6 @@ namespace VansGraphics { struct VansSceneClothRuntime; struct VansClothStatus; s
 
 
 
-namespace VansGraphics { class VansWaterMaterial; }
 
 
 
@@ -186,7 +185,7 @@ namespace VansEngine
 {
 	class VansPhysicsNode;
 	class VansClothWorld;
-	class VansClothMaterial;
+	struct VansClothInputs;
 	class VansCharacterControllerNode;
 }
 
@@ -453,7 +452,8 @@ namespace VansGraphics
 
 		void AddMaterialAsset(VansAsset* asset);
 
-		VansVKDevice* GetRuntimeResourceDevice() const { return m_RuntimeResourceDevice; }
+		VansGpuCommands& GpuCommands();
+        VansVKDevice* GetRuntimeResourceDevice() const { return m_RuntimeResourceDevice; }
 
 		bool LoadProjectAudioResources(const std::vector<Vans::VansSceneAudioResourceRequest>& audios);
 
@@ -522,8 +522,7 @@ namespace VansGraphics
 		std::unique_ptr<VansVegetationCollection> m_VegetationCollection;
 		std::unique_ptr<Vans::VansPcgCollisionPlan> m_CommittedPcgCollisionPlan;
 		VansGIVoxelSourceManager m_GIVoxelSourceManager;
-		VansRenderNode* m_WaterRenderNode = nullptr;
-		VansWaterMaterial* m_WaterMaterial = nullptr;
+		VansWaterConfig m_WaterConfig;
 		bool m_HasWater = false;
 		VansWaterSystem* m_WaterSystem = nullptr;
 		std::unique_ptr<VansAtmosphereSystem> m_AtmosphereSystem;
@@ -629,6 +628,10 @@ namespace VansGraphics
 		std::uint64_t m_PreparedOpaqueSceneEpoch=0;
         VansGraphicsDrawContextKey m_PreparedOpaqueContext;
 		std::vector<std::size_t> m_PreparedOpaqueClothIndices;
+        std::vector<std::array<VansDrawPacket, 3>> m_PreparedFrameDraws;
+        void PrepareFrameDraws(const VansRenderSceneFrameSnapshot&, const GlobalStateData&, const GlobalStateData&, const GlobalStateData&);
+        void AppendFrameShadows(const glm::mat4&, bool, int, VansShadowDrawSubmissionList&);
+        VansFrameDraws m_FrameDraws;
 		void PreparePublishedOpaqueFrame(const VansRenderSceneFrameSnapshot& snapshot,const GlobalStateData& state);
 		std::array<VansRenderPublishedArray<VansRenderTransformFrameData>,VansCommandRecordingConfig::MaximumFramesInFlight> m_UploadedTransformPages;
 		std::array<std::uint64_t,VansCommandRecordingConfig::MaximumFramesInFlight> m_UploadedTransformEpochs{};
@@ -835,7 +838,7 @@ namespace VansGraphics
 
 		VansWaterSystem* GetWaterSystem() const { return m_WaterSystem; }
 
-		void SetWaterRuntimeConfig(const VansWaterConfig& config, VansWaterMaterial* material);
+		void SetWaterRuntimeConfig(const VansWaterConfig& config);
 
 		void SetWaterSystem(VansWaterSystem* waterSystem) { m_WaterSystem = waterSystem; }
 
@@ -844,9 +847,7 @@ namespace VansGraphics
 		const Vans::VansTerrainInteraction& GetTerrainInteraction() const { return m_TerrainInteraction; }
 		std::vector<VansSubmitResourceAccess> TerrainInteractionReadResources() const;
 
-		VansRenderNode* GetWaterRenderNode() const { return m_WaterRenderNode; }
 
-		VansWaterMaterial* GetWaterMaterial() const { return m_WaterMaterial; }
 
 		void SetTerrainPhysicsNode(VansEngine::VansTerrainPhysicsNode* terrainPhysicsNode);
 
@@ -872,6 +873,10 @@ namespace VansGraphics
 		VansTerrain* GetReflectionBakeTerrain() const;
 		VansVegetationCollection* GetReflectionBakeVegetation() const;
 		std::vector<uint32_t> CollectReflectionBakeLightSlots() const;
+        void BeginDrawFrame() { m_FrameDraws.Begin(); }
+        bool CanDraw(const VansDrawRequest& request, std::string& error) { return m_FrameDraws.CanDraw(*this, request, error); }
+        bool SubmitDraw(const VansDrawRequest& request, std::string& error) { return m_FrameDraws.SubmitDraw(*this, request, error); }
+        bool HasFrameDraws(const VansMaterial& material) const { return m_FrameDraws.Uses(material); }
 		VansProjectRenderPassState& ProjectRenderPasses() { return m_ProjectRenderPasses; }
 		const VansProjectRenderPassState& ProjectRenderPasses() const { return m_ProjectRenderPasses; }
 		VansDrawSubmissionList& GetOpaqueDrawSubmissionScratch() { return m_OpaqueDrawSubmissionScratch; }
@@ -1080,8 +1085,7 @@ namespace VansGraphics
 			return slot < m_DecalPassDescriptorSets.size() ? m_DecalPassDescriptorSets[slot] : VK_NULL_HANDLE;
 		}
 		bool UpdateDecalPassDescriptorSet(std::uint32_t slot, std::uint32_t gbufferTargetSlot);
-		std::vector<VansProjectedSplineDecalSource> CollectProjectedSplineDecals(const VansVKDevice& device,
-			const VansProjectedSplineDecalPrograms& programs) const;
+		std::vector<VansProjectedSplineDecalSource> CollectProjectedSplineDecals(const VansVKDevice& device) const;
 		bool RecordTerrainRvtDecals(VansVKCommandBuffer& command, uint32_t slot, float terrainSize,
 			uint32_t baseAxis, VkDescriptorSetLayout terrainLayout, VkDescriptorSet terrainSet);
 		void DrawTerrainRvtDecalResolve(VansVKCommandBuffer& command, GlobalStateData state);
@@ -1640,6 +1644,7 @@ namespace VansGraphics
 		std::unique_ptr<VansRayTracingGeometry> PrepareRayTracingGeometry(VansVKDevice* device,VansVKCommandBuffer* command,
             const VansRayTracingGeometryEdits& edits={});
         void PublishRayTracingGeometry(std::unique_ptr<VansRayTracingGeometry> geometry);
+        bool RefreshRayEmissionAtIdle(const VansEmissionInputs& proposed);
         void PublishRayTracingMaterialBindings(VansRayTracingMaterialBindings bindings);
         const VansRayTracingGeometry& GetRayTracingGeometry() const {return *m_RayTracingGeometry;}
 
@@ -1757,7 +1762,7 @@ namespace VansGraphics
 
 
 		VansMaterialManager* GetMaterialManager() { return &m_MaterialManager; }
-		void RefreshClothLightingTextures(const VansClothMaterial& material);
+		void RefreshClothLightingTextures(const VansClothInputs& material);
 
 
 
@@ -1858,6 +1863,7 @@ namespace VansGraphics
         void AppendClothUploadResources(VansFrameSubmitNode& node) const;
         void AppendClothDrawResources(VansFrameSubmitNode& node) const;
         uint64_t GetRayTracingGeometryRevision() const { return m_RayTracingGeometryRevision; }
+        void NotifyRayMaterialStructureChanged() { ++m_RayTracingGeometryRevision; }
 
 
 
@@ -1905,7 +1911,8 @@ namespace VansGraphics
         VansGraphicsShader* m_TreeWorldShadowShader=nullptr;
         VansGraphicsShader* m_TerrainWorldShadowShader=nullptr;
 		VansVKDevice* m_RuntimeResourceDevice = nullptr;
-		VansProjectRenderPassState m_ProjectRenderPasses;
+		std::unique_ptr<VansGpuCommands> m_GpuCommands;
+        VansProjectRenderPassState m_ProjectRenderPasses;
 		Vans::VansTerrainInteraction m_TerrainInteraction;
 		void ExtractProjectRenderPassFrame(VansRenderSceneFrameSnapshot& snapshot, const glm::vec3& cameraPosition);
         void CollectProjectRenderPassDraws(VansProjectRenderPassFrameInput& frame) const;

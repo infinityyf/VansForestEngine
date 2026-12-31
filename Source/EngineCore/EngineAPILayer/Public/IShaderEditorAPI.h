@@ -13,7 +13,7 @@ namespace Vans::EditorAPI
 		virtual ~IShaderEditorAPI() = default;
 		virtual std::uint64_t GetShaderProgramSourceRevision() const = 0;
 		virtual std::vector<ShaderProgramSourceSnapshot> QueryShaderProgramSources() const = 0;
-		virtual ShaderCandidateApplyResult ApplyShaderCandidateAtRenderSafePoint(
-			const ShaderCandidatePackage& package) = 0;
+		virtual bool ApplyShaderUpdatesAtRenderSafePoint(
+            std::vector<ShaderCandidatePackage> packages, std::string& error) = 0;
 	};
 }

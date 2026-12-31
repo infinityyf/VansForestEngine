@@ -1,0 +1,30 @@
+{
+  "assetDatabase": {
+    "assetsRoot": "Assets",
+    "importedArtifactRoot": "Library/Artifacts"
+  },
+  "assetDirectories": {
+    "materials": "Assets/Materials",
+    "models": "Assets/Models",
+    "textures": "Assets/Textures",
+    "ui": "Assets/UI",
+    "scripts": "Scripts"
+  },
+  "collisionLayerSettings": "ProjectSettings/PhysicsLayers.json",
+  "createdAt": "2026-06-12T00:00:00",
+  "defaultScene": "Scenes/Wet.json",
+  "engineVersion": "0.1.0",
+  "lastOpenedAt": "2026-07-25T12:03:30",
+  "audioSettings": "ProjectSettings/AudioMix.json",
+  "navigationSettings": "ProjectSettings/NavigationSettings.json",
+  "physicsSettings": "ProjectSettings/PhysicsSettings.json",
+  "projectName": "Wet",
+  "renderSettings": "ProjectSettings/RenderSettings.json",
+  "runtimeAssetBindings": {
+    "cube": "d5515f04-9b17-4efe-a3a3-719efe3de4e0"
+  },
+  "sceneSchemaVersion": 2,
+  "scriptSearchPaths": [
+    "Scripts"
+  ]
+}

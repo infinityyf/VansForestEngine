@@ -86,36 +86,6 @@ int SetBuffer(lua_State* state)
     const std::vector<std::uint8_t> bytes(data,data+count);
     const bool ok = passes->SetBuffer(id,name,bytes,error); return Result(state,ok,error);
 }
-int SubmitInstances(lua_State* state)
-{
-    auto* passes = Passes(state); std::string id,error;
-    if (!passes || !Name(state,1,id) || !lua_istable(state,2)) return Result(state,false,"Expected passId and projectDrawInstance array");
-    const auto& config = passes->Configuration();
-    if (!config) return Result(state,false,"Project Pass configuration is unavailable");
-    const auto pass = std::find_if(config->passes.begin(),config->passes.end(),[&](const auto& p) { return p.definition.passId == id; });
-    if (pass == config->passes.end()) return Result(state,false,"Unknown project Pass");
-    const auto stream = std::find_if(pass->definition.buffers.begin(),pass->definition.buffers.end(),[](const auto& b) { return b.role == "instanceInput"; });
-    const auto count = lua_rawlen(state,2);
-    if (stream == pass->definition.buffers.end() || count > stream->maxElements) return Result(state,false,"Instance count exceeds declared stream capacity");
-    std::vector<VansGraphics::VansProjectDrawInstance> instances(count);
-    for (std::size_t i = 0; i < count; ++i)
-    {
-        lua_rawgeti(state,2,static_cast<lua_Integer>(i+1));
-        if (!lua_istable(state,-1)) { lua_pop(state,1); return Result(state,false,"Instance must contain model, color and data arrays"); }
-        float values[24]; bool valid = true;
-        const char* fields[] = {"model","color","data"};
-        const std::size_t sizes[] = {16,4,4}; std::size_t offset = 0;
-        for (std::size_t f = 0; f < 3; ++f)
-        {
-            lua_getfield(state,-1,fields[f]); valid = Floats(state,-1,sizes[f],values+offset) && valid;
-            lua_pop(state,1); offset += sizes[f];
-        }
-        lua_pop(state,1);
-        if (!valid) return Result(state,false,"Instance model[16], color[4], data[4] must be finite floats");
-        std::memcpy(&instances[i],values,sizeof(instances[i]));
-    }
-    const bool ok = passes->SubmitInstances(id,instances,error); return Result(state,ok,error);
-}
 int OutputResource(lua_State* state)
 {
     auto* passes = Passes(state); std::string id,target,key;
@@ -141,7 +111,7 @@ int OutputWindow(lua_State* state)
 void VansLuaProjectRenderPassBridge::Register(lua_State* state)
 {
     const luaL_Reg bindings[] = {{"set_enabled",SetEnabled},{"get_enabled",GetEnabled},
-        {"set_parameter",SetParameter},{"set_buffer",SetBuffer},{"submit_instances",SubmitInstances},
+        {"set_parameter",SetParameter},{"set_buffer",SetBuffer},
         {"get_output_resource",OutputResource},{"get_output_window",OutputWindow},{nullptr,nullptr}};
     lua_newtable(state); luaL_setfuncs(state,bindings,0); lua_setfield(state,-2,"project_render_pass");
 }

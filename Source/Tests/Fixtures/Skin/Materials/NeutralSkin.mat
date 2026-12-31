@@ -1,12 +1,18 @@
 {
-  "schemaVersion": 1,
+  "schemaVersion": 2,
   "guid": "8c11511e-1728-41e2-b497-1f5cb8a30002",
-  "materialType": "skin",
+  "shader": {
+    "guid": "80ceb9b3-efb1-59c7-b099-608e43febb30"
+  },
   "parameters": {
     "skinProfile": {
       "guid": "8c11511e-1728-41e2-b497-1f5cb8a30001"
     },
-    "scatterColor": [1.0, 0.47, 0.34],
+    "scatterColor": [
+      1.0,
+      0.47,
+      0.34
+    ],
     "scatterAmount": 0.66,
     "roughness": 0.56,
     "normalStrength": 0.32,
@@ -20,9 +26,14 @@
     "thinnessScale": 0.82,
     "transmissionDepthScale": 1.0,
     "ambientScatterScale": 0.34,
-    "profileScatterRadius": [1.0, 0.82, 0.62],
+    "profileScatterRadius": [
+      1.0,
+      0.82,
+      0.62
+    ],
     "boundaryColorBleed": 1.0,
     "skinProfileLutLayer": 0,
     "skinDebugView": 0
-  }
+  },
+  "textures": {}
 }

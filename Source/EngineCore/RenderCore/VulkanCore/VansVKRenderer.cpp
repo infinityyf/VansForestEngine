@@ -2408,6 +2408,7 @@ namespace VansGraphics
         // Only the actual accepted submission below may publish a fresh identity.
         m_AcceptedGICaptureIdentity = {};
         if(!submitted)rayTracingContext.InvalidateRecordedGIQueueInput();
+        if (!submitted) m_SmokeShadows.DiscardFrame(GetFrameResourceSlot());
         if(m_Scene) m_Scene->ResolveParticleRenderFrame(submitted);
         if(m_Scene) m_Scene->ResolveAnimationRenderFrame(submitted);
         if(m_Scene) m_Scene->ResolveClothRenderFrame(submitted);
@@ -4307,7 +4308,7 @@ namespace VansGraphics
 			return;
 		// Republish the set to current borrowers even when the next frame keeps the same slot.
 		for (auto* node : m_Scene->GetTransparentRenderNodes())
-			if (node && node->m_Material && node->m_Material->m_MaterialType == VansMaterialType::VAN_PBR_TRANSMISSION)
+			if (node && node->m_Material && node->m_Material->m_Glass)
 				node->OverridePassDescriptorSet(1u, binding.layout, binding.set);
 	}
 

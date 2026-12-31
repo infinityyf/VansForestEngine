@@ -3,7 +3,8 @@
 #include "../BRDFData/VansLight.h"
 #include "../VansRenderNode.h"
 #include "../VansScene.h"
-#include "../VansGraphicsDevice.h"
+#include "../VulkanCore/VansVKDevice.h"
+#include "../SceneBuild/VansSceneMaterialBuilder.h"
 #include "../../SceneRuntime/VansRuntimeComponentTypes.h"
 #include "../../SceneRuntime/VansRuntimeWorld.h"
 #include "../../SceneCore/VansSceneLightComponentConfig.h"
@@ -13,6 +14,7 @@
 #include "../../TimelineRuntime/VansTimelinePropertyAccessRegistry.h"
 #include "../../RuntimeCore/VansThreadContract.h"
 #include "../VansCamera.h"
+#include "../../Util/VansLog.h"
 #include "../../TimelineRuntime/VansTimelineSampleExtension.h"
 
 #include <algorithm>
@@ -419,14 +421,13 @@ VansMaterialParameterValue MaterialValue(const VansTimelineValue& value)
 
 RenderNodeType RuntimeNodeTypeForMaterial(const VansMaterial& material, RenderNodeType fallback)
 {
-	if (material.m_MaterialType == VAN_HAIR) return HAIR_NODE;
-	if (material.m_MaterialType == VAN_TRANSPARENT || material.m_MaterialType == VAN_PBR_TRANSMISSION)
-		return TRANSPARENT_NODE;
-	if (material.m_MaterialType == VAN_CUSTOM_SHADER)
-		return material.HasPass(VansPass::GBUFFER) ? OPAQUE_NODE
-			: (material.m_CustomShaderDepthWrite ? FORWARD_OPAQUE_PRE_ATMOSPHERE_NODE : TRANSPARENT_NODE);
-	if (fallback == DECAL_NODE || material.m_MaterialType == VAN_DECAL) return DECAL_NODE;
-	return OPAQUE_NODE;
+    if (material.HasPass(VansPass::HAIR_VISIBILITY)) return HAIR_NODE;
+    if (material.HasPass(VansPass::FORWARD_TRANSPARENT)) return TRANSPARENT_NODE;
+    if (material.HasPass(VansPass::DECAL_MODIFIER) ||
+        (fallback == DECAL_NODE && material.HasPass(VansPass::ROAD_DECAL_MODIFIER))) return DECAL_NODE;
+    if (material.HasPass(VansPass::GBUFFER)) return OPAQUE_NODE;
+    if (material.HasPass(VansPass::FORWARD_OPAQUE_PRE_ATMOSPHERE)) return FORWARD_OPAQUE_PRE_ATMOSPHERE_NODE;
+    return NONE_NODE;
 }
 
 bool RuntimeNodeClassCompatible(const VansRenderNode& node, RenderNodeType target)
@@ -461,16 +462,44 @@ public:
 	bool Execute(VansGraphicsDevice& backend) override
 	{
 		VANS_ASSERT_RENDER_THREAD();
-		if (m_Material == nullptr || !backend.WaitForIdle())
-			return false;
-		if (m_Node.GetNodeType() != m_NodeType)
-		{
-			m_Scene.RemoveRenderNodeFromVector(&m_Node);
-			m_Node.SetNodeType(m_NodeType);
-			m_Scene.RegistRenderNode(&m_Node, m_NodeType);
-		}
-		m_Node.SetMaterial(m_Material);
-		m_Node.SetRayTracingEnabled(m_RayTracingEnabled);
+        auto* device = dynamic_cast<VansVKDevice*>(&backend);
+        if (!m_Material || !device) return false;
+        std::string reason;
+        if ((m_NodeType == OPAQUE_NODE || m_NodeType == TRANSPARENT_NODE || m_NodeType == HAIR_NODE) &&
+            !VansSceneMaterialBuilder::ValidateRayUse(m_Node, m_Material->m_Config, m_Material->m_Config.values.parameters, reason))
+        { VANS_LOG_WARN("[Timeline] " << reason); return false; }
+        const auto previousType = m_Node.GetNodeType();
+        const bool previousRayTracing = m_Node.m_RayTracingEnabled;
+        auto* previous = m_Node.m_Material;
+        const bool sameRoute = previousType == m_NodeType && previousRayTracing == m_RayTracingEnabled;
+        const bool lit = sameRoute && previous && previous->m_Lit && m_Material->m_Lit;
+        if (lit && !device->ApplyRayTracingMaterialOverridesAtIdle({{&m_Node, m_Material}})) return false;
+        const auto assign = [&](VansMaterial* material, RenderNodeType type, bool rayTracing) {
+            if (m_Node.GetNodeType() != type)
+            {
+                m_Scene.RemoveRenderNodeFromVector(&m_Node);
+                m_Node.SetNodeType(type);
+                m_Scene.RegistRenderNode(&m_Node, type);
+            }
+            m_Node.SetMaterial(material);
+            m_Node.SetRayTracingEnabled(rayTracing);
+        };
+        assign(m_Material, m_NodeType, m_RayTracingEnabled);
+        if (!lit)
+        {
+            if (!sameRoute || m_Scene.GetRayTracingGeometry().meshIndices.count(&m_Node))
+            {
+                try { device->RebuildRayTracingGeometry(); }
+                catch (const std::exception& error)
+                {
+                    assign(previous, previousType, previousRayTracing);
+                    m_Node.PublishMaterialDrawBindings();
+                    VANS_LOG_WARN("[Timeline] Material switch rejected: " << error.what());
+                    return false;
+                }
+            }
+            else m_Scene.NotifyRayMaterialStructureChanged();
+        }
 		m_Node.RecreateDescriptorSets(
 			m_Scene.GetCamera(),
 			*m_Scene.GetLightManager(),
@@ -508,18 +537,15 @@ bool ApplyMaterialNodeMutation(
 
 struct MaterialParameterState
 {
-	VansTimelineWriterHandle writer;
-	VansRenderNode* node = nullptr;
-	VansMaterial* previous = nullptr;
-	VansMaterial* instance = nullptr;
-	std::string instanceKey;
+    VansTimelineWriterHandle writer;
+    std::string guid;
+    std::string key;
 };
 
 class MaterialParameterTimelineApplier final : public IVansTimelineOutputApplier
 {
 public:
-	MaterialParameterTimelineApplier(VansScene& scene, VansRuntimeWorld& world)
-		: m_Scene(scene), m_World(world) {}
+	explicit MaterialParameterTimelineApplier(VansScene& scene) : m_Scene(scene) {}
 	VansTimelineOutputTypeId OutputType() const override
 	{ return VansMakeStableId<VansTimelineOutputTypeTag>(std::string(TimelineNames::MaterialParameter) + ".Output"); }
 	std::string_view StableName() const override { return "Render.MaterialParameterTimelineApplier"; }
@@ -531,100 +557,60 @@ public:
 		const auto* sample = view.As<VansTimelineSampleOutput>();
 		if (!sample || !sample->active || !context.section) return { VansTimelineApplyStatus::Ignored };
 		const VansTimelineCompiledDataReader reader(context.timeline.CompiledBytes(), context.timeline.CompiledValues());
-		const std::string slot = String(reader, context.section->extensionData, 0);
-		const std::string parameter = String(reader, context.section->extensionData, 1);
-		const std::string policy = String(reader, context.section->extensionData, 3);
-		if (policy != "PerEntityRuntimeInstance")
-			return { VansTimelineApplyStatus::Failed, {}, "Material Parameter requires PerEntityRuntimeInstance" };
-		std::vector<VansRenderNode*> nodes = ResolveRenderNodes(m_World, target, slot);
-		if (nodes.size() != 1)
-			return { VansTimelineApplyStatus::Failed, {}, "Material Parameter materialSlotId must resolve exactly one renderer slot" };
-		VansRenderNode* node = nodes.front();
-		if (!node || !node->m_Material)
-			return { VansTimelineApplyStatus::Failed, {}, "Material Parameter renderer has no source material" };
-		const VansTimelineChannel* channel = context.section->channels.empty() ? nullptr : &context.section->channels.front();
-		const auto value = channel ? VansTimelineEvaluator::SampleChannel(*channel, sample->localTick) : std::nullopt;
-		if (!value) return { VansTimelineApplyStatus::Ignored };
-		auto [restore, state] = m_State.Acquire(context.writer, [&]
-		{
-			MaterialParameterState created;
-			created.writer = context.writer; created.node = node; created.previous = node->m_Material;
-			created.instanceKey = "Timeline.MaterialParameter." + std::to_string(context.writer.index) + "." +
-				std::to_string(context.writer.generation) + "." + std::to_string(reinterpret_cast<std::uintptr_t>(node));
-			created.instance = m_Scene.GetMaterialManager()->AcquireRuntimeMaterialInstance(
-				created.instanceKey, *created.previous);
-			return created;
-		});
-		if (!state || !state->instance)
-		{
-			m_State.Release(restore);
-			return { VansTimelineApplyStatus::Failed, {}, "Runtime material instance pool is exhausted or source type is unsupported" };
-		}
-		if (state->node->m_Material != state->instance)
-		{
-			if (!ApplyMaterialNodeMutation(
-				m_Scene,
-				state->node,
-				state->instance,
-				state->node->GetNodeType(),
-				state->node->m_RayTracingEnabled))
-			{
-				m_Scene.GetMaterialManager()->ReleaseRuntimeMaterialInstance(state->instanceKey);
-				m_State.Release(restore);
-				return { VansTimelineApplyStatus::Failed, {},
-					"Render-thread material instance activation failed" };
-			}
-		}
-		if (!m_Scene.GetMaterialManager()->ApplyMaterialParameter(*state->instance, parameter, MaterialValue(*value)))
-		{
-			DeactivateWriter(context.writer);
-			if (!state->node || state->node->m_Material != state->instance)
-			{
-				m_Scene.GetMaterialManager()->ReleaseRuntimeMaterialInstance(
-					state->instanceKey);
-				m_State.Release(restore);
-			}
-			return { VansTimelineApplyStatus::Failed, {}, "Material parameter is unavailable for the runtime material: " + parameter };
-		}
-		return { VansTimelineApplyStatus::Applied, { restore, {}, {}, MaterialResource(node) } };
-	}
-	void DeactivateWriter(VansTimelineWriterHandle writer) override
-	{
-		if (MaterialParameterState* state = m_State.ResolveWriter(writer))
-			if (state->node && state->node->m_Material == state->instance)
-				ApplyMaterialNodeMutation(
-					m_Scene,
-					state->node,
-					state->previous,
-					state->node->GetNodeType(),
-					state->node->m_RayTracingEnabled);
-	}
-	bool Restore(VansTimelineRestoreToken token) override
-	{
-		MaterialParameterState* state = m_State.Resolve(token.handle);
-		if (!state) return false;
-		DeactivateWriter(state->writer);
-		if (state->node && state->node->m_Material == state->instance)
-			return false;
-		m_Scene.GetMaterialManager()->ReleaseRuntimeMaterialInstance(
-			state->instanceKey);
-		return m_State.Release(token.handle);
-	}
-	void ReleaseWriter(VansTimelineWriterHandle writer) override
-	{
-		MaterialParameterState* state = m_State.ResolveWriter(writer);
-		if (!state) return;
-		if (!state->node || state->node->m_Material != state->instance)
-			m_Scene.GetMaterialManager()->ReleaseRuntimeMaterialInstance(state->instanceKey);
-		// A current KeepState instance remains scene-owned by MaterialManager until
-		// another material selection replaces it or the scene releases its pools.
-		m_State.ReleaseWriter(writer);
-	}
-	void ReleaseAll() override { m_State.Clear(); }
+        const auto key = String(reader, context.track.extensionData, 0);
+        auto* material = target.kind == VansTimelineBindingKind::Asset ?
+            dynamic_cast<VansMaterial*>(m_Scene.FindMaterialAsset(target.assetGuid)) : nullptr;
+        if (!material || context.section->channels.size() != 1 || context.section->channels.front().name != "value")
+            return { VansTimelineApplyStatus::Failed, {}, "Material track requires a shared material GUID and value channel" };
+        const auto value = VansTimelineEvaluator::SampleChannel(context.section->channels.front(), sample->localTick);
+        if (!value) return { VansTimelineApplyStatus::Ignored };
+        if (const auto* previous = m_State.ResolveWriter(context.writer);
+            previous && (previous->guid != target.assetGuid || previous->key != key))
+            return { VansTimelineApplyStatus::Failed, {}, "Active material track target changed" };
+        VansMaterialContribution contribution;
+        contribution.writer = VansTimelineHandleKey(context.writer);
+        contribution.bias = context.order.hierarchicalBias;
+        contribution.priority = context.order.priority;
+        contribution.order = context.order.trackOrder;
+        contribution.mode = context.blendMode;
+        contribution.weight = sample->weight;
+        std::string error;
+        if (!m_Scene.GetMaterialManager()->SetMaterialContribution(*material, key, std::move(contribution),
+            MaterialValue(*value), error))
+            return { VansTimelineApplyStatus::Failed, {}, target.assetGuid + "." + key + ": " + error };
+        const auto restore = m_State.Acquire(context.writer, [&] {
+            return MaterialParameterState{context.writer, target.assetGuid, key};
+        }).first;
+        // 每个写入者独立退出。混合与优先级在世界的共享材质上统一计算。
+        return { VansTimelineApplyStatus::Applied, { restore, {}, {}, {} } };
+    }
+
+    bool Restore(VansTimelineRestoreToken token) override { return Finish(token, false); }
+    void Discard(VansTimelineRestoreToken token) override { Finish(token, true); }
+    void ReleaseWriter(VansTimelineWriterHandle writer) override
+    {
+        if (auto* state = m_State.ResolveWriter(writer)) Remove(*state, false);
+        m_State.ReleaseWriter(writer);
+    }
+    void ReleaseAll() override
+    {
+        m_State.ForEach([&](const auto& state) { Remove(state, false); });
+        m_State.Clear();
+    }
 private:
-	VansScene& m_Scene;
-	VansRuntimeWorld& m_World;
-	VansTimelineModuleApplierState<MaterialParameterState> m_State;
+    bool Remove(const MaterialParameterState& state, bool keep)
+    {
+        auto* material = dynamic_cast<VansMaterial*>(m_Scene.FindMaterialAsset(state.guid));
+        return !material || m_Scene.GetMaterialManager()->EndMaterialContribution(*material, state.key,
+            VansTimelineHandleKey(state.writer), keep);
+    }
+    bool Finish(VansTimelineRestoreToken token, bool keep)
+    {
+        const auto* state = m_State.Resolve(token.handle);
+        return state && Remove(*state, keep) && m_State.Release(token.handle);
+    }
+    VansScene& m_Scene;
+    VansTimelineModuleApplierState<MaterialParameterState> m_State;
 };
 
 struct MaterialSwitchState
@@ -662,14 +648,12 @@ public:
 			return { VansTimelineApplyStatus::Failed, {}, "Material Switch materialSlotId must resolve exactly one renderer slot" };
 		VansRenderNode* node = nodes.front();
 		const RenderNodeType targetType = RuntimeNodeTypeForMaterial(*material, node->GetNodeType());
-		if (!RuntimeNodeClassCompatible(*node, targetType))
+		if (targetType == NONE_NODE || !RuntimeNodeClassCompatible(*node, targetType))
 			return { VansTimelineApplyStatus::Failed, {}, "Material Switch crosses renderer node classes and requires a renderer rebuild" };
 		auto [restore, state] = m_State.Acquire(context.writer, [&]
 		{ return MaterialSwitchState{ context.writer, node, node->m_Material, material,
 			node->GetNodeType(), targetType, node->m_RayTracingEnabled }; });
-		const bool targetRayTracing =
-			material->m_MaterialType != VAN_TRANSPARENT &&
-			material->m_MaterialType != VAN_PBR_TRANSMISSION;
+        const bool targetRayTracing = state->previousRayTracing && !material->HasPass(VansPass::FORWARD_TRANSPARENT);
 		if (!ApplyMaterialNodeMutation(
 			m_Scene, node, material, targetType, targetRayTracing))
 		{
@@ -733,13 +717,8 @@ bool VansRegisterRenderPropertyTimelineExtensions(
 	if (!registry.Register(VansMakeTimelineSampleExtension(
 		TimelineNames::MaterialParameter, "Material Parameter", "Render", VansTimelineEvaluationPhase::PostScript,
 		VansTimelineBindingRequirement::Required, VansTimelineContinuousTrackFlags(),
-		{ { VansMakeTimelineSourceField("materialSlotId", F::String, std::string(), true),
-			VansMakeTimelineSourceField("parameterName", F::String, std::string(), true),
-			VansMakeTimelineSourceField("parameterType", F::Enum, std::string("Float"), false,
-				{ "Bool", "Int32", "Float", "Vec2", "Vec3", "Vec4", "ColorLinear", "ColorSrgb", "String" }),
-			VansMakeTimelineSourceField("instancePolicy", F::Enum, std::string("PerEntityRuntimeInstance"), false,
-				{ "PerEntityRuntimeInstance" }) },
-			{ VansMakeTimelineChannelSchema("value", F::Float, true, "parameterType") }, false, false }), error)) return false;
+        { { VansMakeTimelineSourceField("parameterName", F::String, std::string(), true) },
+            { VansTimelineChannelSchema{"value", F::Float, true, {}, {}, true} }, false, false }), error)) return false;
 	auto materialSwitch = VansMakeTimelineSampleExtension(
 		TimelineNames::MaterialSwitch, "Material Switch", "Render", VansTimelineEvaluationPhase::PostScript,
 		VansTimelineBindingRequirement::Required, VansTimelineContinuousTrackFlags(false),
@@ -772,7 +751,7 @@ bool VansRegisterRenderPropertyTimelineIntegration(
 	std::string& error)
 {
 	if (!registry.Register(std::make_shared<LightTimelineApplier>(world), error)) return false;
-	if (!registry.Register(std::make_shared<MaterialParameterTimelineApplier>(scene, world), error)) return false;
+	if (!registry.Register(std::make_shared<MaterialParameterTimelineApplier>(scene), error)) return false;
 	return registry.Register(std::make_shared<MaterialSwitchTimelineApplier>(scene, world), error);
 }
 }

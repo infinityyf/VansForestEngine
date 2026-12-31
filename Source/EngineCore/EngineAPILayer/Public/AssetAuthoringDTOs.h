@@ -2,6 +2,9 @@
 
 #include "EditorMathDTOs.h"
 #include <cstdint>
+#include <memory>
+
+namespace Vans { struct VansShaderAuthoringAsset; }
 #include <string>
 #include <vector>
 
@@ -111,7 +114,7 @@ namespace Vans::EditorAPI
 	{
 		bool available = false;
 		std::uint64_t generation = 0;
-		std::string parametersCanonicalJson;
+		std::shared_ptr<const VansShaderAuthoringAsset> definition;
 		std::string message;
 	};
 }

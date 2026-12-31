@@ -20,6 +20,7 @@
 #include "VansRenderWorld.h"
 #include "VansRenderPublishedArray.h"
 #include "VansProjectRenderPassState.h"
+#include "VansFrameDraws.h"
 #include "BRDFData/VansLightFrameTypes.h"
 #include "BRDFData/VansPBR.h"
 #include "ShadowCore/VansPunctualShadowTypes.h"
@@ -339,6 +340,7 @@ namespace VansGraphics
 		VansRenderMaterialBufferSnapshot treeLeaf;
 		VansRenderMaterialBufferSnapshot skin;
 		VansRenderMaterialBufferSnapshot custom;
+        VansRenderMaterialBufferSnapshot surfaceFields;
 		bool materialTextureBindingsChanged = false;
 		std::uint64_t clothLightingRevision = 0;
         std::shared_ptr<const VansGIVoxelMaterialInputs> voxelMaterials;
@@ -414,6 +416,7 @@ namespace VansGraphics
 		std::vector<VansRenderRectLightVideoFrameData> rectLightVideos;
 		VansRenderMaterialFrameData materials;
 		VansProjectRenderPassFrameInput projectPasses;
+        VansFrameDrawSnapshot frameDraws;
 		VansRenderGIFrameData gi;
 		VansRenderPostProcessFrameData postProcess;
 		VansSurfaceWeatherFrameData surfaceWeather;

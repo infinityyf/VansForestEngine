@@ -55,7 +55,7 @@ namespace VansGraphics
 			selectedAssetDocument &&
 			selectedAssetDocument->sourcePath == std::filesystem::path(terrainEditor.sourcePath).lexically_normal();
 
-		auto applyAssetHistory = [selectedAssetDocument, render = &renderAPI, api = &sceneInteractionAPI](
+		auto applyAssetHistory = [selectedAssetDocument, render = &renderAPI](
 			bool redo, bool metadata)
 		{
 			if (!selectedAssetDocument)
@@ -63,7 +63,6 @@ namespace VansGraphics
 			auto& document = metadata ? selectedAssetDocument->metaDocument : selectedAssetDocument->sourceDocument;
 			const bool material = !metadata && Vans::VansAssetDatabase::Classify(selectedAssetDocument->sourcePath) ==
 				Vans::VansAssetType::Material;
-			const auto before = material ? document.SerializedRootSnapshot() : Vans::VansSerializedValue::Null();
 			const auto prepare = material ? Vans::PrepareMaterialAssetPreview(*render) : Vans::VansPrepareAssetDocumentEdit{};
 			const auto result = redo ? Vans::VansAssetDocumentEditService::Redo(document, prepare) :
 				Vans::VansAssetDocumentEditService::Undo(document, prepare);
@@ -71,20 +70,6 @@ namespace VansGraphics
 			{
 				VANS_LOG_ERROR("[AssetEdit] " << result.message);
 				return false;
-			}
-			if (material && !result.preparing)
-			{
-				const auto after = document.SerializedRootSnapshot();
-				auto change = Vans::BuildRuntimeMaterialPreviewChange(selectedAssetDocument->sourcePath, after);
-				const auto unchanged = [&](const char* key)
-				{
-					const auto* from = Vans::FindObjectField(before, key);
-					const auto* to = Vans::FindObjectField(after, key);
-					return (!from && !to) || (from && to && Vans::SerializedValuesEqual(*from, *to));
-				};
-				if (unchanged("textures") && unchanged("customTextures"))
-					change.textures.clear();
-				api->ApplyRuntimeMaterialPreviewChange(change);
 			}
 			return true;
 		};

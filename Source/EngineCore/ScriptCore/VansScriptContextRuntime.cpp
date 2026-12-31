@@ -21,6 +21,7 @@
 #include "../PostProcessCore/Serialization/VansPostProcessProfileJsonCodec.h"
 #include "../AssetCore/Serialization/VansSerializedValueAccess.h"
 #include "VansLuaProjectRenderPassBridge.h"
+#include "VansLuaGraphicsBridge.h"
 #include "VansLuaTerrainBridge.h"
 #include "VansLuaCrowdBridge.h"
 #include "VansLuaNavigationBridge.h"
@@ -5211,6 +5212,7 @@ void VansScriptContext::RegisterLuaBindings()
 	VansRuntime::VansLuaUIBridge::Register(L);
 	VansRuntime::VansLuaGameplayActionBridge::Register(L);
 	VansRuntime::VansLuaProjectRenderPassBridge::Register(L);
+	VansRuntime::RegisterLuaGraphics(L);
 	VansRuntime::VansLuaTerrainBridge::Register(L);
 	VansRuntime::VansLuaCrowdBridge::Register(L);
 	lua_setglobal(L, "vans");

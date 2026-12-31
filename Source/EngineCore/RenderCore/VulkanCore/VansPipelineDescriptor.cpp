@@ -168,7 +168,7 @@ namespace VansGraphics
 
 	std::vector<VansShaderStageFileDesc> VansPipelineDescriptorBuilder::BuildStageFiles(
 		const std::string& shaderPath,
-		VansPipelineProgramKind kind,
+		Vans::VansShaderProgramKind kind,
 		const std::map<VkShaderStageFlagBits, std::string>& explicitStageFiles)
 	{
 		(void)kind;
@@ -204,10 +204,12 @@ namespace VansGraphics
 		const VansPipelineRuntimeDesc& runtimeDesc)
 	{
 		std::ostringstream stream;
-		stream
-			<< "name=" << programDesc.name
-			<< "|kind=" << ToString(programDesc.kind)
-			<< "|shaderPath=" << programDesc.shaderPath
+		// 材质入口可复用相同的阴影阶段。二进制、用途、布局和光栅状态决定管线，GUID 只用于资产索引。
+		const bool material = programDesc.kind == Vans::VansShaderProgramKind::Graphics &&
+			programDesc.shaderBinaryHash && !programDesc.materialPasses.empty();
+		if (!material)
+			stream << "name=" << programDesc.name << "|shaderPath=" << programDesc.shaderPath << '|';
+		stream << "kind=" << ToString(programDesc.kind)
 			<< "|shaderBinaryHash=" << programDesc.shaderBinaryHash
 			<< "|push=" << programDesc.pushConstantSize
 			<< "|runtimePush=" << runtimeDesc.pushConstantSize
@@ -276,7 +278,7 @@ namespace VansGraphics
 		{
 			stream
 				<< "|stage=" << static_cast<uint32_t>(stage.stage)
-				<< ":" << stage.file
+				<< ":" << (material ? "" : stage.file)
 				<< ":" << stage.entryPoint;
 		}
 
@@ -306,7 +308,7 @@ namespace VansGraphics
 		HashValue(hash, programDesc.kind);
 		HashValue(hash, programDesc.shaderBinaryHash);
 		HashValue(hash, programDesc.pushConstantSize);
-		if (programDesc.kind == VansPipelineProgramKind::Graphics)
+		if (programDesc.kind == Vans::VansShaderProgramKind::Graphics)
 			HashGraphicsState(hash, programDesc.graphicsState);
 
 		const uint64_t renderPassKey = HandleToKey(renderPass);
@@ -366,7 +368,7 @@ namespace VansGraphics
 	{
 		if (identity.shaderBinaryHash != programDesc.shaderBinaryHash ||
 			identity.pushConstantSize != programDesc.pushConstantSize ||
-			(programDesc.kind == VansPipelineProgramKind::Graphics &&
+			(programDesc.kind == Vans::VansShaderProgramKind::Graphics &&
 				!GraphicsStateEquals(identity.graphicsState, programDesc.graphicsState)))
 		{
 			return false;
@@ -451,15 +453,15 @@ namespace VansGraphics
 		return layoutKeys;
 	}
 
-	const char* VansPipelineDescriptorBuilder::ToString(VansPipelineProgramKind kind)
+	const char* VansPipelineDescriptorBuilder::ToString(Vans::VansShaderProgramKind kind)
 	{
 		switch (kind)
 		{
-		case VansPipelineProgramKind::Graphics:
+		case Vans::VansShaderProgramKind::Graphics:
 			return "Graphics";
-		case VansPipelineProgramKind::Compute:
+		case Vans::VansShaderProgramKind::Compute:
 			return "Compute";
-		case VansPipelineProgramKind::RayTracing:
+		case Vans::VansShaderProgramKind::RayTracing:
 			return "RayTracing";
 		}
 

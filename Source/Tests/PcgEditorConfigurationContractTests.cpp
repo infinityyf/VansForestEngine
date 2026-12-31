@@ -1,4 +1,6 @@
 #include "PcgTileFixture.h"
+#include "../EngineCore/AssetCore/VansBuiltInAssetCatalog.h"
+#include "../EngineCore/AssetCore/VansMaterialAuthoringAsset.h"
 #include "../EngineCore/SceneCore/Storage/VansVegetationConfigStorage.h"
 #include "PcgAssetContractTests.h"
 #include "../EngineCore/EngineAPILayer/Private/EngineAPIImpl.h"
@@ -398,12 +400,13 @@ bool RunPcgEditorConfigurationContractTests()
 	const auto vegetationCollection=readSource(engineRoot/"Source/EngineCore/RenderCore/VegetationCore/VansVegetationCollection.cpp");
 	const auto vegetationSystem=readSource(engineRoot/"Source/EngineCore/RenderCore/VegetationCore/VansVegetationSystem.h");
 	const auto environmentBuilder=readSource(engineRoot/"Source/EngineCore/RenderCore/SceneBuild/VansSceneEnvironmentNodeBuilder.cpp");
+	const auto waterClipmap=readSource(engineRoot/"Source/EngineCore/RenderCore/WaterCore/VansWaterGeometryClipmap.cpp");
 	const auto pcgConfigurationWindow=readSource(engineRoot/"Source/EngineCore/EditorCore/Windows/VansPcgWindow.Configuration.cpp");
 	const auto plantCodec=readSource(engineRoot/"Source/EngineCore/PcgCore/Serialization/VansPlantTypeAssetCodec.cpp");
 	const auto recipeCodec=readSource(engineRoot/"Source/EngineCore/PcgCore/Serialization/VansPcgRecipeCodec.cpp");
 	const auto configurationApi=readSource(engineRoot/"Source/EngineCore/EngineAPILayer/Private/EngineAPIImpl.PcgConfiguration.cpp");
 	const std::array<const char*,7> forbiddenApiGpuTokens={
-		"VulkanCore/","VkDevice","VansMesh","VansGrassMaterial","VK_NULL_HANDLE",
+		"VulkanCore/","VkDevice","VansMesh","m_Grass","VK_NULL_HANDLE",
 		"VansSceneProjectResourceBuilder","IVansRenderThreadTransaction"};
 	if(!check(apiPreview.find("PrepareRenderResourceUpdate")!=std::string::npos &&
 		std::none_of(forbiddenApiGpuTokens.begin(),forbiddenApiGpuTokens.end(),
@@ -412,7 +415,7 @@ bool RunPcgEditorConfigurationContractTests()
 		renderProjector.find("IVansRenderThreadTransaction")!=std::string::npos &&
 		renderProjector.find("LoadTextures(")==std::string::npos &&
 		renderProjector.find("VansSceneProjectResourceBuilder")!=std::string::npos &&
-		renderProjector.find("VansGrassMaterial")!=std::string::npos,
+		renderProjector.find("m_Grass")!=std::string::npos,
 		"PCG preview GPU projection escaped its RenderCore owner"))return false;
 	const std::array<const char*,6> forbiddenApiSplineState={
 		"PcgSplineAuthoringState","std::future","VansJobSystem","SplineBuildResult",
@@ -481,7 +484,9 @@ bool RunPcgEditorConfigurationContractTests()
 		vegetationCollection.find("render.cullDistance+batch.cellSize")==std::string::npos &&
 		vegetationSystem.find("std::optional<TreeLodRuntimeSettings>")!=std::string::npos &&
 		vegetationSystem.find("m_TreeLodMidDistance=60.f")==std::string::npos &&
-		environmentBuilder.find("effectiveTerrain->settings.terrainSize * 0.5f")!=std::string::npos &&
+		environmentBuilder.find("config.m_Geometry.m_BasePatchSize = *geometry.basePatchSize")!=std::string::npos &&
+		waterClipmap.find("std::ldexp(m_Config.m_BasePatchSize, lod)")!=std::string::npos &&
+		waterClipmap.find("lodCount = m_Config.m_LodCount")!=std::string::npos &&
 		environmentBuilder.find("const float terrainHalfSize = 512.0f")==std::string::npos,
 		"PCG runtime policy returned to numeric literals, duplicate Tree defaults, or fixed water coverage"))return false;
 	if(!check(plantCodec.find("ReadPcgConfigurationFields")!=std::string::npos &&
@@ -527,7 +532,7 @@ bool RunPcgEditorConfigurationContractTests()
     recipe.regions={region};
     VansPcgSplineAsset spline;spline.name="User spline";spline.terrain=VansAssetGuid::New();
     VansPcgSpline splineRoad;splineRoad.id=VansAssetGuid::New().ToString();splineRoad.name="Cache contract road";
-    splineRoad.material=VansAssetGuid::New();
+    splineRoad.material=plant.variants[0].parts[0].material;
     VansPcgSplinePoint firstPoint;firstPoint.id=VansAssetGuid::New().ToString();
     auto lastPoint=firstPoint;lastPoint.id=VansAssetGuid::New().ToString();lastPoint.position={10,0,0};
     splineRoad.points={firstPoint,lastPoint};spline.splines={splineRoad};
@@ -543,7 +548,11 @@ bool RunPcgEditorConfigurationContractTests()
         if(!check(VansAssetMetaStorage::SaveAtomic(VansAssetMeta::MetaPathFor(modelPath),modelMeta,error),error))return false;
         for(size_t i=0;i<2;++i){
             const auto materialPath=directory/"Assets"/("Fixture"+std::to_string(i)+".mat");
-            if(!check(write(materialPath,plant.variants[0].parts[i].material,VansAssetType::Material,VansSerializedValue::Object({})),error))return false;
+            const auto id=plant.variants[0].parts[i].material;
+            VansMaterialAuthoringAsset material;
+            material.guid=id.ToString();
+            material.SetShader(VansBuiltInAssetCatalog::LitShader);
+            if(!check(write(materialPath,id,VansAssetType::Material,WriteMaterialAuthoringAssetRoot(material)),error))return false;
         }
         if (!check(project.SaveToFile((directory/"ForestProject.json").string()) &&
             VansPlantTypeAssetCodec::Encode(plant,plantRoot,error) && VansVegetationConfigCodec::Encode(recipe,recipeRoot,error) &&

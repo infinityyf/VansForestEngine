@@ -120,8 +120,8 @@ GIVoxelSource CaptureVoxelSource(VansScene& scene,const Vans::VansPcgBatchSource
     {
         if(part.sourcePart>=variant->parts.size())throw std::invalid_argument("Near GI proxy source part is invalid.");
         auto* mesh=static_cast<VansMesh*>(scene.FindMeshAsset(part.model.ToString()));
-        auto* material=dynamic_cast<VansPBRMaterial*>(static_cast<VansMaterial*>(scene.FindMaterialAsset(part.material.ToString())));
-        if(!mesh || !material)
+        auto* material=dynamic_cast<VansMaterial*>(scene.FindMaterialAsset(part.material.ToString()));
+        if(!mesh || !material || !material->m_Lit)
         {result.parts.clear();result.instances.clear();result.availability=GIVoxelSourceAvailability::TemporarilyUnavailable;return result;}
         result.parts.push_back({mesh,material,part.submesh,variant->parts[part.sourcePart].kind==Vans::VansPlantPartKind::Leaves});
     }
@@ -167,7 +167,7 @@ void ResolveParts(VansScene& scene, const Vans::VansPlantVariant& variant, Veget
                 throw std::invalid_argument("PCG part has no drawable geometry: " + part.id);
             if (batch.plant->category == Vans::VansPlantCategory::Grass)
             {
-                if (material->m_MaterialType != VansMaterialType::VAN_GRASS)
+                if (!material->m_Grass)
                     throw std::invalid_argument("PCG grass part requires a Grass material: " + part.id);
                 if (!material->GetPassShader(VansPass::GBUFFER))
                     throw std::invalid_argument("PCG grass material has no GBuffer shader: " + part.material.ToString());
@@ -392,7 +392,7 @@ std::shared_ptr<VansVegetationSystem> CreateBatch(VansScene& scene,VansVKDevice&
         system.SetGlobalDescriptorSet(scene.GetGlobalDescriptorSetLayout(),scene.GetGlobalDescriptorSet());
         for (const auto& part : system.GetRenderConfigsGPU())
         {
-            auto* material=static_cast<VansGrassMaterial*>(part.material);
+            auto* material=part.material->m_Grass.get();
             if (material && material->m_GrassOwnedLayout==VK_NULL_HANDLE) material->BuildGrassTextureDescriptors();
         }
     }
@@ -1391,7 +1391,7 @@ void VansVegetationCollection::CollectWorldShadowInput(VansWorldShadowInput& inp
             {
                 const auto geometry=part.mesh->GetGeometryContentRevision();
                 input.Observe(&geometry,sizeof(geometry));
-                const auto* material=dynamic_cast<const VansPBRMaterial*>(part.material);
+                const auto* material=(part.material ? part.material->m_Lit.get() : nullptr);
                 if (material && material->m_BaseColorTexture)
                 {
                     const auto image=material->m_BaseColorTexture->GetImage().GetImage();

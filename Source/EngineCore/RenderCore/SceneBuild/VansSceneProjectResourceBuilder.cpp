@@ -409,7 +409,6 @@ std::unique_ptr<VansTexture> VansPendingTextureResidency::TakeColdTextureAtIdle(
     if (found == m_Entries.end() || !found->ticket)
         return {};
     auto texture = std::make_unique<VansTexture>();
-    texture->m_TextureType = TEXTURE_2D;
     texture->SetName(found->name);
     device.CommitPreparedResidentTextureAtIdle(*texture, *found->ticket, found->file);
     found->ticket.reset();
@@ -642,7 +641,6 @@ void VansSceneProjectResourceBuilder::ImportDefaultTexture(
 	bool isSRGB)
 {
     VansTexture* defaultMetalTexture = new VansTexture();
-    defaultMetalTexture->m_TextureType = TEXTURE_2D;
     const auto pixel=Vans::DefaultMaterialTexturePixel(name);
     defaultMetalTexture->LoadFromMemory(
 		vkDevice.GetCommandBuffer(),
@@ -668,9 +666,9 @@ void VansSceneTextureUsageCollector::Observe(const VansRenderNode& node,
     VansMainCameraCullClass cullClass, const VansRenderBounds& bounds) const
 {
     if (!m_Frustum || cullClass != VansMainCameraCullClass::Opaque ||
-        !node.m_Material || node.m_Material->m_MaterialType != VAN_PBR)
+        !node.m_Material || !node.m_Material->m_Lit)
         return;
-    const auto& material = *static_cast<const VansPBRMaterial*>(node.m_Material);
+    const auto& material = *node.m_Material->m_Lit.get();
     std::array<VansTextureStreamHandle, 5> handles{};
     std::size_t count = 0;
     for (const auto* texture : {material.m_BaseColorTexture, material.m_NormalTexture,
@@ -896,7 +894,6 @@ VansTexture* VansSceneProjectResourceBuilder::LoadOrGetTexture(VansScene& scene,
     }
     request.srgb = isSRGB;
     auto texture = std::make_unique<VansTexture>();
-    texture->m_TextureType = TEXTURE_2D;
     auto desc = BuildTextureLoadDesc(request);
     if (!texture->LoadTexture(vkDevice->GetCommandBuffer(), desc))
         return nullptr;

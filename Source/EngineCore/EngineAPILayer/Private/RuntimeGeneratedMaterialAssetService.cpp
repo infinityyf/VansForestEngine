@@ -1,3 +1,4 @@
+#include "../../AssetCore/VansBuiltInAssetCatalog.h"
 #include "RuntimeGeneratedMaterialAssetService.h"
 
 #include "../../AssetCore/VansAssetDatabase.h"
@@ -46,35 +47,11 @@ std::string SafeRuntimeAssetName(std::string value)
 	return value;
 }
 
-Vans::VansSerializedValue Vec3Value(const glm::vec3& value)
-{
-	return Vans::VansSerializedValue::Array({
-		Vans::VansSerializedValue::Float(value.x),
-		Vans::VansSerializedValue::Float(value.y),
-		Vans::VansSerializedValue::Float(value.z)
-	});
-}
-
 Vans::VansSerializedValue TextureReferenceValue(const std::string& guid)
 {
 	return Vans::VansSerializedValue::Object({
 		{ "guid", Vans::VansSerializedValue::String(guid) }
 	});
-}
-
-void AppendTransparentTexture(
-	Vans::VansSerializedValue& textures,
-	std::string slot,
-	std::string textureGuid)
-{
-	if (textureGuid.empty())
-		return;
-	if (textures.kind != Vans::VansSerializedValue::Kind::Array)
-		textures = Vans::VansSerializedValue::Array({});
-	textures.arrayItems.push_back(Vans::VansSerializedValue::Object({
-		{ "slot", Vans::VansSerializedValue::String(std::move(slot)) },
-		{ "texture", TextureReferenceValue(textureGuid) }
-	}));
 }
 
 bool IsGuidString(const std::string& value)
@@ -141,18 +118,6 @@ bool IsDefaultRuntimeTextureName(const std::string& textureName)
 		   lowered == "defaultao";
 }
 
-void AddTextureRefIfResolvable(
-	Vans::VansSerializedValue& textures,
-	const char* slot,
-	VansGraphics::VansTexture* texture,
-	Vans::VansAssetDatabase* database,
-	const std::string& rootName)
-{
-	const std::string textureGuid = ResolveRuntimeTextureGuid(texture, database, rootName);
-	if (!textureGuid.empty())
-		Vans::SetSerializedObjectField(textures, slot, TextureReferenceValue(textureGuid));
-}
-
 void AddTextureRefFromPathIfResolvable(
 	Vans::VansSerializedValue& textures,
 	const char* slot,
@@ -174,22 +139,13 @@ Vans::VansMaterialAuthoringAsset BuildFbxMaterialAsset(
 
 	if (fbxInfo.IsTransparent())
 	{
-		asset.materialType = "transparent";
-		asset.parameters = Vans::VansSerializedValue::Object({});
-		asset.textures = Vans::VansSerializedValue::Array({});
-
-		auto addTransparentTexture = [&](const char* slot, const std::string& texturePath)
-		{
-			const std::string textureGuid = ResolveRuntimeTextureGuid(texturePath, database, rootName);
-			AppendTransparentTexture(asset.textures, slot, textureGuid);
-		};
-
-		addTransparentTexture("diffuse", fbxInfo.diffuseTexPath);
-		addTransparentTexture("opacity", fbxInfo.opacityTexPath);
+        asset.SetShader(Vans::VansBuiltInAssetCatalog::SimpleColorShader);
+        AddTextureRefFromPathIfResolvable(asset.textures, "Diffuse", fbxInfo.diffuseTexPath, database, rootName);
+        AddTextureRefFromPathIfResolvable(asset.textures, "OpacityMap", fbxInfo.opacityTexPath, database, rootName);
 		return asset;
 	}
 
-	asset.materialType = Vans::DefaultMaterialAuthoringType();
+	asset.SetShader(Vans::VansBuiltInAssetCatalog::LitShader);
 	asset.parameters = Vans::CreatePbrMaterialAuthoringParameters(
 		fbxInfo.diffuseColor[0],
 		fbxInfo.diffuseColor[1],
@@ -199,213 +155,37 @@ Vans::VansMaterialAuthoringAsset BuildFbxMaterialAsset(
 		1.0f);
 
 	asset.textures = Vans::VansSerializedValue::Object({});
-	AddTextureRefFromPathIfResolvable(asset.textures, "basecolor", fbxInfo.diffuseTexPath, database, rootName);
-	AddTextureRefFromPathIfResolvable(asset.textures, "normal", fbxInfo.normalTexPath, database, rootName);
-	AddTextureRefFromPathIfResolvable(asset.textures, "metal", fbxInfo.metallicTexPath, database, rootName);
-	AddTextureRefFromPathIfResolvable(asset.textures, "roughness", fbxInfo.roughnessTexPath, database, rootName);
-	AddTextureRefFromPathIfResolvable(asset.textures, "ao", fbxInfo.aoTexPath, database, rootName);
+	AddTextureRefFromPathIfResolvable(asset.textures, "BaseMap", fbxInfo.diffuseTexPath, database, rootName);
+	AddTextureRefFromPathIfResolvable(asset.textures, "NormalMap", fbxInfo.normalTexPath, database, rootName);
+	AddTextureRefFromPathIfResolvable(asset.textures, "MetalMap", fbxInfo.metallicTexPath, database, rootName);
+	AddTextureRefFromPathIfResolvable(asset.textures, "RoughnessMap", fbxInfo.roughnessTexPath, database, rootName);
+	AddTextureRefFromPathIfResolvable(asset.textures, "AoMap", fbxInfo.aoTexPath, database, rootName);
 	return asset;
 }
 
-Vans::VansMaterialAuthoringAsset BuildRuntimeMaterialAsset(
-	VansGraphics::VansMaterial* material,
-	Vans::VansAssetDatabase* database,
-	const std::string& rootName)
+// 使用已经解析的共享定义，导入的内存纹理按声明键补上稳定引用。
+void ProjectRuntimeTextures(VansMaterialAuthoringAsset& asset, const VansGraphics::VansMaterial& material,
+    VansAssetDatabase& database, const std::string& rootName)
 {
-	Vans::VansMaterialAuthoringAsset asset;
-
-	if (auto* pbr = dynamic_cast<VansGraphics::VansPBRMaterial*>(material))
-	{
-		asset.materialType = Vans::DefaultMaterialAuthoringType();
-		asset.parameters = Vans::CreatePbrMaterialAuthoringParameters(
-			pbr->m_BasePBRParam.m_albedo.x,
-			pbr->m_BasePBRParam.m_albedo.y,
-			pbr->m_BasePBRParam.m_albedo.z,
-			pbr->m_BasePBRParam.m_metallic,
-			pbr->m_BasePBRParam.m_roughness,
-			pbr->m_BasePBRParam.m_ao);
-		asset.textures = Vans::VansSerializedValue::Object({});
-		AddTextureRefIfResolvable(asset.textures, "basecolor", pbr->m_BaseColorTexture, database, rootName);
-		AddTextureRefIfResolvable(asset.textures, "normal", pbr->m_NormalTexture, database, rootName);
-		AddTextureRefIfResolvable(asset.textures, "metal", pbr->m_MetalTexture, database, rootName);
-		AddTextureRefIfResolvable(asset.textures, "roughness", pbr->m_RoughnessTexture, database, rootName);
-		AddTextureRefIfResolvable(asset.textures, "ao", pbr->m_AoTexture, database, rootName);
-		return asset;
-	}
-
-	if (auto* skin = dynamic_cast<VansGraphics::VansSkinMaterial*>(material))
-	{
-		const VansGraphics::VansSkinGPUParam payload = skin->BuildGPUParam();
-		asset.materialType = "skin";
-		asset.parameters = Vans::VansSerializedValue::Object({
-			{ "skinProfilePreset", Vans::VansSerializedValue::String(skin->m_SkinProfileName) },
-			{ "scatterColor", Vec3Value(glm::vec3(payload.scatterColorAmount)) },
-			{ "roughness", Vans::VansSerializedValue::Float(payload.roughnessNormalSpecular.x) },
-			{ "normalStrength", Vans::VansSerializedValue::Float(payload.roughnessNormalSpecular.y) },
-			{ "scatterAmount", Vans::VansSerializedValue::Float(payload.scatterColorAmount.w) },
-			{ "specularScale", Vans::VansSerializedValue::Float(payload.roughnessNormalSpecular.z) },
-			{ "transmissionScale", Vans::VansSerializedValue::Float(payload.roughnessNormalSpecular.w) },
-			{ "primaryRoughnessScale", Vans::VansSerializedValue::Float(payload.lobeIOR.x) },
-			{ "secondaryRoughnessScale", Vans::VansSerializedValue::Float(payload.lobeIOR.y) },
-			{ "skinIor", Vans::VansSerializedValue::Float(payload.lobeIOR.z) },
-			{ "specularLobeMix", Vans::VansSerializedValue::Float(payload.lobeIOR.w) },
-			{ "diffusionRadiusScale", Vans::VansSerializedValue::Float(payload.profileControls.x) },
-			{ "thinnessScale", Vans::VansSerializedValue::Float(payload.profileControls.y) },
-			{ "transmissionDepthScale", Vans::VansSerializedValue::Float(payload.profileControls.z) },
-			{ "ambientScatterScale", Vans::VansSerializedValue::Float(payload.profileControls.w) },
-			{ "profileScatterRadius", Vec3Value(glm::vec3(payload.profileShape)) },
-			{ "boundaryColorBleed", Vans::VansSerializedValue::Float(payload.profileShape.w) },
-			{ "skinProfileLutLayer", Vans::VansSerializedValue::Float(payload.profileLUT.x) },
-			{ "skinDebugView", Vans::VansSerializedValue::Float(payload.debugControls.x) }
-		});
-		asset.textures = Vans::VansSerializedValue::Object({});
-		AddTextureRefIfResolvable(asset.textures, "basecolor", skin->m_BaseColorTexture, database, rootName);
-		AddTextureRefIfResolvable(asset.textures, "normal", skin->m_NormalTexture, database, rootName);
-		AddTextureRefIfResolvable(asset.textures, "roughness", skin->m_RoughnessTexture, database, rootName);
-		AddTextureRefIfResolvable(asset.textures, "cavity", skin->m_CavityTexture, database, rootName);
-		AddTextureRefIfResolvable(asset.textures, "scatter_mask", skin->m_ScatterMaskTexture, database, rootName);
-		AddTextureRefIfResolvable(asset.textures, "thickness", skin->m_ThicknessTexture, database, rootName);
-		return asset;
-	}
-
-	if (auto* cloth = dynamic_cast<VansGraphics::VansClothMaterial*>(material))
-	{
-        asset.materialType = "cloth";
-        asset.parameters = Vans::WriteClothMaterialParameters(cloth->m_Params);
-		asset.textures = Vans::VansSerializedValue::Object({});
-		AddTextureRefIfResolvable(asset.textures, "basecolor", cloth->m_BaseColorTexture, database, rootName);
-		AddTextureRefIfResolvable(asset.textures, "normal", cloth->m_NormalTexture, database, rootName);
-		AddTextureRefIfResolvable(asset.textures, "roughness", cloth->m_RoughnessTexture, database, rootName);
-		AddTextureRefIfResolvable(asset.textures, "ao", cloth->m_AoTexture, database, rootName);
-        AddTextureRefIfResolvable(asset.textures, "sheenMask", cloth->m_SheenMaskTexture, database, rootName);
-        AddTextureRefIfResolvable(asset.textures, "fiberDirection", cloth->m_FiberDirectionTexture, database, rootName);
-        AddTextureRefIfResolvable(asset.textures, "opacity", cloth->m_OpacityTexture, database, rootName);
-		return asset;
-	}
-
-	if (auto* transparent = dynamic_cast<VansGraphics::VansTransparentMaterial*>(material))
-	{
-		asset.materialType = "transparent";
-		asset.parameters = Vans::VansSerializedValue::Object({});
-		asset.textures = Vans::VansSerializedValue::Array({});
-		const size_t textureCount = std::max(
-			transparent->m_TransparentTextures.size(),
-			transparent->m_TransparentTextureMap.size());
-		for (size_t index = 0; index < textureCount; ++index)
-		{
-			const std::string slot = index < transparent->m_TransparentTextureMap.size()
-				? transparent->m_TransparentTextureMap[index].first
-				: "texture_" + std::to_string(index);
-			std::string textureName = index < transparent->m_TransparentTextureMap.size()
-				? transparent->m_TransparentTextureMap[index].second
-				: std::string{};
-			if (textureName.empty() && index < transparent->m_TransparentTextures.size()
-				&& transparent->m_TransparentTextures[index] != nullptr)
-			{
-				textureName = transparent->m_TransparentTextures[index]->m_AssetName;
-			}
-			if (textureName.empty())
-				continue;
-
-			const std::string textureGuid = ResolveRuntimeTextureGuid(textureName, database, rootName);
-			AppendTransparentTexture(asset.textures, slot, textureGuid);
-		}
-		return asset;
-	}
-
-	asset.materialType = Vans::DefaultMaterialAuthoringType();
-	asset.parameters = Vans::CreatePbrMaterialAuthoringParameters(1.0f, 1.0f, 1.0f, 0.0f, 0.5f, 1.0f);
-	asset.textures = Vans::VansSerializedValue::Object({});
-	return asset;
-}
-
-bool HasTextureSlot(const Vans::VansSerializedValue& textures, const std::string& slot)
-{
-	if (textures.kind == Vans::VansSerializedValue::Kind::Object)
-		return Vans::FindObjectField(textures, slot) != nullptr;
-
-	if (textures.kind == Vans::VansSerializedValue::Kind::Array)
-	{
-		for (const Vans::VansSerializedValue& entry : textures.arrayItems)
-		{
-			if (entry.kind == Vans::VansSerializedValue::Kind::Object &&
-				Vans::ReadSerializedStringField(entry, "slot") == slot)
-				return true;
-		}
-	}
-
-	return false;
-}
-
-void AddRuntimeBaseColorFallback(
-	Vans::VansMaterialAuthoringAsset& materialAsset,
-	VansGraphics::VansMaterial* material,
-	Vans::VansAssetDatabase* database,
-	const std::string& rootName)
-{
-	if (material == nullptr || database == nullptr)
-		return;
-
-	if (Vans::IsTransparentMaterialAuthoringType(materialAsset.materialType))
-	{
-		if (HasTextureSlot(materialAsset.textures, "diffuse"))
-			return;
-
-		auto* transparent = dynamic_cast<VansGraphics::VansTransparentMaterial*>(material);
-		if (transparent == nullptr)
-			return;
-
-		std::string textureName;
-		for (const auto& [slot, name] : transparent->m_TransparentTextureMap)
-		{
-			if (slot == "diffuse" || slot == "basecolor" || slot == "baseColor")
-			{
-				textureName = name;
-				break;
-			}
-		}
-		if (textureName.empty() && !transparent->m_TransparentTextures.empty()
-			&& transparent->m_TransparentTextures[0] != nullptr)
-		{
-			textureName = transparent->m_TransparentTextures[0]->m_AssetName;
-		}
-		if (IsDefaultRuntimeTextureName(textureName))
-		{
-			return;
-		}
-
-		const std::string textureGuid = ResolveRuntimeTextureGuid(textureName, database, rootName);
-		if (!textureGuid.empty())
-			AppendTransparentTexture(materialAsset.textures, "diffuse", textureGuid);
-		return;
-	}
-
-	if (HasTextureSlot(materialAsset.textures, "basecolor"))
-		return;
-
-	auto* pbr = dynamic_cast<VansGraphics::VansPBRMaterial*>(material);
-	if (pbr == nullptr || pbr->m_BaseColorTexture == nullptr)
-		return;
-
-	const std::string runtimeTextureName = pbr->m_BaseColorTexture->m_AssetName;
-	if (IsDefaultRuntimeTextureName(runtimeTextureName))
-	{
-		return;
-	}
-
-	const std::string textureGuid = ResolveRuntimeTextureGuid(pbr->m_BaseColorTexture, database, rootName);
-	if (!textureGuid.empty())
-	{
-		if (materialAsset.textures.kind != Vans::VansSerializedValue::Kind::Object)
-			materialAsset.textures = Vans::VansSerializedValue::Object({});
-		Vans::SetSerializedObjectField(materialAsset.textures, "basecolor", TextureReferenceValue(textureGuid));
-	}
-	else
-	{
-		VANS_LOG_WARN("[MultiMeshMaterialGen] Runtime basecolor fallback unresolved for "
-			<< rootName << " material=" << material->m_AssetName
-			<< " texture=" << runtimeTextureName);
-	}
+    if (!material.m_Config.definition) return;
+    for (const auto& field : material.m_Config.definition->fields)
+    {
+        if (!field.IsTexture() || FindObjectField(asset.textures, field.key)) continue;
+        const auto it = material.m_FieldTextures.find(field.key);
+        if (it == material.m_FieldTextures.end()) continue;
+        std::vector<VansSerializedValue> refs;
+        for (auto* texture : it->second)
+        {
+            if (!texture || IsDefaultRuntimeTextureName(texture->m_AssetName)) break;
+            const auto guid = ResolveRuntimeTextureGuid(texture, &database, rootName);
+            if (guid.empty()) break;
+            refs.push_back(TextureReferenceValue(guid));
+        }
+        if (field.arraySize && refs.size() == field.arraySize)
+            SetSerializedObjectField(asset.textures, field.key, VansSerializedValue::Array(std::move(refs)));
+        else if (!field.arraySize && refs.size() == 1)
+            SetSerializedObjectField(asset.textures, field.key, refs.front());
+    }
 }
 }
 
@@ -452,12 +232,22 @@ RuntimeGeneratedMaterialDraft BuildRuntimeGeneratedMaterialDraft(
 		const VansGraphics::FBXSubmeshMaterialInfo& fbxInfo =
 			node->m_SubmeshIndex < materialInfos.size() ? materialInfos[node->m_SubmeshIndex] : materialInfos[0];
 		materialAsset = BuildFbxMaterialAsset(fbxInfo, &database, rootName);
-		AddRuntimeBaseColorFallback(materialAsset, node->m_Material, &database, rootName);
 	}
 	else
 	{
-		materialAsset = BuildRuntimeMaterialAsset(node->m_Material, &database, rootName);
+        const auto& config = node->m_Material->m_Config;
+        if (!config.definition) return draft;
+        materialAsset.SetShader(config.shaderGuid.ToString());
+        for (const auto& field : config.definition->fields)
+        {
+            if (field.IsTexture()) continue;
+            const auto* value = FindObjectField(config.values.parameters, field.key);
+            if (value && !SerializedValuesEqual(field.defaultValue, *value))
+                SetSerializedObjectField(materialAsset.parameters, field.key, *value);
+        }
+        materialAsset.textures = config.values.textures;
 	}
+    ProjectRuntimeTextures(materialAsset, *node->m_Material, database, rootName);
 	materialAsset.guid = guid.ToString();
 	materialAsset.importSource = Vans::VansSerializedValue::Object({
 		{ "model", Vans::VansSerializedValue::String(rootName) },

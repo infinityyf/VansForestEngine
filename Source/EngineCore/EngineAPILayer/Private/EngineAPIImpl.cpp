@@ -15,6 +15,7 @@
 #include "VansEditorPreviewRegistry.h"
 #include "../../AssetCore/VansDerivedArtifactLayout.h"
 #include "../../AssetCore/Importers/Shader/VansShaderCompiler.h"
+#include "../../AssetCore/Storage/VansShaderAuthoringAssetStorage.h"
 #include "../../RenderCore/WaterCore/VansWaterGeometryClipmap.h"
 
 #include "AnimationAuthoringBridge.h"
@@ -26,7 +27,6 @@
 #include "EngineCommandContext.h"
 #include "ModelAssetPlacementPreparationService.h"
 #include "RuntimeGeneratedMaterialAssetService.h"
-#include "VansMaterialLiveEditService.h"
 #include "../../AssetCore/VansAssetDatabase.h"
 #include "../../AssetCore/VansAssetGuid.h"
 #include "../../AssetCore/VansAssetMeta.h"
@@ -3804,8 +3804,11 @@ namespace Vans::EditorAPI
 				ShaderProgramSourceSnapshot snapshot;
 				snapshot.programId = record.entry.name;
 				snapshot.sourceFolder = record.shader->GetShaderFolder();
+                snapshot.definitionPath = record.entry.definitionPath.string();
+                if (record.entry.definition && !snapshot.definitionPath.empty())
+                    snapshot.publishedLayout = Vans::VansShaderAuthoringAssetStorage::EncodeLayout(*record.entry.definition, true);
 				snapshot.artifactRoot = record.shader->GetArtifactRoot().string();
-				snapshot.rayTracing = record.entry.kind == VansGraphics::VansManagedShaderKind::RayTracing;
+				snapshot.rayTracing = record.entry.kind == Vans::VansShaderProgramKind::RayTracing;
 				for (const auto& [stage, moduleData] : record.shader->m_ShaderModuleDataMap)
 				{
 					(void)stage;
@@ -3834,26 +3837,24 @@ namespace Vans::EditorAPI
 		return VansGraphics::VansShaderManager::Get().GetSourceRegistryRevision();
 	}
 
-	ShaderCandidateApplyResult EngineAPIImpl::ApplyShaderCandidateAtRenderSafePoint(
-		const ShaderCandidatePackage& package)
-	{
-		ShaderCandidateApplyResult result;
-		result.programId = package.programId;
-		result.sourceRevision = package.sourceRevision;
-		if (!m_RenderSystem)
-		{
-			result.error = "render system is unavailable";
-			return result;
-		}
-
-		std::vector<VansCompiledShaderStage> stages;
-		stages.reserve(package.stages.size());
-		for (const auto& stage : package.stages)
-			stages.push_back({ stage.stage, stage.entryPoint, stage.spirv });
-		result.applied = VansGraphics::VansVKDevice::SubmitShaderCandidate(
-			*m_RenderSystem, package.programId, std::move(stages), result.error);
-		return result;
-	}
+    bool EngineAPIImpl::ApplyShaderUpdatesAtRenderSafePoint(
+        std::vector<ShaderCandidatePackage> packages, std::string& error)
+    {
+        if (!m_RenderSystem) { error = "render system is unavailable"; return false; }
+        VansGraphics::VansShaderUpdate update;
+        for (auto& package : packages)
+        {
+            auto [entry, added] = update.try_emplace(package.programId);
+            if (!added) { error = "duplicate shader update: " + package.programId; return false; }
+            for (auto& stage : package.stages)
+            {
+                const auto key = VansGraphics::ResolveVulkanShaderStage(stage.stage);
+                if (!key || !entry->second.try_emplace(key, std::move(stage.spirv)).second)
+                { error = package.programId + ": invalid or duplicate stage " + stage.stage; return false; }
+            }
+        }
+        return VansGraphics::VansVKDevice::SubmitShaderUpdate(*m_RenderSystem, std::move(update), error);
+    }
 
 	RenderBackendDiagnostics EngineAPIImpl::GetRenderBackendDiagnostics(bool includeRenderGraphSummary) const
 	{
@@ -4816,16 +4817,6 @@ namespace Vans::EditorAPI
 		else
 		{
 			destinationConfig = nextConfig;
-		}
-
-		if (VansGraphics::VansRenderNode* waterNode = scene->GetWaterRenderNode())
-		{
-			glm::vec3 position = waterNode->GetTransformPosition();
-			position.y = nextConfig.m_WaterLevel;
-			waterNode->SetTransformData(
-				position,
-				waterNode->GetTransformRotation(),
-				waterNode->GetTransformScale());
 		}
 
 		if (m_PlayState == EnginePlayState::Edit)
@@ -8976,121 +8967,6 @@ namespace Vans::EditorAPI
 			return false;
 		comp->SetEnabled(enabled);
 		return true;
-	}
-
-	bool EngineAPIImpl::ApplyRuntimeMaterialPreviewChange(const RuntimeMaterialPreviewChange& change)
-	{
-		auto* scene = static_cast<VansGraphics::VansScene*>(m_Scene);
-		if (!scene || !m_RenderSystem || change.Empty())
-			return false;
-		const std::filesystem::path assetPath(change.assetPath);
-		VansGraphics::VansClothMaterial* clothBatch = nullptr;
-		Vans::VansClothMaterialParameters targetCloth;
-		std::string clothName;
-		if (!change.parameters.empty() && !change.textures.empty())
-		{
-			auto* database = Vans::VansProjectManager::Get().GetAssetDatabase();
-			const auto record = database ? database->Find(assetPath) : std::nullopt;
-			if (record)
-			{
-				clothName = record->guid.ToString();
-				clothBatch = dynamic_cast<VansGraphics::VansClothMaterial*>(scene->FindMaterialAsset(clothName));
-			}
-			if (clothBatch)
-			{
-				targetCloth = clothBatch->m_Params;
-				for (const auto& edit : change.parameters)
-				{
-					const auto input = std::visit([](const auto& value) -> Vans::VansSerializedValue
-					{
-						using T = std::decay_t<decltype(value)>;
-						if constexpr (std::is_same_v<T, bool>) return Vans::VansSerializedValue::Bool(value);
-						else if constexpr (std::is_integral_v<T>) return Vans::VansSerializedValue::Int(value);
-						else if constexpr (std::is_same_v<T, float>) return Vans::VansSerializedValue::Float(value);
-						else if constexpr (std::is_same_v<T, std::string>) return Vans::VansSerializedValue::String(value);
-						else if constexpr (std::is_same_v<T, Vec3>)
-							return Vans::VansSerializedValue::Array({Vans::VansSerializedValue::Float(value.x),
-								Vans::VansSerializedValue::Float(value.y), Vans::VansSerializedValue::Float(value.z)});
-						else return Vans::VansSerializedValue::Null();
-					}, edit.value);
-					std::string error;
-					if (!Vans::ApplyClothMaterialParameter(targetCloth, edit.parameterPath, input, error))
-					{
-						VANS_LOG_ERROR("[Cloth] Preview rejected: " << error);
-						return false;
-					}
-				}
-			}
-		}
-		bool parameterApplied = false;
-		if (!clothBatch && !change.parameters.empty())
-		{
-			VansGraphics::VansMaterialLiveEditService liveEdit;
-			parameterApplied = liveEdit.ApplyMaterialPreviewChange(
-				scene, assetPath, change.parameters, {});
-		}
-		if (change.textures.empty())
-			return parameterApplied;
-
-		struct MaterialPreviewState final
-		{
-			VansGraphics::VansScene* scene = nullptr;
-			std::filesystem::path assetPath;
-			std::vector<RuntimeMaterialTextureEdit> textures;
-			std::optional<Vans::VansClothAlphaMode> pendingClothAlphaMode;
-			bool applied = false;
-		};
-		class MaterialPreviewTransaction final
-			: public VansGraphics::IVansRenderThreadTransaction
-		{
-		public:
-			explicit MaterialPreviewTransaction(
-				std::shared_ptr<MaterialPreviewState> state)
-				: m_State(std::move(state)) {}
-
-			bool Execute(VansGraphics::VansGraphicsDevice&) override
-			{
-				VANS_ASSERT_RENDER_THREAD();
-				if (!m_State || !m_State->scene)
-					return false;
-				VansGraphics::VansMaterialLiveEditService liveEdit;
-				m_State->applied = liveEdit.ApplyMaterialPreviewChange(
-					m_State->scene,
-					m_State->assetPath,
-					{},
-					m_State->textures,
-					m_State->pendingClothAlphaMode);
-				return m_State->applied;
-			}
-
-		private:
-			std::shared_ptr<MaterialPreviewState> m_State;
-		};
-
-		auto state = std::make_shared<MaterialPreviewState>();
-		state->scene = scene;
-		state->assetPath = assetPath;
-		state->textures = change.textures;
-		// Validate opacity against the complete target state on RT. Main publishes
-		// the parameters only after that transaction succeeds, before another frame.
-		if (clothBatch) state->pendingClothAlphaMode = targetCloth.alphaMode;
-		const bool textureTransactionSucceeded =
-			m_RenderSystem->ExecuteRenderThreadTransaction(
-			std::make_unique<MaterialPreviewTransaction>(state)) &&
-			state->applied;
-		if (clothBatch)
-		{
-			VansGraphics::VansMaterialLiveEditService liveEdit;
-			if (!textureTransactionSucceeded) return false;
-			const std::string mode = targetCloth.alphaMode == Vans::VansClothAlphaMode::Mask ? "mask" : "opaque";
-			if (!liveEdit.ApplyMaterialParameter(scene, clothName, "alphaMode", mode)) return false;
-			bool allApplied = true;
-			for (const auto& edit : change.parameters)
-				if (edit.parameterPath != "alphaMode")
-					allApplied &= liveEdit.ApplyMaterialParameter(scene, clothName, edit.parameterPath, edit.value);
-			return allApplied;
-		}
-		return parameterApplied || textureTransactionSucceeded;
 	}
 
 	LightingSettingsSnapshot EngineAPIImpl::GetLightingSettings() const

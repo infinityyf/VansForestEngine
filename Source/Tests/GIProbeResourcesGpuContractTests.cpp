@@ -1,3 +1,4 @@
+#define VK_NO_PROTOTYPES
 #include <fstream>
 #include <filesystem>
 #include <thread>
@@ -6,7 +7,6 @@
 #include "../EngineCore/SceneCore/Storage/VansSceneFileStorage.h"
 #include "../EngineCore/Util/VansFileFingerprint.h"
 #include "../EngineCore/SceneCore/VansSceneResourcePlan.h"
-#define VK_NO_PROTOTYPES
 #include "../../EngineAssets/Shaders/GI/GIProbeAtlasLayout.h"
 #include "../EngineCore/RenderCore/GICore/VansGIProbeGeometryCache.h"
 #include "../Graphics/Vulkan/VansVKFunctions.h"
@@ -46,7 +46,8 @@
 #include "../EngineCore/RenderCore/GICore/VansGIFrameCost.h"
 #include "../EngineCore/EngineAPILayer/Private/EngineAPIImpl.h"
 #include "../EngineCore/EditorCore/VansEditorRuntimePreviewProjector.h"
-#include "../EngineCore/EngineAPILayer/Private/VansMaterialLiveEditService.h"
+#include "MaterialTestSurface.h"
+#include "../EngineCore/AssetCore/VansBuiltInAssetCatalog.h"
 #include "../EngineCore/AssetCore/Serialization/VansSerializedValueAccess.h"
 #include <glm/gtc/packing.hpp>
 #include <cstring>
@@ -1016,7 +1017,7 @@ namespace
         geometry->meshLayouts.resize(1);
         geometry->instanceGeometry = {0};
         geometry->materials = {{0, 0.0f}};
-        geometry->emission = {glm::vec4(0)};
+        geometry->lighting.emission = {glm::vec4(0)};
         scene.PublishRayTracingGeometry(std::move(geometry));
     }
 
@@ -1631,11 +1632,11 @@ namespace
         mesh.InitFromRawData(device.GetLogicDevice(),vertices.data(),4,sizeof(Vertex),indices.data(),6,
             {{0,sizeof(Vertex),VK_VERTEX_INPUT_RATE_VERTEX}},{{0,0,VK_FORMAT_R32G32B32_SFLOAT,0},
             {1,0,VK_FORMAT_R32G32_SFLOAT,offsetof(Vertex,uv)},{2,0,VK_FORMAT_R32G32B32_SFLOAT,offsetof(Vertex,normal)}});
-        VansPBRMaterial material{};
-        material.m_MaterialType=VansMaterialType::VAN_PBR;
-        material.m_BasePBRParam.m_albedo=glm::vec3(.5f);
-        material.m_BasePBRParam.m_metallic=0;
-        material.m_BasePBRParam.m_roughness=1;
+        VansMaterial material{};
+        ForestTests::InitSurface(material, "Lit");
+        material.m_Lit->m_BasePBRParam.m_albedo=glm::vec3(.5f);
+        material.m_Lit->m_BasePBRParam.m_metallic=0;
+        material.m_Lit->m_BasePBRParam.m_roughness=1;
 
         VansScene scene;
         GIWorldSettings settings;
@@ -1669,7 +1670,7 @@ namespace
         Check(query.InitShader(device.GetLogicDevice(),"Source/Tests/Shaders",
             {{VK_SHADER_STAGE_COMPUTE_BIT,"GIWorldLodBoundary.comp"}}),"Overlay query shader failed");
         VansPipelineProgramDesc description{};
-        description.kind=VansPipelineProgramKind::Compute;description.pushConstantSize=32;
+        description.kind=Vans::VansShaderProgramKind::Compute;description.pushConstantSize=32;
         query.SetPipelineProgramDesc(description);query.SetPushConstant(32);
         struct Readback
         {
@@ -1755,11 +1756,17 @@ namespace
         mesh.InitFromRawData(device.GetLogicDevice(),vertices.data(),4,sizeof(Vertex),indices.data(),6,
             {{0,sizeof(Vertex),VK_VERTEX_INPUT_RATE_VERTEX}},{{0,0,VK_FORMAT_R32G32B32_SFLOAT,0},
             {1,0,VK_FORMAT_R32G32_SFLOAT,offsetof(Vertex,uv)},{2,0,VK_FORMAT_R32G32B32_SFLOAT,offsetof(Vertex,normal)}});
-        auto materialOwner = std::make_unique<VansPBRMaterial>();
+        auto materialOwner = std::make_unique<VansMaterial>();
         auto& material = *materialOwner;
-        material.m_MaterialType = VansMaterialType::VAN_PBR;
+        ForestTests::InitSurface(material, "Lit");
+        Check(Vans::VansAssetGuid::TryParse(Vans::VansBuiltInAssetCatalog::LitShader, material.m_Config.shaderGuid),
+            "Invalid Lit GUID");
+        ForestTests::BindLitGBuffer(material);
         material.SetName(materialId.ToString());
-        material.m_BasePBRParam.m_albedo=glm::vec3(.5f);material.m_BasePBRParam.m_metallic=0;material.m_BasePBRParam.m_roughness=1;
+        auto* initial=scene.GetMaterialManager();
+        Check(initial->ApplyMaterialParameter(material,"albedo",glm::vec3(.5f)) &&
+            initial->ApplyMaterialParameter(material,"metallic",0.f) &&
+            initial->ApplyMaterialParameter(material,"roughness",1.f),"Failed to configure shared tree material");
         auto& command=device.GetImmediateGraphicsCommandBuffer();
         const auto visibilityId=Vans::VansAssetGuid::FromStableName("gi-test","opaque-visibility");
         auto visibilityOwner = std::make_unique<VansTexture>();
@@ -1904,7 +1911,7 @@ namespace
         VansComputeShader query;query.SetName("GIWorldPcgQuery");
         query.SetArtifactRoot(std::filesystem::current_path()/"Library/Artifacts/Shaders");
         Check(query.InitShader(device.GetLogicDevice(),"Source/Tests/Shaders",{{VK_SHADER_STAGE_COMPUTE_BIT,"GIWorldLodBoundary.comp"}}),"PCG query shader failed");
-        VansPipelineProgramDesc description{};description.kind=VansPipelineProgramKind::Compute;description.pushConstantSize=32;
+        VansPipelineProgramDesc description{};description.kind=Vans::VansShaderProgramKind::Compute;description.pushConstantSize=32;
         query.SetPipelineProgramDesc(description);query.SetPushConstant(32);
         struct Readback { VkDevice device;VansVKBuffer buffer;~Readback(){buffer.DestroyVulkanBuffer(device);} } readback{device.GetLogicDevice()};
         Check(readback.buffer.CreatVulkanBuffer(device.GetLogicDevice(),gi.GetGIRegionWorkingProbeStateBuffer(1)->GetBufferSize(),VK_FORMAT_UNDEFINED,
@@ -2048,11 +2055,11 @@ namespace
             Check(world.QueueSourceChanges(std::move(changes)),"Standalone world rejected a new PCG template");
             lastInputs=std::move(nextInputs);
         };
-        material.m_BasePBRParam.m_albedo={.15f,.65f,.25f};submitNewPlant();
+        material.m_Lit->m_BasePBRParam.m_albedo={.15f,.65f,.25f};submitNewPlant();
         Check(world.SourceTemplateCount()==2 && gi.GetGIWorld()->SourceTemplateCount()==2,
             "New shared model was captured more than once for two PCG chunks");
         // Captured material values must remain independent of later owner edits.
-        material.m_BasePBRParam.m_albedo={.8f,.1f,.05f};
+        material.m_Lit->m_BasePBRParam.m_albedo={.8f,.1f,.05f};
         pump();refresh({4,44});drain();
         Check(world.CpuWorkStats().templateBakes==1 && gi.GetGIWorld()->CpuWorkStats().templateBakes==1 &&
             world.CpuWorkStats().submissionThreadTemplateBakes==0 && gi.GetGIWorld()->CpuWorkStats().submissionThreadTemplateBakes==0,
@@ -2086,9 +2093,9 @@ namespace
         // Alpha pixels and cutoff are owned snapshots too; later material edits cannot affect baking.
         VansTexture transparent;const uint32_t transparentPixel=0x0000ff00u;
         transparent.LoadFromMemory(command,&transparentPixel,4,1,1,VK_FORMAT_R8G8B8A8_UNORM);
-        material.m_BaseColorTexture=&transparent;material.m_AlphaTestEnabled=true;material.m_AlphaCutoff=.5f;
+        material.m_Lit->m_BaseColorTexture=&transparent;material.m_Lit->m_AlphaTestEnabled=true;material.m_Lit->m_AlphaCutoff=.5f;
         submitNewPlant();
-        material.m_BaseColorTexture=nullptr;material.m_AlphaTestEnabled=false;material.m_AlphaCutoff=0;
+        material.m_Lit->m_BaseColorTexture=nullptr;material.m_Lit->m_AlphaTestEnabled=false;material.m_Lit->m_AlphaCutoff=0;
         drain();hit=sample(-2,12);Check(hit.z==1 && hit.x==12,"Captured transparent alpha changed after material owner mutation");
         submitNewPlant();drain();hit=sample(-2,12);
         Check(hit.z==1 && hit.x>1.5f && hit.x<2.5f,"Opaque new model did not restore the voxel field");
@@ -2115,9 +2122,10 @@ namespace
                 {1,0,VK_FORMAT_R32G32_SFLOAT,offsetof(Vertex,uv)},{2,0,VK_FORMAT_R32G32B32_SFLOAT,offsetof(Vertex,normal)}});
             auto capturedTexture=std::make_unique<VansTexture>();const uint32_t pixel=0xff804020u;
             capturedTexture->LoadFromMemory(command,&pixel,4,1,1,VK_FORMAT_R8G8B8A8_UNORM);
-            auto capturedMaterial=std::make_unique<VansPBRMaterial>();
-            capturedMaterial->m_BaseColorTexture=capturedTexture.get();capturedMaterial->m_BasePBRParam.m_albedo=glm::vec3(1);
-            capturedMaterial->m_BasePBRParam.m_metallic=0;capturedMaterial->m_BasePBRParam.m_roughness=.75f;
+            auto capturedMaterial=std::make_unique<VansMaterial>();
+            ForestTests::InitSurface(*capturedMaterial, "Lit");
+            capturedMaterial->m_Lit->m_BaseColorTexture=capturedTexture.get();capturedMaterial->m_Lit->m_BasePBRParam.m_albedo=glm::vec3(1);
+            capturedMaterial->m_Lit->m_BasePBRParam.m_metallic=0;capturedMaterial->m_Lit->m_BasePBRParam.m_roughness=.75f;
             const auto capturedBuffers = capturedMesh->GetGpuBuffers();
             const auto sourceBytes=capturedBuffers.vertices.GetAllocationSize()+capturedBuffers.indices.GetAllocationSize()+
                 capturedTexture->GetImage().GetAllocationSize();
@@ -2138,7 +2146,7 @@ namespace
             const auto held=VansVKMemoryAllocator::Get().QueryMemorySnapshot().allocationBytes;
             Check(held==beforeSnapshot && observer.submissions==0 && observer.waits==0 && !capture.Ready(),
                 "Prepared capture allocated GPU storage, submitted work, or published an unsubmitted snapshot");
-            capturedMaterial->m_BasePBRParam.m_albedo=glm::vec3(0);
+            capturedMaterial->m_Lit->m_BasePBRParam.m_albedo=glm::vec3(0);
             capturedMaterial.reset();capturedTexture.reset();capturedMesh.reset();
             Check(VansVKMemoryAllocator::Get().QueryMemorySnapshot().allocationBytes==held,
                 "Source wrapper destruction released a capture's native allocation");
@@ -2209,11 +2217,11 @@ namespace
         {
             auto* manager=scene.GetMaterialManager();
             const int savedIndex=material.m_MaterialIndex;
-            const auto savedParams=material.m_BasePBRParam;
+            const auto savedParams=material.m_Config.values.parameters;
             material.m_MaterialIndex=0;manager->m_GlobalPBRParamData.resize(1);
             VansTexture colorTexture;const uint32_t pixel=0xff4080c0u;
             colorTexture.LoadFromMemory(command,&pixel,sizeof(pixel),1,1,VK_FORMAT_R8G8B8A8_UNORM);
-            material.m_BaseColorTexture=&colorTexture;
+            material.m_Lit->m_BaseColorTexture=&colorTexture;
             const glm::vec3 textureColor(192.f/255.f,128.f/255.f,64.f/255.f);
             // 捕获已提交但尚未发布时改参数，完成值必须使用最新帧，不能回写捕获时的旧值。
             {
@@ -2287,11 +2295,11 @@ namespace
             }
             Check(world.SourceTemplateCount()==templates && gi.GetGIWorld()->SourceTemplateCount()==nativeTemplates,
                 "Radiance edits retained an ever-growing template history");
-            VansPBRMaterial unrelated;manager->RegisterGIVoxelMaterial(unrelated);
+            VansMaterial unrelated;ForestTests::InitSurface(unrelated,"Lit");manager->RegisterGIVoxelMaterial(*unrelated.m_Lit);
             const auto unrelatedFrame=manager->CaptureRenderMaterialFrameData({});
             world.ApplyMaterials(unrelatedFrame.voxelMaterials);
             Check(!world.TakeLightingChanges() && !world.HasPendingUpdates(),"Unrelated material changed the voxel field");
-            manager->UnregisterGIVoxelMaterial(unrelated);
+            manager->UnregisterGIVoxelMaterial(*unrelated.m_Lit);
             const auto removedFrame=manager->CaptureRenderMaterialFrameData({});
             Check(!removedFrame.voxelMaterials->count(&unrelated) && unrelatedFrame.voxelMaterials->count(&unrelated),
                 "Material removal mutated an older snapshot or retained the current entry");
@@ -2328,7 +2336,7 @@ namespace
                 manager->ApplyMaterialParameter(material,"metallic",0.f),"Coverage fixture radiance reset failed");
             publishMaterials();drain();
             const auto opaque=sample(-2,12);
-            material.m_BaseColorTexture=&mask;
+            material.m_Lit->m_BaseColorTexture=&mask;
             Check(manager->ApplyMaterialParameter(material,"alphaTest",true) &&
                 manager->ApplyMaterialParameter(material,"alphaCutoff",.75f),"Alpha coverage edit failed");
             publishMaterials();
@@ -2352,7 +2360,7 @@ namespace
                     publishMaterials();pump();
                     Check(sample(-2,12)==opaque,"Unfinished coverage capture replaced the old GPU field");
                     if(edit==7)for(const auto* field:{&world,gi.GetGIWorld()})
-                        Check(glm::length(sample(-2,12,.125f,true,field)-glm::vec4(textureColor*glm::vec3(.9f,.1f,.4f),material.m_BasePBRParam.m_roughness))<.0001f,
+                        Check(glm::length(sample(-2,12,.125f,true,field)-glm::vec4(textureColor*glm::vec3(.9f,.1f,.4f),material.m_Lit->m_BasePBRParam.m_roughness))<.0001f,
                             "Unfinished coverage capture delayed an independent color update to the old field");
                 }
                 Check(observer.submissions==2 && observer.waits==0,"Continuous edits accumulated captures or waited on a fence");
@@ -2362,7 +2370,7 @@ namespace
                 "Continuous edits did not reduce to the active and latest capture");
             for(uint32_t edit=0;edit<12;++edit)
             {
-                material.m_BaseColorTexture=edit%3==0?&colorTexture:&mask;
+                material.m_Lit->m_BaseColorTexture=edit%3==0?&colorTexture:&mask;
                 Check(manager->ApplyMaterialParameter(material,"alphaTest",edit%4!=0) &&
                     manager->ApplyMaterialParameter(material,"alphaCutoff",edit%2?.75f:.25f),"Repeated coverage edit failed");
                 publishMaterials();compareFresh("alpha-texture-cycle");
@@ -2373,24 +2381,22 @@ namespace
             }
             drain();refresh({0,40});compareFresh("cancel-delete-reload");
             std::cout<<"[GIMaterialCoverageGPU] PASS: alpha enable/cutoff, texture replacement, shared chunks, failed capture retention, latest-value coalescing, cancellation/delete/reload, fresh-field equivalence and bounded template count"<<std::endl;
-            material.m_BaseColorTexture=nullptr;material.m_BasePBRParam=savedParams;material.m_MaterialIndex=savedIndex;
-            material.m_AlphaTestEnabled=false;material.m_AlphaCutoff=.5f;
-            manager->FlushMaterialPayload(material);
+            material.m_Lit->m_BaseColorTexture=nullptr;
+            std::string restoreError;
+            Check(manager->ApplyMaterialParameters(material,savedParams,restoreError) &&
+                !material.m_Lit->m_AlphaTestEnabled, "Shared parameters were not restored before leaf edits: "+restoreError);
+            material.m_MaterialIndex=savedIndex;
         }
         // Native PCG Leaves use their own alpha clip, even when ordinary PBR alphaTest is off.
         {
             using Value=Vans::VansSerializedValue;
-            auto leafRoot=Value::Object({{"materialType",Value::String("tree")},
-                {"parameters",Value::Object({{"leaf",Value::Object({{"alphaClip",Value::Float(.75f)}})}})}});
-            const auto leafEdit=Vans::BuildRuntimeMaterialPreviewChange("Leaf.mat",leafRoot,"/asset/parameters/leaf/alphaClip");
-            const bool projected=leafEdit.parameters.size()==1 && leafEdit.parameters[0].parameterPath=="leaf/alphaClip";
+            const bool projected=material.m_Config.definition->FindField("leafAlphaClip")!=nullptr;
             auto* previewManager=scene.GetMaterialManager();
             const auto previousIndex=material.m_MaterialIndex;
             material.m_MaterialIndex=0;
             previewManager->m_GlobalPBRParamData.resize(1);
             previewManager->m_GlobalTreeLeafParamData.resize(1);
-            VansMaterialLiveEditService liveEdit;
-            const bool applied=liveEdit.ApplyMaterialParameter(&scene,materialId.ToString(),"leaf/alphaClip",.75f);
+            const bool applied=previewManager->ApplyMaterialParameter(material,"leafAlphaClip",.75f);
             const auto nativeLeafFrame=previewManager->CaptureRenderMaterialFrameData({&material});
             VansTreeLeafParamsGPU nativeLeafPayload;
             Check(nativeLeafFrame.treeLeaf.bytes && nativeLeafFrame.treeLeaf.bytes->size()==sizeof(nativeLeafPayload),"Leaf frame payload size");
@@ -2399,28 +2405,20 @@ namespace
                 <<" nativeCutoff="<<nativeLeafPayload.scattering.w<<std::endl;
             Check(projected && applied && nativeLeafPayload.scattering.w==.75f,
                 "Authored leaf cutoff edit did not reach both the native leaf frame and GI input");
-            auto& authoredLeaf=*Vans::FindObjectField(*Vans::FindObjectField(leafRoot,"parameters"),"leaf");
-            Vans::SetSerializedObjectField(authoredLeaf,"subsurfaceColor",Value::Array({Value::Float(.2f),Value::Float(.4f),Value::Float(.6f)}));
-            Vans::SetSerializedObjectField(authoredLeaf,"transmission",Value::Float(.3f));
-            Vans::SetSerializedObjectField(authoredLeaf,"wrap",Value::Float(.2f));
-            Vans::SetSerializedObjectField(authoredLeaf,"scatterRoughness",Value::Float(.4f));
-            Vans::SetSerializedObjectField(authoredLeaf,"specularScale",Value::Float(.8f));
-            const auto fullLeafEdit=Vans::BuildRuntimeMaterialPreviewChange("Leaf.mat",leafRoot);
-            Check(fullLeafEdit.parameters.size()==6,"Full tree preview did not emit its six leaf fields");
-            for(const auto& edit:fullLeafEdit.parameters)
-                Check(liveEdit.ApplyMaterialParameter(&scene,materialId.ToString(),edit.parameterPath,edit.value),"Full tree live preview failed");
-            Check(material.m_TreeLeafParams.subsurfaceColorAndStrength==glm::vec4(.2f,.4f,.6f,.3f) &&
-                material.m_TreeLeafParams.scattering==glm::vec4(.2f,.4f,.8f,.75f),"Native tree preview lost a leaf field");
+            auto authoredLeaf=Value::Object({{"leafAlphaClip",Value::Float(.75f)}});
+            Vans::SetSerializedObjectField(authoredLeaf,"leafSubsurfaceColor",Value::Array({Value::Float(.2f),Value::Float(.4f),Value::Float(.6f)}));
+            Vans::SetSerializedObjectField(authoredLeaf,"leafTransmission",Value::Float(.3f));
+            Vans::SetSerializedObjectField(authoredLeaf,"leafWrap",Value::Float(.2f));
+            Vans::SetSerializedObjectField(authoredLeaf,"leafScatterRoughness",Value::Float(.4f));
+            Vans::SetSerializedObjectField(authoredLeaf,"leafSpecularScale",Value::Float(.8f));
+            std::string editError;
+            Check(previewManager->ApplyMaterialParameters(material,authoredLeaf,editError),"Full tree live preview failed");
+            Check(material.m_Lit->m_TreeLeafParams.subsurfaceColorAndStrength==glm::vec4(.2f,.4f,.6f,.3f) &&
+                material.m_Lit->m_TreeLeafParams.scattering==glm::vec4(.2f,.4f,.8f,.75f),"Native tree preview lost a leaf field");
             const auto previewLeaf=[&](float cutoff)
             {
-                auto* parameters=Vans::FindObjectField(leafRoot,"parameters");
-                auto* leaf=Vans::FindObjectField(*parameters,"leaf");
-                Vans::SetSerializedObjectField(*leaf,"alphaClip",Value::Float(cutoff));
-                const auto change=Vans::BuildRuntimeMaterialPreviewChange("Leaf.mat",leafRoot,"/asset/parameters/leaf/alphaClip");
-                Check(change.parameters.size()==1,"Single leaf edit expanded to a full material refresh");
-                for(const auto& edit:change.parameters)
-                    Check(liveEdit.ApplyMaterialParameter(&scene,materialId.ToString(),edit.parameterPath,edit.value),
-                        "Leaf live-edit service rejected the authoring projection");
+                Check(previewManager->ApplyMaterialParameter(material,"leafAlphaClip",cutoff),
+                    "Leaf live edit rejected the authoring projection");
                 const auto frame=previewManager->CaptureRenderMaterialFrameData({&material});
                 VansTreeLeafParamsGPU payload;
                 std::memcpy(&payload,frame.treeLeaf.bytes->data(),sizeof(payload));
@@ -2429,9 +2427,9 @@ namespace
             };
             VansTexture leafMask;const uint32_t pixel=0x0000ff00u;
             leafMask.LoadFromMemory(command,&pixel,sizeof(pixel),1,1,VK_FORMAT_R8G8B8A8_UNORM);
-            material.m_BaseColorTexture=&leafMask;
-            material.m_AlphaTestEnabled=false;material.m_AlphaCutoff=.5f;
+            material.m_Lit->m_BaseColorTexture=&leafMask;
             previewLeaf(.5f);
+            Check(!material.m_Lit->m_AlphaTestEnabled,"Leaf edit changed ordinary coverage");
             plant=std::make_shared<Vans::VansPlantTypeAsset>(*plant);
             plant->variants.front().parts.front().kind=Vans::VansPlantPartKind::Leaves;
             submitNewPlant();drain();
@@ -2455,7 +2453,7 @@ namespace
             const auto templatesBefore=world.SourceTemplateCount();
             VansTexture halfLeaf;const uint32_t halfPixel=0x8000ff00u;
             halfLeaf.LoadFromMemory(command,&halfPixel,sizeof(halfPixel),1,1,VK_FORMAT_R8G8B8A8_UNORM);
-            material.m_BaseColorTexture=&halfLeaf;previewLeaf(.75f);
+            material.m_Lit->m_BaseColorTexture=&halfLeaf;previewLeaf(.75f);
             const auto priorLeafInputs=publishLeafInputs();
             for(const auto* field:{&world,gi.GetGIWorld()})
             {
@@ -2474,7 +2472,7 @@ namespace
             }
             Check(world.SourceTemplateCount()==templatesBefore,"Leaf coverage edit appended a permanent template");
             // The same material's trunk ignores leaf alpha, matching the native per-part draw flag.
-            material.m_BaseColorTexture=&leafMask;
+            material.m_Lit->m_BaseColorTexture=&leafMask;
             plant=std::make_shared<Vans::VansPlantTypeAsset>(*plant);
             plant->variants.front().parts.front().kind=Vans::VansPlantPartKind::Trunk;
             submitNewPlant();drain();
@@ -2484,17 +2482,15 @@ namespace
                 Check(value.z==1 && value.x>1.5f && value.x<2.5f,
                     "Leaf alpha was incorrectly applied to an opaque trunk sharing its material");
             }
-            material.m_BaseColorTexture=nullptr;submitNewPlant();drain();
-            Vans::SetSerializedObjectField(leafRoot,"parameters",Value::Object({}));
-            const auto defaults=Vans::BuildRuntimeMaterialPreviewChange("Leaf.mat",leafRoot);
-            Check(defaults.parameters.size()==6 && defaults.textures.empty(),"Leaf removal did not project canonical defaults");
-            for(const auto& edit:defaults.parameters)
-                Check(liveEdit.ApplyMaterialParameter(&scene,materialId.ToString(),edit.parameterPath,edit.value),"Leaf default restoration failed");
+            material.m_Lit->m_BaseColorTexture=nullptr;submitNewPlant();drain();
+            Vans::VansMaterialValues defaults;
+            Check(Vans::ResolveMaterialValues(*material.m_Config.definition, {}, defaults, editError) &&
+                previewManager->ApplyMaterialParameters(material,defaults.parameters,editError), "Leaf default restoration failed");
             std::memcpy(&nativeLeafPayload,nativeLeafFrame.treeLeaf.bytes->data(),sizeof(nativeLeafPayload));
-            Check(material.m_TreeLeafParams.scattering.w==.5f && nativeLeafPayload.scattering.w==.75f,
+            Check(material.m_Lit->m_TreeLeafParams.scattering.w==.5f && nativeLeafPayload.scattering.w==.75f,
                 "Leaf default restoration changed a published frame");
-            Check(!liveEdit.ApplyMaterialParameter(&scene,materialId.ToString(),"leaf/alphaClip",std::numeric_limits<float>::quiet_NaN()) &&
-                material.m_TreeLeafParams.scattering.w==.5f,"Invalid leaf edit partially changed the material");
+            Check(!previewManager->ApplyMaterialParameter(material,"leafAlphaClip",std::numeric_limits<float>::quiet_NaN()) &&
+                material.m_Lit->m_TreeLeafParams.scattering.w==.5f,"Invalid leaf edit partially changed the material");
             material.m_MaterialIndex=previousIndex;
             std::cout<<"[GILeafEditGPU] PASS: authoring projection, live-edit service, native/GI frame agreement, cutoff queries, defaults and immutable frames"<<std::endl;
             std::cout<<"[GILeafCoverageGPU] PASS: native Leaves alpha, independent cutoff, immutable input, same-slot refresh, shared-material opaque trunk"<<std::endl;
@@ -2508,7 +2504,7 @@ namespace
         VansComputeShader shader;shader.SetName("GIWorldTextureFootprint");
         shader.SetArtifactRoot(std::filesystem::current_path()/"Library/Artifacts/Shaders");
         Check(shader.InitShader(device.GetLogicDevice(),"EngineAssets/Shaders/GIWorld",{{VK_SHADER_STAGE_COMPUTE_BIT,"GIWorldTexture.comp"}}),"Terrain footprint shader load failed");
-        VansPipelineProgramDesc description{};description.name="GIWorldTextureFootprint";description.kind=VansPipelineProgramKind::Compute;description.pushConstantSize=16;
+        VansPipelineProgramDesc description{};description.name="GIWorldTextureFootprint";description.kind=Vans::VansShaderProgramKind::Compute;description.pushConstantSize=16;
         shader.SetPipelineProgramDesc(description);shader.SetPushConstant(16);
         for(const glm::uvec2 size:{glm::uvec2(1,1),glm::uvec2(37,23),glm::uvec2(1024,513)})
         {
@@ -3642,7 +3638,7 @@ namespace
                 VansComputeShader boundary;boundary.SetName("GIWorldLodBoundary");
                 boundary.SetArtifactRoot(std::filesystem::current_path()/"Library/Artifacts/Shaders");
                 Check(boundary.InitShader(device.GetLogicDevice(),"Source/Tests/Shaders",{{VK_SHADER_STAGE_COMPUTE_BIT,"GIWorldLodBoundary.comp"}}),"LOD boundary shader load failed");
-                VansPipelineProgramDesc description{};description.name="GIWorldLodBoundary";description.kind=VansPipelineProgramKind::Compute;description.pushConstantSize=32;
+                VansPipelineProgramDesc description{};description.name="GIWorldLodBoundary";description.kind=Vans::VansShaderProgramKind::Compute;description.pushConstantSize=32;
                 boundary.SetPipelineProgramDesc(description);boundary.SetPushConstant(32);
                 for(int axis=0;axis<3;++axis)for(int sign:{-1,1})for(int mode=0;mode<6;++mode)
                 {
@@ -4303,6 +4299,7 @@ static bool RunGIProbeResourcesGpuContract(ResourceTest test)
         }
         auto& shaders = VansShaderManager::Get();
         RegisterEngineShaders(device->GetShaderTarget());
+        if (!fixedWorldCacheOnly) ForestTests::RegisterLitProgram(VansGraphics::VansPass::GBUFFER);
         Check(shaders.LoadAll(std::filesystem::current_path().generic_string() + "/",
             std::filesystem::current_path()/"Library/Artifacts/Shaders", device->GetLogicDevice()), "GI shader load failed");
         if (fixedWorldCacheOnly)
@@ -4495,7 +4492,7 @@ static bool RunGIProbeResourcesGpuContract(ResourceTest test)
 
                 for(auto* shader:{&world.Trace(),&world.Lighting(),&world.Atlas(),&world.State()})
                     Check(shader->GetPushConstantSize()==sizeof(VansGIProbeDispatchParameters) &&
-                        shader->GetPipelineProgramDesc().kind==VansPipelineProgramKind::Compute,
+                        shader->GetPipelineProgramDesc().kind==Vans::VansShaderProgramKind::Compute,
                         "GI world shader initialization lost its compute push constant interface");
                 const auto bytes=world.BufferCapacityBytes();
                 {
@@ -4515,7 +4512,7 @@ static bool RunGIProbeResourcesGpuContract(ResourceTest test)
                     VansComputeShader shader;shader.SetName("GIWorldScatterRanges");
                     shader.SetArtifactRoot(std::filesystem::current_path()/"Library/Artifacts/Shaders");
                     Check(shader.InitShader(device->GetLogicDevice(),"Source/Tests/Shaders",{{VK_SHADER_STAGE_COMPUTE_BIT,"GIWorldScatterRanges.comp"}}),"Scatter range shader failed");
-                    VansPipelineProgramDesc description{};description.kind=VansPipelineProgramKind::Compute;description.pushConstantSize=sizeof(ranges);
+                    VansPipelineProgramDesc description{};description.kind=Vans::VansShaderProgramKind::Compute;description.pushConstantSize=sizeof(ranges);
                     shader.SetPipelineProgramDesc(description);shader.SetPushConstant(sizeof(ranges));
                     Check(command.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT),"Scatter range begin failed");
                     Check(world.ScatterBuffer().GetBufferSize()==uint64_t(worldSettings.placement.maxRaysPerFrame)*sizeof(glm::vec4),

@@ -20,6 +20,8 @@ layout(set = 1, binding = 3) uniform sampler2DArray cascadeShadowMap;
 layout(set = 1, binding = 4) uniform sampler2DShadow punctualShadowMap[PUNCTUAL_SHADOW_ATLAS_COUNT];
 layout(set = 0, binding = 50) uniform sampler2D globalPBRTextures[];
 
+#define FOREST_TEXTURE_TABLE
+// @ForestSurface
 layout(location = 0) in vec2 fragUV;
 layout(location = 1) in vec3 positionWS;
 layout(location = 2) in vec3 normalWS;
@@ -391,8 +393,6 @@ void EvaluateGlassSurface(bool evaluateOptics, out GlassSurfaceEvaluation surfac
     VansDrawData drawData = VansGetDrawData();
     CustomMaterialPayload payload = customMaterialDataBuffer.materials[drawData.materialIndex];
 
-    vec3 baseColorFactor = max(payload.values[0].rgb, vec3(0.0));
-    float alphaCoverage = clamp(payload.values[0].a, 0.0, 1.0);
     float roughnessFactor = payload.values[1].x;
     float transmission = clamp(payload.values[1].y, 0.0, 1.0);
     float ior = max(payload.values[1].z, 1.0001);
@@ -418,13 +418,16 @@ void EvaluateGlassSurface(bool evaluateOptics, out GlassSurfaceEvaluation surfac
 
     vec4 baseColorSample = baseColorIndex < 0 ? vec4(1.0) :
         texture(globalPBRTextures[nonuniformEXT(baseColorIndex)], fragUV, MaterialMipBias);
-    vec3 baseColor = baseColorFactor * baseColorSample.rgb;
+    SurfaceData data = ForestSurface(drawData.materialIndex, fragUV, positionWS, baseColorSample.rgb,
+        roughnessFactor, baseColorSample.a, 1.0);
+    vec3 baseColor = data.baseColor;
+    roughnessFactor = data.roughness;
     if (payload.values[7].x > 0.5)
     {
         if (!evaluateOptics) return;
         surface.sourceRadiance = baseColor;
         surface.transmission = vec3(0.0);
-        surface.coverage = alphaCoverage * baseColorSample.a;
+        surface.coverage = data.opacity;
         surface.roughness = 1.0;
         surface.query.positionAndMinimumDistance = vec4(positionWS, 0.0);
         surface.query.directionAndMaximumDistance = vec4(-V, 0.0);
@@ -505,7 +508,7 @@ void EvaluateGlassSurface(bool evaluateOptics, out GlassSurfaceEvaluation surfac
         SampleTextureOrWhite(emissiveIndex, fragUV);
     surface.sourceRadiance = environmentDiffuse + reflection + inScattering * transmittedFraction + directDiffuse + directSpecular + emissive;
     surface.transmission = baseColor * mediumTransmittance * transmittedFraction;
-    surface.coverage = alphaCoverage * baseColorSample.a;
+    surface.coverage = data.opacity;
     surface.roughness = roughness;
     surface.query = query;
 }

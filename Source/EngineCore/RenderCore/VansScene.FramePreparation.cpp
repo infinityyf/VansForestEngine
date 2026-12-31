@@ -61,13 +61,13 @@ namespace
     std::int32_t SurfaceEffectCode(const VansGraphics::VansRenderNode& node)
     {
         if (node.m_GroundWeatherEffects || !node.m_Material ||
-            node.m_Material->m_MaterialType != VansGraphics::VAN_PBR)
+            !node.m_Material->m_Lit)
             return static_cast<std::int32_t>(node.m_GroundWeatherEffects);
         // 运行时在实例上叠加，关闭后仍继承原材质。共享材质的其他物体不受影响。
         // -4..-258 为角色实例的故障强度，0 强度还原原有表面设置。
         if (const auto strength = node.InstanceGlitchStrength()) return -3 - strength;
         if (node.HasInstanceRefractionGlitch()) return -3; // FEATHERED_GLITCH_TAG
-        const auto* pbr = dynamic_cast<const VansGraphics::VansPBRMaterial*>(node.m_Material);
+        const auto* pbr = (node.m_Material ? node.m_Material->m_Lit.get() : nullptr);
         if (!pbr || !pbr->m_EdgeRefraction) return 0;
         // 与 Common/RefractionMask.glsl 对应。天气位保持原有非负编码。
         return pbr->m_RefractionGlitch ? -2 : -1;
@@ -843,6 +843,7 @@ VansGraphics::VansScene::PrepareMainThreadRenderFrame(
         snapshot.mainCameraCull = m_PublishedMainCameraCull;
     }
 	ExtractProjectRenderPassFrame(snapshot, view.position);
+    m_FrameDraws.Seal(snapshot.frameDraws, snapshot.projectPasses);
 	snapshot.terrainInteraction = m_TerrainInteraction;
 	std::array<std::int64_t, 2> interactionOrigin;
 	if (!Vans::ResolveWorldTextureWindow(m_TerrainInteraction.window, view.position,
@@ -1098,7 +1099,8 @@ VansGraphics::VansScene::PrepareMainThreadRenderFrame(
             const bool rigid=mesh && !mesh->m_HasAnimation && !mesh->m_HasNodeTransformAnimation &&
                 !node->m_ClothRenderBinding && instance.vertexFeatureMask==0;
             const auto& caster=std::as_const(m_PublishedShadowCasters)[source.shadowCasterIndex];
-            const bool builtin=binding && binding->builtinStaticShadow;
+            const bool builtin=binding && binding->builtinStaticShadow &&
+                (!material || !material->m_Lit || !material->m_Lit->m_AlphaTestEnabled);
             draw.worldStaticEligible=rigid && builtin && !caster.dynamic && caster.hasBounds;
             draw.cascadeStaticEligible=rigid && builtin;
             if (source.shadowDrawIndex == UINT32_MAX)
@@ -1422,7 +1424,7 @@ void VansGraphics::VansScene::PrepareRenderObjectFrameData(
     }
 }
 
-void VansGraphics::VansScene::RefreshClothLightingTextures(const VansClothMaterial& material)
+void VansGraphics::VansScene::RefreshClothLightingTextures(const VansClothInputs& material)
 {
     VANS_ASSERT_RENDER_THREAD();
     const std::array<VansTexture*, 5> textures{material.m_BaseColorTexture, material.m_NormalTexture,
@@ -1430,7 +1432,7 @@ void VansGraphics::VansScene::RefreshClothLightingTextures(const VansClothMateri
         material.m_RoughnessTexture, material.m_AoTexture};
     for (const auto& instance : m_RayTracingGeometry->materials)
     {
-        if (instance.clothMaterialIndex != static_cast<uint32_t>(material.GetGlobalMaterialIndex())) continue;
+        if (instance.clothMaterialIndex != static_cast<uint32_t>(material.owner.GetGlobalMaterialIndex())) continue;
         const size_t base = instance.packedTextureIndex & GIInstanceMaterialGPU::TextureIndexMask;
         if (base + textures.size() > m_RayTracingGeometry->textureBindings.size()) continue;
         for (size_t slot = 0; slot < textures.size(); ++slot)
@@ -1578,6 +1580,7 @@ void VansGraphics::VansScene::PrepareRenderBackendData(
 		UpdateRenderNodesDataBeforeRecord(view, sceneSnapshot);
         PreparePublishedShadowFrame(sceneSnapshot,shadowState,punctualState,worldState);
         PreparePublishedOpaqueFrame(sceneSnapshot,opaqueState);
+        PrepareFrameDraws(sceneSnapshot,opaqueState,shadowState,punctualState);
     }
 }
 

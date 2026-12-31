@@ -123,7 +123,8 @@ def main():
         box('Backdrop',slate,[0,3.,6.2],[30.,9.,.25])
         pane=solid('Glass',[.93,.97,1.])
         glass_path=root/'Assets/Materials/Glass.mat'
-        write_json(glass_path,dict(read(glass_path),materialType='pbr_transmission',
+        write_json(glass_path,dict(schemaVersion=2,guid=read(glass_path)['guid'],
+            shader=dict(guid='67ae9e05-f588-5c38-adfe-d39618b45efe'),textures={},
             parameters=dict(albedo=[.28,.72,.86],transmission=.76,roughness=.08,
                             thickness=.036,alphaCoverage=.78,ior=1.45)))
         box('Pane',pane,[0,1.9,0],[1.14,3.75,.03])

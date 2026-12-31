@@ -1869,7 +1869,9 @@ bool VansGraphics::VansEditorWindow::StartEditorLoop(
 	bool automationPlayConfirmed = false;
 	std::string automationPlayUIAction;
 	if(const char* value=std::getenv("FORESTENGINE_AUTOPLAY_UI_ACTION"))automationPlayUIAction=value;
-	unsigned automationPlayReadyFrames=0;
+	// 开场期间按钮可能尚未启用，自动化用例可指定派发帧。
+	unsigned automationPlayUIActionFrame = 3;
+	unsigned automationPlayReadyFrames = 0;
 	bool automationPlayUIActionSent=false;
 	std::chrono::steady_clock::time_point automationPlayConfirmedAt{};
     // 仅显式原生验证延迟和重复既有 Play 流程；普通启动保持原有行为。
@@ -1907,6 +1909,8 @@ bool VansGraphics::VansEditorWindow::StartEditorLoop(
         return true;
     };
     if (!readAutomationCount("FORESTENGINE_AUTOPLAY_PREVIEW_FRAMES", 1000000u, automationPreviewFramesRequired) ||
+        !readAutomationCount("FORESTENGINE_AUTOPLAY_UI_ACTION_FRAME", 1000000u, automationPlayUIActionFrame) ||
+        !automationPlayUIActionFrame ||
         !readAutomationCount("FORESTENGINE_AUTOPLAY_CYCLES", 64u, automationPlayCycles) || !automationPlayCycles)
     {
         failAndClose("[Editor] Play automation requires valid frame counts and at least one cycle");
@@ -2568,13 +2572,14 @@ bool VansGraphics::VansEditorWindow::StartEditorLoop(
 				<< m_SceneLoadSession.CurrentScenePath() << " cycle=" << automationPlayCycle);
 		}
 		if(automationPlayConfirmed && !automationPlayUIAction.empty() && !automationPlayUIActionSent &&
-			++automationPlayReadyFrames>=3)
+			++automationPlayReadyFrames >= automationPlayUIActionFrame)
 		{
 			// 通过正式 UI Action 路径进入项目流程，不注入操作系统鼠标或键盘。
 			Vans::VansEventBus::Get().PublishNow(VansRuntime::VansUIActionEvent{
 				automationPlayUIAction,{{"source","native_play_automation"}}});
 			automationPlayUIActionSent=true;
-			VANS_LOG("[Editor] Automation dispatched Play UI action: "<<automationPlayUIAction);
+			VANS_LOG("[Editor] Automation dispatched Play UI action: " << automationPlayUIAction
+				<< " frame=" << automationPlayReadyFrames);
 		}
         std::optional<std::array<float,6>> automationRouteFramePose;
 #if VANS_PROFILER_ENABLED

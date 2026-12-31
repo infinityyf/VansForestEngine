@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../VansScene.h"
+#include "../VulkanCore/VansGpuCommands.h"
 
 #include "../../SceneCore/VansSceneMaterialConfig.h"
 
@@ -16,21 +17,20 @@ namespace VansGraphics
 	class VansSceneMaterialBuilder
 	{
 	public:
-		static VansMaterialType ParseMaterialType(const std::string& typeValue, const std::string& materialName);
-		static VansMaterial* CreateMaterialForType(VansMaterialType materialType);
-		static const std::unordered_map<std::string, std::string>& GetDefaultMaterialPasses(VansMaterialType materialType);
-		static void PopulateMaterialPassShaders(VansMaterial* material, VansMaterialType materialType);
 		static std::unique_ptr<IVansRenderThreadTransaction> PrepareRendererMaterialBindings(
 			VansScene& scene, std::string entityGuid,
 			Vans::VansSceneModelMaterialBindings before, Vans::VansSceneModelMaterialBindings after);
-		static std::unique_ptr<IVansRenderThreadTransaction> PreparePbrTextureBindings(
-			VansScene& scene, const std::string& materialGuid,
-			const Vans::VansSceneMaterialConfig& before, const Vans::VansSceneMaterialConfig& after,
-			std::unordered_set<std::string>& textureGuids);
-		static bool ApplyShaderBindings(VansScene& scene, const std::string& guid,
-			const Vans::VansSceneMaterialConfig& before, const Vans::VansSceneMaterialConfig& after, std::string& error);
-		static bool PopulateMaterial(VansScene& scene, VansMaterial* material, VansMaterialType materialType, const Vans::VansSceneMaterialConfig& sceneMaterial,
-			const Vans::VansSceneProjectContext& project, std::string& error);
+        static bool ValidateRayUse(const VansRenderNode& node, const Vans::VansSceneMaterialConfig& config,
+            const Vans::VansSerializedValue& parameters, std::string& error);
+        static bool EditSession(VansScene& scene, VansMaterial& material, const Vans::VansSerializedValue& changes,
+            const std::unordered_map<std::string, VansGpuHandle>& textures, std::string& error);
+        static bool ApplySharedParameters(VansScene& scene, const Vans::VansSceneMaterialConfig& before,
+            const Vans::VansSceneMaterialConfig& after, std::string& error);
+        static std::unique_ptr<IVansRenderThreadTransaction> PrepareTextureBindings(VansScene& scene,
+            const Vans::VansSceneMaterialConfig& before, const Vans::VansSceneMaterialConfig& after,
+            std::unordered_set<std::string>& textureGuids, std::string& error);
+        static bool PopulateMaterial(VansScene& scene, VansMaterial& material,
+            const Vans::VansSceneMaterialConfig& config, std::string& error);
 		static bool LoadMaterials(VansScene& scene, const Vans::VansSceneMaterialConfigs& materialData,
 			const Vans::VansSceneProjectContext& project, std::string& error);
 	};

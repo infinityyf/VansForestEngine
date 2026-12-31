@@ -1,3 +1,4 @@
+#include "MaterialTestSurface.h"
 #include "../EngineCore/RenderCore/VegetationCore/VansTreeWindNeighborhood.h"
 #include "../../EngineAssets/Shaders/Lights/PunctualShadowOwner.h"
 #include "../EngineCore/RenderCore/VansGBufferLayout.h"
@@ -55,7 +56,7 @@ bool RunOfficeMaleLocalAnimatorProjectContract(const std::string&, const std::st
 #include "../EngineCore/AssetCore/VansDerivedArtifactLayout.h"
 #include "../EngineCore/AssetCore/VansMaterialAuthoringAsset.h"
 #include "../EngineCore/MaterialCore/VansTreeLeafMaterialParameters.h"
-#include "../EngineCore/AssetCore/VansShaderAuthoringAsset.h"
+#include "../EngineCore/AssetCore/VansSurfaceTemplate.h"
 #include "../EngineCore/AssetCore/VansSkinProfile.h"
 #include "../EngineCore/AssetCore/VansSkeletalMeshImportSettings.h"
 #include "../EngineCore/AssetCore/Importers/VansTextureCooker.h"
@@ -3340,22 +3341,6 @@ bool ExpectSerializedStringField(
 	return Expect(field->stringValue == expected, message);
 }
 
-bool SerializedStringArrayContains(
-	const Vans::VansSerializedValue& object,
-	const char* key,
-	const std::string& expected)
-{
-	const Vans::VansSerializedValue* field = Vans::FindObjectField(object, key);
-	if (!field || field->kind != Vans::VansSerializedValue::Kind::Array)
-		return false;
-	for (const Vans::VansSerializedValue& item : field->arrayItems)
-	{
-		if (item.kind == Vans::VansSerializedValue::Kind::String && item.stringValue == expected)
-			return true;
-	}
-	return false;
-}
-
 bool ExpectSerializedVec3Field(
 	const Vans::VansSerializedValue& object,
 	const char* key,
@@ -3711,7 +3696,7 @@ bool TestSkinProfileMaterialProjectionContract()
 
 	Vans::VansMaterialAuthoringAsset material;
 	material.guid = materialGuid.ToString();
-	material.materialType = "skin";
+    material.SetShader(Vans::VansBuiltInAssetCatalog::SkinShader);
 	material.parameters = Value::Object({
 		{ "skinProfile", Value::Object({
 			{ "guid", Value::String(profileGuid.ToString()) }
@@ -3758,7 +3743,8 @@ bool TestSkinProfileMaterialProjectionContract()
 	ScopedPackagedAssets scopedAssets;
 	Vans::VansAssetObjectRepository& repository =
 		Vans::VansProjectManager::Get().GetAssetObjectRepository();
-	if (!Expect(
+    if (!Expect(repository.Publish<Vans::VansShaderAuthoringAsset>(
+        material.ShaderGuid(), Vans::VansAssetType::Shader, 1, ForestTests::SurfaceDefinition("Skin"), {}, error).IsValid() &&
 		repository.Publish<Vans::VansMaterialAuthoringAsset>(
 			materialGuid,
 			materialRecord.type,
@@ -3811,29 +3797,13 @@ bool TestSkinProfileMaterialProjectionContract()
 		"Skin profile material projection did not emit exactly one runtime material"))
 		return false;
 
-	const Value& runtimeMaterial = plan.materials.front().root;
-	const Value* runtimeType = Vans::FindObjectField(runtimeMaterial, "type");
-	if (!Expect(runtimeType && runtimeType->kind == Value::Kind::String &&
-		runtimeType->stringValue == "skin", "Skin profile material projection changed material type"))
-		return false;
+    const Value& runtimeMaterial = plan.materials.front().values.parameters;
+    if (!Expect(plan.materials.front().definition->surface == "Skin", "Skin lost its Shader")) return false;
 	const Value* runtimeProfile = Vans::FindObjectField(runtimeMaterial, "skinProfile");
-	if (!Expect(runtimeProfile && runtimeProfile->kind == Value::Kind::String &&
-		runtimeProfile->stringValue == "fair", "Skin profile GUID reference did not collapse to base preset"))
-		return false;
-	if (!ExpectSerializedStringField(
-		runtimeMaterial,
-		"skinProfileAssetGuid",
-		profileGuid.ToString(),
-		"Skin profile asset GUID was not preserved for runtime profile updates"))
-		return false;
-	if (!Expect(SerializedStringArrayContains(runtimeMaterial, "skinProfileInheritedFields", "specularScale") &&
-		SerializedStringArrayContains(runtimeMaterial, "skinProfileInheritedFields", "skinProfileLutLayer"),
-		"Skin profile inherited fields did not record profile-owned parameters"))
-		return false;
-	if (!Expect(!SerializedStringArrayContains(runtimeMaterial, "skinProfileInheritedFields", "scatterColor") &&
-		!SerializedStringArrayContains(runtimeMaterial, "skinProfileInheritedFields", "roughness") &&
-		!SerializedStringArrayContains(runtimeMaterial, "skinProfileInheritedFields", "skinProfile"),
-		"Skin profile inherited fields captured explicit material overrides"))
+	if (!ExpectSerializedStringField(runtimeMaterial, "skinProfilePreset", "fair",
+		"Skin profile did not supply its base preset") ||
+		!Expect(runtimeProfile && ExpectSerializedStringField(*runtimeProfile, "guid", profileGuid.ToString(),
+			"Skin profile asset GUID changed"), "The declared Skin profile reference must remain intact"))
 		return false;
 	if (!ExpectSerializedVec3Field(runtimeMaterial, "scatterColor", glm::vec3(0.21f, 0.19f, 0.17f),
 		"Explicit Skin material scatter color override was replaced by profile"))
@@ -4391,10 +4361,10 @@ bool TestAssetPolicies()
         if (!Expect(!usage("detect") && usage("baseColor") && !settings.linear &&
             usage("roughness") && settings.linear && settings.channelCount == 1 &&
             usage("fiberDirection") && settings.channelCount == 2 && settings.mips.filter == "box" &&
-            Vans::TextureUsageMatchesSlot("metallicSpecular", "metal", "pbr") &&
-            !Vans::TextureUsageMatchesSlot("normal", "normal", "decal") &&
-            Vans::TextureUsageMatchesSlot("normalCoverage", "normal", "decal") &&
-            !Vans::TextureUsageMatchesSlot("roughness", "normal", "pbr"),
+        Vans::TextureUsageMatchesField("metallicSpecular", *ForestTests::SurfaceDefinition("Lit")->FindField("MetalMap")) &&
+        !Vans::TextureUsageMatchesField("normal", *ForestTests::SurfaceDefinition("Decal")->FindField("NormalMap")) &&
+        Vans::TextureUsageMatchesField("normalCoverage", *ForestTests::SurfaceDefinition("Decal")->FindField("NormalMap")) &&
+        !Vans::TextureUsageMatchesField("roughness", *ForestTests::SurfaceDefinition("Lit")->FindField("NormalMap")),
             "Explicit texture usage must define data layout and compatible material slots")) return false;
         meta.SetSerializedSettings(Value::Object({{"usage", Value::String("normal")}, {"sRGB", Value::Bool(true)}}));
         if (!Expect(!Vans::ReadTextureImportSettings(meta, settings, error), "Conflicting usage fields must fail"))
@@ -5128,10 +5098,13 @@ bool TestSceneResourceFailurePropagationContract()
 		bool>);
 
 	TemporaryDirectory temporary;
-	const fs::path shaderSource = temporary.path / "SceneBuildAtomicityProbe";
+	const fs::path shaderSource = temporary.path / "SceneBuildAtomicityProbe.vshader";
 	{
 		std::ofstream file(shaderSource, std::ios::binary | std::ios::trunc);
-		file << "contract probe";
+		file << "#pragma forest pass Scene\n"
+            "#pragma forest vertex \"Canonical.vert\" main\n"
+            "#pragma forest fragment \"Canonical.frag\" main\n"
+            "#pragma forest outputs color(opaque)\n";
 	}
 	Vans::VansAssetRecord validRecord;
 	validRecord.guid = Vans::VansAssetGuid::FromStableName(
@@ -5147,13 +5120,13 @@ bool TestSceneResourceFailurePropagationContract()
 			temporary.path,
 			{ validRecord, conflictingRecord });
 	Vans::VansSceneShaderResourceRequest valid;
-	valid.name = "SceneBuildAtomicityProbe";
 	valid.assetGuid = validRecord.guid.ToString();
-	valid.source = temporary.path.string();
-	valid.stages["fragment"] = "Canonical.frag";
-	Vans::VansSceneShaderResourceRequest unresolved;
-	unresolved.name = "UnresolvedShader";
+	valid.usage = "Scene";
+	valid.name = Vans::ShaderProgramId(valid.assetGuid, valid.usage);
+	valid.stages = {{"vertex", "Canonical.vert"}, {"fragment", "Canonical.frag"}};
+	auto unresolved = valid;
 	unresolved.assetGuid = "00000000-0000-0000-0000-000000000001";
+	unresolved.name = Vans::ShaderProgramId(unresolved.assetGuid, unresolved.usage);
 
 	VansGraphics::VansScene scene;
     using Value=Vans::VansSerializedValue;
@@ -5236,8 +5209,13 @@ bool TestSceneResourceFailurePropagationContract()
     const auto materialGuid = Vans::VansAssetGuid::FromStableName("SceneContextContract", "SharedMaterial");
     auto materialA = std::make_shared<Vans::VansMaterialAuthoringAsset>();
     auto materialB = std::make_shared<Vans::VansMaterialAuthoringAsset>();
-    materialA->materialType = "pbr";
-    materialB->materialType = "emissive";
+    materialA->guid = materialB->guid = materialGuid.ToString();
+    materialA->SetShader(Vans::VansBuiltInAssetCatalog::LitShader);
+    materialB->SetShader(Vans::VansBuiltInAssetCatalog::EmissiveShader);
+    if (!repository.Publish<Vans::VansShaderAuthoringAsset>(materialA->ShaderGuid(), Vans::VansAssetType::Shader,
+        1, ForestTests::SurfaceDefinition("Lit"),{},preparationError).IsValid() ||
+        !otherRepository.Publish<Vans::VansShaderAuthoringAsset>(materialB->ShaderGuid(), Vans::VansAssetType::Shader,
+        1, ForestTests::SurfaceDefinition("Emissive"),{},preparationError).IsValid()) return false;
     if (!Expect(repository.Publish<Vans::VansMaterialAuthoringAsset>(
             materialGuid, Vans::VansAssetType::Material, 1, materialA, {}, preparationError).IsValid() &&
         otherRepository.Publish<Vans::VansMaterialAuthoringAsset>(
@@ -5250,8 +5228,8 @@ bool TestSceneResourceFailurePropagationContract()
         ProjectRawSceneForTest(
             validScene, otherProject, planB, preparationError, materialGuids) &&
         planA.materials.size() == 1 && planB.materials.size() == 1 &&
-        Vans::ReadSerializedStringField(planA.materials.front().root, "type") == "pbr" &&
-        Vans::ReadSerializedStringField(planB.materials.front().root, "type") == "emissive",
+        planA.materials.front().definition->surface == "PBR" &&
+        planB.materials.front().definition->surface == "Emissive",
         "Scene projection resolved the same GUID from the wrong project repository")) return false;
     const auto unprepared=scene.LoadSceneForRendering(VansGraphics::VansPreparedSceneContent{},project,nullptr);
     const auto foreign=scene.LoadSceneForRendering(prepared,otherProject,nullptr);
@@ -5293,7 +5271,7 @@ bool TestSceneResourceFailurePropagationContract()
 	reserved.name = "SSGIPartitionNearTrace";
 	return Expect(
 		!PrepareSceneShaderPrograms({valid, reserved}, loadContext, programs, shaderError) &&
-			shaderError.find("reserved by the engine") != std::string::npos &&
+			shaderError.find("unique asset and usage identity") != std::string::npos &&
 		!PrepareSceneShaderPrograms({valid, unresolved}, loadContext, programs, shaderError) &&
 			programs.size() == 1 && programs.front().assetGuid == valid.assetGuid &&
 			VansGraphics::VansShaderManager::Get().FindShaderEntry(valid.name) == nullptr,
@@ -11031,12 +11009,13 @@ return {
 
 bool TestCurrentProjectTimelineAssetsContract()
 {
-	const auto workspace = FixtureWorkspace();
-	if (!fs::exists(workspace / "AnimationV2Project"))
-		return true;
+	const auto workspace = FixtureWorkspace("DemoHall2Project");
+	if (!Expect(!workspace.empty(), "Current project Timeline fixtures are unavailable"))
+		return false;
 
 	const std::vector<std::string> projectNames = {
-		"AnimationV2Project", "DustV3Project", "DemoHallProject", "SponzaProject"
+		"DemoHall2Project", "LightGoesOnSliceDemoProject", "Mahjong3DProject", "GrayFox",
+		"AnimationV2Project", "DustV3Project", "SmokeVolumeDemoProject"
 	};
 	std::size_t timelineCount = 0;
 	for (const std::string& projectName : projectNames)
@@ -11083,7 +11062,10 @@ bool TestCurrentProjectTimelineAssetsContract()
 		if (!Expect(!error, "Failed while scanning current project Timeline assets"))
 			return false;
 	}
-	return Expect(timelineCount > 0, "No current project Timeline assets were validated");
+	if (!Expect(timelineCount > 0, "No current project Timeline assets were validated"))
+		return false;
+	std::cout << "PROJECT_TIMELINE_PASS count=" << timelineCount << '\n';
+	return true;
 }
 
 bool TestAnimationProjectAnimatorAssetsCanonicalContract()
@@ -25834,7 +25816,7 @@ bool TestIndexedAssetResolutionContract()
         "Package resolver accepted a resource missing from the index");
 }
 
-bool TestPackagedAudioResourcePlanRoundTrip()
+bool TestPackagedResourcePlanRoundTrip()
 {
     TemporaryDirectory temporary;
     Vans::VansPackagedResourcePlan plan;
@@ -25859,6 +25841,10 @@ bool TestPackagedAudioResourcePlanRoundTrip()
 	residentTexture.assetGuid = indexedTexture.guid;
 	residentTexture.maxResidentDimension = 2048;
 	plan.resourcePlan.textures.push_back(residentTexture);
+    Vans::VansAssetRecord lit;
+    if (!Expect(Vans::VansAssetGuid::TryParse(Vans::VansBuiltInAssetCatalog::LitShader, lit.guid),
+        "Invalid Lit definition identity")) return false;
+    Vans::AppendShaderPrograms(ForestTests::SurfaceDefinition("Lit"), lit, temporary.path, plan.resourcePlan);
     Vans::VansSceneAudioResourceRequest audio;
     audio.name = "CaveDrip";
     audio.assetGuid = "audio-guid";
@@ -25890,11 +25876,28 @@ bool TestPackagedAudioResourcePlanRoundTrip()
         return false;
     if (!Expect(loaded.resourcePlan.audios.size() == 1, "Packaged audio resource count changed"))
         return false;
-	if (!Expect(loaded.assetIndex.size() == 2 &&
-		loaded.assetIndex.front().metaPath ==
-			(temporary.path / indexedAsset.metaPath).lexically_normal().generic_string(),
-		"Packaged asset metadata path did not round-trip into the package root"))
-		return false;
+    // 挂载点采用规范路径，系统临时目录可能经过重定向。
+    if (!Expect(loaded.assetIndex.size() == 2 && fs::equivalent(loaded.contentMount.Root(), temporary.path) &&
+        loaded.assetIndex.front().metaPath == (loaded.contentMount.Root() / indexedAsset.metaPath).generic_string(),
+        "Packaged asset metadata path did not round-trip into the package root"))
+        return false;
+    const auto& shaders = loaded.resourcePlan.shaders;
+    if (!Expect(!shaders.empty() && shaders.size() == plan.resourcePlan.shaders.size(),
+        "Packaged Lit program count changed")) return false;
+    for (size_t i = 0; i < shaders.size(); ++i)
+    {
+        const auto& expected = plan.resourcePlan.shaders[i];
+        const auto& actual = shaders[i];
+        if (!Expect(actual.assetGuid == expected.assetGuid && actual.usage == expected.usage &&
+            actual.name == expected.name && actual.prototype == expected.prototype && actual.kind == expected.kind &&
+            actual.depthTest == expected.depthTest && actual.depthWrite == expected.depthWrite &&
+            actual.frontFace == expected.frontFace && actual.cull == expected.cull &&
+            actual.colorAttachmentCount == expected.colorAttachmentCount &&
+            actual.colorAttachmentBlends == expected.colorAttachmentBlends &&
+            actual.alphaBlend == expected.alphaBlend && actual.pushConstantSize == expected.pushConstantSize &&
+            !actual.definition && actual.stages.empty() && actual.artifactRoot.empty(),
+            "Packaged Lit usage, state or source separation changed")) return false;
+    }
 	if (!Expect(loaded.resourcePlan.textures.size() == 1 &&
 		loaded.resourcePlan.textures.front().maxResidentDimension == 2048,
 		"Texture resident mip limit did not round-trip through the package plan"))
@@ -28110,16 +28113,16 @@ bool TestSkyFSRPipelineContract()
 	const VansShaderEntry* skyMotion = shaderManager.FindShaderEntry("SkyMotionVector");
 	const VansShaderEntry* gbuffer = shaderManager.FindShaderEntry("Unlit");
 	const VansShaderEntry* terrain = shaderManager.FindShaderEntry("Terrain");
-	const auto& pbrPasses = VansSceneMaterialBuilder::GetDefaultMaterialPasses(VAN_PBR);
+    const auto lit = ForestTests::SurfaceDefinition("Lit");
 	const bool valid =
 		sky == nullptr &&
 		skyMotion != nullptr && skyMotion->depthTest == VK_TRUE &&
 		skyMotion->depthWrite == VK_FALSE &&
 		skyMotion->depthCompareOp == VK_COMPARE_OP_LESS_OR_EQUAL &&
 		skyMotion->cullMode == VK_CULL_MODE_NONE &&
-		gbuffer != nullptr && gbuffer->colorAttachmentCount == VansGBufferColorAttachmentCount &&
+        !gbuffer && lit->FindProgram(VansPass::GBUFFER) &&
 		terrain != nullptr && terrain->colorAttachmentCount == VansGBufferColorAttachmentCount &&
-		pbrPasses.find(VansPass::VELOCITY) == pbrPasses.end() &&
+        !lit->FindProgram("velocity") &&
 		shaderManager.FindShaderEntry("MotionVector") == nullptr &&
 		shaderManager.FindShaderEntry("TerrainMotionVector") == nullptr;
 
@@ -28633,7 +28636,7 @@ bool TestDrawPacketStorageContract()
 		VANS_SET_FRAME_PHASE(VansFramePhase::GPURecord);
 		VkDevice device = VK_NULL_HANDLE;
 		VansMesh mesh;
-		VansPBRMaterial material;
+    VansMaterial material; ForestTests::InitSurface(material, "Lit");
 		VansRenderNode node(device, OPAQUE_NODE);
 		node.SetMesh(&mesh);
 		node.SetMaterial(&material);
@@ -30820,17 +30823,23 @@ bool TestProjectMaterialDependencyClosure()
 	TemporaryDirectory temporary;
 	const fs::path assets = temporary.path / "Assets";
 	fs::create_directories(assets);
+    for (const auto* name : {"Lit", "Cloth"})
+    {
+        const auto source = ForestTests::SurfaceSource(name);
+        fs::copy_file(source, assets / source.filename());
+        fs::copy_file(source.string() + ".meta", (assets / source.filename()).string() + ".meta");
+    }
 	const std::string materialGuid = "9b1d5a11-bdef-4567-8000-000000000101";
 	const std::string textureGuid = "9b1d5a11-bdef-4567-8000-000000000102";
 	const nlohmann::json material = {
-		{ "schemaVersion", 1 },
+		{ "schemaVersion", 2 },
 		{ "guid", materialGuid },
-		{ "materialType", "pbr" },
+		{ "shader", {{"guid", Vans::VansBuiltInAssetCatalog::LitShader}} },
 		{ "parameters", {
 			{ "albedo", nlohmann::json::array({ 1.0, 1.0, 1.0 }) },
 			{ "metallic", 0.0 }, { "roughness", 1.0 }, { "ao", 1.0 } } },
 		{ "textures", {
-			{ "basecolor", { { "guid", textureGuid } } } } }
+			{ "BaseMap", { { "guid", textureGuid } } } } }
 	};
 	std::ofstream(assets / "GlobalMaterial.mat") << material.dump();
 	std::ofstream(assets / "GlobalTexture.png") << "project material texture fixture";
@@ -30842,14 +30851,14 @@ bool TestProjectMaterialDependencyClosure()
 	{
 		const nlohmann::json meta = {
 			{ "guid", std::get<1>(item) }, { "importer", std::get<2>(item) },
-			{ "version", 1 }, { "settings", nlohmann::json::object() },
+			{ "version", 1 }, { "settings", {{"colorSpace", "sRGB"}} },
 			{ "subAssets", nlohmann::json::object() } };
 		std::ofstream(assets / (std::get<0>(item) + ".meta")) << meta.dump();
 	}
 
 	Vans::VansAssetDatabase database(assets, temporary.path / "Artifacts");
 	const auto scan = database.Scan(Vans::VansAssetOperationPolicy::ReadOnly());
-	if (!Expect(scan.errors.empty() && scan.registered == 2,
+	if (!Expect(scan.errors.empty() && scan.registered == 4,
 		"Project material closure fixture did not scan"))
 		return false;
 	Vans::VansAssetObjectRepository repository;
@@ -30888,13 +30897,13 @@ bool TestProjectMaterialDependencyClosure()
 	// Exercise the real dependency boundary with freshly published memory metadata.
 	struct ClothImportCase { const char* slot; const char* colorSpace; int channels; bool valid; };
 	for (const auto& test : std::array<ClothImportCase, 8>{{
-		{"normal", "sRGB", 4, false}, {"normal", "linear", 2, false},
-		{"normal", "linear", 4, true}, {"fiberDirection", "linear", 1, false},
-		{"fiberDirection", "linear", 2, true}, {"basecolor", "linear", 4, false},
-		{"basecolor", "sRGB", 4, true}, {"opacity", "linear", 1, true}}})
+		{"NormalMap", "sRGB", 4, false}, {"NormalMap", "linear", 2, false},
+		{"NormalMap", "linear", 4, true}, {"FiberMap", "linear", 1, false},
+		{"FiberMap", "linear", 2, true}, {"BaseMap", "linear", 4, false},
+		{"BaseMap", "sRGB", 4, true}, {"OpacityMap", "linear", 1, true}}})
 	{
 		auto cloth = material;
-		cloth["materialType"] = "cloth";
+		cloth["shader"] = {{"guid", Vans::VansBuiltInAssetCatalog::ClothShader}};
 		cloth["parameters"] = nlohmann::json::object();
 		cloth["textures"] = {{test.slot, {{"guid", textureGuid}}}};
 		std::ofstream(assets / "GlobalMaterial.mat") << cloth.dump();
@@ -30915,7 +30924,7 @@ bool TestProjectMaterialDependencyClosure()
 			database, root, temporary.path / "Scenes" / "Empty.json", {}, clothRepository);
 		if (!Expect(planned.success == test.valid && (test.valid ||
 			std::any_of(planned.errors.begin(), planned.errors.end(), [](const std::string& error) {
-				return error.find("Cloth texture slot") != std::string::npos;
+				return error.find(".textures[") != std::string::npos;
 			})), "Cloth texture import validation did not propagate through dependency planning")) return false;
 	}
 	return true;
@@ -31222,17 +31231,25 @@ bool TestHairMaterialContract()
         "Non-positive Hair coverage scale accepted")) return false;
     auto texture = VansSerializedValue::Object({{"guid", VansSerializedValue::String("30000000-0000-4000-8000-000000000001")}});
     auto material = VansSerializedValue::Object({
-        {"materialType", VansSerializedValue::String("hair")}, {"parameters", encoded},
-        {"textures", VansSerializedValue::Object({{"alpha", texture}})} });
+        {"schemaVersion", VansSerializedValue::Int(2)},
+        {"guid", VansSerializedValue::String("30000000-0000-4000-8000-000000000002")},
+        {"shader", VansSerializedValue::Object({{"guid", VansSerializedValue::String(VansBuiltInAssetCatalog::HairShader)}})}, {"parameters", encoded},
+        {"textures", VansSerializedValue::Object({{"AlphaMap", texture}})} });
+    const auto shader = ForestTests::SurfaceDefinition("Hair");
     VansMaterialAuthoringAsset asset;
-    if (!Expect(ReadMaterialAuthoringAsset(material, asset, error), "Valid Hair asset rejected")) return false;
+    VansMaterialValues values;
+    const auto resolve = [&] {
+        return ReadMaterialAuthoringAsset(material, asset, error) &&
+            ResolveMaterialValues(*shader, asset, values, error);
+    };
+    if (!Expect(resolve(), "Valid Hair asset rejected")) return false;
     SetSerializedObjectField(*FindObjectField(material, "textures"), "shift", texture);
-    if (!Expect(!ReadMaterialAuthoringAsset(material, asset, error), "Removed Hair texture slot accepted")) return false;
+    if (!Expect(!resolve(), "Removed Hair texture slot accepted")) return false;
     SetSerializedObjectField(material, "textures", VansSerializedValue::Object({}));
-    if (!Expect(!ReadMaterialAuthoringAsset(material, asset, error), "Hair alpha texture must be explicit")) return false;
-    SetSerializedObjectField(material, "textures", VansSerializedValue::Object({{"alpha", texture}}));
+    if (!Expect(!resolve(), "Hair alpha texture must be explicit")) return false;
+    SetSerializedObjectField(material, "textures", VansSerializedValue::Object({{"AlphaMap", texture}}));
     SetSerializedObjectField(*FindObjectField(material, "parameters"), "flowStrength", VansSerializedValue::Float(1));
-    if (!Expect(!ReadMaterialAuthoringAsset(material, asset, error), "Hair flow requires its texture")) return false;
+    if (!Expect(!resolve(), "Hair flow requires its texture")) return false;
     return true;
 }
 
@@ -31295,16 +31312,32 @@ bool TestClothMaterialContract()
         "Cloth defaults must be opaque with independent surface and sheen roughness")) return false;
     auto texture = VansSerializedValue::Object({{"guid", VansSerializedValue::String("30000000-0000-4000-8000-000000000001")}});
     auto material = VansSerializedValue::Object({
-        {"materialType", VansSerializedValue::String("cloth")}, {"parameters", encoded},
-        {"textures", VansSerializedValue::Object({{"opacity", texture}, {"fiberDirection", texture}})}});
+        {"schemaVersion", VansSerializedValue::Int(2)},
+        {"guid", VansSerializedValue::String("30000000-0000-4000-8000-000000000002")},
+        {"shader", VansSerializedValue::Object({{"guid", VansSerializedValue::String(VansBuiltInAssetCatalog::ClothShader)}})}, {"parameters", encoded},
+        {"textures", VansSerializedValue::Object({{"OpacityMap", texture}, {"FiberMap", texture}})}});
+    const auto shader = ForestTests::SurfaceDefinition("Cloth");
     VansMaterialAuthoringAsset asset;
-    if (!Expect(ReadMaterialAuthoringAsset(material, asset, error), "Valid Cloth authoring asset rejected")) return false;
+    VansMaterialValues values;
+    const auto resolve = [&] {
+        return ReadMaterialAuthoringAsset(material, asset, error) &&
+            ResolveMaterialValues(*shader, asset, values, error);
+    };
+    if (!Expect(resolve(), "Valid Cloth authoring asset rejected")) return false;
+    auto ordinary = *shader;
+    VansMaterialValues reduced, session;
+    session.parameters = VansSerializedValue::Object({{"sheenWeight", VansSerializedValue::Float(0.8)}});
+    if (!Expect(CompileOrdinaryLighting(ordinary, error) && ordinary.FindField("alphaMode") &&
+        !ordinary.FindField("sheenWeight") && shader->FindField("sheenWeight") &&
+        ResolveMaterialValues(ordinary, asset, reduced, error) && !FindObjectField(reduced.textures, "FiberMap") &&
+        !ResolveMaterialValues(ordinary, asset, reduced, error, &session) && error.find("sheenWeight") != std::string::npos,
+        "Ordinary lighting must omit inactive fields and reject runtime writes to them")) return false;
     SetSerializedObjectField(*FindObjectField(material, "textures"), "metal", texture);
-    if (!Expect(!ReadMaterialAuthoringAsset(material, asset, error), "Cloth accepted an unused metal slot")) return false;
+    if (!Expect(!resolve(), "Cloth accepted an unused metal slot")) return false;
     SetSerializedObjectField(material, "textures", VansSerializedValue::Object({}));
-    if (!Expect(!ReadMaterialAuthoringAsset(material, asset, error), "Masked Cloth accepted missing opacity")) return false;
-    SetSerializedObjectField(material, "textures", VansSerializedValue::Object({{"opacity", texture}, {"opacity", texture}}));
-    if (!Expect(!ReadMaterialAuthoringAsset(material, asset, error), "Cloth accepted duplicate texture slots")) return false;
+    if (!Expect(!resolve(), "Masked Cloth accepted missing opacity")) return false;
+    SetSerializedObjectField(material, "textures", VansSerializedValue::Object({{"OpacityMap", texture}, {"OpacityMap", texture}}));
+    if (!Expect(!resolve(), "Cloth accepted duplicate texture slots")) return false;
     return true;
 }
 
@@ -31316,7 +31349,8 @@ bool TestClothAuthoringPreviewContract()
     const auto parameters = WriteClothMaterialParameters({});
     auto root = VansSerializedValue::Object({
         {"guid", VansSerializedValue::String("30000000-0000-4000-8000-000000000002")},
-        {"materialType", VansSerializedValue::String("cloth")},
+        {"schemaVersion", VansSerializedValue::Int(2)},
+        {"shader",VansSerializedValue::Object({{"guid",VansSerializedValue::String(VansBuiltInAssetCatalog::ClothShader)}})},
         {"parameters", parameters}, {"textures", VansSerializedValue::Object({})}});
     std::string error;
     auto& registry = VansAssetDocumentRegistry::Get();
@@ -31352,211 +31386,81 @@ bool TestClothAuthoringPreviewContract()
         { return value == guid ? resolution : EditorAPI::AssetGuidResolution{}; }
     } catalog;
     catalog.guid = textureGuid;
-    const auto checkRejectedEdit = [&](const VansSerializedValue& candidate, const char* expectedReason)
+    const auto definition = ForestTests::SurfaceDefinition("Cloth");
+    catalog.resolution.found = true;
+    catalog.resolution.asset.type = EditorAPI::AssetType::Texture;
+    auto& info = catalog.resolution.textureImport;
+    info.available = true;
+    unsigned tested = 0;
+    for (const auto& field : definition->fields)
     {
-        auto unchanged = root;
-        error.clear();
-        const bool accepted = PrepareClothMaterialAuthoringEdit(catalog, candidate, unchanged, error);
-        return Expect(!accepted && error.find(expectedReason) != std::string::npos &&
-            EncodeSerializedValueJson<nlohmann::json>(unchanged) == EncodeSerializedValueJson<nlohmann::json>(root),
-            "Invalid Cloth Inspector edit lost its diagnostic or partially changed the source root");
-    };
-    for (const char* slot : VansClothTextureSlots)
-    {
-        auto display = root;
-        SetSerializedObjectField(display, "textures", VansSerializedValue::Object({{slot, reference}}));
-        catalog.resolution.found = true;
-        catalog.resolution.asset.type = EditorAPI::AssetType::Texture;
-        catalog.resolution.textureImport.available = true;
-        catalog.resolution.textureImport.linear = std::string(slot) != "basecolor";
-        const int channels = std::string(slot) == "basecolor" || std::string(slot) == "normal" ? 4 :
-            std::string(slot) == "fiberDirection" ? 2 : 1;
-        catalog.resolution.textureImport.channelCount = channels;
-        VansSerializedValue prepared;
-        if (!Expect(PrepareClothMaterialAuthoringEdit(catalog, display, prepared, error),
-            "Valid Cloth Inspector texture assignment rejected")) return false;
-        catalog.resolution.textureImport.linear = !catalog.resolution.textureImport.linear;
-        if (!checkRejectedEdit(display, slot)) return false;
-        catalog.resolution.textureImport.linear = !catalog.resolution.textureImport.linear;
-        catalog.resolution.textureImport.channelCount = channels == 4 ? 2 : channels == 2 ? 1 : 0;
-        if (!checkRejectedEdit(display, slot)) return false;
-        catalog.resolution.textureImport.channelCount = channels;
-        catalog.resolution.textureImport.available = false;
-        if (!checkRejectedEdit(display, "metadata")) return false;
-        catalog.resolution.textureImport.available = true;
-        catalog.resolution.asset.type = EditorAPI::AssetType::Material;
-        if (!checkRejectedEdit(display, "Texture asset")) return false;
-        catalog.resolution.asset.type = EditorAPI::AssetType::Texture;
-        catalog.resolution.found = false;
-        if (!checkRejectedEdit(display, "Texture asset")) return false;
+        if (!field.IsTexture()) continue;
+        ++tested;
+        info.linear = field.semantic != "basecolor";
+        info.channelCount = field.semantic == "basecolor" || field.semantic == "normal" ? 4 :
+            field.semantic == "fiberDirection" ? 2 : 1;
+        VansMaterialAuthoringAsset material;
+        if (!ReadMaterialAuthoringAsset(root, material, error)) return Expect(false, error.c_str());
+        material.textures = VansSerializedValue::Object({{field.key, reference}});
+        if (!Expect(ValidateMaterialEdit(catalog, material, *definition, error), error.c_str())) return false;
+        const auto encoded = WriteMaterialAuthoringAssetRoot(material);
+        const auto commit = [&](VansSerializedValue next) {
+            return static_cast<bool>(VansAssetDocumentEditService::ReplaceRoot(document,
+                std::move(next), document.CurrentStateId()));
+        };
+        const auto check = [&](bool assigned) {
+            VansMaterialAuthoringAsset decoded;
+            VansMaterialValues values;
+            return ReadMaterialAuthoringAsset(document.SerializedRootSnapshot(), decoded, error) &&
+                ResolveMaterialValues(*definition, decoded, values, error) &&
+                (FindObjectField(values.textures,field.key) != nullptr) == assigned;
+        };
+        if (!Expect(commit(encoded) && check(true) && VansAssetDocumentEditService::Undo(document) &&
+            check(false) && VansAssetDocumentEditService::Redo(document) && check(true) &&
+            commit(root) && check(false) && VansAssetDocumentEditService::Undo(document) && check(true) &&
+            VansAssetDocumentEditService::Redo(document) && check(false), "Texture assign/clear history")) return false;
+        const auto generation = document.CurrentStateId();
+        info.linear = !info.linear;
+        if (!Expect(!ValidateMaterialEdit(catalog, material, *definition, error), "Wrong colorspace accepted")) return false;
+        info.linear = !info.linear;
+        info.channelCount = 0;
+        if (!Expect(!ValidateMaterialEdit(catalog, material, *definition, error), "Invalid texture channel count")) return false;
+        info.available = false;
+        if (!Expect(!ValidateMaterialEdit(catalog, material, *definition, error) &&
+            generation == document.CurrentStateId(), "Unavailable import metadata changed the working document")) return false;
+        info.available = true;
     }
-    auto emptyDisplay = root;
-    auto displaySlots = VansSerializedValue::Object({});
-    for (const char* slot : VansClothTextureSlots)
-        SetSerializedObjectField(displaySlots, slot, VansSerializedValue::Object({{"guid", VansSerializedValue::String("")}}));
-    SetSerializedObjectField(emptyDisplay, "textures", displaySlots);
-    VansSerializedValue preparedEmpty;
-    if (!Expect(PrepareClothMaterialAuthoringEdit(catalog, emptyDisplay, preparedEmpty, error) &&
-        FindObjectField(preparedEmpty, "textures")->objectFields.empty(),
-        "Display-only Cloth empty slots must persist as source absence")) return false;
-    auto invalidMask = emptyDisplay;
-    SetSerializedObjectField(*FindObjectField(invalidMask, "parameters"), "alphaMode", VansSerializedValue::String("mask"));
-    if (!checkRejectedEdit(invalidMask, "opacity")) return false;
-    auto invalidSlot = emptyDisplay;
-    SetSerializedObjectField(*FindObjectField(invalidSlot, "textures"), "metal",
-        VansSerializedValue::Object({{"guid", VansSerializedValue::String("")}}));
-    if (!checkRejectedEdit(invalidSlot, "metal")) return false;
-    const auto checkFullPreview = [&]()
-    {
-        const auto current = document.SerializedRootSnapshot();
-        const auto change = BuildRuntimeMaterialPreviewChange(path, current);
-        if (!Expect(change.parameters.size() == parameters.objectFields.size() &&
-            change.textures.size() == VansClothTextureSlots.size(),
-            "Cloth history preview must restore all parameters and explicitly clear every absent slot")) return false;
-        const auto* textures = FindObjectField(current, "textures");
-        for (const char* slot : VansClothTextureSlots)
-        {
-            const auto* item = textures ? FindObjectField(*textures, slot) : nullptr;
-            const std::string expected = item ? ReadSerializedStringField(*item, "guid") : std::string{};
-            const auto count = std::count_if(change.textures.begin(), change.textures.end(),
-                [&](const auto& edit) { return edit.slot == slot && edit.textureGuid == expected; });
-            if (!Expect(count == 1, "Cloth history preview lost or duplicated a texture assignment/clear")) return false;
-        }
-        return true;
-    };
-    for (const char* slot : VansClothTextureSlots)
-    {
-        auto textures = VansSerializedValue::Object({{slot, reference}});
-        if (!Expect(static_cast<bool>(VansAssetDocumentEditService::Set(document,
-            MakeInspectorDocumentPropertyPath("/asset/textures"), textures)), "Cloth texture assignment failed")) return false;
-        const std::string pointer = std::string("/asset/textures/") + slot + "/guid";
-        const auto assignment = BuildRuntimeMaterialPreviewChange(path, document.SerializedRootSnapshot(), pointer);
-        if (!Expect(assignment.parameters.empty() && assignment.textures.size() == 1 &&
-            assignment.textures[0].slot == slot && assignment.textures[0].textureGuid == textureGuid,
-            "A Cloth slot edit must preview only that texture")) return false;
-        if (!Expect(static_cast<bool>(VansAssetDocumentEditService::Undo(document)), "Cloth texture undo failed") ||
-            !checkFullPreview()) return false;
-        if (!Expect(static_cast<bool>(VansAssetDocumentEditService::Redo(document)), "Cloth texture redo failed") ||
-            !checkFullPreview()) return false;
-        if (!Expect(static_cast<bool>(VansAssetDocumentEditService::Set(document,
-            MakeInspectorDocumentPropertyPath("/asset/textures"), VansSerializedValue::Object({}))),
-            "Cloth texture clear failed")) return false;
-        const auto clear = BuildRuntimeMaterialPreviewChange(path, document.SerializedRootSnapshot(), pointer);
-        if (!Expect(clear.parameters.empty() && clear.textures.size() == 1 &&
-            clear.textures[0].slot == slot && clear.textures[0].textureGuid.empty(),
-            "An absent Cloth slot must project an explicit runtime clear")) return false;
-        if (!Expect(static_cast<bool>(VansAssetDocumentEditService::Undo(document)), "Cloth clear undo failed") ||
-            !checkFullPreview() ||
-            !Expect(static_cast<bool>(VansAssetDocumentEditService::Redo(document)), "Cloth clear redo failed") ||
-            !checkFullPreview()) return false;
-        if (!Expect(!fs::exists(path) && !fs::exists(documents->metaPath),
-            "Cloth edit/undo/redo/preview wrote an authoring file")) return false;
-    }
-    for (const auto& preset : GetClothMaterialPresets())
-    {
-        auto presetRoot = document.SerializedRootSnapshot();
-        SetSerializedObjectField(presetRoot, "parameters", WriteClothMaterialParameters(preset.parameters));
-        const auto preview = BuildRuntimeMaterialPreviewChange(path, presetRoot, "/asset/parameters");
-        if (!Expect(preview.parameters.size() == parameters.objectFields.size() && preview.textures.empty(),
-            "Cloth parameter/preset edits must not trigger texture replacement transactions")) return false;
-    }
-    auto sparseRoot = root;
-    SetSerializedObjectField(sparseRoot, "parameters", VansSerializedValue::Object({}));
-    const auto sparse = BuildRuntimeMaterialPreviewChange(path, sparseRoot, "/asset/parameters/unknownClothParameter");
-    if (!Expect(sparse.Empty(), "Unknown Cloth preview parameter must not become a full material edit")) return false;
-    const auto defaultParameter = BuildRuntimeMaterialPreviewChange(path, sparseRoot, "/asset/parameters/sheenWeight");
-    if (!Expect(defaultParameter.parameters.size() == 1 && defaultParameter.textures.empty() &&
-        defaultParameter.parameters[0].parameterPath == "sheenWeight" &&
-        std::get<float>(defaultParameter.parameters[0].value) == VansClothMaterialParameters{}.sheenWeight,
-        "Cloth removed parameters must restore the single canonical default")) return false;
-    auto allTextures = VansSerializedValue::Object({});
-    for (const char* slot : VansClothTextureSlots) SetSerializedObjectField(allTextures, slot, reference);
-    if (!Expect(static_cast<bool>(VansAssetDocumentEditService::Set(document,
-        MakeInspectorDocumentPropertyPath("/asset/textures"), allTextures)), "Cloth seven-slot assignment failed")) return false;
-    const auto saveAndReload = [&]()
-    {
-        VansMaterialAuthoringAsset authoring;
-        if (!Expect(ReadMaterialAuthoringAsset(document.SerializedRootSnapshot(), authoring, error), error.c_str())) return false;
-        VansAssetDocumentSaveStage stage;
-        if (!Expect(document.StageSave(stage, error), error.c_str())) return false;
-        VansAssetDocumentSaveStage metaStage;
-        const bool saveMeta = documents->metaDocument.IsDirty();
-        if (saveMeta && !Expect(documents->metaDocument.StageSave(metaStage, error), error.c_str())) return false;
-        VansStagedFileTransaction transaction;
-        transaction.Add({stage.targetPath, stage.temporaryPath, stage.requireAbsent});
-        if (saveMeta) transaction.Add({metaStage.targetPath, metaStage.temporaryPath, metaStage.requireAbsent});
-        if (!Expect(transaction.Publish(error) && document.AdoptStagedSave(stage, error), error.c_str())) return false;
-        if (saveMeta && !Expect(documents->metaDocument.AdoptStagedSave(metaStage, error), error.c_str())) return false;
-        VansAssetDocument loaded;
-        if (!Expect(loaded.Load(path, error) &&
-            EncodeSerializedValueJson<nlohmann::json>(loaded.SerializedRootSnapshot()) ==
-            EncodeSerializedValueJson<nlohmann::json>(document.SerializedRootSnapshot()) && !documents->IsDirty(),
-            "Explicit Cloth save/reload did not preserve the canonical source document")) return false;
-        VansMaterialAuthoringAsset reparsed;
-        return Expect(VansMaterialAuthoringAssetStorage::Load(path, reparsed, error) &&
-            EncodeSerializedValueJson<nlohmann::json>(reparsed.textures) ==
-            EncodeSerializedValueJson<nlohmann::json>(authoring.textures),
-            "Saved Cloth texture presence was not preserved by the parser");
-    };
-    if (!saveAndReload() || !checkFullPreview()) return false;
-    if (!Expect(static_cast<bool>(VansAssetDocumentEditService::Set(document,
-        MakeInspectorDocumentPropertyPath("/asset/textures"), VansSerializedValue::Object({}))),
-        "Cloth seven-slot clear failed") || !saveAndReload() || !checkFullPreview()) return false;
-    auto pbrRoot = root;
-    SetSerializedObjectField(pbrRoot, "materialType", VansSerializedValue::String("pbr"));
-    SetSerializedObjectField(pbrRoot, "parameters", CreatePbrMaterialAuthoringParameters(1,1,1,0,1,1));
-    SetSerializedObjectField(pbrRoot, "textures", VansSerializedValue::Object({{"basecolor", reference}}));
-    const auto pbr = BuildRuntimeMaterialPreviewChange(path, pbrRoot);
-    const auto leafDefaults=WriteTreeLeafMaterialParameters({});
-    const auto ordinaryCount=FindObjectField(pbrRoot,"parameters")->objectFields.size();
-    if (!Expect(pbr.textures.size() == 1 && pbr.textures[0].slot == "basecolor" &&
-        pbr.parameters.size() == ordinaryCount+leafDefaults.objectFields.size() &&
-        std::count_if(pbr.parameters.begin(), pbr.parameters.end(),
-            [](const auto& edit) { return edit.parameterPath.rfind("leaf/", 0) == 0; }) == leafDefaults.objectFields.size() &&
-        std::count_if(pbr.parameters.begin(),pbr.parameters.end(),[](const auto& edit)
-            {return edit.parameterPath=="specular" && std::get<float>(edit.value)==0.5f;})==1,
-        "Full PBR preview must preserve current author values including specular and restore canonical leaf defaults")) return false;
-    auto groupedRoot = pbrRoot;
-    SetSerializedObjectField(groupedRoot, "customParameters", VansSerializedValue::Object({
-        {"strength", VansSerializedValue::Float(.4f)}}));
-    SetSerializedObjectField(groupedRoot, "customTextures", VansSerializedValue::Object({{"detail", reference}}));
-    // The real Inspector sends a top-level group, including when a nested leaf
-    // scalar changes. Replaying that group must not refresh unrelated bindings.
-    for (const char* materialType : {"pbr", "tree"})
-    {
-        SetSerializedObjectField(groupedRoot, "materialType", VansSerializedValue::String(materialType));
-        const auto parameters = BuildRuntimeMaterialPreviewChange(path, groupedRoot, "/asset/parameters");
-        const auto customParameters = BuildRuntimeMaterialPreviewChange(path, groupedRoot, "/asset/customParameters");
-        const auto textures = BuildRuntimeMaterialPreviewChange(path, groupedRoot, "/asset/textures");
-        const auto customTextures = BuildRuntimeMaterialPreviewChange(path, groupedRoot, "/asset/customTextures");
-        const auto full = BuildRuntimeMaterialPreviewChange(path, groupedRoot);
-        const auto missing = BuildRuntimeMaterialPreviewChange(path, groupedRoot, "/asset/parameters/missing");
-        if (!Expect(parameters.textures.empty() && parameters.parameters.size() == ordinaryCount+leafDefaults.objectFields.size() &&
-            customParameters.textures.empty() && customParameters.parameters.size() == 1 &&
-            customParameters.parameters[0].parameterPath == "customParameters/strength" &&
-            textures.parameters.empty() && textures.textures.size() == 1 && textures.textures[0].slot == "basecolor" &&
-            customTextures.parameters.empty() && customTextures.textures.size() == 1 && customTextures.textures[0].slot == "detail" &&
-            full.parameters.size() == parameters.parameters.size()+customParameters.parameters.size() &&
-            full.textures.size() == textures.textures.size()+customTextures.textures.size() && missing.Empty(),
-            "Inspector material group preview escaped its edited group or lost full restoration")) return false;
-    }
-    auto customRoot=pbrRoot;
-    SetSerializedObjectField(customRoot,"materialType",VansSerializedValue::String("customshader"));
-    SetSerializedObjectField(customRoot,"parameters",VansSerializedValue::Object({{"leaf",VansSerializedValue::Array({
-        VansSerializedValue::Float(.2f),VansSerializedValue::Float(.4f),VansSerializedValue::Float(.6f)})}}));
-    const auto customLeaf=BuildRuntimeMaterialPreviewChange(path,customRoot,"/asset/parameters/leaf");
-    if(!Expect(customLeaf.parameters.size()==1 && customLeaf.parameters[0].parameterPath=="leaf" &&
-        std::get<Vans::EditorAPI::Vec3>(customLeaf.parameters[0].value).y==.4f,
-        "Native leaf preview policy intercepted an unrelated custom-shader parameter")) return false;
-    auto typeEdit = emptyDisplay;
-    SetSerializedObjectField(typeEdit, "materialType", VansSerializedValue::String("pbr"));
-    SetSerializedObjectField(typeEdit, "parameters", *FindObjectField(pbrRoot, "parameters"));
-    VansSerializedValue preparedTypeEdit;
-    if (!Expect(PrepareClothMaterialAuthoringEdit(catalog, typeEdit, preparedTypeEdit, error) &&
-        ReadSerializedStringField(preparedTypeEdit, "materialType") == "pbr" &&
-        FindObjectField(preparedTypeEdit, "textures")->objectFields.empty(),
-        "Cloth validation removed the existing material-type editing operation")) return false;
-    std::cout << "[ClothAuthoringPreview] seven-slot assignment/clear, undo/redo, parameter-only preview and explicit save/reload passed\n";
+    if (!Expect(tested == 7, "Not all Cloth fields were checked")) return false;
+    VansMaterialAuthoringAsset material;
+    if (!ReadMaterialAuthoringAsset(root, material, error)) return false;
+    SetSerializedObjectField(material.parameters,"alphaMode",VansSerializedValue::String("mask"));
+    if (!Expect(!ValidateMaterialEdit(catalog,material,*definition,error), "Masked cloth accepted missing map")) return false;
+    const auto lit = ForestTests::SurfaceDefinition("Lit");
+    std::string wetSource;
+    if (!VansFileStorage::ReadAllBytes(ForestTests::SurfaceSource("Lit"), wetSource, error)) return false;
+    const auto line = wetSource.find('\n');
+    wetSource.insert(line+1,"#pragma forest float Wetness 0.4 range(0,1) semantic(wetness)\n");
+    VansShaderAuthoringAsset wet;
+    if (!Expect(ParseShaderSource(wetSource, wet, error),error.c_str())) return false;
+    material.parameters = VansSerializedValue::Object({});
+    material.SetShader("30000000-0000-4000-8000-000000000003");
+    VansMaterialValues values;
+    const auto amount = [&]() { return ReadSerializedNumber(*FindObjectField(values.parameters, "Wetness")); };
+    if (!Expect(ResolveMaterialValues(wet,material,values,error) && std::abs(amount()-.4)<1e-6,"Wetness default")) return false;
+    material.parameters = VansSerializedValue::Object({{"Wetness", VansSerializedValue::Int(0)},
+        {"alphaTest",VansSerializedValue::Bool(false)}});
+    VansMaterialAuthoringAsset read;
+    if (!Expect(ReadMaterialAuthoringAsset(WriteMaterialAuthoringAssetRoot(material),read,error) &&
+        ResolveMaterialValues(wet,read,values,error) && amount()==0 &&
+        !ReadSerializedBoolField(values.parameters,"alphaTest",true),"Explicit zero/false lost")) return false;
+    auto session = VansMaterialValues{};
+    session.parameters = VansSerializedValue::Object({{"Wetness",VansSerializedValue::Float(.8)}});
+    if (!Expect(ResolveMaterialValues(wet,read,values,error,&session) && amount()==.8,"Session precedence")) return false;
+    session.parameters.objectFields.emplace_back("Bad",VansSerializedValue::Float(0));
+    if (!Expect(!ResolveMaterialValues(wet,read,values,error,&session) && amount()==.8,"Partial session edit")) return false;
+    session.parameters.objectFields.pop_back();
+    session.parameters.objectFields.front().second=VansSerializedValue::Float(1.2);
+    if (!Expect(!ResolveMaterialValues(wet,read,values,error,&session) && amount()==.8,"Out of range Wetness")) return false;
     return true;
 }
 
@@ -31565,7 +31469,8 @@ bool TestClothMaterialSourceContract(const fs::path& path)
     Vans::VansMaterialAuthoringAsset asset;
     std::string error;
     if (!Expect(Vans::VansMaterialAuthoringAssetStorage::Load(path, asset, error), error.c_str()) ||
-        !Expect(asset.materialType == "cloth", "Source asset must use the canonical Cloth type")) return false;
+        !Expect(asset.ShaderGuid().ToString() == Vans::VansBuiltInAssetCatalog::ClothShader,
+            "Source asset must reference the built-in Cloth Shader")) return false;
     Vans::VansMaterialAuthoringAsset roundTrip;
     const auto encoded = Vans::WriteMaterialAuthoringAssetRoot(asset);
     if (!Expect(Vans::ReadMaterialAuthoringAsset(encoded, roundTrip, error), error.c_str()) ||
@@ -31589,18 +31494,17 @@ bool TestSingleErrorSaveValidationContract()
             {"targetGain", .35}, {"attackSeconds", .1}, {"releaseSeconds", .75}, {"enabled", true}}}}});
     struct ValidationCase { VansAssetType type; VansSerializedValue root; const char* error; };
     const ValidationCase cases[] = {
-        {VansAssetType::Material, VansSerializedValue::Object({}), nullptr},
-        {VansAssetType::Shader, VansSerializedValue::Object({}), nullptr},
-        {VansAssetType::Material, VansSerializedValue::Null(), "Material asset root must be an object"},
-        {VansAssetType::Shader, VansSerializedValue::Array({}), "Shader asset root must be an object"},
+        {VansAssetType::Material, VansSerializedValue::Object({}), "Material requires schemaVersion 2"},
+        {VansAssetType::Shader, VansSerializedValue::Object({}), "Expected .vshader source text"},
+        {VansAssetType::Material, VansSerializedValue::Null(), "Material must be an object"},
+        {VansAssetType::Shader, VansSerializedValue::Array({}), "Expected .vshader source text"},
         {VansAssetType::Shader, VansSerializedValue::Object({
-            {"parameters", VansSerializedValue::String("preserved")}}), nullptr},
+            {"parameters", VansSerializedValue::String("preserved")}}), "Expected .vshader source text"},
         {VansAssetType::Material, VansSerializedValue::Object({
+            {"schemaVersion", VansSerializedValue::Int(2)},
             {"shader", VansSerializedValue::String("invalid")},
             {"textures", VansSerializedValue::String("invalid")}}),
-            "Material shader must be an object containing exactly one valid guid"},
-        {VansAssetType::Material, VansSerializedValue::Object({
-            {"textures", VansSerializedValue::Array({VansSerializedValue::Object({})})}}), ""},
+            "Material requires its own guid and exactly one shader {guid} reference"},
         {VansAssetType::AudioReverbPreset, reverb, nullptr},
         {VansAssetType::AudioBusSnapshot, snapshot, nullptr},
         {VansAssetType::AudioDuckingRules, ducking, nullptr},
@@ -31650,11 +31554,16 @@ bool TestSingleErrorSaveValidationContract()
     auto scene = VansSceneDocumentLoader::Load(scenePath);
     if (!Expect(bool(scene), "Save validation Scene fixture failed")) return false;
     const auto sceneFingerprint = VansSceneDocumentLoader::Fingerprint(scenePath);
-    const auto materialShader = VansSerializedValue::Object({{"name", VansSerializedValue::String("Saved asset")}});
+    VansMaterialAuthoringAsset material;
+    material.guid = "30000000-0000-4000-8000-000000000003";
+    material.SetShader(VansBuiltInAssetCatalog::LitShader);
+    const auto shader = VansSerializedValue::String(
+        "#pragma forest surface PBR\n#pragma forest float Wetness 0.4 range(0,1)\n"
+        "void Surface(in SurfaceInput i, inout SurfaceData s){s.roughness=1.0-Wetness;}\n");
     struct SaveCase { VansAssetType type; const char* filename; VansSerializedValue valid; const char* rootError; };
     const SaveCase saves[] = {
-        {VansAssetType::Material, "Save.mat", materialShader, "Material asset root must be an object"},
-        {VansAssetType::Shader, "Save.vshader", materialShader, "Shader asset root must be an object"},
+        {VansAssetType::Material, "Save.mat", WriteMaterialAuthoringAssetRoot(material), "Material must be an object"},
+        {VansAssetType::Shader, "Save.vshader", shader, "Expected .vshader source text"},
         {VansAssetType::AudioReverbPreset, "Save.vreverb", reverb, "Audio reverb preset asset root must be an object"},
         {VansAssetType::AudioBusSnapshot, "Save.vaudiosnapshot", snapshot, "Audio bus snapshot asset root must be an object"},
         {VansAssetType::AudioDuckingRules, "Save.vducking", ducking, "Audio ducking rules asset root must be an object"}
@@ -31667,7 +31576,7 @@ bool TestSingleErrorSaveValidationContract()
             {"guid", VansSerializedValue::String("30000000-0000-4000-8000-000000000003")},
             {"importer", VansSerializedValue::String(VansAssetDatabase::ImporterFor(type))},
             {"settings", VansSerializedValue::Object({})}});
-        const auto document = registry.CreateInMemory(path, VansSerializedValue::Object({}), meta, false, error);
+        const auto document = registry.CreateInMemory(path, fixture.valid, meta, false, error);
         if (!Expect(document && document->IsDirty(), error.c_str())) return false;
         if (!Expect(bool(VansAssetDocumentEditService::ReplaceRoot(document->sourceDocument, VansSerializedValue::Null())),
             "Invalid draft edit failed")) return false;
@@ -31880,11 +31789,12 @@ bool TestAuthoringCodecContract()
 	const Vans::VansSerializedValue materialRoot = Vans::VansSerializedValue::Object({
 		{ "guid", Vans::VansSerializedValue::String(
 			"20000000-0000-4000-8000-000000000001") },
-		{ "materialType", Vans::VansSerializedValue::String("pbr") },
+        { "schemaVersion", Vans::VansSerializedValue::Int(2) },
+        { "shader", Vans::VansSerializedValue::Object({{"guid", Vans::VansSerializedValue::String(Vans::VansBuiltInAssetCatalog::LitShader)}}) },
 		{ "parameters", Vans::CreatePbrMaterialAuthoringParameters(
 			1.0f, 1.0f, 1.0f, 0.0f, 0.5f, 1.0f) },
 		{ "textures", Vans::VansSerializedValue::Object({
-			{ "basecolor", Vans::VansSerializedValue::Object({
+            { "BaseMap", Vans::VansSerializedValue::Object({
 				{ "guid", Vans::VansSerializedValue::String(
 					"30000000-0000-4000-8000-000000000001") }
 			}) }
@@ -31899,7 +31809,7 @@ bool TestAuthoringCodecContract()
 		Vans::FindObjectField(invalidMaterial, "textures"))
 	{
 		Vans::SetSerializedObjectField(
-			*textures, "basecolor", Vans::VansSerializedValue::String("Albedo.png"));
+            *textures, "BaseMap", Vans::VansSerializedValue::String("Albedo.png"));
 	}
 	if (!Expect(!Vans::ReadMaterialAuthoringAsset(
 		invalidMaterial, materialAsset, error),
@@ -31907,57 +31817,27 @@ bool TestAuthoringCodecContract()
 		return false;
 
 	Vans::VansSerializedValue currentMaterialReferences = materialRoot;
-    // Native leaf authoring has one consumed path, shared by loading and Inspector preview.
-    Vans::VansTreeLeafMaterialParameters leafValues;
-    leafValues.alphaClip = .75f;
-    auto leafMaterial = materialRoot;
-    Vans::SetSerializedObjectField(leafMaterial, "materialType", Vans::VansSerializedValue::String("tree"));
-    auto* leafParameters = Vans::FindObjectField(leafMaterial, "parameters");
-    Vans::SetSerializedObjectField(*leafParameters, "leaf", Vans::WriteTreeLeafMaterialParameters(leafValues));
-    if (!Expect(Vans::ReadMaterialAuthoringAsset(leafMaterial, materialAsset, error),
-        "Canonical leaf authoring rejected")) return false;
-    auto leafRoundTrip = Vans::WriteMaterialAuthoringAssetRoot(materialAsset);
-    auto leafPreview = Vans::BuildRuntimeMaterialPreviewChange("Leaf.mat", leafRoundTrip, "/asset/parameters/leaf/alphaClip");
-    if (!Expect(leafPreview.parameters.size() == 1 && leafPreview.parameters[0].parameterPath == "leaf/alphaClip" &&
-        std::get<float>(leafPreview.parameters[0].value) == .75f,
-        "Leaf codec round trip did not reach the existing runtime preview")) return false;
-    const auto leafGroupPreview = Vans::BuildRuntimeMaterialPreviewChange("Leaf.mat", leafRoundTrip, "/asset/parameters");
-    const auto groupCutoff = std::find_if(leafGroupPreview.parameters.begin(), leafGroupPreview.parameters.end(),
-        [](const auto& edit) { return edit.parameterPath == "leaf/alphaClip"; });
-    if (!Expect(leafGroupPreview.textures.empty() && groupCutoff != leafGroupPreview.parameters.end() &&
-        std::get<float>(groupCutoff->value) == .75f,
-        "Inspector leaf group replay submitted textures or lost the edited cutoff")) return false;
-    auto ignoredLeafMaterial = materialRoot;
-    Vans::SetSerializedObjectField(ignoredLeafMaterial, "leaf", Vans::WriteTreeLeafMaterialParameters(leafValues));
-    if (!Expect(!Vans::ReadMaterialAuthoringAsset(ignoredLeafMaterial, materialAsset, error),
-        "Material codec silently accepted unconsumed root leaf parameters")) return false;
-    auto* leafBlock = Vans::FindObjectField(*leafParameters, "leaf");
-    Vans::SetSerializedObjectField(*leafBlock, "alphaClip", Vans::VansSerializedValue::String("invalid"));
-    if (!Expect(!Vans::ReadMaterialAuthoringAsset(leafMaterial, materialAsset, error),
-        "Invalid leaf cutoff escaped the authoring boundary")) return false;
-    Vans::SetSerializedObjectField(*leafParameters, "leaf", Vans::WriteTreeLeafMaterialParameters(leafValues));
-    leafBlock = Vans::FindObjectField(*leafParameters, "leaf");
-    Vans::SetSerializedObjectField(*leafBlock, "unused", Vans::VansSerializedValue::Float(1));
-    if (!Expect(!Vans::ReadMaterialAuthoringAsset(leafMaterial, materialAsset, error),
-        "Unknown leaf field escaped the shared domain policy")) return false;
-	const Vans::VansSerializedValue shaderReference = Vans::VansSerializedValue::Object({
-		{ "guid", Vans::VansSerializedValue::String(
-			"40000000-0000-4000-8000-000000000001") }
-	});
-	Vans::SetSerializedObjectField(currentMaterialReferences, "shader", shaderReference);
-	Vans::SetSerializedObjectField(
-		currentMaterialReferences,
-		"shaderPasses",
-		Vans::VansSerializedValue::Object({ { "gbuffer", shaderReference } }));
-	Vans::SetSerializedObjectField(
-		currentMaterialReferences,
-		"customTextures",
-		Vans::VansSerializedValue::Object({
-			{ "detail", Vans::VansSerializedValue::Object({
-				{ "guid", Vans::VansSerializedValue::String(
-					"30000000-0000-4000-8000-000000000002") }
-			}) }
-		}));
+    const auto lit = ForestTests::SurfaceDefinition("Lit");
+    Vans::VansMaterialValues values;
+    const auto resolves = [&](const Vans::VansSerializedValue& data)
+    {
+        return Vans::ReadMaterialAuthoringAsset(data, materialAsset, error) &&
+            Vans::ResolveMaterialValues(*lit, materialAsset, values, error);
+    };
+    auto leaf = materialRoot;
+    auto& parameters = *Vans::FindObjectField(leaf, "parameters");
+    Vans::SetSerializedObjectField(parameters, "leafAlphaClip", Vans::VansSerializedValue::Float(.75));
+    if (!Expect(resolves(leaf) && Vans::ReadSerializedNumber(*Vans::FindObjectField(values.parameters,
+        "leafAlphaClip")) == .75, "Leaf cutoff lost during typed projection")) return false;
+    Vans::SetSerializedObjectField(parameters, "leafAlphaClip", Vans::VansSerializedValue::String("invalid"));
+    if (!Expect(!resolves(leaf) && Vans::ReadSerializedNumber(*Vans::FindObjectField(values.parameters,
+        "leafAlphaClip")) == .75, "Invalid leaf edit changed active fields")) return false;
+    for (const auto* key : {"shaderPasses", "customTextures", "materialType", "leaf"})
+    {
+        auto obsolete = materialRoot;
+        Vans::SetSerializedObjectField(obsolete, key, Vans::VansSerializedValue::Object({}));
+        if (!Expect(!resolves(obsolete), "Obsolete material key accepted")) return false;
+    }
 	if (Vans::VansSerializedValue* parameters =
 		Vans::FindObjectField(currentMaterialReferences, "parameters"))
 	{
@@ -32710,7 +32590,7 @@ bool TestAssetObjectRepositoryContract()
 
 	TemporaryDirectory temporary;
 	const fs::path shaderArtifactDirectory = temporary.path / "ShaderArtifact";
-	const fs::path shaderAuthoringPath = shaderArtifactDirectory / "MemoryShader.vshader";
+    const fs::path shaderAuthoringPath = shaderArtifactDirectory / "MemoryShader.fsl";
 	fs::create_directories(shaderArtifactDirectory);
 	{
 		Vans::VansScopedIOContext fixtureWrite(
@@ -32719,7 +32599,7 @@ bool TestAssetObjectRepositoryContract()
 			true);
 		if (!Expect(Vans::VansFileStorage::WriteAtomicBytes(
 			shaderAuthoringPath,
-			"{\"schemaVersion\":1,\"name\":\"MemoryShader\"}",
+            Vans::VansShaderAuthoringAssetStorage::EncodeLayout(*ForestTests::SurfaceDefinition("Lit")),
 			error), error.c_str()))
 			return false;
 	}
@@ -32732,10 +32612,8 @@ bool TestAssetObjectRepositoryContract()
 	shaderRecord.guid = shaderGuid;
 	shaderRecord.type = Vans::VansAssetType::Shader;
 	shaderRecord.state = Vans::VansAssetState::CpuReady;
-	shaderRecord.sourcePath = shaderArtifactDirectory;
-	shaderRecord.authoringPath = shaderAuthoringPath;
-	shaderRecord.artifactPath = shaderArtifactDirectory;
-	shaderRecord.artifactFormat = Vans::VansAssetArtifactFormat::Source;
+    shaderRecord.artifactPath = shaderAuthoringPath;
+    shaderRecord.artifactFormat = Vans::VansAssetArtifactFormat::Cooked;
 	shaderRecord.sourceHash = 0x92b3650eu;
 	const Vans::VansAssetObjectBootstrapResult shaderBootstrap =
 		Vans::VansAssetObjectBootstrapper::Publish({ shaderRecord }, repository);
@@ -32743,7 +32621,8 @@ bool TestAssetObjectRepositoryContract()
 		repository.ResolveLatest<Vans::VansShaderAuthoringAsset>(shaderGuid);
 	return Expect(
 		static_cast<bool>(shaderBootstrap) && shaderObject &&
-		shaderObject->name == "MemoryShader",
+        shaderObject->surface == "PBR" && shaderObject->FindProgram(VansGraphics::VansPass::GBUFFER) &&
+        shaderObject->body.empty() && shaderObject->FindField("alphaTest"),
 		shaderBootstrap.errors.empty()
 			? "Packaged Shader bootstrap did not use its indexed authoring document"
 			: shaderBootstrap.errors.front().c_str());
@@ -33452,16 +33331,15 @@ bool TestSerializedDependencySchemaContract()
 	record.sourcePath = "MemoryMaterial.mat";
 	record.authoringPath = record.sourcePath;
 	const Vans::VansSerializedValue root = Vans::VansSerializedValue::Object({
-		{ "schemaVersion", Vans::VansSerializedValue::Int(1) },
+		{ "schemaVersion", Vans::VansSerializedValue::Int(2) },
 		{ "guid", Vans::VansSerializedValue::String(owner.ToString()) },
-		{ "materialType", Vans::VansSerializedValue::String("customShader") },
 		{ "importSource", Vans::VansSerializedValue::Object({
 			{ "model", Vans::VansSerializedValue::String(decoy.ToString()) },
 			{ "sourceMaterial", Vans::VansSerializedValue::String(decoy.ToString()) } }) },
 		{ "shader", Vans::VansSerializedValue::Object({
 			{ "guid", Vans::VansSerializedValue::String(shader.ToString()) } }) },
 		{ "textures", Vans::VansSerializedValue::Object({
-			{ "basecolor", Vans::VansSerializedValue::Object({
+			{ "BaseMap", Vans::VansSerializedValue::Object({
 				{ "guid", Vans::VansSerializedValue::String(texture.ToString()) } }) } }) },
 		{ "parameters", Vans::VansSerializedValue::Object({
 			{ "skinProfile", Vans::VansSerializedValue::Object({
@@ -33682,13 +33560,11 @@ bool TestGeneratedMaterialMemoryBoundaryContract()
 
 	VkDevice device = VK_NULL_HANDLE;
 	VansGraphics::VansRenderNode node(device, VansGraphics::OPAQUE_NODE);
-	VansGraphics::VansPBRMaterial material;
-	material.m_AssetName = "MemoryBoundary";
-	material.m_MaterialType = VansGraphics::VAN_PBR;
-	material.m_BasePBRParam.m_albedo = glm::vec3(0.2f, 0.4f, 0.6f);
-	material.m_BasePBRParam.m_metallic = 0.1f;
-	material.m_BasePBRParam.m_roughness = 0.7f;
-	material.m_BasePBRParam.m_ao = 1.0f;
+    VansGraphics::VansMaterial material;
+    ForestTests::InitSurface(material, "Lit");
+    material.m_AssetName = "MemoryBoundary";
+    Vans::VansAssetGuid::TryParse(Vans::VansBuiltInAssetCatalog::LitShader, material.m_Config.shaderGuid);
+    material.m_Config.values.parameters = Vans::CreatePbrMaterialAuthoringParameters(.2f,.4f,.6f,.1f,.7f,1.f);
 	node.SetMaterial(&material);
 	node.m_SubmeshIndex = 3u;
 
@@ -35702,11 +35578,14 @@ bool TestDescriptorLayoutSharingContract();
 bool TestShaderStageSharingContract();
 bool TestPathTracingCompilerContract();
 bool RunPathTracingConfigContractTests();
+void TestMaterialRayBindingsGpu(VansGraphics::VansVKDevice& device);
 void TestPathTracingSceneGpu(VansGraphics::VansVKDevice& device, bool glass, bool particlesOnly);
 void TestPathTracingProjectGpu(VansGraphics::VansVKDevice&, const char*, const char*, const char*);
 bool TestEditorHierarchyScaleContract();
 bool TestEditorTimelineScaleContract();
 bool TestEditorBrowserScaleContract(const char* projectPath);
+void TestSharedMaterialTimeline(VansGraphics::VansVKDevice& device, const char* project);
+bool TestMaterialInspectorContract(const char* projectPath);
 bool TestEditorInspectorScaleContract(const char* projectPath);
 bool TestEditorGraphScaleContract(const char* fixturePath);
 
@@ -35990,9 +35869,21 @@ bool RunTreeWindNeighborhoodContractTests()
 #include "Fixtures/LightGoesOnStreetOpening/button_probe.inl"
 bool RunForestUIGpuContract(const char* source,const char* output);
 
+bool RunMaterialShaderAssetChecks(const std::filesystem::path& assets);
+bool RunBuiltInSurfaceShaderCook(const std::filesystem::path& cache);
+
 int main(int argc, char** argv)
 {
     VansRuntime::InstallVansUIAuthoring();
+    if (argc == 3 && std::string(argv[1]) == "--material-inspector")
+        return TestMaterialInspectorContract(argv[2]) ? 0 : 1;
+    if (argc == 2 && std::string(argv[1]) == "--material-shader-contract")
+        return TestProjectMaterialDependencyClosure() && TestHairMaterialContract() && TestClothMaterialContract() &&
+            TestSceneDependencyPlanContract() && TestSingleErrorSaveValidationContract() ? 0 : 1;
+    if (argc == 3 && std::string(argv[1]) == "--material-shader-assets")
+        return RunMaterialShaderAssetChecks(std::filesystem::absolute(argv[2])) ? 0 : 1;
+    if (argc == 3 && std::string(argv[1]) == "--surface-shader-cook")
+        return RunBuiltInSurfaceShaderCook(std::filesystem::absolute(argv[2])) ? 0 : 1;
     if (argc == 4 && std::string(argv[1]) == "--ui-gpu")
         return RunForestUIGpuContract(argv[2],argv[3]) ? 0 : 211;
     if (argc == 3 && std::string(argv[1]) == "--ui-start-button")
@@ -36010,6 +35901,27 @@ int main(int argc, char** argv)
     { VANS_INIT_MAIN_THREAD();return RunTerrainInteractionContractTests()?0:1; }
 	if (argc == 2 && std::string(argv[1]) == "--render-texture-preview-gpu")
 		return RunRenderTexturePreviewGpuContractTests() ? 0 : 1;
+	if (argc == 3 && std::string(argv[1]) == "--surface-stamp-scripts")
+	{
+		const auto root = fs::absolute(argv[2]);
+		const auto previous = fs::current_path();
+		if (!fs::is_directory(root / "Scripts")) return 1;
+		fs::current_path(root);
+		for (const auto* file : {"Tools/Footprints/test_footprints.lua", "Tools/TireTracks/test_tire_tracks.lua"})
+		{
+			std::unique_ptr<lua_State, decltype(&lua_close)> state(luaL_newstate(), lua_close);
+			if (!state) return 1;
+			luaL_openlibs(state.get());
+			if (luaL_dofile(state.get(), file) != LUA_OK)
+			{
+				std::cerr << file << " failed " << lua_tostring(state.get(), -1) << '\n';
+				fs::current_path(previous);
+				return 1;
+			}
+		}
+		fs::current_path(previous);
+		return 0;
+	}
 	if ((argc == 2 || argc == 3) && std::string(argv[1]) == "--project-render-pass-gpu")
 		return RunProjectRenderPassGpuContractTests(argc == 3 ? argv[2] : "") ? 0 : 1;
 	if (argc == 2 && std::string(argv[1]) == "--project-render-pass-assets")
@@ -36173,6 +36085,15 @@ int main(int argc, char** argv)
 		return TestReflectionProbePlacementContract() ? 0 : 186;
 	if (argc == 3 && std::string(argv[1]) == "--probe-scene-defaults")
 		return TestProbeSceneDefaultsContract(argv[2]) ? 0 : 187;
+    if (argc == 3 && std::string(argv[1]) == "--material-coverage-gpu")
+        return TestMeshGeometryGpuContract(true, [&](auto& device) { VerifyMaterialCoverageGpu(device, argv[2]); },
+            640, VansGraphics::VansPresentationMode::Offscreen) ? 0 : 185;
+    if (argc == 3 && std::string(argv[1]) == "--shared-material-timeline")
+        return TestMeshGeometryGpuContract(true, [&](auto& device) { TestSharedMaterialTimeline(device, argv[2]); },
+            640, VansGraphics::VansPresentationMode::Offscreen) ? 0 : 185;
+    if (argc == 2 && std::string(argv[1]) == "--material-ray-bindings-gpu")
+        return TestMeshGeometryGpuContract(true, TestMaterialRayBindingsGpu,
+            320, VansGraphics::VansPresentationMode::Offscreen) ? 0 : 185;
     if (argc == 5 && std::string(argv[1]) == "--path-tracing-project-gpu")
         return TestMeshGeometryGpuContract(true, [&](auto& device) { TestPathTracingProjectGpu(device,argv[2],argv[3],argv[4]); },
             320, VansGraphics::VansPresentationMode::Offscreen) ? 0 : 185;
@@ -36273,7 +36194,7 @@ int main(int argc, char** argv)
 	if (argc == 2 && std::string(argv[1]) == "--package-manifest")
 		return TestPackageManifestRoundTrip() ? 0 : 1;
 	if (argc == 2 && std::string(argv[1]) == "--packaged-resource-plan")
-		return TestPackagedAudioResourcePlanRoundTrip() &&
+		return TestPackagedResourcePlanRoundTrip() &&
 			TestMediaComponentGuidProjection() &&
 			TestSceneProjectionStrictAdmission() ? 0 : 168;
 	if (argc == 2 && std::string(argv[1]) == "--animation-clip-memory-asset")
@@ -37077,7 +36998,7 @@ int main(int argc, char** argv)
         return 16;
     if (!TestIndexedAssetResolutionContract())
         return 17;
-    if (!TestPackagedAudioResourcePlanRoundTrip())
+    if (!TestPackagedResourcePlanRoundTrip())
         return 18;
     if (!TestAudioReverbZoneRuntimeProjection())
         return 19;

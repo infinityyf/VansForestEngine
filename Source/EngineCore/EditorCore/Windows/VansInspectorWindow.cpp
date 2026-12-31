@@ -1,3 +1,5 @@
+#include "../../AssetCore/VansBuiltInAssetCatalog.h"
+#include "../../AssetCore/VansSurfaceTemplate.h"
 #include "../VansEditorTheme.h"
 #include "../VansEditorWidgets.h"
 #include "../../EngineAPILayer/Public/IEngineEditorAPI.h"
@@ -278,9 +280,6 @@ const std::vector<const char*>* EnumOptions(const std::string& key,
     static const std::vector<const char*> colliderType{ "box", "sphere", "capsule", "mesh", "convex" };
     static const std::vector<const char*> renderType{ "opaque", "transparent", "decal" };
     static const std::vector<const char*> rayTracingMode{ "auto", "enabled", "disabled" };
-    static const std::vector<const char*> materialType{
-        "pbr", "pbr_emissive", "coat", "transparent", "pbr_transmission", "skin", "cloth", "hair",
-        "subsurface", "grass", "emissive", "decal", "tree", "customShader", "post_process", "deferred" };
     static const std::vector<const char*> colorSpace{ "sRGB", "linear" };
     static const std::vector<const char*> playMode{ "static", "streaming" };
     static const std::vector<const char*> attenuationMode{ "linear", "inverse", "exponential" };
@@ -311,7 +310,6 @@ const std::vector<const char*>* EnumOptions(const std::string& key,
     if (field == "collidertype") return &colliderType;
     if (field == "rendertype") return &renderType;
     if (field == "raytracingmode") return &rayTracingMode;
-    if (field == "materialtype") return &materialType;
     if (field == "colorspace") return &colorSpace;
     if (field == "playmode") return &playMode;
     if (field == "attenuationmode") return &attenuationMode;
@@ -827,30 +825,22 @@ bool SyncParticleShaderInputs(Vans::EditorAPI::IAssetAuthoringEditorAPI& api,
     using Value=Vans::VansSerializedValue;
     const auto schema=api.GetShaderAuthoringSchema(Vans::ReadSerializedStringField(shader,"forwardGuid"));
     if (!schema.available) { error=schema.message; return false; }
-    const auto source=nlohmann::ordered_json::parse(schema.parametersCanonicalJson,nullptr,false);
-    if (!source.is_object() || source.size()>4)
+    if (!schema.definition || !schema.definition->FindProgram("ParticleForward") ||
+        schema.definition->parameterWords > 16)
     {
-        error=u8"粒子着色器最多可声明四个参数槽。";
+        error=u8"粒子着色器需要 ParticleForward，参数不能超过四个 vec4。";
         return false;
     }
     auto fields=Value::Object({});
     const auto* old=Vans::FindObjectField(shader,"parameters");
-    for (auto entry=source.begin();entry!=source.end();++entry)
+    for (const auto& field : schema.definition->fields)
     {
-        if (!entry->is_object() || !entry->contains("value"))
-        {
-            error=entry.key()+u8" 缺少默认值";
-            return false;
-        }
-        auto value=Vans::DecodeSerializedValueJson(entry->at("value"));
-        if (value.kind==Value::Kind::Int) value=Value::Float(double(value.intValue));
-        for (auto& lane : value.arrayItems)
-            if (lane.kind==Value::Kind::Int) lane=Value::Float(double(lane.intValue));
+        if (field.IsTexture()) continue;
+        auto value = field.defaultValue;
         if (old && !reset)
-            if (const auto* existing=Vans::FindObjectField(*old,entry.key()))
-                if (value.kind==existing->kind && value.arrayItems.size()==existing->arrayItems.size())
-                    value=*existing;
-        Vans::SetSerializedObjectField(fields,entry.key(),std::move(value));
+            if (const auto* existing = Vans::FindObjectField(*old, field.key))
+                if (field.Validate(*existing, error)) value = *existing;
+        Vans::SetSerializedObjectField(fields,field.key,std::move(value));
     }
     error.clear();
     if (old && Vans::SerializedValuesEqual(*old,fields)) return false;
@@ -1432,7 +1422,9 @@ struct VansInspectorWindow::Impl
     std::string m_RenderPassParameterName;
     std::optional<Vans::VansAssetDocumentStateId> m_SourceSaveErrorState;
     std::optional<std::pair<Vans::VansAssetDocumentStateId, std::vector<Vans::VansAssetDocumentDiagnostic>>> m_ProfileValidation;
-    bool m_ClothMaterialDocument = false;
+    std::string m_ShaderDraft, m_ShaderDraftBase;
+    std::string m_PendingShader, m_PendingMaterial;
+    std::filesystem::path m_ShaderDraftPath;
     std::string m_Error;
     std::string m_PropertySearch;
     std::string m_AssetPropertySearch;
@@ -1862,47 +1854,6 @@ bool VansInspectorWindow::Impl::DrawSerializedValue(
                 ImGui::PopID(); return changed;
             }
         }
-    if (!readOnly && m_ClothMaterialDocument && pointer.rfind("/asset/parameters/", 0) == 0)
-    {
-        if(label=="gpuSkinning" && value.kind==Vans::VansSerializedValue::Kind::Bool)
-        {
-            if(!ImGui::CollapsingHeader("Advanced cloth rendering"))return false;
-            BeginProperty("GPU skin cache");
-            changed=ImGui::Checkbox("##value",&value.boolValue);
-            if(ImGui::IsItemHovered())ImGui::SetTooltip("Generate cloth vertices once on the GPU and reuse them in all render passes.");
-            ImGui::PopID();return changed;
-        }
-        float minimum = 0.0f, maximum = 0.0f;
-        if (Vans::GetClothMaterialScalarRange(label, minimum, maximum))
-        {
-            BeginProperty(label);
-            float number = static_cast<float>(Vans::ReadSerializedNumber(value));
-            changed = ImGui::SliderFloat("##value", &number, minimum, maximum, "%.3f");
-            if (changed) value = Vans::VansSerializedValue::Float(number);
-            ImGui::PopID();
-            return changed;
-        }
-        if (label == "alphaMode" && value.kind == Vans::VansSerializedValue::Kind::String)
-        {
-            BeginProperty(label);
-            int selection = value.stringValue == "mask" ? 1 : 0;
-            const char* choices[]{"opaque", "mask"};
-            changed = ImGui::Combo("##value", &selection, choices, 2);
-            if (changed) value = Vans::VansSerializedValue::String(choices[selection]);
-            ImGui::PopID();
-            return changed;
-        }
-        if (label == "diffuseTransmittance" && IsSerializedNumericVector(value, 3, 3))
-        {
-            BeginProperty(label);
-            float color[3];
-            for (size_t i = 0; i < 3; ++i) color[i] = static_cast<float>(Vans::ReadSerializedNumber(value.arrayItems[i]));
-            changed = ImGui::ColorEdit3("##value", color);
-            if (changed) for (size_t i = 0; i < 3; ++i) value.arrayItems[i] = Vans::VansSerializedValue::Float(color[i]);
-            ImGui::PopID();
-            return changed;
-        }
-    }
     Vans::EditorPropertyDescriptor propertyDescriptor = renderPass
         ? Vans::EditorPropertyDescriptor{}
         : Vans::VansEditorPropertyDescriptorRegistry::Resolve(componentType, parentKey, label);
@@ -4146,6 +4097,221 @@ void VansInspectorWindow::Impl::DrawAsset(Vans::EditorAPI::IEngineEditorAPI& api
         }
         Vans::VansSerializedValue displayRootValue =
             m_AssetDocuments->sourceDocument.SerializedRootSnapshot();
+        auto& document = m_AssetDocuments->sourceDocument;
+        if (selectedType == Vans::VansAssetType::Shader)
+        {
+            if (m_ShaderDraftPath != selected || m_ShaderDraftBase != displayRootValue.stringValue)
+            {
+                m_ShaderDraftPath = selected;
+                m_ShaderDraft = m_ShaderDraftBase = displayRootValue.stringValue;
+            }
+            ImGui::TextDisabled("GLSL");
+            ImGui::InputTextMultiline("##ShaderSource", &m_ShaderDraft, ImVec2(-1.0f, 360.0f),
+                ImGuiInputTextFlags_AllowTabInput);
+            if (ImGui::IsItemDeactivatedAfterEdit() && m_ShaderDraft != displayRootValue.stringValue)
+            {
+                Vans::VansShaderAuthoringAsset parsed;
+                // 无效草稿仍进入文档历史。保存和运行预览各自校验，失败不替换已发布程序。
+                const auto edit = Vans::VansAssetDocumentEditService::ReplaceRoot(document,
+                    Vans::VansSerializedValue::String(m_ShaderDraft), document.CurrentStateId());
+                if (edit) Vans::ParseShaderSource(m_ShaderDraft, parsed, m_Error);
+                else m_Error = edit.message;
+            }
+            hasMatchingProperty = true;
+        }
+        if (selectedType == Vans::VansAssetType::Material)
+        {
+            using Field = Vans::VansShaderFieldType;
+            using Asset = Vans::EditorAPI::AssetType;
+            using Value = Vans::VansSerializedValue;
+            Vans::VansMaterialAuthoringAsset material;
+            std::string reason;
+            if (Vans::ReadMaterialAuthoringAsset(displayRootValue, material, reason))
+            {
+                const auto snapshot = api.GetShaderAuthoringSchema(material.ShaderGuid().ToString());
+                const auto commit = [&](const auto& definition) {
+                    if (!Vans::ValidateMaterialEdit(api, material, definition, m_Error)) return;
+                    const auto result = Vans::VansAssetDocumentEditService::ReplaceRoot(document,
+                        Vans::WriteMaterialAuthoringAssetRoot(material), document.CurrentStateId(),
+                        Vans::PrepareMaterialAssetPreview(api));
+                    m_Error = result.message;
+                };
+                const auto reference = [&](const std::string& label, Value& value, const std::string& path, Asset type) {
+                    return DrawSerializedAssetReference(&api, label, value, path,
+                        Vans::VansEditorPropertyDescriptorRegistry::ProjectAssetReferenceSlot(type), m_AssetReferenceSearch);
+                };
+                auto shader = material.shader;
+                bool select = reference("Shader", shader, "/asset/shader", Asset::Shader);
+                if (ImGui::BeginCombo(u8"内置表面", snapshot.definition ? snapshot.definition->surface.c_str() : ""))
+                {
+                    for (const auto& entry : Vans::VansBuiltInAssetCatalog::Entries())
+                    {
+                        if (entry.type != Vans::VansAssetType::Shader) continue;
+                        const auto name = std::filesystem::path(entry.sourcePath).stem().u8string();
+                        if (ImGui::Selectable(name.c_str(), material.ShaderGuid().ToString() == entry.guid))
+                        {
+                            shader = Value::Object({{"guid", Value::String(entry.guid)}});
+                            select = true;
+                        }
+                    }
+                    ImGui::EndCombo();
+                }
+                if (m_PendingMaterial != material.guid) m_PendingShader.clear();
+                if (select)
+                {
+                    m_PendingShader = Vans::ReadSerializedStringField(shader, "guid");
+                    m_PendingMaterial = material.guid;
+                }
+                if (!m_PendingShader.empty())
+                {
+                    const auto target = api.GetShaderAuthoringSchema(m_PendingShader);
+                    if (snapshot.definition && target.definition)
+                    {
+                        const auto dropped = Vans::ChangeMaterialShader(material, *snapshot.definition,
+                            m_PendingShader, *target.definition);
+                        if (!dropped.empty())
+                        {
+                            ImGui::TextWrapped(u8"切换到 %s 将移除以下覆盖值", m_PendingShader.c_str());
+                            for (const auto& key : dropped) ImGui::BulletText("%s", key.c_str());
+                        }
+                        if (dropped.empty() || ImGui::Button(u8"移除并切换"))
+                        {
+                            commit(*target.definition);
+                            m_PendingShader.clear();
+                        }
+                        else
+                        {
+                            ImGui::SameLine();
+                            if (ImGui::Button(u8"取消切换")) m_PendingShader.clear();
+                        }
+                    }
+                    else
+                    {
+                        m_Error = snapshot.definition ? target.message : snapshot.message;
+                        m_PendingShader.clear();
+                    }
+                }
+                else if (!snapshot.definition) m_Error = snapshot.message;
+                else
+                {
+                    const auto& definition = *snapshot.definition;
+                    if ((definition.surface == "Skin" || definition.surface == "Cloth" || definition.surface == "Subsurface") &&
+                        ImGui::TreeNode(u8"普通受光目标预览"))
+                    {
+                        auto target = definition;
+                        if (Vans::CompileOrdinaryLighting(target, reason))
+                        {
+                            ImGui::TextWrapped(u8"关闭专用受光模型时，以下字段不参与渲染。源材质保留这些值。");
+                            for (const auto& field : target.inactiveFields)
+                                ImGui::BulletText("%s", field.key.c_str());
+                        }
+                        else ImGui::TextWrapped("%s", reason.c_str());
+                        ImGui::TreePop();
+                    }
+                    if (definition.surface == "Cloth" && ImGui::BeginCombo("Fabric preset", "Choose optical parameters"))
+                    {
+                        for (const auto& preset : Vans::GetClothMaterialPresets())
+                            if (ImGui::Selectable(preset.name))
+                            {
+                                const auto optics = Vans::WriteClothMaterialParameters(preset.parameters);
+                                for (const auto* key : {"roughness","specularWeight","sheenColor","sheenWeight",
+                                    "sheenRoughness","anisotropy","diffuseTransmittance"})
+                                    Vans::SetSerializedObjectField(material.parameters,key,*Vans::FindObjectField(optics,key));
+                                commit(definition);
+                            }
+                        ImGui::EndCombo();
+                    }
+                    std::string lastGroup;
+                    for (const auto& field : definition.fields)
+                    {
+                        if (!MatchesPropertyLabel(field.key,propertyQuery) && !MatchesPropertyLabel(field.label,propertyQuery))
+                            continue;
+                        if (field.group != lastGroup && !(lastGroup = field.group).empty())
+                            ImGui::SeparatorText(lastGroup.c_str());
+                        auto& values = field.IsTexture() ? material.textures : material.parameters;
+                        const auto* stored = Vans::FindObjectField(values, field.key);
+                        auto value = stored ? *stored : field.defaultValue;
+                        ImGui::PushID(field.key.c_str());
+                        const bool reset = stored && ImGui::SmallButton(u8"还原");
+                        if (!stored) ImGui::TextDisabled(u8"继承");
+                        ImGui::SameLine();
+                        bool changed = false;
+                        if (field.IsTexture() || field.type == Field::SkinProfile)
+                        {
+                            const auto blank = Value::Object({{"guid",Value::String("")}});
+                            if (value.IsNull()) value = field.arraySize ?
+                                Value::Array(std::vector<Value>(field.arraySize,blank)) : blank;
+                            for (unsigned i = 0; i < std::max(1u,field.arraySize); ++i)
+                            {
+                                const auto suffix = field.arraySize ? "/" + std::to_string(i) : "";
+                                auto& item = field.arraySize ? value.arrayItems.at(i) : value;
+                                changed |= reference(field.label + suffix, item,
+                                    (field.IsTexture() ? "/asset/textures/" : "/asset/parameters/") + field.key + suffix,
+                                    field.IsTexture() ? Asset::Texture : Asset::SkinProfile);
+                            }
+                            if (changed && !field.arraySize && Vans::ReadSerializedStringField(value,"guid").empty())
+                                value = Value::Null();
+                        }
+                        else if (field.type == Field::Bool)
+                            changed = ImGui::Checkbox(field.label.c_str(), &value.boolValue);
+                        else if (field.type == Field::Enum)
+                        {
+                            if (ImGui::BeginCombo(field.label.c_str(), value.stringValue.c_str()))
+                            {
+                                for (const auto& option : field.choices)
+                                    if (ImGui::Selectable(option.c_str(),option == value.stringValue))
+                                    { value = Value::String(option); changed = true; }
+                                ImGui::EndCombo();
+                            }
+                        }
+                        else if (field.type == Field::Int)
+                        {
+                            int number = static_cast<int>(value.intValue);
+                            changed = field.minimum && field.maximum ?
+                                ImGui::SliderInt(field.label.c_str(),&number,int(*field.minimum),int(*field.maximum)) :
+                                ImGui::InputInt(field.label.c_str(),&number);
+                            if (changed) value = Value::Int(number);
+                        }
+                        else
+                        {
+                            float v[4]{};
+                            for (unsigned i = 0; i < field.width; ++i)
+                                v[i] = static_cast<float>(Vans::ReadSerializedNumber(field.width == 1 ? value : value.arrayItems.at(i)));
+                            if (field.type == Field::Color || field.type == Field::HDRColor)
+                            {
+                                const auto flags = field.type == Field::Color ? ImGuiColorEditFlags_None : ImGuiColorEditFlags_HDR;
+                                changed = field.width == 3 ? ImGui::ColorEdit3(field.label.c_str(),v,flags) :
+                                    ImGui::ColorEdit4(field.label.c_str(),v,flags);
+                            }
+                            else if (field.minimum && field.maximum)
+                            {
+                                const float lo = static_cast<float>(*field.minimum), hi = static_cast<float>(*field.maximum);
+                                changed = ImGui::SliderScalarN(field.label.c_str(), ImGuiDataType_Float, v, field.width, &lo, &hi);
+                            }
+                            else changed = ImGui::DragScalarN(field.label.c_str(),ImGuiDataType_Float,v,field.width,0.01f);
+                            if (changed)
+                                for (unsigned i = 0; i < field.width; ++i)
+                                    (field.width == 1 ? value : value.arrayItems.at(i)) = Value::Float(v[i]);
+                        }
+                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("%s  (line %u)",field.key.c_str(),field.line);
+                        ImGui::PopID();
+                        if (!changed && !reset) continue;
+                        if (reset || value.IsNull()) Vans::EraseSerializedObjectField(values,field.key);
+                        else
+                        {
+                            if (field.key == "skinProfile") Vans::EraseSerializedObjectField(values, "skinProfilePreset");
+                            if (field.key == "skinProfilePreset") Vans::EraseSerializedObjectField(values, "skinProfile");
+                            Vans::SetSerializedObjectField(values, field.key, std::move(value));
+                        }
+                        commit(definition);
+                        break;
+                    }
+                }
+            }
+            else m_Error = reason;
+            hasMatchingProperty = true;
+            displayRootValue = Value::Object({});
+        }
         if (!profileType.empty())
             DrawProfileValidation(api, selectedType, displayRootValue);
         if (displayRootValue.kind != Vans::VansSerializedValue::Kind::Object)
@@ -4239,10 +4405,6 @@ void VansInspectorWindow::Impl::DrawAsset(Vans::EditorAPI::IEngineEditorAPI& api
             VansEditorWindow::OpenConsoleWithFilter(
                 programName.empty() ? selected.filename().u8string() : std::move(programName));
         }
-        if (selectedType == Vans::VansAssetType::Material)
-            Vans::MergeMaterialAuthoringSchema(api, displayRootValue);
-        m_ClothMaterialDocument = selectedType == Vans::VansAssetType::Material &&
-            Vans::ReadSerializedStringField(displayRootValue, "materialType") == "cloth";
         if (selectedType == Vans::VansAssetType::Particle)
         {
             MergeParticleAuthoringSchema(displayRootValue, m_ParticleSchema);
@@ -4284,8 +4446,7 @@ void VansInspectorWindow::Impl::DrawAsset(Vans::EditorAPI::IEngineEditorAPI& api
                 std::any_of(value.objectFields.begin(), value.objectFields.end(),
                     [&](const auto& entry) { return Lower(entry.first).find(propertyQuery) != std::string::npos; });
         };
-        const bool showFabricPreset = m_ClothMaterialDocument && MatchesPropertyLabel("Fabric preset", propertyQuery);
-        if (propertyQuery.empty() || showFabricPreset ||
+        if (propertyQuery.empty() ||
             std::any_of(displayRootValue.objectFields.begin(), displayRootValue.objectFields.end(),
                 [&](const auto& field)
                 {
@@ -4296,55 +4457,6 @@ void VansInspectorWindow::Impl::DrawAsset(Vans::EditorAPI::IEngineEditorAPI& api
         {
             ImGui::SeparatorText(u8"资源属性");
             hasMatchingProperty = true;
-        }
-        if (showFabricPreset && ImGui::BeginCombo("Fabric preset", "Choose optical parameters"))
-        {
-            for (const auto& preset : Vans::GetClothMaterialPresets())
-            {
-                if (!ImGui::Selectable(preset.name)) continue;
-                const auto* parameters = Vans::FindObjectField(displayRootValue, "parameters");
-                Vans::VansClothMaterialParameters current;
-                std::string error;
-                if (!parameters || !Vans::ReadClothMaterialParameters(*parameters, current, error))
-                {
-                    VANS_LOG_ERROR("[Inspector] Invalid Cloth parameters: " << error);
-                    continue;
-                }
-                auto replacement = preset.parameters;
-                replacement.albedo = current.albedo;
-                replacement.ao = current.ao;
-                replacement.fiberRotationRadians = current.fiberRotationRadians;
-                replacement.alphaMode = current.alphaMode;
-                replacement.alphaCutoff = current.alphaCutoff;
-                replacement.doubleSided = current.doubleSided;
-                replacement.gpuSkinning = current.gpuSkinning;
-                const auto encoded = Vans::WriteClothMaterialParameters(replacement);
-                auto candidate = displayRootValue;
-                Vans::SetSerializedObjectField(candidate, "parameters", encoded);
-                Vans::VansSerializedValue sourceRoot;
-                if (!Vans::PrepareClothMaterialAuthoringEdit(api, candidate, sourceRoot, error))
-                {
-                    m_Error = error;
-                    VANS_LOG_ERROR("[Inspector] " << error);
-                    continue;
-                }
-                const auto result = Vans::VansAssetDocumentEditService::Set(
-                    m_AssetDocuments->sourceDocument,
-                    Vans::MakeInspectorDocumentPropertyPath("/asset/parameters"), encoded);
-                if (result)
-                {
-                    m_Error.clear();
-                    Vans::SetSerializedObjectField(displayRootValue, "parameters", encoded);
-                    sceneInteractionAPI.ApplyRuntimeMaterialPreviewChange(Vans::BuildRuntimeMaterialPreviewChange(
-                        selected, m_AssetDocuments->sourceDocument.SerializedRootSnapshot(), "/asset/parameters"));
-                }
-                else
-                {
-                    m_Error = result.message;
-                    VANS_LOG_ERROR("[Inspector] " << result.message);
-                }
-            }
-            ImGui::EndCombo();
         }
         for (auto& [propertyKey, propertyValue] : displayRootValue.objectFields)
         {
@@ -4407,23 +4519,7 @@ void VansInspectorWindow::Impl::DrawAsset(Vans::EditorAPI::IEngineEditorAPI& api
                             Vans::EraseSerializedObjectField(editedProperty, name);
                     }
                 }
-                if (m_ClothMaterialDocument)
-                {
-                    Vans::VansSerializedValue candidateRoot;
-                    std::string error;
-                    if (!Vans::PrepareClothMaterialAuthoringEdit(api, displayRootValue, candidateRoot, error))
-                    {
-                        m_Error = error;
-                        VANS_LOG_ERROR("[Inspector] " << error);
-                        m_PendingObjectReferenceEdit.reset();
-                        break;
-                    }
-                    if (const auto* property = Vans::FindObjectField(candidateRoot, propertyKey))
-                        editedProperty = *property;
-                }
-                const auto prepare = selectedType == Vans::VansAssetType::Material
-                    ? Vans::PrepareMaterialAssetPreview(static_cast<Vans::EditorAPI::IRenderEditorAPI&>(api))
-                    : Vans::VansPrepareAssetDocumentEdit{};
+                const Vans::VansPrepareAssetDocumentEdit prepare{};
                 Vans::AssetDocumentEditResult result;
                 if (selectedType==Vans::VansAssetType::Particle && propertyKey=="emitters" &&
                     !m_PendingObjectReferenceEdit && Vans::FindObjectField(displayRootValue,"graph"))
@@ -4481,14 +4577,6 @@ void VansInspectorWindow::Impl::DrawAsset(Vans::EditorAPI::IEngineEditorAPI& api
                 m_Error = result.message;
                 if (!result)
                     VANS_LOG_ERROR("[Inspector] " << result.message);
-                if (result && !result.preparing)
-                {
-                    sceneInteractionAPI.ApplyRuntimeMaterialPreviewChange(
-                        Vans::BuildRuntimeMaterialPreviewChange(
-                            selected,
-                            m_AssetDocuments->sourceDocument.SerializedRootSnapshot(),
-                            propertyPointer));
-                }
                 break;
             }
         }

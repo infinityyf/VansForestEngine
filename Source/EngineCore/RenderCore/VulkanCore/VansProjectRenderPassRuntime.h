@@ -57,6 +57,15 @@ public:
     const std::vector<VansSubmitResourceAccess>& RecordedResources() const;
     bool HasRecordedWork() const { return !m_RecordedPasses.empty(); }
     VansProjectRenderPassRuntimeSnapshot CaptureSnapshot() const;
+    struct ReadableOutput
+    {
+        std::shared_ptr<void> owner;
+        std::uint64_t generation = 0;
+        VkImage image = VK_NULL_HANDLE;
+        VkFormat format = VK_FORMAT_UNDEFINED;
+        VkExtent2D extent{};
+    };
+    ReadableOutput AcquireReadableOutput(const std::string& key) const;
     VansVKImage* ResolveTarget(const std::string& key, std::uint64_t generation, std::uint32_t frameSlot, bool requireInitialized = true);
     enum class OutputBindingResult { Invalid, Unchanged, Written };
     void ResetOutputBindings();

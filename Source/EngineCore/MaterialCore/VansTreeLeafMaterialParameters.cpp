@@ -15,11 +15,11 @@ struct ScalarField
     float minimum, maximum;
 };
 constexpr ScalarField fields[] = {
-    {"transmission", &VansTreeLeafMaterialParameters::transmission, 0.0f, 1.0f},
-    {"wrap", &VansTreeLeafMaterialParameters::wrap, 0.0f, 0.9f},
-    {"scatterRoughness", &VansTreeLeafMaterialParameters::scatterRoughness, 0.05f, 1.0f},
-    {"specularScale", &VansTreeLeafMaterialParameters::specularScale, 0.0f, std::numeric_limits<float>::max()},
-    {"alphaClip", &VansTreeLeafMaterialParameters::alphaClip, 0.0f, 1.0f}
+    {"leafTransmission", &VansTreeLeafMaterialParameters::transmission, 0.0f, 1.0f},
+    {"leafWrap", &VansTreeLeafMaterialParameters::wrap, 0.0f, 0.9f},
+    {"leafScatterRoughness", &VansTreeLeafMaterialParameters::scatterRoughness, 0.05f, 1.0f},
+    {"leafSpecularScale", &VansTreeLeafMaterialParameters::specularScale, 0.0f, std::numeric_limits<float>::max()},
+    {"leafAlphaClip", &VansTreeLeafMaterialParameters::alphaClip, 0.0f, 1.0f}
 };
 
 bool ReadScalar(const VansSerializedValue& input, float& output)
@@ -38,7 +38,7 @@ bool ApplyTreeLeafMaterialParameter(VansTreeLeafMaterialParameters& value, const
     const VansSerializedValue& input, std::string& error)
 {
     error.clear();
-    if (name == "subsurfaceColor")
+    if (name == "leafSubsurfaceColor")
     {
         std::array<float, 3> color{};
         if (input.kind == VansSerializedValue::Kind::Array && input.arrayItems.size() == color.size())
@@ -77,7 +77,7 @@ bool ReadTreeLeafMaterialParameters(const VansSerializedValue& input,
     { error = "Tree leaf parameters must be an object"; return false; }
     VansTreeLeafMaterialParameters candidate;
     for (const auto& [name, value] : input.objectFields)
-        if (!ApplyTreeLeafMaterialParameter(candidate, name, value, error)) return false;
+        if (name.rfind("leaf", 0) == 0 && !ApplyTreeLeafMaterialParameter(candidate, name, value, error)) return false;
     result = candidate;
     error.clear();
     return true;
@@ -85,7 +85,7 @@ bool ReadTreeLeafMaterialParameters(const VansSerializedValue& input,
 
 VansSerializedValue WriteTreeLeafMaterialParameters(const VansTreeLeafMaterialParameters& value)
 {
-    auto result = VansSerializedValue::Object({{"subsurfaceColor", VansSerializedValue::Array({
+    auto result = VansSerializedValue::Object({{"leafSubsurfaceColor", VansSerializedValue::Array({
         VansSerializedValue::Float(value.subsurfaceColor[0]),
         VansSerializedValue::Float(value.subsurfaceColor[1]),
         VansSerializedValue::Float(value.subsurfaceColor[2])})}});

@@ -259,7 +259,7 @@ std::shared_ptr<const VansParticleRenderAsset> VansScene::PrepareParticleRenderA
                     .ResolveLatest<Vans::VansShaderAuthoringAsset>(guid);
                 auto slots=std::make_shared<VansParticleShaderSlots>();
                 std::string error;
-                if (declaration && program.Pack(declaration->parameters,*slots,error))
+                if (declaration && program.Pack(*declaration,*slots,error))
                     textures.projectParameters=std::move(slots);
                 else VANS_LOG_ERROR("[Particle] " << emitter->m_Name << " output " << output.m_NodeId
                     << " shader " << program.forwardGuid << " " << (declaration ? error : "missing declaration"));

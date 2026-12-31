@@ -185,9 +185,15 @@ namespace VansGraphics
             const auto* common = dynamic_cast<const VansCommonRenderNode*>(node);
             if (!common || !common->m_SupportShadow) continue;
             const auto* shader = node->m_Material->GetPassShader(VansPass::SHADOW);
-            if (!shader || (shader->m_AssetName != "Shadow" && shader->m_AssetName != "ShadowAlphaTest")) continue;
-            const auto* material = dynamic_cast<const VansPBRMaterial*>(node->m_Material);
-            const int alphaMaterial = material && material->m_AlphaTestEnabled ? int(material->m_MaterialIndex) : -1;
+            const auto& definition = node->m_Material->m_Config.definition;
+            if (!shader) continue;
+            if (!definition || !definition->standardCoverage)
+            {
+                VANS_LOG_ERROR("[ProbeCapture] Unsupported shadow coverage on " << node->m_NodeName);
+                return false;
+            }
+            const auto* material = (node->m_Material ? node->m_Material->m_Lit.get() : nullptr);
+            const int alphaMaterial = material && material->m_AlphaTestEnabled ? int(material->owner.GetGlobalMaterialIndex()) : -1;
             const auto& model = node->m_ModelData.ModelMatrix;
             const auto bounds = MakeRenderBoundsFromLocalAABB(node->m_Mesh->GetLocalBoundsMin(),
                 node->m_Mesh->GetLocalBoundsMax(), model);

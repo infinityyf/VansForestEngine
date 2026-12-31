@@ -20,14 +20,10 @@
 #include <unordered_map>
 #include <vector>
 
+namespace Vans { struct VansShaderAuthoringAsset; }
+
 namespace VansGraphics
 {
-    enum class VansManagedShaderKind
-    {
-        Graphics,
-        Compute,
-        RayTracing
-    };
 
     enum class VansShaderStatus
     {
@@ -52,7 +48,7 @@ namespace VansGraphics
         bool enableAdditiveBlend = false;
         uint32_t additiveBlendAttachmentMask = 0;
         bool enablePremultipliedAlphaBlend = false;
-        VansManagedShaderKind kind = VansManagedShaderKind::Graphics;
+        Vans::VansShaderProgramKind kind = Vans::VansShaderProgramKind::Graphics;
         std::map<VkShaderStageFlagBits, std::string> explicitStageFiles;
         std::vector<std::string> materialPasses;
         VkPolygonMode polygonMode = VK_POLYGON_MODE_FILL;
@@ -63,7 +59,10 @@ namespace VansGraphics
         // 项目资产身份；内建程序注册可以为空，不能借同名记录替代项目 GUID。
         std::string assetGuid;
         std::vector<std::string> colorAttachmentBlends;
+        std::string usage;
         VkColorComponentFlags colorWriteMask = 0xf;
+        std::shared_ptr<const Vans::VansShaderAuthoringAsset> definition;
+        std::filesystem::path definitionPath;
     };
 
     VansShaderEntry MakeGraphicsShaderEntry(const std::string& shaderName, VansShaderEntry entry);
@@ -93,6 +92,8 @@ namespace VansGraphics
     public:
         static VansShaderManager& Get();
 
+        void SetTarget(VansShaderTargetCapabilities target) { m_Target = target; }
+        const VansShaderTargetCapabilities& Target() const { return m_Target; }
         void RegisterShader(VansShaderEntry entry);
         void RegisterGraphicsShader(const std::string& shaderName, VansShaderEntry entry);
         void RegisterComputeShader(const std::string& shaderName, const std::string& relativePath, int pushConstantSize = 0);
@@ -104,11 +105,12 @@ namespace VansGraphics
         void RegisterRayTracingShader(const std::string& shaderName, const std::string& relativePath, int pushConstantSize = 0);
 
         const VansShaderEntry* FindShaderEntry(const std::string& shaderName) const;
-        const VansShaderEntry* FindProjectShaderEntryByAsset(const std::string& assetGuid) const;
+        const VansShaderEntry* FindProjectShaderEntry(const std::string& assetGuid, const std::string& usage) const;
         VansShader* FindShader(const std::string& shaderName) const;
         VansGraphicsShader* FindGraphicsShader(const std::string& shaderName) const;
         bool MatchesRegisteredVertexProgram(const VansShader& shader,
             std::initializer_list<const char*> referenceNames) const;
+        const VansShaderEntry* FindKernel(const std::string& guid, const std::string& usage) const;
         VansComputeShader* FindComputeShader(const std::string& shaderName) const;
         VansRayTracingShader* FindRayTracingShader(const std::string& shaderName) const;
         // Private instances are owned by their caller and never publish a registry record.
@@ -125,10 +127,7 @@ namespace VansGraphics
         bool PrepareProjectShaderReplacements(const std::vector<VansShaderEntry>& programs, VkDevice& device,
             std::vector<VansPreparedProjectShaderReplacement>& replacements, std::string& error);
         void CommitProjectShaderReplacementsAtIdle(std::vector<VansPreparedProjectShaderReplacement>& replacements);
-		bool ApplyCompiledShaderCandidate(
-			const std::string& shaderName,
-			const std::map<VkShaderStageFlagBits, std::vector<std::uint32_t>>& stageSpirv,
-			std::string& error);
+        bool ApplyCompiledShaders(const VansShaderUpdate& update, std::string& error);
 
         void ForEachShader(const std::function<void(const VansShaderRecord&)>& fn) const;
         // 注册/源元数据的变更事实；纯 SPIR-V 替换不会改变源依赖关系。
@@ -145,6 +144,7 @@ namespace VansGraphics
 
     private:
         VansShaderManager() = default;
+        VansShaderTargetCapabilities m_Target{};
 
         bool LoadShaderRecord(VansShaderRecord& record, const std::string& pathPrefix,
             const std::filesystem::path& defaultArtifactRoot, VkDevice& device,

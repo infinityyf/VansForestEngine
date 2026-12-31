@@ -69,68 +69,35 @@ namespace VansGraphics
 		m_TextureStreamingIO = std::move(io);
 	}
 
-	bool VansVKDevice::SubmitShaderCandidate(IVansRenderThreadTransactionExecutor& executor,
-		std::string programId, std::vector<Vans::VansCompiledShaderStage> stages, std::string& error)
-	{
-		if (programId.empty() || stages.empty())
-		{
-			error = "shader candidate is missing program id or stages";
-			return false;
-		}
+    bool VansVKDevice::SubmitShaderUpdate(IVansRenderThreadTransactionExecutor& executor,
+        VansShaderUpdate update, std::string& error)
+    {
+        struct ShaderApplyTransaction final : IVansRenderThreadTransaction
+        {
+            ShaderApplyTransaction(VansShaderUpdate candidates, std::string& applyError)
+                : shaders(std::move(candidates)), error(applyError) {}
 
-		struct ShaderApplyTransaction final : IVansRenderThreadTransaction
-		{
-			ShaderApplyTransaction(std::string id, std::vector<Vans::VansCompiledShaderStage> compiledStages,
-				std::string& applyError)
-				: programId(std::move(id)), stages(std::move(compiledStages)), error(applyError) {}
+            bool Execute(VansGraphicsDevice& backend) override
+            {
+                VANS_ASSERT_RENDER_THREAD();
+                auto* device = dynamic_cast<VansVKDevice*>(&backend);
+                if (!device) { error = "shader apply requires a Vulkan render backend"; return false; }
+                for (const auto& [name, stages] : shaders)
+                    if (!device->ProjectRenderPassRuntime().ValidateShaderCandidate(name, stages, error))
+                    { error = name + ": " + error; return false; }
+                return VansShaderManager::Get().ApplyCompiledShaders(shaders, error);
+            }
 
-			bool Execute(VansGraphicsDevice& backend) override
-			{
-				auto* device = dynamic_cast<VansVKDevice*>(&backend);
-				if (device == nullptr)
-				{
-					error = "shader apply requires a Vulkan render backend";
-					return false;
-				}
-				return device->ApplyShaderCandidateAtIdle(programId, stages, error);
-			}
+            VansShaderUpdate shaders;
+            std::string& error;
+        };
 
-			std::string programId;
-			std::vector<Vans::VansCompiledShaderStage> stages;
-			std::string& error;
-		};
-
-		error.clear();
-		const bool applied = executor.ExecuteRenderThreadTransaction(
-			std::make_unique<ShaderApplyTransaction>(std::move(programId), std::move(stages), error));
-		if (!applied && error.empty())
-			error = "render-thread shader apply transaction failed";
-		return applied;
-	}
-
-	bool VansVKDevice::ApplyShaderCandidateAtIdle(const std::string& programId,
-		std::vector<Vans::VansCompiledShaderStage>& stages, std::string& error)
-	{
-		VANS_ASSERT_RENDER_THREAD();
-		std::map<VkShaderStageFlagBits, std::vector<std::uint32_t>> stageSpirv;
-		for (auto& compiledStage : stages)
-		{
-			const auto stage = ResolveVulkanShaderStage(compiledStage.stage);
-			if (stage == 0)
-			{
-				error = "shader candidate contains an invalid stage: " + compiledStage.stage;
-				return false;
-			}
-			if (!stageSpirv.try_emplace(stage, std::move(compiledStage.spirv)).second)
-			{
-				error = "shader candidate contains duplicate stage: " + compiledStage.stage;
-				return false;
-			}
-		}
-
-		return m_ProjectRenderPassRuntime.ValidateShaderCandidate(programId, stageSpirv, error) &&
-			VansShaderManager::Get().ApplyCompiledShaderCandidate(programId, stageSpirv, error);
-	}
+        error.clear();
+        const bool applied = executor.ExecuteRenderThreadTransaction(
+            std::make_unique<ShaderApplyTransaction>(std::move(update), error));
+        if (!applied && error.empty()) error = "render-thread shader apply transaction failed";
+        return applied;
+    }
 
 	VansVKTextureStreaming* VansVKDevice::GetOrCreateTextureStreaming()
 	{

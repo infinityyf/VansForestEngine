@@ -36,7 +36,6 @@
 #include "VulkanCore/VansDescriptorSetLayouts.h"
 #include "TerrainCore/VansTerrain.h"
 #include "VegetationCore/VansVegetationSystem.h"
-#include "WaterCore/VansWaterMaterial.h"
 #include "WaterCore/VansWaterSystem.h"
 #include "../AnimationCore/VansAnimationNode.h"
 #include "../AnimationCore/VansAnimationController.h"
@@ -282,8 +281,6 @@ bool VansGraphics::VansScene::LoadProjectAssets(Vans::VansProjectManager& projec
 		return false;
 	for (const auto& [alias, guid] : project.GetConfig().runtimeAssetBindings)
 	{
-		if (Vans::VansBuiltInAssetCatalog::IsReservedRuntimeAlias(alias))
-			continue;
 		if (VansAsset* asset = GetMeshAsset(guid))
 			SetProjectMeshAlias(alias, asset);
 		else
@@ -352,10 +349,21 @@ bool VansGraphics::VansScene::LoadPackagedProjectAssets(
 				packagePlan.contentMount,
 				project.GetPathResolver().GetEngineRoot(),
 				project.EnumerateAssetRecords());
-		if (!VansSceneResourceBatchExecutor::Execute(*this, packagePlan.resourcePlan, loadContext))
+		auto resources = packagePlan.resourcePlan;
+        for (auto& request : resources.shaders)
+        {
+            Vans::VansAssetGuid guid;
+            if (!Vans::VansAssetGuid::TryParse(request.assetGuid, guid) ||
+                !(request.definition = project.GetAssetObjectRepository().ResolveLatest<Vans::VansShaderAuthoringAsset>(guid)))
+            {
+                VANS_LOG_ERROR("[PackageResourcePlan] Missing shader layout for " << request.name);
+                return false;
+            }
+        }
+        if (!VansSceneResourceBatchExecutor::Execute(*this, resources, loadContext))
 			return false;
 		std::string passError;
-		if (!m_ProjectRenderPasses.Configure(packagePlan.resourcePlan, passError))
+		if (!m_ProjectRenderPasses.Configure(resources, passError))
 		{
 			VANS_LOG_ERROR("[ProjectRenderPass] " << passError);
 			return false;
@@ -371,8 +379,11 @@ bool VansGraphics::VansScene::LoadPackagedProjectAssets(
 			return false;
 		for (const auto& [alias, guid] : packagePlan.runtimeAssetBindings)
 		{
-			if (Vans::VansBuiltInAssetCatalog::IsReservedRuntimeAlias(alias))
-				continue;
+            if (Vans::VansBuiltInAssetCatalog::IsReservedRuntimeAlias(alias))
+            {
+                VANS_LOG_ERROR("[PackageResourcePlan] Cannot replace built-in asset '" << alias << "'");
+                return false;
+            }
 			if (VansAsset* asset = GetMeshAsset(guid))
 				SetProjectMeshAlias(alias, asset);
 			else

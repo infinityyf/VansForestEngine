@@ -191,94 +191,8 @@ void VisitBuiltInShaderPrograms(VansShaderTargetCapabilities target, VansBuiltIn
     };
     RegisterGraphicsShader("CrowdShadow", std::move(crowdShadow));
 
-    // -----------------------------------------------------------------------
-    // Step 1: Register all shaders by name (one entry per unique shader)
-    // -----------------------------------------------------------------------
-
-    RegisterGraphicsShader("Unlit", {
-        "Unlit",
-        "EngineAssets/Shaders/UnLit/Deferred",
-        VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS_OR_EQUAL, VK_CULL_MODE_BACK_BIT,
-        0, false, false, VansGBufferColorAttachmentCount
-    }, VansPass::GBUFFER);
-
-    VansShaderEntry unlitAlphaTest{
-        "UnlitAlphaTest",
-        "EngineAssets/Shaders/UnLit/AlphaTest",
-        VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS_OR_EQUAL, VK_CULL_MODE_BACK_BIT,
-        0, false, false, VansGBufferColorAttachmentCount
-    };
-    unlitAlphaTest.explicitStageFiles = {
-        { VK_SHADER_STAGE_VERTEX_BIT, "../Deferred/UnLit.vert" },
-        { VK_SHADER_STAGE_FRAGMENT_BIT, "UnLitAlphaTest.frag" },
-    };
-    unlitAlphaTest.materialPasses = { VansPass::GBUFFER };
-    RegisterGraphicsShader("UnlitAlphaTest", std::move(unlitAlphaTest));
-
-    // Cascade shadows are depth-only. Punctual tiles have a positive viewport height.
-    const auto shadowPass = [&](const std::string& name, const std::string& folder, bool punctual,
-        VkCullModeFlags cull, const char* sharedVertex = nullptr) {
-        if (punctual && !target.features.punctualShadows) return;
-        VansShaderEntry shader{name, "EngineAssets/Shaders/" + folder, VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS_OR_EQUAL, cull};
-        if (punctual) shader.frontFace = VK_FRONT_FACE_CLOCKWISE;
-        else shader.colorAttachmentCount = 0;
-        if (sharedVertex) shader.explicitStageFiles = {{VK_SHADER_STAGE_VERTEX_BIT, sharedVertex},
-            {VK_SHADER_STAGE_FRAGMENT_BIT, name + ".frag"}};
-        RegisterGraphicsShader(name, std::move(shader), punctual ? VansPass::PUNCTUAL_SHADOW : VansPass::SHADOW);
-    };
-    shadowPass("Shadow", "Shadow", false, VK_CULL_MODE_NONE);
-    shadowPass("ShadowAlphaTest", "Shadow/AlphaTest", false, VK_CULL_MODE_NONE);
-    shadowPass("PunctualShadow", "PunctualShadow", true, VK_CULL_MODE_BACK_BIT);
-    shadowPass("PunctualShadowAlphaTest", "PunctualShadow/AlphaTest", true, VK_CULL_MODE_BACK_BIT);
-
-    const auto materialSurface = [&](const std::string& name, const std::string& source) {
-        VansShaderEntry shader{name, "EngineAssets/Shaders/" + source + "/Deferred",
-            VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS_OR_EQUAL, VK_CULL_MODE_BACK_BIT,
-            0, false, false, VansGBufferColorAttachmentCount};
-        shader.explicitStageFiles = {{VK_SHADER_STAGE_VERTEX_BIT, "../../Common/DeformedSurface.vert"},
-            {VK_SHADER_STAGE_FRAGMENT_BIT, source + ".frag"}};
-        RegisterGraphicsShader(name, std::move(shader), VansPass::GBUFFER);
-    };
-    if (target.lightingFeatures.skin) materialSurface("Skin", "UnlitSkin");
-    if (target.lightingFeatures.subsurface) materialSurface("Subsurface", "Subsurface");
-    if (target.lightingFeatures.cloth)
-    {
-        RegisterGraphicsShader("Cloth", {
-            "Cloth",
-            "EngineAssets/Shaders/Cloth/Deferred",
-            VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS_OR_EQUAL, VK_CULL_MODE_NONE,
-            0, false, false, VansGBufferColorAttachmentCount
-        }, VansPass::GBUFFER);
-
-        shadowPass("ClothShadow", "Cloth/Shadow", false, VK_CULL_MODE_NONE, "../../Shadow/AlphaTest/ShadowAlphaTest.vert");
-        shadowPass("ClothPunctualShadow", "Cloth/PunctualShadow", true, VK_CULL_MODE_NONE,
-            "../../PunctualShadow/AlphaTest/PunctualShadowAlphaTest.vert");
-    }
-
-    const auto captureSurface = [&](const std::string& name, const std::string& folder,
-        const std::string& vertex, const char* pass, VkCullModeFlags cull = VK_CULL_MODE_NONE) {
-        if (!target.features.capture) return;
-        VansShaderEntry shader{name, "EngineAssets/Shaders/" + folder, VK_TRUE, VK_FALSE,
-            VK_COMPARE_OP_LESS_OR_EQUAL, cull, 0, false, false, 0};
-        shader.explicitStageFiles = {{VK_SHADER_STAGE_VERTEX_BIT, vertex + ".vert"},
-            {VK_SHADER_STAGE_FRAGMENT_BIT, name + ".frag"}};
-        RegisterGraphicsShader(name, std::move(shader), pass);
-    };
     if (target.features.hair)
     {
-        const auto hairPass = [&](const std::string& suffix, const char* pass) {
-            const auto name = "Hair" + suffix;
-            RegisterGraphicsShader(name, {name, "EngineAssets/Shaders/Hair/" + suffix, VK_TRUE, VK_FALSE,
-                VK_COMPARE_OP_LESS_OR_EQUAL, VK_CULL_MODE_NONE, 0, false, false, 1, true}, pass);
-        };
-        hairPass("Visibility", VansPass::HAIR_VISIBILITY);
-        shadowPass("HairShadow", "Hair/Shadow", false, VK_CULL_MODE_NONE);
-        if (target.features.punctualShadows)
-        {
-            RegisterGraphicsShader("HairPunctualShadow", {"HairPunctualShadow", "EngineAssets/Shaders/Hair/PunctualShadow",
-                VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS_OR_EQUAL, VK_CULL_MODE_NONE}, VansPass::PUNCTUAL_SHADOW);
-        }
-
         const auto hairResolve = [&](const std::string& name, int bytes, bool seed) {
             VansShaderEntry shader{name, "EngineAssets/Shaders/Hair/DepthResolve", !seed, !seed,
                 seed ? VK_COMPARE_OP_NEVER : VK_COMPARE_OP_ALWAYS, VK_CULL_MODE_NONE, bytes, false, false, seed ? 1 : 0, seed};
@@ -289,21 +203,12 @@ void VisitBuiltInShaderPrograms(VansShaderTargetCapabilities target, VansBuiltIn
         hairResolve("HairDepthResolve", 0, false);
         hairResolve("HairPackedDepthResolve", sizeof(VansTransparencyResolveParamsGPU), false);
         hairResolve("HairPackedLightingSeed", sizeof(VansTransparencyResolveParamsGPU), true);
-        hairPass("Lighting", VansPass::HAIR_LIGHTING);
-        hairPass("LightingSky", VansPass::HAIR_LIGHTING_SKY);
-
-        hairPass("LightingMedia", VansPass::HAIR_LIGHTING_MEDIA);
-        hairPass("LightingMediaSky", VansPass::HAIR_LIGHTING_MEDIA_SKY);
         RegisterGraphicsShader("HairComposite", {
             "HairComposite",
             "EngineAssets/Shaders/Hair/Composite",
             VK_FALSE, VK_FALSE, VK_COMPARE_OP_NEVER, VK_CULL_MODE_NONE,
             0u, false, false, -1, false, 0, true
         });
-
-        captureSurface("HairCapture", "Hair/Capture", "HairCapture", VansPass::TRANSPARENCY_CAPTURE);
-        captureSurface("HairQueryCapture", "Hair/Capture", "HairCapture", VansPass::HAIR_QUERY_CAPTURE);
-        captureSurface("HairQueryCaptureSky", "Hair/Capture", "HairCapture", VansPass::HAIR_QUERY_CAPTURE_SKY);
 
         if (target.features.capture && target.features.clouds)
         {
@@ -320,29 +225,6 @@ void VisitBuiltInShaderPrograms(VansShaderTargetCapabilities target, VansBuiltIn
             {VK_SHADER_STAGE_FRAGMENT_BIT,"TransparencyComposite.frag"}};
         RegisterGraphicsShader("TransparencyComposite",transparencyComposite);
     }
-
-    RegisterGraphicsShader("TransparentSimpleColor", {
-        "TransparentSimpleColor",
-        "EngineAssets/Shaders/UnlitTransparent/SimpleColor",
-        VK_TRUE, VK_FALSE, VK_COMPARE_OP_LESS_OR_EQUAL, VK_CULL_MODE_NONE,
-        0, true
-    }, VansPass::FORWARD_TRANSPARENT);
-
-    captureSurface("SimpleColorCapture", "UnlitTransparent/SimpleColor", "SimpleColorCapture", VansPass::TRANSPARENCY_CAPTURE);
-    VansShaderEntry transmissionGlass = {
-        "TransmissionGlass",
-        "EngineAssets/Shaders/Transmission/Glass",
-        VK_TRUE, VK_FALSE, VK_COMPARE_OP_LESS_OR_EQUAL, VK_CULL_MODE_BACK_BIT,
-        0, false
-    };
-    transmissionGlass.enablePremultipliedAlphaBlend = true;
-    transmissionGlass.explicitStageFiles = {
-        {VK_SHADER_STAGE_VERTEX_BIT, "TransmissionGlass.vert"},
-        {VK_SHADER_STAGE_FRAGMENT_BIT, "TransmissionGlass.frag"}
-    };
-    RegisterGraphicsShader("TransmissionGlass", transmissionGlass, VansPass::FORWARD_TRANSPARENT);
-    captureSurface("TransmissionGlassCapture", "Transmission/Glass", "TransmissionGlassCapture",
-        VansPass::TRANSPARENCY_CAPTURE, VK_CULL_MODE_BACK_BIT);
 
     VansShaderEntry lighting{"Deferred", "EngineAssets/Shaders/Deferred",
         VK_FALSE, VK_FALSE, VK_COMPARE_OP_NEVER, VK_CULL_MODE_NONE, 0, false, false, target.features.ssgi ? 2u : 1u};
@@ -382,13 +264,6 @@ void VisitBuiltInShaderPrograms(VansShaderTargetCapabilities target, VansBuiltIn
 
     if (target.features.vegetation)
     {
-        RegisterGraphicsShader("GrassGBuffer", {
-            "GrassGBuffer",
-            "EngineAssets/Shaders/Grass/Deferred",
-            VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS_OR_EQUAL, VK_CULL_MODE_NONE,
-            sizeof(GrassDrawPushConstants), false, false, VansGBufferColorAttachmentCount  // P1: LOD distance parameters, 8 bytes.
-        }, VansPass::GBUFFER);
-
         // 草先确定 alpha/depth 覆盖，再让同一表面 shader 只处理最终可见片元。
         VansShaderEntry grassDepth{
             "GrassDepth", "EngineAssets/Shaders/Grass/Depth",
@@ -459,13 +334,6 @@ void VisitBuiltInShaderPrograms(VansShaderTargetCapabilities target, VansBuiltIn
         };
         RegisterGraphicsShader("TreeBillboardShadow", std::move(treeBillboardShadow));
     }
-
-    RegisterGraphicsShader("Emissive", {
-        "Emissive",
-        "EngineAssets/Shaders/Emissive/Deferred",
-        VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS_OR_EQUAL, VK_CULL_MODE_BACK_BIT,
-        0, false, false, VansGBufferColorAttachmentCount
-    }, VansPass::GBUFFER);
 
     // Only PT packages need the forward variants without raster media inputs.
     const auto particleSurface = [&](const std::string& name, VansShaderEntry entry)
@@ -618,22 +486,9 @@ void VisitBuiltInShaderPrograms(VansShaderTargetCapabilities target, VansBuiltIn
         }
     }
 
-    if (target.features.decals)
-    {
-        const auto decal = [&](const std::string& name, const char* pass) {
-            RegisterGraphicsShader(name, {name, "EngineAssets/Shaders/" + name,
-                VK_TRUE, VK_FALSE, VK_COMPARE_OP_GREATER_OR_EQUAL, VK_CULL_MODE_FRONT_BIT, 0, false, true}, pass);
-        };
-        decal("Decal", VansPass::DECAL_MODIFIER);
-        if (target.features.pcg)
-        {
-            decal("RoadDecal", VansPass::ROAD_DECAL_MODIFIER);
-            decal("SplineDecal", VansPass::SPLINE_DECAL_MODIFIER);
-            if (target.features.terrain)
-                RegisterGraphicsShader("TerrainRvtDecalResolve", {"TerrainRvtDecalResolve", "EngineAssets/Shaders/TerrainRvtDecalResolve",
-                    VK_FALSE, VK_FALSE, VK_COMPARE_OP_ALWAYS, VK_CULL_MODE_NONE, 0, false, false, 3});
-        }
-    }
+    if (target.features.decals && target.features.pcg && target.features.terrain)
+        RegisterGraphicsShader("TerrainRvtDecalResolve", {"TerrainRvtDecalResolve", "EngineAssets/Shaders/TerrainRvtDecalResolve",
+            VK_FALSE, VK_FALSE, VK_COMPARE_OP_ALWAYS, VK_CULL_MODE_NONE, 0, false, false, 3});
 
     // -----------------------------------------------------------------------
 
@@ -665,12 +520,6 @@ void VisitBuiltInShaderPrograms(VansShaderTargetCapabilities target, VansBuiltIn
         });
     }
 
-    RegisterGraphicsShader("PBREmissive", {
-        "PBREmissive",
-        "EngineAssets/Shaders/Emissive/Deferred",
-        VK_TRUE, VK_TRUE, VK_COMPARE_OP_LESS_OR_EQUAL, VK_CULL_MODE_BACK_BIT,
-        0, false, false, VansGBufferColorAttachmentCount
-    }, VansPass::GBUFFER);
     if (target.features.terrain)
     {
         VansShaderEntry terrainCascadeShadow{
@@ -975,7 +824,8 @@ bool PrepareShaderProgramForCook(const std::string& programId,
     const std::filesystem::path& sourceFolder, const std::vector<std::filesystem::path>& explicitFiles,
     const std::filesystem::path& includeRoot, const std::filesystem::path& artifactRoot,
     Vans::VansShaderArtifactSelection& selection, std::string& error,
-    std::vector<std::filesystem::path>* sourceInputs, const std::vector<std::string>& featureDefines)
+    std::vector<std::filesystem::path>* sourceInputs, const std::vector<std::string>& featureDefines,
+    const std::filesystem::path& definitionPath, bool inlineKernel)
 {
     Vans::VansShaderCompileRequest request;
     request.featureDefines = featureDefines;
@@ -983,7 +833,9 @@ bool PrepareShaderProgramForCook(const std::string& programId,
     request.sourceFolder = sourceFolder;
     AddShaderIncludeRoots(request,includeRoot);
     request.artifactRoot = artifactRoot;
-    if (!Vans::VansShaderCompiler::ResolveProgramStages(sourceFolder, explicitFiles, request.stages, error))
+    request.definitionPath = definitionPath;
+    if (inlineKernel) request.stages.push_back({"comp", definitionPath, "main"});
+    else if (!Vans::VansShaderCompiler::ResolveProgramStages(sourceFolder, explicitFiles, request.stages, error))
     {
         error = "Shader program '" + programId + "': " + error;
         return false;
@@ -1052,6 +904,7 @@ bool PrepareBuiltInShaderArtifacts(const std::filesystem::path& engineRoot,
 void RegisterEngineShaders(VansGraphics::VansShaderTargetCapabilities target)
 {
     auto& reg = VansGraphics::VansShaderManager::Get();
+    reg.SetTarget(target);
     VansGraphics::VisitBuiltInShaderPrograms(target, VansGraphics::VansBuiltInShaderSet::Startup,
         [&](VansGraphics::VansShaderEntry&& entry) { reg.RegisterShader(std::move(entry)); });
 }

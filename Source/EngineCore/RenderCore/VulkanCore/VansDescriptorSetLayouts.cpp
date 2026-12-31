@@ -163,6 +163,7 @@ std::vector<VkDescriptorSetLayoutBinding> VansDescriptorSetLayoutFactory::Global
 		// binding 15: custom material payload SSBO
 		{GLOBAL_BINDING_CUSTOM_MATERIAL_SSBO, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
 		 MATERIAL_STAGES, nullptr},
+		{GLOBAL_BINDING_SURFACE_FIELDS, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
 		// binding 16: cloth extension payload SSBO (same materialIndex as binding 2)
 		{GLOBAL_BINDING_CLOTH_MATERIAL_SSBO, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
 		 MATERIAL_STAGES, nullptr},
@@ -266,7 +267,6 @@ void VansDescriptorSetLayoutFactory::CreateAndAllocate_Global(
         if ((bindings[i].binding >= GLOBAL_BINDING_TRANSPARENCY_PARAMETERS &&
             bindings[i].binding <= GLOBAL_BINDING_TRANSPARENCY_METADATA) ||
             bindings[i].binding == GLOBAL_BINDING_TRANSPARENCY_MEASUREMENT ||
-            bindings[i].binding == GLOBAL_BINDING_SMOKE_MOMENTS ||
             bindings[i].binding == VOLUME_POOLS_BINDING ||
             bindings[i].binding == VOLUME_LIGHTING_BINDING ||
             bindings[i].binding == VOLUME_WRITE_BINDING)
@@ -927,30 +927,6 @@ void VansDescriptorSetLayoutFactory::CreateAndAllocate_HairTexture(
 		{HAIR_TEXTURE_BINDING_FLOW, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
 		 VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
 		{HAIR_TEXTURE_BINDING_PARAMS, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
-		 VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-	};
-	CreateLayoutAndAllocateSets(bindings, outLayout, outSets, setCount);
-}
-
-// ============================================================
-// Set 4: Per-Node Subsurface Texture Layout (3 bindings: albedo + normal + thickness)
-// Each subsurface render node owns its own descriptor set with dedicated textures.
-// ============================================================
-void VansDescriptorSetLayoutFactory::CreateAndAllocate_SubsurfaceTexture(
-	VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t setCount)
-{
-	std::vector<VkDescriptorSetLayoutBinding> bindings = {
-		// binding 0: Subsurface albedo texture
-		{SUBSURFACE_TEXTURE_BINDING_ALBEDO, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
-		 VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-		// binding 1: Subsurface normal texture
-		{SUBSURFACE_TEXTURE_BINDING_NORMAL, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
-		 VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-		// binding 2: Subsurface thickness texture
-		{SUBSURFACE_TEXTURE_BINDING_THICKNESS, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
-		 VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-		// binding 3: Subsurface roughness texture
-		{SUBSURFACE_TEXTURE_BINDING_ROUGHNESS, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
 		 VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
 	};
 	CreateLayoutAndAllocateSets(bindings, outLayout, outSets, setCount);

@@ -1141,28 +1141,32 @@ namespace VansGraphics
 		{
 			auto* node = nodes[meshIndex];
 			CaptureDrawData draw{}; draw.model = node->m_ModelData.ModelMatrix; draw.albedo = glm::vec4(0.6f,0.6f,0.6f,1.0f);
+            if (const auto* surface = node->m_Material; surface &&
+                (surface->m_Lit || surface->m_Emission || surface->m_Cloth) &&
+                (!surface->m_Config.definition || !surface->m_Config.definition->fixedSurface))
+                throw std::runtime_error("Unsupported surface for reflection probe capture: " + node->m_NodeName);
 			draw.params.w = -1.0f;
-			if (auto* material = dynamic_cast<VansPBRMaterial*>(node->m_Material))
+			if (auto* material = (node->m_Material ? node->m_Material->m_Lit.get() : nullptr))
 			{
 				draw.albedo = glm::vec4(material->m_BasePBRParam.m_albedo, 1.0f);
 				draw.params.y = material->m_BasePBRParam.m_roughness;
 				draw.params.z = material->m_BasePBRParam.m_metallic;
-				draw.params.w = float(material->m_MaterialIndex);
+				draw.params.w = float(material->owner.GetGlobalMaterialIndex());
 			}
-			else if (auto* emissive = dynamic_cast<VansEmissiveMaterial*>(node->m_Material))
+			else if (auto* emissive = (node->m_Material ? node->m_Material->m_Emission.get() : nullptr))
 			{
 				draw.emissive = glm::vec4(emissive->m_BasePBRParam.m_albedo * emissive->m_BasePBRParam.m_roughness, 1.0f);
 				draw.params.x = 1.0f;
-				draw.params.w = float(emissive->m_MaterialIndex);
+				draw.params.w = float(emissive->owner.GetGlobalMaterialIndex());
 			}
 			auto drawLayouts = layouts;
 			auto drawSets = sets;
 			auto* shader = m_State->m_CaptureGeometryShader;
-			if (auto* cloth = dynamic_cast<VansClothMaterial*>(node->m_Material))
+			if (auto* cloth = (node->m_Material ? node->m_Material->m_Cloth.get() : nullptr))
 			{
 				if (!cloth->m_ClothOwnedLayout || cloth->m_ClothOwnedDescSets.empty())
 					throw std::runtime_error("Cloth probe capture requires its material descriptors");
-				draw.params.w = float(cloth->m_MaterialIndex);
+				draw.params.w = float(cloth->owner.GetGlobalMaterialIndex());
 				shader = m_State->m_CaptureClothShader;
 				drawLayouts.push_back(cloth->m_ClothOwnedLayout);
 				drawSets.push_back(cloth->m_ClothOwnedDescSets[0]);

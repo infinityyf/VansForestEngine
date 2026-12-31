@@ -1,4 +1,5 @@
 #define VK_NO_PROTOTYPES
+#include "MaterialTestSurface.h"
 #include "../Graphics/Vulkan/VansVKFunctions.h"
 #include "../EngineCore/RenderCore/VansCameraFrameData.h"
 #include "../EngineCore/RenderCore/VansTemporalProjection.h"
@@ -2688,26 +2689,26 @@ bool TestGrassLightingGpuContract()
     try {
         {
             VansMaterialManager materials;
-            VansGrassMaterial grass;
-            Expect(grass.m_GrassParams.indirectDiffuseStrength==1.0f,"Grass indirect default must preserve unit lighting");
-            Expect(grass.m_GrassParams.rootAoStrength == 0.f && grass.m_GrassParams.rootAoFalloff == 1.f,
+            VansMaterial grass; ForestTests::InitSurface(grass, "Grass");
+            Expect(grass.m_Grass->m_GrassParams.indirectDiffuseStrength==1.0f,"Grass indirect default must preserve unit lighting");
+            Expect(grass.m_Grass->m_GrassParams.rootAoStrength == 0.f && grass.m_Grass->m_GrassParams.rootAoFalloff == 1.f,
                 "Existing grass must keep height AO disabled");
             Expect(materials.ApplyMaterialParameter(grass,"rootAoStrength",0.65f)
                 && materials.ApplyMaterialParameter(grass,"rootAoFalloff",1.4f)
-                && grass.m_GrassParams.rootAoStrength == 0.65f && grass.m_GrassParams.rootAoFalloff == 1.4f
-                && grass.m_GrassParams.aoStrength == 1.f, "Grass root AO must preserve texture strength");
-            Expect(materials.ApplyMaterialParameter(grass,"rootAoStrength",-1.f)
-                && materials.ApplyMaterialParameter(grass,"rootAoFalloff",0.f)
-                && grass.m_GrassParams.rootAoStrength == 0.f && grass.m_GrassParams.rootAoFalloff > 0.f,
-                "Disabled root AO and positive falloff");
+                && grass.m_Grass->m_GrassParams.rootAoStrength == 0.65f && grass.m_Grass->m_GrassParams.rootAoFalloff == 1.4f
+                && grass.m_Grass->m_GrassParams.aoStrength == 1.f, "Grass root AO must preserve texture strength");
+            Expect(!materials.ApplyMaterialParameter(grass,"rootAoStrength",-1.f)
+                && !materials.ApplyMaterialParameter(grass,"rootAoFalloff",0.f)
+                && grass.m_Grass->m_GrassParams.rootAoStrength == .65f && grass.m_Grass->m_GrassParams.rootAoFalloff == 1.4f,
+                "Rejected grass input changed active root AO");
             Expect(materials.ApplyMaterialParameter(grass,"indirectDiffuseStrength",0.35f)
-                && grass.m_GrassParams.indirectDiffuseStrength==0.35f
-                && grass.m_GrassParams.transmissionStrength==0.5f
-                && grass.m_GrassParams.normalStrength==1.0f,"Grass indirect parameter affects unrelated material controls");
-            Expect(materials.ApplyMaterialParameter(grass,"indirectDiffuseStrength",-1.0f)
-                && grass.m_GrassParams.indirectDiffuseStrength==0.0f,"Grass indirect strength lower bound");
-            Expect(materials.ApplyMaterialParameter(grass,"indirectDiffuseStrength",3.0f)
-                && grass.m_GrassParams.indirectDiffuseStrength==2.0f,"Grass indirect strength upper bound");
+                && grass.m_Grass->m_GrassParams.indirectDiffuseStrength==0.35f
+                && grass.m_Grass->m_GrassParams.transmissionStrength==0.5f
+                && grass.m_Grass->m_GrassParams.normalStrength==1.0f,"Grass indirect parameter affects unrelated material controls");
+            Expect(!materials.ApplyMaterialParameter(grass,"indirectDiffuseStrength",-1.0f)
+                && !materials.ApplyMaterialParameter(grass,"indirectDiffuseStrength",3.0f)
+                && grass.m_Grass->m_GrassParams.indirectDiffuseStrength == 0.35f,
+                "Grass range validation must preserve the previous value");
             std::cout<<"Grass indirect material parameter default, runtime edit, bounds, isolation: PASS\n";
         }
         validationErrors=0;

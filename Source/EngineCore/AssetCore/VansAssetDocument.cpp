@@ -1,4 +1,5 @@
 #include "VansAssetDocument.h"
+#include "VansAssetDatabase.h"
 
 #include "Serialization/VansSerializedValueJsonAdapter.h"
 #include "Serialization/VansJsonDocumentCodec.h"
@@ -10,11 +11,17 @@
 
 #include <nlohmann/json.hpp>
 #include <utility>
+#include <unordered_set>
 
 namespace Vans
 {
 namespace
 {
+bool IsShaderSource(const std::filesystem::path& path)
+{
+    return VansAssetDatabase::Classify(path) == VansAssetType::Shader;
+}
+
 VansAssetFileFingerprint FingerprintLoadedAssetBytes(
     const VansReadFileLease& file,
     const std::string& bytes)
@@ -86,17 +93,38 @@ bool VansAssetDocument::Load(const std::filesystem::path& path, std::string& err
 		std::string bytes;
 		if (!VansFileStorage::ReadAllBytes(file, path, bytes, error))
 			return false;
-        AssetDocumentJson root;
-		if (!VansJsonDocumentCodec::Parse(bytes, root, error))
-            return false;
-        if (!root.is_object())
+        const auto fingerprint = FingerprintLoadedAssetBytes(file, bytes);
+        if (IsShaderSource(path))
+            *m_Root = VansSerializedValue::String(std::move(bytes));
+        else
         {
-            error = "Asset document root must be an object: " + path.string();
-            return false;
+            AssetDocumentJson root;
+            if (VansAssetDatabase::Classify(path) == VansAssetType::Material)
+            {
+                // JSON 默认以后一个重名键覆盖前一个，必须在构造对象时检查。
+                std::vector<std::unordered_set<std::string>> keys;
+                root = AssetDocumentJson::parse(bytes, [&](int, AssetDocumentJson::parse_event_t event,
+                    AssetDocumentJson& value)
+                {
+                    using Event = AssetDocumentJson::parse_event_t;
+                    if (event == Event::object_start) keys.emplace_back();
+                    if (event == Event::object_end) keys.pop_back();
+                    if (event == Event::key && !keys.back().insert(value.get<std::string>()).second)
+                        throw std::runtime_error("Duplicate material key " + value.get<std::string>());
+                    return true;
+                });
+            }
+            else if (!VansJsonDocumentCodec::Parse(bytes, root, error))
+                return false;
+            if (!root.is_object())
+            {
+                error = "Asset document root must be an object: " + path.string();
+                return false;
+            }
+            *m_Root = DecodeSerializedValueJson(root);
         }
-        *m_Root = DecodeSerializedValueJson(root);
         m_Path = std::filesystem::absolute(path).lexically_normal();
-        m_LoadedFingerprint = FingerprintLoadedAssetBytes(file, bytes);
+        m_LoadedFingerprint = fingerprint;
         m_Loaded = true;
         m_CurrentStateId = 1;
         m_SavedStateId = 1;
@@ -105,7 +133,7 @@ bool VansAssetDocument::Load(const std::filesystem::path& path, std::string& err
     }
     catch (const std::exception& exception)
     {
-        error = exception.what();
+        error = path.u8string() + ": " + exception.what();
         return false;
     }
 }
@@ -117,9 +145,10 @@ bool VansAssetDocument::InitializeNew(
 {
 	error.clear();
 	Reset();
-	if (path.empty() || root.kind != VansSerializedValue::Kind::Object)
+	if (path.empty() || root.kind != (IsShaderSource(path)
+        ? VansSerializedValue::Kind::String : VansSerializedValue::Kind::Object))
 	{
-		error = "New asset document requires an object root and a target path";
+		error = "New asset document requires a target path and a matching root type";
 		return false;
 	}
 	m_Path = std::filesystem::absolute(path).lexically_normal();
@@ -175,9 +204,16 @@ bool VansAssetDocument::StageSave(VansAssetDocumentSaveStage& stage, std::string
     stage.stateId = m_CurrentStateId;
     stage.requireAbsent = !m_LoadedFingerprint.exists;
 
-    AssetDocumentJson root = EncodeSerializedValueJson<AssetDocumentJson>(*m_Root);
+    const bool shader = IsShaderSource(m_Path);
+    if (shader && m_Root->kind != VansSerializedValue::Kind::String)
+    {
+        error = "Expected Shader source text: " + m_Path.string();
+        stage = {};
+        return false;
+    }
     VansStagedFile fileStage;
-    if (!VansJsonFileStorage::StageWrite(m_Path, root, fileStage, error))
+    if (!(shader ? VansFileStorage::StageWriteBytes(m_Path, m_Root->stringValue, fileStage, error)
+        : VansJsonFileStorage::StageWrite(m_Path, EncodeSerializedValueJson<AssetDocumentJson>(*m_Root), fileStage, error)))
     {
         stage = {};
         return false;

@@ -1,4 +1,6 @@
+#include "../EngineCore/RenderCore/VansShaderManager.h"
 #define VK_NO_PROTOTYPES
+#include "MaterialTestSurface.h"
 #include "../Graphics/Vulkan/VansVKFunctions.h"
 #include "../EngineCore/RenderCore/VansDrawSubmission.h"
 #include "../EngineCore/RenderCore/VansMaterial.h"
@@ -74,7 +76,17 @@ bool RunPublishedGBufferContractTests()
         static_assert(!std::is_assignable_v<decltype((std::declval<VansRenderNode&>().m_ModelData)),ModelDataStruct>);
         static_assert(!std::is_assignable_v<decltype((std::declval<VansRenderNode&>().m_TransformID)),std::uint32_t>);
         VansGraphicsShader first,second,push;
-        first.SetName("PublishedGBufferFirst");second.SetName("PublishedGBufferSecond");push.SetPushConstant(4);
+        const auto bind = [](VansGraphicsShader& shader, const char* name) {
+            VansShaderEntry entry;
+            entry.name = name;
+            entry.usage = VansPass::GBUFFER;
+            entry.definition = ForestTests::SurfaceDefinition("Lit");
+            VansShaderManager::Get().RegisterShader(std::move(entry));
+            shader.SetName(name);
+        };
+        bind(first, "PublishedGBufferFirst");
+        bind(second, "PublishedGBufferSecond");
+        push.SetPushConstant(4);
         VansMesh mesh,otherMesh;
         mesh.m_VertexInputBindingDescriptions={{0,16,VK_VERTEX_INPUT_RATE_VERTEX}};
         mesh.m_VertexInputAttributeDescriptions={{0,0,VK_FORMAT_R32G32B32_SFLOAT,0}};
@@ -116,7 +128,7 @@ bool RunPublishedGBufferContractTests()
             "Shader invalidation invalidated the borrowed native binding address");
 
         VansMaterial material,alternate;
-        material.m_MaterialType=VAN_PBR;alternate.m_MaterialType=VAN_PBR;
+        ForestTests::InitSurface(material, "Lit");ForestTests::InitSurface(alternate, "Lit");
         material.SetPassShader(VansPass::GBUFFER,&first);alternate.SetPassShader(VansPass::GBUFFER,&second);
         const auto* frozen=material.GetGBufferPassBinding();
         material.SwapPassShaders(alternate);
@@ -128,10 +140,12 @@ bool RunPublishedGBufferContractTests()
         material.SetPassShader(VansPass::GBUFFER,&first);
 
         {
-            VansMaterial copy(material);
-            CheckPublished(copy.GetRenderResourceId()!=material.GetRenderResourceId() &&
-                copy.GetGBufferPassBinding()==material.GetGBufferPassBinding(),
-                "A cloned material copied the resource identity or lost its canonical shader relation");
+            static_assert(!std::is_copy_constructible_v<VansMaterial>);
+            VansMaterial independent;
+            independent.SetPassShader(VansPass::GBUFFER, &first);
+            CheckPublished(independent.GetRenderResourceId()!=material.GetRenderResourceId() &&
+                independent.GetGBufferPassBinding()==material.GetGBufferPassBinding(),
+                "Shared shader binding must not merge distinct material identities");
             auto firstSceneOwner=std::make_unique<VansMaterialManager>();auto& firstScene=*firstSceneOwner;
             auto secondSceneOwner=std::make_unique<VansMaterialManager>();auto& secondScene=*secondSceneOwner;
             VansTexture firstTexture,secondTexture;
@@ -176,24 +190,24 @@ bool RunPublishedGBufferContractTests()
         }
 
         {
-            auto manager=std::make_unique<VansMaterialManager>();VansPBRMaterial parameters{};
+            auto manager=std::make_unique<VansMaterialManager>();VansMaterial parameters{};ForestTests::InitSurface(parameters, "Lit");
             // 夹具发布真实有限参数；默认未作者化的 roughness 在 Debug 下不是可增量修改的值。
-            parameters.m_BasePBRParam={glm::vec3(0.8f),0.5f,0.5f,0.0f,1.0f,0.0f};
+            parameters.m_Lit->m_BasePBRParam={glm::vec3(0.8f),0.5f,0.5f,0.0f,1.0f,0.0f};
             CheckPublished(VansBasePBRParam{}.m_specular == 0.5f && sizeof(VansBasePBRParam) == 32,
                 "Default dielectric reflectance or the existing GPU material stride changed");
             parameters.SetGlobalMaterialIndex(0);
-            manager->m_GlobalPBRParamData.push_back(parameters.m_BasePBRParam);
-            manager->m_GlobalTreeLeafParamData.push_back(parameters.m_TreeLeafParams);
+            manager->m_GlobalPBRParamData.push_back(parameters.m_Lit->m_BasePBRParam);
+            manager->m_GlobalTreeLeafParamData.push_back(parameters.m_Lit->m_TreeLeafParams);
             VkDevice emptyDevice=VK_NULL_HANDLE;VansCommonRenderNode node(emptyDevice,OPAQUE_NODE);
             node.SetMaterial(&parameters);std::uint32_t changes=0;
             auto kind=VansRenderNodeChange::Resources;
             node.SetSourceChangeObserver([&](VansRenderNode&,VansRenderNodeChange change){++changes;kind=change;});
             CheckPublished(manager->FlushMaterialPayload(parameters) && changes==0,
                 "Equal material GPU payloads dirtied their node sources");
-            parameters.m_BasePBRParam.m_roughness+=0.125f;
+            parameters.m_Lit->m_BasePBRParam.m_roughness+=0.125f;
             CheckPublished(manager->FlushMaterialPayload(parameters) && changes==1 && kind==VansRenderNodeChange::MaterialParameters,
                 "A material parameter update rebuilt geometry instead of publishing content-only input change");
-            parameters.m_BasePBRParam.m_specular=0.125f;
+            parameters.m_Lit->m_BasePBRParam.m_specular=0.125f;
             CheckPublished(manager->FlushMaterialPayload(parameters) && changes==2 && kind==VansRenderNodeChange::MaterialParameters &&
                 manager->m_GlobalPBRParamData[0].m_specular==0.125f,
                 "Dielectric reflectance did not publish through the existing material owner");
@@ -235,10 +249,9 @@ bool RunPublishedGBufferContractTests()
 
         {
             auto manager=std::make_unique<VansMaterialManager>();
-            VansTransmissionMaterial glass;VansTexture reflection,emission;
-            glass.m_MaterialType=VAN_PBR_TRANSMISSION;glass.SetGlobalMaterialIndex(0);
-            glass.m_CustomTextureSlots={{"reflection",4},{"emissive",7}};
-            glass.m_CustomTextures={{"reflection",&reflection},{"emissive",&emission}};
+            VansMaterial glass;VansTexture reflection,emission;
+            ForestTests::InitSurface(glass, "Glass");glass.SetGlobalMaterialIndex(0);
+            glass.m_AuxTextures[4]=&reflection;glass.m_AuxTextures[7]=&emission;
             glass.m_CustomMaterialPayload.values[5]=glm::vec4(-1,0.25f,1,-1);
             glass.m_CustomMaterialPayload.values[6]=glm::vec4(1,0.5f,0.25f,2.5f);
             manager->m_GlobalCustomMaterialParamData.emplace_back();

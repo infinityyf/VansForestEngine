@@ -37,18 +37,8 @@ namespace
 		if (!material)
 			return false;
 
-		switch (material->m_MaterialType)
-		{
-		case VansMaterialType::VAN_PBR:
-		case VansMaterialType::VAN_EMISSIVE:
-		case VansMaterialType::VAN_PBR_EMISSIVE:
-		case VansMaterialType::VAN_DECAL:
-		case VansMaterialType::VAN_SUBSURFACE:
-		case VansMaterialType::VAN_CUSTOM_SHADER:
-			return true;
-		default:
-			return false;
-		}
+        return material->m_Lit && material->HasPass(VansPass::GBUFFER) &&
+            material->m_Config.definition && material->m_Config.definition->fixedSurface;
 	}
 
 	int ResolveTreeMaterialIndex(const VansMaterial* material)
@@ -590,10 +580,9 @@ void VansVegetationSystem::BindGrassPrograms()
 	m_CullShader = programs.FindComputeShader("GrassCull");
 	m_CullNoHiZShader = programs.FindComputeShader("GrassCullNoHiZ");
 	m_GrassShadowShader = programs.FindGraphicsShader("GrassShadow");
-	m_GrassGBufferShader = programs.FindGraphicsShader("GrassGBuffer");
 	m_GrassDepthShader = programs.FindGraphicsShader("GrassDepth");
 	m_GrassVisibleShader = programs.FindGraphicsShader("GrassVisible");
-	if (m_GrassGBufferShader && (!m_GrassDepthShader || !m_GrassVisibleShader))
+	if (!m_GrassDepthShader || !m_GrassVisibleShader)
 		throw std::invalid_argument("Grass depth and visible programs are unavailable.");
 	if (m_CastShadows && !m_GrassShadowShader)
 		throw std::invalid_argument("Grass shadow shaders are unavailable.");
@@ -1100,7 +1089,7 @@ void VansVegetationSystem::DrawGrassPass(VansVKCommandBuffer& graphicsCmd, Globa
 		auto* passShader = cfg.material->GetPassShader(VansPass::GBUFFER);
 		if (!passShader) continue;
 		// 自定义草程序保留自己的覆盖规则；仅内建标准程序共享确定的 alpha/depth。
-		const bool prepassed = passShader == m_GrassGBufferShader;
+		const bool prepassed = cfg.material->m_Config.definition && cfg.material->m_Config.definition->fixedSurface;
 		if (depthOnly && !prepassed) continue;
 		if (prepassed) passShader = depthOnly ? m_GrassDepthShader : m_GrassVisibleShader;
 		auto& shader = *passShader;
@@ -1121,7 +1110,7 @@ void VansVegetationSystem::DrawGrassPass(VansVKCommandBuffer& graphicsCmd, Globa
 		sets.push_back(cfg.drawDescSet);
 
 		// If material provides texture descriptor (Set 4), append it
-		auto* grassMat = dynamic_cast<VansGrassMaterial*>(cfg.material);
+		auto* grassMat = (cfg.material ? cfg.material->m_Grass.get() : nullptr);
 		if (grassMat)
 		{
 			if (grassMat->m_GrassOwnedLayout != VK_NULL_HANDLE && !grassMat->m_GrassOwnedDescSets.empty())
@@ -1144,7 +1133,7 @@ void VansVegetationSystem::DrawGrassPass(VansVKCommandBuffer& graphicsCmd, Globa
 		if (shader.GetPushConstantSize() > 0)
 		{
 			GrassDrawPushConstants pc = {};
-			pc.materialIndex    = cfg.materialIndex;
+			pc.materialIndex    = cfg.material->GetGlobalMaterialIndex();
 			pc.objectIndex      = pushConstantTransformIndex;
 			pc.vertexFeatureMask = cfg.mesh == m_TemplateMesh ? 1u : 0u;
 			pc.boneCount        = m_BoneCountPerInstance;
@@ -1184,7 +1173,7 @@ void VansVegetationSystem::DrawGrassCascadeShadow(VansVKCommandBuffer& graphicsC
     if (!m_CastShadows || !shader || m_RenderConfigsGPU.empty()) return;
     for (const auto& part : m_RenderConfigsGPU)
     {
-        auto* material = static_cast<VansGrassMaterial*>(part.material);
+        auto* material = part.material->m_Grass.get();
         if (part.lod>=2 || !part.assignedInstanceCount || !material || material->m_GrassOwnedDescSets.empty()) continue;
         auto passState = globalState;
         passState.vertexInputBindingDescriptions = &part.mesh->m_VertexInputBindingDescriptions;
@@ -1451,7 +1440,6 @@ void VansVegetationSystem::Cleanup(VkDevice device)
 	m_CullShader = nullptr;
 	m_CullNoHiZShader = nullptr;
 	m_GrassShadowShader = nullptr;
-	m_GrassGBufferShader = nullptr;
 	m_GrassDepthShader = nullptr;
 	m_GrassVisibleShader = nullptr;
 	m_TreeGBufferShader = nullptr;
@@ -1475,7 +1463,7 @@ void VansVegetationSystem::BuildRenderConfigs()
 		cfg.mesh = part.proceduralBlade ? m_TemplateMesh : part.mesh;
 		cfg.material = part.material;
 		if (!cfg.mesh || !cfg.material || cfg.mesh->GetIndexCount() == 0 ||
-			cfg.material->m_MaterialType != VansMaterialType::VAN_GRASS)
+			!cfg.material->m_Grass)
 			throw std::invalid_argument("Grass part requires drawable geometry and a compatible grass material.");
 		cfg.assignedInstanceCount = m_InstanceCount;
 		cfg.materialIndex = 0;

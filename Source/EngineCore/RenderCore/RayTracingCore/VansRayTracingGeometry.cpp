@@ -34,9 +34,9 @@ VansRayTracingMeshLayout DescribeRayTracingMesh(const VansMesh& mesh)
     return layout;
 }
 
-// Built once per TLAS topology. A convex surface projects to half the sum of
+// A convex surface projects to half the sum of
 // absolute triangle projections. A single sheet projects only once.
-void VansRayTracingGeometry::CollectEmitter(const VansMesh& mesh, const glm::mat4& transform, uint32_t instance)
+void VansRayTracingEmission::CollectEmitter(const VansMesh& mesh, const glm::mat4& transform, uint32_t instance)
 {
     const float luminance = glm::dot(glm::vec3(emission.at(instance)), glm::vec3(.2126f, .7152f, .0722f));
     if (!(luminance > 0.f) || !std::isfinite(luminance) || !mesh.HasLocalBounds()) return;
@@ -112,18 +112,20 @@ void VansRayTracingGeometry::CollectEmitter(const VansMesh& mesh, const glm::mat
     }
 }
 
-std::vector<glm::vec4> VansRayTracingGeometry::PackEmission() const
+std::vector<glm::vec4> VansRayTracingEmission::PackEmission() const
 {
     auto data = emission;
     data.insert(data.end(), emitterTable.begin(), emitterTable.end());
+    // Shader 从最后一个字读取实际有效数。给跨零和更换发光图留出表内空间，不重建描述符。
+    data.resize(emission.size() + GI_EMITTER_LIMIT * GI_EMITTER_WORDS, glm::vec4(0.f));
     data.emplace_back(float(emission.size()), float(emitterTable.size() / GI_EMITTER_WORDS), 0.f, 0.f);
     return data;
 }
 
-VansRayTracingTextureRange ResolvePbrRayTextureBindings(const VansPBRMaterial& material)
+VansRayTracingTextureRange ResolvePbrRayTextureBindings(const VansLitInputs& material)
 {
-    const auto first = static_cast<std::uint64_t>(material.m_MaterialIndex) * 5;
-    if (material.m_MaterialIndex >= 0 && first + 5 <= MAX_BINDLESS_TEXTURES)
+    const auto first = static_cast<std::uint64_t>(material.owner.GetGlobalMaterialIndex()) * 5;
+    if (material.owner.GetGlobalMaterialIndex() >= 0 && first + 5 <= MAX_BINDLESS_TEXTURES)
     {
         const auto base = static_cast<std::uint32_t>(first);
         return {base, base + 1, base + 2, base + 3, base + 4};
@@ -151,15 +153,14 @@ VansRayTracingMaterialBindings VansRayTracingGeometry::ProjectMaterialOverrides(
         std::uint32_t directBase = UINT32_MAX;
         if (const auto edit = overrides.find(instanceNodes[i]); edit != overrides.end())
         {
-            const auto* material = dynamic_cast<const VansPBRMaterial*>(edit->second);
-            if (!material || material->m_MaterialType != VAN_PBR)
+            const auto* material = edit->second ? edit->second->m_Lit.get() : nullptr;
+            if (!material)
                 throw std::runtime_error("Ray-tracing material override requires a standard PBR material");
             range = ResolvePbrRayTextureBindings(*material);
             if (std::holds_alternative<VansTexture*>(range.front()))
                 throw std::runtime_error("Ray-tracing material override requires an allocated public material range");
             next = GIInstanceMaterialGPU::Resolve(0, material->m_AlphaTestEnabled, material->m_AlphaCutoff);
             result.requiresTopLevelRebuild |= previous.InstanceFlags() != next.InstanceFlags();
-            result.coverageChanged |= previous.alphaCutoff > 0.f || next.alphaCutoff > 0.f;
         }
         else
         {

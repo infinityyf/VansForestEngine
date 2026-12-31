@@ -173,12 +173,13 @@ def setup(root, baseline, pyro, report, mode, encoding):
         spec=read(assets/'Textures/Red.png.meta')
         spec['guid']=identifier()
         write_json(texture.with_suffix('.png.meta'),spec)
-        textures=dict(basecolor={'guid':spec['guid']})
+        textures=dict(BaseMap={'guid':spec['guid']})
         params=dict(albedo=[1.,1.,1.],metallic=0.,roughness=.85,ao=1.)
         if name=='Glow':
-            textures['emissive']=textures['basecolor']
+            textures['EmissionMap']=textures['BaseMap']
             params['emissive_intensity']=3.
-        write_json(path,dict(schemaVersion=1,guid=guid,materialType='pbr_emissive' if name=='Glow' else 'pbr',
+        write_json(path,dict(schemaVersion=2,guid=guid,
+                            shader=dict(guid='b1f770e9-f20c-5e2e-88b0-35181b29f752' if name=='Glow' else '174db234-e121-565f-9639-c976e9427e87'),
                             parameters=params,textures=textures))
         write_json(path.with_suffix('.mat.meta'),dict(guid=guid,importer='MaterialImporter',version=1,settings={}))
         return guid

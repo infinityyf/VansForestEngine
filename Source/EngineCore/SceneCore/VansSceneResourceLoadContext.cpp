@@ -163,7 +163,7 @@ std::optional<VansLocatedCookedTexture> VansSceneResourceLoadContext::LocateCook
 VansResolvedSceneResourcePath VansSceneResourceLoadContext::ResolveShader(
 	const VansSceneShaderResourceRequest& request) const
 {
-	return ResolveIndexedPath(request.assetGuid, request.source, {}, VansAssetType::Shader);
+	return ResolveIndexedPath(request.assetGuid, {}, {}, VansAssetType::Shader);
 }
 
 VansResolvedSceneResourcePath VansSceneResourceLoadContext::ResolveAudio(

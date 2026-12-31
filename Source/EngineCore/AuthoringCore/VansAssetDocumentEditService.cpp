@@ -339,8 +339,14 @@ AssetDocumentEditResult VansAssetDocumentEditService::Set(
 AssetDocumentEditResult VansAssetDocumentEditService::ReplaceRoot(
 	VansAssetDocument& document,
 	VansSerializedValue value,
-	std::optional<VansAssetDocumentStateId> expectedState)
+	std::optional<VansAssetDocumentStateId> expectedState, const VansPrepareAssetDocumentEdit& prepare)
 {
+    if (prepare)
+    {
+        if (expectedState && document.CurrentStateId() != *expectedState)
+            return {false, "Asset document changed since this draft was loaded", false, true};
+        return Set(document, std::string{}, std::move(value), prepare);
+    }
 	return ExecuteCommand(document, std::make_unique<EditorInternal::SetAssetPropertyCommand>(
 		std::string{}, std::move(value)), expectedState);
 }

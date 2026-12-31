@@ -22,6 +22,7 @@ layout(set=1,binding=3) uniform sampler2DArray cascadeShadowMap;
 
 // 只返回表面原始辐射；相机路径介质由输出阶段处理。
 // GI、天空、反射探针、阴影与材质计算保持在同一个光照入口。
+// @ForestSurface
 vec3 EvaluateHairSurfaceRadiance(vec2 fragUV, vec3 normalWS, vec3 tangentWS,
     vec3 bitangentWS, vec3 positionWS)
 {
@@ -46,8 +47,10 @@ vec3 EvaluateHairSurfaceRadiance(vec2 fragUV, vec3 normalWS, vec3 tangentWS,
     HairData hair;
     hair.tangentWS=T;
     hair.viewDirWS=HairSafeNormalize(cameraPosition.xyz-positionWS,N);
-    hair.albedo=texture(hairAlbedo,fragUV).rgb;
-    hair.longitudinalRoughness=clamp(hairParams.scattering.x*texture(hairRoughness,fragUV).r,0.035,1.0);
+    SurfaceData data = ForestSurface(VansGetDrawData().materialIndex, fragUV, positionWS,
+        texture(hairAlbedo,fragUV).rgb, texture(hairRoughness,fragUV).r, 1.0, 1.0);
+    hair.albedo = data.baseColor;
+    hair.longitudinalRoughness = data.roughness;
     hair.azimuthalRoughness=hairParams.scattering.y;
     hair.cuticleTilt=hairParams.scattering.z;
     hair.cardNormalWS=N;

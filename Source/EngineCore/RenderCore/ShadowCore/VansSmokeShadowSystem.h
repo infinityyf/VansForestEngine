@@ -25,6 +25,7 @@ public:
         const std::vector<VansPunctualShadowGPU>& shadows, const VansScene& owner,
         const std::vector<VansMediumCaster>& volumes, uint32_t slot);
     void Record(VansVKCommandBuffer& command, uint32_t slot);
+    void DiscardFrame(uint32_t slot);
     void ReleaseAtIdle();
 private:
     struct State;

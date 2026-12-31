@@ -1829,35 +1829,30 @@ static bool TestParticleProjectMaterial()
         if (!check(!DecodeParticleAsset(custom,{},model,error),"Mesh accepted camera facing smoke")) return false;
         std::cout << "[ParticleMesh] reference=1 roundTrip=1 material=1 invalidRejected=1\n";
     }
-    auto decl=ParticleTestJson::parse(R"({"gain":{"type":"float","slot":3,"min":0,"max":4,"value":0.5},
-        "tint":{"type":"color","slot":0,"value":[1,1,1]},"edge":{"slot":1,"type":"vec2","value":[0.2,1]}})");
+    const std::string declaration =
+        "#pragma forest surface PBR\n"
+        "#pragma forest color3 tint 1 1 1\n"
+        "#pragma forest float gain 0.5 range(0,4)\n"
+        "#pragma forest vec2 edge 0.2 1\n"
+        "void Surface(in SurfaceInput i, inout SurfaceData s) { s.baseColor=tint*gain; }\n";
+    Vans::VansShaderAuthoringAsset shader;
     VansParticleShaderSlots slots;
-    if (!check(value->Pack(Vans::DecodeSerializedValueJson(decl),slots,error) &&
-        slots[3].x==1.5f && slots[0]==glm::vec4(1,.4f,.25f,0) && slots[1]==glm::vec4(.2f,1,0,0) &&
-        slots[2]==glm::vec4(0),"Named inputs, graph binding or unassigned lanes incorrect")) return false;
+    if (!check(Vans::ParseShaderSource(declaration,shader,error) && value->Pack(shader,slots,error) &&
+        slots[0]==glm::vec4(1,.4f,.25f,1.5f) && slots[1]==glm::vec4(.2f,1,0,0) &&
+        slots[2]==glm::vec4(0),"Generated layout lost named values, defaults or zero lanes")) return false;
     const auto good=slots;
     for (int i=0;i<4;++i)
     {
-        auto broken=decl;
-        if (i==0) broken["gain"]["max"]=1;
-        if (i==1) broken["edge"]["slot"]=3;
-        if (i==2) broken["tint"]["type"]="vec2";
-        if (i==3) broken.erase("tint");
-        if (!check(!value->Pack(Vans::DecodeSerializedValueJson(broken),slots,error) && slots==good,
-            "Invalid declaration changed the live parameter block")) return false;
+        auto broken=shader;
+        if (i==0) broken.fields[1].maximum=1;
+        if (i==1) broken.fields[2].offset=16;
+        if (i==2) broken.fields[0].width=2;
+        if (i==3) broken.fields.erase(broken.fields.begin());
+        if (!check(!value->Pack(broken,slots,error) && slots==good,
+            "Invalid particle declaration changed the published parameter block")) return false;
     }
-    auto packed=decl;
-    packed["extra"]={{"slot",2},{"component",0},{"type","float"},{"value",.75}};
-    packed["warp"]={{"slot",2},{"component",1},{"type","vec3"},{"value",{.5,.25,.125}}};
-    if (!check(value->Pack(Vans::DecodeSerializedValueJson(packed),slots,error) &&
-        slots[2]==glm::vec4(.75,.5,.25,.125),"Component packing lost named values")) return false;
-    const auto committed=slots;
-    for (int component:{0,2,-1})
-    {
-        packed["warp"]["component"]=component;
-        if (!check(!value->Pack(Vans::DecodeSerializedValueJson(packed),slots,error) && slots==committed,
-            "Overlapping or out-of-range component accepted")) return false;
-    }
+    if (!check(!Vans::ParseShaderSource("#pragma forest float gain 0.5 slot(2)\n"+declaration,shader,error),
+        "Manual particle offsets must not be accepted")) return false;
     input["emitters"][0]["outputs"][0]["projectShader"].erase("captureGuid");
     VansParticleAsset invalid;
     if (!check(!DecodeParticleAsset(input,{},invalid,error),"Missing capture accepted")) return false;

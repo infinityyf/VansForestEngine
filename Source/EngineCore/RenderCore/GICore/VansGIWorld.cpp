@@ -520,6 +520,7 @@ namespace VansGraphics
         {
             const auto found=m_MaterialInputs->find(part.material);
             Require(found!=m_MaterialInputs->end(),"GI source material is absent from the published asset snapshot");
+            Require(found->second.representable, "GI voxel capture requires standard coverage, albedo, metallic and roughness");
             values.push_back(found->second.ForSourcePart(part.leaf));
         }
         return values;

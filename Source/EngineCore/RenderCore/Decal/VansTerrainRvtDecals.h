@@ -52,7 +52,6 @@ namespace VansGraphics
             const std::vector<VansTerrainRvtRequest>& feedback);
         void FinishFrame(bool accepted);
 
-        const VansProjectedSplineDecalPrograms& ProjectedPrograms() const { return m_ProjectedPrograms; }
         bool PrepareResolve(VansVKCommandBuffer& command, GlobalStateData state, const VansRenderPassRuntimeInfo& pass,
             VkDescriptorSetLayout globalLayout, VkDescriptorSetLayout decalLayout) const;
         void DrawResolve(VansVKCommandBuffer& command, uint32_t slot, GlobalStateData state,
@@ -171,7 +170,6 @@ namespace VansGraphics
         VkRect2D ResolveScissor(uint32_t slot, const VkViewport& viewport, const VkRect2D& passScissor) const;
 
         VansVKDevice& m_Device;
-        const VansProjectedSplineDecalPrograms m_ProjectedPrograms;
         VansGraphicsShader* const m_Resolve;
         VansVKImage m_Atlas;
         VansComputeShader* m_Bake = nullptr;

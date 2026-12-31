@@ -26,11 +26,6 @@ namespace Vans { struct VansShaderArtifactSelection; }
 
 namespace VansGraphics
 {
-	enum ShaderType
-	{
-		Normal = 0,
-		RayTracing = 1,
-	};
 	struct ShaderModuleData
 	{
 		std::string m_ShaderTextResourceFileName;
@@ -47,6 +42,19 @@ namespace VansGraphics
 
 	VkShaderStageFlagBits ResolveVulkanShaderStage(std::string_view name);
 
+    using VansStageBinaries = std::map<VkShaderStageFlagBits, std::vector<std::uint32_t>>;
+    using VansShaderUpdate = std::map<std::string, VansStageBinaries>;
+
+    struct VansPreparedShaderModules
+    {
+        VansPreparedShaderModules() = default;
+        VansPreparedShaderModules(const VansPreparedShaderModules&) = delete;
+        VansPreparedShaderModules& operator=(const VansPreparedShaderModules&) = delete;
+        ~VansPreparedShaderModules();
+        VkDevice device = VK_NULL_HANDLE;
+        std::map<VkShaderStageFlagBits, ShaderModuleData> modules;
+    };
+
 	class VansShader : public VansAsset
 	{
 	public:
@@ -55,10 +63,9 @@ namespace VansGraphics
 			const std::map<VkShaderStageFlagBits, std::string>& stageFiles,
 			Vans::VansShaderArtifactSelection* deferredArtifact = nullptr);
 
-		bool ReplaceShaderModulesFromSPIRV(
-			const std::map<VkShaderStageFlagBits, std::vector<std::uint32_t>>& stageSpirv,
-			bool preserveMaterialPassInterface,
-			std::string& error);
+        bool PrepareShaderModules(const VansStageBinaries& stages, bool preserveInterface,
+            VansPreparedShaderModules& pending, std::string& error) const;
+        void PublishShaderModules(VansPreparedShaderModules& pending);
 
 		bool InitRayTracingShader(VkDevice& logic_device, const std::string& shader_folder,
 			const std::map<VkShaderStageFlagBits, std::string>& stageFiles,
@@ -79,7 +86,8 @@ namespace VansGraphics
 		}
 		const std::filesystem::path& GetArtifactRoot() const { return m_ArtifactRoot; }
 
-		void SetPipelineProgramDesc(const VansPipelineProgramDesc& desc)
+		void SetDefinitionPath(const std::filesystem::path& path) { m_DefinitionPath = path; }
+        void SetPipelineProgramDesc(const VansPipelineProgramDesc& desc)
 		{
 			const std::uint64_t activeBinaryHash = m_PipelineProgramDesc.shaderBinaryHash;
 			m_PipelineProgramDesc = desc;
@@ -98,9 +106,8 @@ namespace VansGraphics
 		}
 	private:
 		std::string m_ShaderFolder;
-		std::filesystem::path m_ArtifactRoot;
+		std::filesystem::path m_ArtifactRoot, m_DefinitionPath;
 		std::map<VkShaderStageFlagBits, std::string> m_ExplicitStageFiles;
-		ShaderType m_ShaderType = ShaderType::Normal;
 
 	protected:
 		VkDevice m_LogicDevice = VK_NULL_HANDLE;
@@ -119,6 +126,8 @@ namespace VansGraphics
 	class VansComputeShader : public VansShader
 	{
 	public:
+		VansComputeShader() { m_PipelineProgramDesc.kind = Vans::VansShaderProgramKind::Compute; }
+
 		VansVKComputePipeline* GetComputePipeline(VkDevice& logic_device,
 			const std::vector<VkDescriptorSetLayout>& descriptorset_layouts, VansPipelineBuild* prewarm = nullptr);
 

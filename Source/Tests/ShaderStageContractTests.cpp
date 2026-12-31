@@ -1,3 +1,7 @@
+#include "../EngineCore/AssetCore/Storage/VansShaderAuthoringAssetStorage.h"
+#include "../EngineCore/AssetCore/VansShaderAuthoringAsset.h"
+#include "../EngineCore/AssetCore/VansBuiltInAssetCatalog.h"
+#include "../EngineCore/AssetCore/VansShaderUsage.h"
 #include "../EngineCore/RenderCore/VansGBufferLayout.h"
 #include "../EngineCore/RenderCore/PathTracingCore/VansPathTracingReGIR.h"
 #define VK_NO_PROTOTYPES
@@ -26,12 +30,15 @@
 #include <spirv_cross/spirv_cross.hpp>
 #include "../../EngineAssets/Shaders/PathTracing/PathTracingDI.h"
 
+bool CollectBuiltInSurfacePrograms(const std::filesystem::path&, std::vector<VansGraphics::VansShaderEntry>&);
 namespace
 {
 using namespace VansGraphics;
 namespace fs = std::filesystem;
-constexpr std::array ProgramNames{
-    "Skin", "Subsurface", "HIZSeed", "ReflectionProbeCapture", "ClothProbeCapture",
+const auto SkinPass = Vans::ShaderProgramId(Vans::VansBuiltInAssetCatalog::SkinShader, VansPass::GBUFFER);
+const auto SubsurfacePass = Vans::ShaderProgramId(Vans::VansBuiltInAssetCatalog::SubsurfaceShader, VansPass::GBUFFER);
+const std::array ProgramNames{
+    SkinPass.c_str(), SubsurfacePass.c_str(), "HIZSeed", "ReflectionProbeCapture", "ClothProbeCapture",
     "SSGIProbeCache", "SSGIUniformProbeSurface"};
 void Check(bool ok, const char* message) { if (!ok) throw std::runtime_error(message); }
 unsigned validationErrors = 0;
@@ -329,7 +336,7 @@ ProgramBytes ReadPrograms()
     {
         auto& manager = VansShaderManager::Get();
         auto* shader = manager.FindShader(name);
-        const auto expectedStages = manager.FindShaderEntry(name)->kind == VansManagedShaderKind::Compute ? 1u : 2u;
+        const auto expectedStages = manager.FindShaderEntry(name)->kind == Vans::VansShaderProgramKind::Compute ? 1u : 2u;
         Check(shader && shader->m_ShaderModuleDataMap.size() == expectedStages, "Program lost a stage");
         for (const auto& [stage, module] : shader->m_ShaderModuleDataMap)
         {
@@ -358,6 +365,10 @@ struct EditorPort final : Vans::EditorAPI::IShaderEditorAPI
             if (!shader) continue;
             Vans::EditorAPI::ShaderProgramSourceSnapshot value;
             value.programId = name; value.sourceFolder = shader->GetShaderFolder();
+            const auto& entry = *VansShaderManager::Get().FindShaderEntry(name);
+            value.definitionPath = entry.definitionPath.string();
+            if (entry.definition)
+                value.publishedLayout = Vans::VansShaderAuthoringAssetStorage::EncodeLayout(*entry.definition, true);
             value.artifactRoot = shader->GetArtifactRoot().string();
             for (const auto& [stage, module] : shader->m_ShaderModuleDataMap)
                 value.stages.push_back({module.m_ShaderType, module.m_ShaderTextResourceFileName, "main"});
@@ -365,17 +376,18 @@ struct EditorPort final : Vans::EditorAPI::IShaderEditorAPI
         }
         return result;
     }
-    Vans::EditorAPI::ShaderCandidateApplyResult ApplyShaderCandidateAtRenderSafePoint(
-        const Vans::EditorAPI::ShaderCandidatePackage& package) override
+    bool ApplyShaderUpdatesAtRenderSafePoint(std::vector<Vans::EditorAPI::ShaderCandidatePackage> packages,
+        std::string& error) override
     {
-        std::map<VkShaderStageFlagBits, std::vector<uint32_t>> stages;
-        for (const auto& stage : package.stages) stages[ResolveVulkanShaderStage(stage.stage)] = stage.spirv;
-        Vans::EditorAPI::ShaderCandidateApplyResult result;
-        result.programId = package.programId; result.sourceRevision = package.sourceRevision;
-        result.applied = VansShaderManager::Get().ApplyCompiledShaderCandidate(package.programId, stages, result.error);
-        applyError = result.error;
-        if (result.applied) applied.insert(package.programId);
-        return result;
+        VansShaderUpdate update;
+        for (auto& package : packages)
+            for (auto& stage : package.stages)
+                update[package.programId][ResolveVulkanShaderStage(stage.stage)] = std::move(stage.spirv);
+        const bool success = VansShaderManager::Get().ApplyCompiledShaders(update, error);
+        applyError = error;
+        if (success)
+            for (const auto& package : packages) applied.insert(package.programId);
+        return success;
     }
 };
 
@@ -401,13 +413,13 @@ void CheckUndeclaredShadowReloadBoundary(VkDevice device, const fs::path& direct
     entry.colorAttachmentCount = 0;
     entry.explicitStageFiles = {{VK_SHADER_STAGE_VERTEX_BIT, vertex.filename().string()},
         {VK_SHADER_STAGE_FRAGMENT_BIT, fragment.filename().string()}};
-    // 真实注册/编译的 reference 与 alias 起初使用相同顶点程序；后续逐个合法热改，
-    // 验证位置证明在资源 owner 更新，旧不可变 record 仍保留原含义。
-    auto reference=entry;reference.name="Shadow";
-    reference.assetGuid="21000000-0000-4000-8000-000000000005";
+    // 未声明表面用途的内部程序不能获得网格实例或内置阴影位置资格。
     auto& manager = VansShaderManager::Get();
     std::string error;
-    const bool installed = manager.InstallProjectShaderPrograms({reference,entry}, device, true, error);
+    auto second = entry;
+    second.name += "Second";
+    second.assetGuid = "21000000-0000-4000-8000-000000000004";
+    const bool installed = manager.InstallProjectShaderPrograms({entry, second}, device, true, error);
     Check(installed, error.c_str());
     auto* shader = manager.FindGraphicsShader(entry.name);
     Check(shader && manager.FindShaderEntry(entry.name)->materialPasses.empty(),
@@ -415,7 +427,7 @@ void CheckUndeclaredShadowReloadBoundary(VkDevice device, const fs::path& direct
     VansMaterial material;
     material.SetPassShader(VansPass::SHADOW, shader);
     const auto binding = material.GetShadowPassBinding();
-    Check(binding && binding->shader == shader && binding->instancedDrawEligible && binding->builtinShadowPosition,
+    Check(binding && binding->shader == shader && !binding->instancedDrawEligible && !binding->builtinShadowPosition,
         "Explicit undeclared Shadow binding was not published");
     VansMaterial alias;
     alias.SetPassShader(VansPass::PUNCTUAL_SHADOW,shader);
@@ -442,32 +454,28 @@ void CheckUndeclaredShadowReloadBoundary(VkDevice device, const fs::path& direct
     write(vertex, "#version 450\nlayout(push_constant) uniform CandidatePush{float offset;} candidatePush;\n"
         "void main(){gl_Position=vec4(candidatePush.offset,0.0,0.0,1.0);}\n");
     const auto incompatible = compile();
-    Check(!manager.ApplyCompiledShaderCandidate(entry.name, incompatible, error) &&
-        error == "Shader interface differs from the active material pass" && shader->GetShaderBinaryHash() == originalHash,
+    Check(!manager.ApplyCompiledShaders({{entry.name, incompatible}}, error) &&
+        error == entry.name + ": Shader interface differs from the active material pass" && shader->GetShaderBinaryHash() == originalHash,
         "Undeclared bound Shadow accepted an in-place push-constant ABI change");
     for (const auto& [stage, module] : shader->m_ShaderModuleDataMap)
         Check(originalModules.at(stage) == module.m_ShaderModule, "Rejected Shadow candidate replaced an active module");
     write(vertex, "#version 450\nvoid main(){gl_Position=vec4(0.25,0.0,0.0,1.0);}\n");
     const auto compatible = compile();
-    Check(manager.ApplyCompiledShaderCandidate(entry.name, compatible, error) && error.empty() &&
-        shader->GetShaderBinaryHash() != originalHash && material.GetShadowPassBinding() != binding &&
-        binding->shader == shader && binding->instancedDrawEligible && binding->builtinShadowPosition &&
-        shader->GetPushConstantSize() == 0,
-        "Compatible position-changing Shadow reload failed or overwrote its previous immutable proof");
-    const auto changed=material.GetShadowPassBinding();
-    Check(changed && !changed->builtinShadowPosition && changed==alias.GetPunctualShadowPassBinding(),
-        "A legal custom position change retained builtin bounds qualification or missed an alias material");
-    Check(manager.ApplyCompiledShaderCandidate(reference.name,compatible,error) && error.empty(),
-        "Compatible registered reference reload was rejected");
-    const auto requalified=material.GetShadowPassBinding();
-    Check(requalified && requalified!=changed && requalified->builtinShadowPosition && !changed->builtinShadowPosition &&
-        binding->builtinShadowPosition && alias.GetPunctualShadowPassBinding()==requalified,
-        "Reference-program reload did not refresh dependent alias proof while preserving old records");
+    Check(!manager.ApplyCompiledShaders({{entry.name, compatible}, {second.name, incompatible}}, error) &&
+        error.find(second.name) == 0 && shader->GetShaderBinaryHash() == originalHash,
+        "Invalid second program partially published a hot reload");
+    for (const auto& [stage, module] : shader->m_ShaderModuleDataMap)
+        Check(originalModules.at(stage) == module.m_ShaderModule, "Rejected batch retired a live module");
+    Check(manager.ApplyCompiledShaders({{entry.name, compatible}}, error) && error.empty() &&
+        shader->GetShaderBinaryHash() != originalHash && material.GetShadowPassBinding() == binding &&
+        binding == alias.GetPunctualShadowPassBinding() && !binding->builtinShadowPosition &&
+        !binding->instancedDrawEligible && shader->GetPushConstantSize() == 0,
+        "Compatible shadow reload changed the declared eligibility or lost the shared binding");
     material.SetPassShader(VansPass::SHADOW,nullptr);
     alias.SetPassShader(VansPass::PUNCTUAL_SHADOW,nullptr);
-    Check(binding->shader==shader && binding->instancedDrawEligible,
+    Check(binding->shader==shader && !binding->instancedDrawEligible,
         "Removing every material relation destroyed the shader-owned record");
-    std::cout << "UNDECLARED_SHADOW_HOT_RELOAD_ABI_PASS no_exports push_rejected compatible_applied shader_owned_record position_requalified old_records_retained\n";
+    std::cout << "UNDECLARED_SHADOW_HOT_RELOAD_ABI_PASS no_exports push_rejected batch_rollback compatible_applied shader_owned_record position_unqualified record_retained\n";
 }
 
 void CheckProjectMaterialReloadRecovery(VkDevice device, const fs::path& directory)
@@ -488,8 +496,9 @@ void CheckProjectMaterialReloadRecovery(VkDevice device, const fs::path& directo
     write(fragment, "#version 450\nlayout(location=0) out vec4 color;\nvoid main(){color=vec4(0.2);}\n");
 
     VansShaderEntry entry;
-    entry.name = "EditorMaterialReloadRecovery";
     entry.assetGuid = "21000000-0000-4000-8000-000000000001";
+    entry.usage = "transparent";
+    entry.name = entry.assetGuid + "/" + entry.usage;
     entry.relativePath = sources.generic_string();
     entry.artifactRoot = directory / "Artifacts";
     entry.materialPasses = {"transparent"};
@@ -497,7 +506,10 @@ void CheckProjectMaterialReloadRecovery(VkDevice device, const fs::path& directo
         {VK_SHADER_STAGE_FRAGMENT_BIT, fragment.filename().string()}};
     auto& manager = VansShaderManager::Get();
     std::string error;
-    const bool installed = manager.InstallProjectShaderPrograms({entry}, device, true, error);
+    auto second = entry;
+    second.name += "Second";
+    second.assetGuid = "21000000-0000-4000-8000-000000000004";
+    const bool installed = manager.InstallProjectShaderPrograms({entry, second}, device, true, error);
     Check(installed, error.c_str());
     auto* shader = manager.FindShader(entry.name);
     Check(shader != nullptr, "Recovery material program did not load");
@@ -524,7 +536,7 @@ void CheckProjectMaterialReloadRecovery(VkDevice device, const fs::path& directo
         "#include \"Includes/Recovery.glsl\"\nlayout(location=0) out vec4 color;\n"
         "void main(){color=vec4(recoveryFactor());}\n");
     waitFor([&] { return !port.applyError.empty() || !port.applied.empty(); });
-    Check(port.applyError == "Shader interface differs from the active material pass" &&
+    Check(port.applyError == entry.name + ": Shader interface differs from the active material pass" &&
         port.applied.empty() && shader->GetShaderBinaryHash() == original,
         "Incompatible project material candidate replaced the live program");
 
@@ -566,16 +578,18 @@ void CheckProjectMaterialReloadRecovery(VkDevice device, const fs::path& directo
         manager.FindShader(entry.name)->GetPipelineProgramDesc().graphicsState.cullMode == changed.cullMode,
         "Published Shader did not use the new pipeline configuration");
 
-    auto renamed = changed;
-    renamed.name = "EditorRenamedMaterial";
-    Check(ValidateRegisteredSceneShaderPrograms({renamed}, manager, error, &changes) &&
-        changes.size() == 1 && manager.PrepareProjectShaderReplacements(changes, device, replacements, error),
-        "Shader program rename was not treated as a replacement for the same asset");
-    manager.CommitProjectShaderReplacementsAtIdle(replacements);
-    Check(!manager.FindShader(entry.name) && manager.FindShader(renamed.name) &&
-        manager.FindProjectShaderEntryByAsset(entry.assetGuid)->name == renamed.name,
-        "Shader rename retained the previous registered program");
-    std::cout << "EDITOR_PROJECT_SHADER_CONFIG_RELOAD_PASS same_asset stage_failure state_commit rename collision\n";
+    auto capture = changed;
+    capture.usage = "transparencyCapture";
+    capture.materialPasses = {capture.usage};
+    capture.name = capture.assetGuid + "/" + capture.usage;
+    Check(ValidateRegisteredSceneShaderPrograms({capture}, manager, error, &changes) && changes.empty() &&
+        manager.InstallProjectShaderPrograms({capture}, device, true, error), "Cannot install sibling usage");
+    Check(manager.FindProjectShaderEntry(entry.assetGuid, entry.usage) &&
+        manager.FindProjectShaderEntry(capture.assetGuid, capture.usage) &&
+        manager.FindShader(entry.name) != manager.FindShader(capture.name) &&
+        !manager.FindProjectShaderEntry(entry.assetGuid,"Unknown"),
+        "Two usages of the same asset must have independent identities");
+    std::cout << "EDITOR_PROJECT_SHADER_CONFIG_RELOAD_PASS same_asset stage_failure state_commit separate_usages collision\n";
 }
 }
 
@@ -810,6 +824,18 @@ bool TestShaderStageSharingContract()
         NativeDevice native; native.Initialize();
         for (auto program : {"Resampling","BSDF","ReGIR","ReGIRLookup"}) CheckHlslPathTracing(native,temporary.path,program);
         auto& manager = VansShaderManager::Get(); RegisterEngineShaders(VansWindowsShaderTarget);
+        const auto engine = fs::current_path();
+        std::vector<VansShaderEntry> surfaces;
+        Check(CollectBuiltInSurfacePrograms(temporary.path / "CanonicalCache", surfaces), "Failed to select surface programs");
+        for (auto& entry : surfaces)
+        {
+            if (entry.name != SkinPass && entry.name != SubsurfacePass) continue;
+            entry.relativePath = fs::relative(entry.relativePath, engine).generic_string();
+            for (auto& stage : entry.explicitStageFiles)
+                stage.second = fs::relative(stage.second, engine / entry.relativePath).generic_string();
+            entry.artifactRoot.clear();
+            manager.RegisterShader(std::move(entry));
+        }
         std::vector<VansShaderEntry> entries;
         for (const char* name : ProgramNames)
         {
@@ -818,7 +844,6 @@ bool TestShaderStageSharingContract()
             entries.push_back(*entry);
         }
         manager.Clear();
-        const auto engine = fs::current_path();
         const auto sources = temporary.path / "Source";
         const auto cache = temporary.path / "Cache";
         // Freeze the real authoring loader's canonical stage bytes before checking cook selection.
@@ -843,9 +868,9 @@ bool TestShaderStageSharingContract()
         std::cout << "SHADER_CANONICAL_BASELINE_PASS programs=" << ProgramNames.size() << '\n';
         Vans::VansShaderCompiler compiler;
         std::unordered_map<std::string, std::set<fs::path>> expectedCookInputs;
-        for (const auto& entry : entries)
+        for (auto& entry : entries)
         {
-            const bool compute = entry.kind == VansManagedShaderKind::Compute;
+            const bool compute = entry.kind == Vans::VansShaderProgramKind::Compute;
             const bool probe = entry.name == "ReflectionProbeCapture" || entry.name == "ClothProbeCapture";
             const auto expectedCull = entry.name == "ClothProbeCapture" ? VK_CULL_MODE_NONE : VK_CULL_MODE_BACK_BIT;
             Check(compute || (entry.depthTest && entry.depthWrite && entry.depthCompareOp == VK_COMPARE_OP_LESS_OR_EQUAL &&
@@ -857,6 +882,7 @@ bool TestShaderStageSharingContract()
             Check(!compute || entry.pushConstantSize == expectedComputePush, "Compute push constant contract changed");
             Vans::VansShaderCompileRequest request;
             request.programId = entry.name; request.sourceFolder = engine / entry.relativePath;
+            request.definitionPath = entry.definitionPath;
             request.includeRoots.push_back(engine / "EngineAssets/Shaders");
             std::vector<fs::path> stageFiles;
             for (const auto& stage : entry.explicitStageFiles) stageFiles.emplace_back(stage.second);
@@ -886,17 +912,24 @@ bool TestShaderStageSharingContract()
                 fs::copy_file(source, destination, fs::copy_options::overwrite_existing);
                 expectedCookInputs[entry.name].insert(fs::weakly_canonical(destination));
             }
+            if (!entry.definitionPath.empty())
+                entry.definitionPath = sources / fs::relative(entry.definitionPath, engine);
             manager.RegisterShader(entry);
         }
+        using Clock = std::chrono::steady_clock;
+        using Milliseconds = std::chrono::duration<double, std::milli>;
+        const auto loadStart = Clock::now();
         Check(manager.LoadAll(sources.generic_string() + "/", cache, native.device), "Registered shader load failed");
+        const auto loadMs = Milliseconds(Clock::now() - loadStart).count();
+        double reloadMs = 0;
         const auto original = ReadPrograms();
         Check(original == canonical, "Cook source selection changed canonical authoring stage bytes");
         Check(original.at("ReflectionProbeCapture").at(VK_SHADER_STAGE_VERTEX_BIT) ==
             original.at("ClothProbeCapture").at(VK_SHADER_STAGE_VERTEX_BIT), "Probe capture vertex programs differ");
         Check(original.at("ReflectionProbeCapture").at(VK_SHADER_STAGE_FRAGMENT_BIT) !=
             original.at("ClothProbeCapture").at(VK_SHADER_STAGE_FRAGMENT_BIT), "Probe material fragment programs were merged");
-        Check(original.at("Skin").at(VK_SHADER_STAGE_VERTEX_BIT) == original.at("Subsurface").at(VK_SHADER_STAGE_VERTEX_BIT), "Surface vertex programs differ");
-        Check(original.at("Skin").at(VK_SHADER_STAGE_FRAGMENT_BIT) != original.at("Subsurface").at(VK_SHADER_STAGE_FRAGMENT_BIT), "Material fragment programs were merged");
+        Check(original.at(SkinPass).at(VK_SHADER_STAGE_VERTEX_BIT) == original.at(SubsurfacePass).at(VK_SHADER_STAGE_VERTEX_BIT), "Surface vertex programs differ");
+        Check(original.at(SkinPass).at(VK_SHADER_STAGE_FRAGMENT_BIT) != original.at(SubsurfacePass).at(VK_SHADER_STAGE_FRAGMENT_BIT), "Material fragment programs were merged");
         Check(original.at("SSGIProbeCache").at(VK_SHADER_STAGE_COMPUTE_BIT) !=
             original.at("SSGIUniformProbeSurface").at(VK_SHADER_STAGE_COMPUTE_BIT), "SSGI sibling stages were merged");
         auto& artifactCache = Vans::VansShaderArtifactCache::Get();
@@ -909,7 +942,7 @@ bool TestShaderStageSharingContract()
             Vans::VansShaderArtifactSelection selection;
             std::vector<fs::path> sourceInputs;
             const bool ready = PrepareShaderProgramForCook(entry.name, sources / entry.relativePath, files,
-                sources / "EngineAssets/Shaders", cache, selection, error, &sourceInputs);
+                sources / "EngineAssets/Shaders", cache, selection, error, &sourceInputs, {}, entry.definitionPath);
             Check(ready, error.c_str());
             std::set<fs::path> actual;
             for (const auto& source : sourceInputs)
@@ -935,14 +968,21 @@ bool TestShaderStageSharingContract()
             manager.RegisterComputeShader("RegistryRevisionContract", entries.back().relativePath);
             controller.TickAndApply(port);
             Check(port.registryQueries == initialQueries + 1, "Changed Shader registry did not refresh exactly once");
-            for (const auto& path : sharedSources) { std::ofstream stream(path, std::ios::app); stream << "\n// shader stage contract reload\n"; }
-            const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(20);
+            for (const auto& path : sharedSources)
+            {
+                const auto relative = fs::relative(path, sources);
+                Check(!relative.empty() && *relative.begin() != "..", "Hot reload test must stay in the isolated copy");
+                std::ofstream stream(path, std::ios::app); stream << "\n// shader stage contract reload\n"; }
+            const auto reloadStart = Clock::now();
+            const auto deadline = reloadStart + std::chrono::seconds(20);
             while (port.applied.size() != ProgramNames.size() && std::chrono::steady_clock::now() < deadline)
             {
                 Vans::VansEventBus::Get().Flush(Vans::VansEventLane::Editor);
                 controller.TickAndApply(port);
-                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                if (port.applied.size() != ProgramNames.size())
+                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
             }
+            reloadMs = Milliseconds(Clock::now() - reloadStart).count();
             controller.Shutdown();
         }
         Check(port.applied == std::set<std::string>(ProgramNames.begin(), ProgramNames.end()), "Shared source edit did not reload all programs");
@@ -986,6 +1026,7 @@ bool TestShaderStageSharingContract()
         for (const auto& program : original) nativeStages += program.second.size();
         std::cout << "SHADER_STAGE_CONTRACT_PASS programs=" << ProgramNames.size()
             << " sharedSources=" << sharedSources.size() << " nativeStages=" << nativeStages
+            << " coldLoadMs=" << loadMs << " reloadMs=" << reloadMs
             << " reloadPrograms=" << port.applied.size() << " cookedWithoutSources=" << frozenCook.size()
             << " canonicalBytes=exact validationErrors=0\n";
         return true;

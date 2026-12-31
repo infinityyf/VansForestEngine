@@ -240,7 +240,11 @@ namespace VansGraphics
         const auto affected = std::count_if(overrides.begin(), overrides.end(), [&](const auto& item)
             { return geometry.meshIndices.count(item.first) != 0; });
         if (!affected)
+        {
+            // 追加实例不在 GI 的共享前缀里，仍须更新其材质行和标志。
+            if (!overrides.empty()) m_Scene->NotifyRayMaterialStructureChanged();
             return true;
+        }
         try
         {
             auto candidate = geometry.ProjectMaterialOverrides(overrides);

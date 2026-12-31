@@ -13,7 +13,7 @@ namespace Vans
 
 namespace VansGraphics
 {
-    class VansGrassMaterial;
+    struct VansGrassInputs;
     class VansScene;
     class VansVegetationCollection;
 
@@ -51,7 +51,7 @@ namespace VansGraphics
         VansRenderBoundsIndex m_Bounds;
         VkDeviceSize m_BufferLimit = 0;
         std::unordered_map<const Vans::VansPlantVariant*, Geometry> m_Geometry;
-        std::unordered_map<const VansGrassMaterial*, VkDescriptorSet> m_MaterialSets;
+        std::unordered_map<const VansGrassInputs*, VkDescriptorSet> m_MaterialSets;
         std::vector<Draw> m_Draws;
         VansVKBuffer m_Instances, m_Poses, m_Scatter;
         VkDescriptorSetLayout m_DrawLayout = VK_NULL_HANDLE;
