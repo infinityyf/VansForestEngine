@@ -1,15 +1,15 @@
 {
-  "output": "output/gi_motion_capture",
+  "output": "../../EngineDoc/07_Evidence/Rendering/DemoHall2GIMotion",
   "width": 1280,
   "height": 720,
   "position": [
-    -83,
-    44,
-    -80
+    530,
+    83,
+    388.6
   ],
   "rotation": [
-    -8,
-    30,
+    8,
+    0,
     0
   ],
   "warmupFrames": 1024,
@@ -164,5 +164,6 @@
     1928,
     1956,
     2044
-  ]
+  ],
+  "scene": "Scenes/DemoHall2.json"
 }
