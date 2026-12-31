@@ -55,7 +55,6 @@ set_property(SOURCE External/RTXDI/Source/ReGIR.cpp External/RTXDI/Source/RISBuf
 forest_apply_common_settings(ForestRuntimeCommon)
 forest_apply_source_groups(ForestRuntimeCommon)
 if(MSVC)
-    target_link_options(ForestRuntimeCommon INTERFACE "$<$<NOT:$<CONFIG:Debug>>:/DELAYLOAD:amd_fidelityfx_vk.dll>")
     target_link_libraries(ForestRuntimeCommon INTERFACE delayimp "${FOREST_EXTERNAL_DIR}/NRD/Lib/NRD.lib"
         "${FOREST_EXTERNAL_DIR}/NRC/Lib/x64/NRC_Vulkan.lib")
 endif()
@@ -237,7 +236,8 @@ if(MSVC)
     target_compile_options(ForestContractTests PRIVATE /bigobj)
     # Authoring tools pull renderer objects into the link before dead-code elimination.
     foreach(target ForestEditor ForestRuntime ForestRuntimeCompact ForestContractTests ForestAssetTool ForestPackageTool)
-        target_link_options(${target} PRIVATE /DELAYLOAD:NRD.dll /DELAYLOAD:NRC_Vulkan.dll)
+        target_link_options(${target} PRIVATE /DELAYLOAD:NRD.dll /DELAYLOAD:NRC_Vulkan.dll
+            "$<$<NOT:$<CONFIG:Debug>>:/DELAYLOAD:amd_fidelityfx_vk.dll>")
     endforeach()
 endif()
 add_dependencies(ForestContractTests ForestRuntimeFiles ForestEngineBuiltInAssets)

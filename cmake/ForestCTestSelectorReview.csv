@@ -186,3 +186,10 @@ selector,classification,reason
 --texture-upload-gpu,gpu-required,Specialized Vulkan resource lifetime and upload coverage
 --water-mesh-residency-gpu,gpu-required,Dedicated device test with additional required command line inputs
 --water-simulation-gpu,gpu-required,Dedicated device test with additional required command line inputs
+--material-coverage-gpu,gpu-required,Requires Vulkan and a prepared MaterialShader project with coverage geometry and shadow receivers
+--material-inspector,workspace-assets,Opens a prepared MaterialShader project in a separate process and exercises inspector edits
+--material-shader-assets,workspace-assets,Requires an explicit Assets directory containing the project material and shader definitions
+--particle-performance,focused-manual,Measures CPU particle throughput and requires an isolated benchmark session
+--shared-material-timeline,gpu-required,Requires Vulkan and a prepared project with Shared.vtimeline and shared material references
+--surface-shader-cook,focused-manual,Compiles the built-in surface programs into an explicit writable shader cache
+--surface-stamp-scripts,workspace-assets,Requires the AnimationV2 project root with the footprints and tire track Lua test scripts
