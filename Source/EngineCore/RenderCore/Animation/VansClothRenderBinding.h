@@ -63,6 +63,7 @@ private:
     std::vector<glm::vec3> m_WorldSurface;
     struct TriangleUvCoefficients { glm::vec4 coefficients;float inverseDeterminant; };
     std::vector<TriangleUvCoefficients> m_TriangleUv;
+    std::vector<std::uint8_t> m_UvOrientation;
     std::vector<glm::vec3> m_CpuSourceParticles;
     float m_SourceThickness=0;
     std::shared_ptr<const VansRenderClothGeometry> m_CachedGeometry;

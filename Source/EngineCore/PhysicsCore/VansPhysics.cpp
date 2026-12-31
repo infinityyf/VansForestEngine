@@ -1,7 +1,6 @@
 #include "VansPhysics.h"
 #include "VansPhysicsNativeAccess.h"
 #include "VansPhysicsEventCallback.h"
-#include "VansClothSystem.h"
 #include "VansRagdollTypes.h"
 #include "VansRagdollSystem.h"
 #include "VansCollisionFilter.h"
@@ -191,9 +190,8 @@ namespace VansEngine
 
 	bool VansPhysicsSystem::Initialize()
 	{
-		VansClothSystem& clothSystem = VansClothSystem::GetInstance();
 		if (m_Native->foundation && m_Native->physics && m_Native->dispatcher && m_Native->scene &&
-			m_Native->defaultMaterial && m_Native->controllerManager && clothSystem.IsInitialized())
+			m_Native->defaultMaterial && m_Native->controllerManager)
 		{
 			return true;
 		}
@@ -208,8 +206,7 @@ namespace VansEngine
 			(m_Native->pvdTransport != nullptr) ||
 			(m_Native->foundation != nullptr) ||
 			(m_Native->cookingParams != nullptr) ||
-			(m_Native->eventCallback != nullptr) ||
-			clothSystem.IsInitialized();
+			(m_Native->eventCallback != nullptr);
 		if (hasPartialState)
 			Shutdown();
 
@@ -303,13 +300,6 @@ namespace VansEngine
 			return failInitialization();
 		}
 
-		// Initialize NvCloth CPU simulation
-		if (!clothSystem.Initialize())
-		{
-			VANS_LOG_ERROR("[PhysX] Failed to initialize NvCloth");
-			return failInitialization();
-		}
-
 		// Create the single CCT manager owned by this PxScene.
 		m_Native->controllerManager = PxCreateControllerManager(*m_Native->scene);
 		if (!m_Native->controllerManager)
@@ -327,7 +317,6 @@ namespace VansEngine
 		StopSimulation();
 		m_Native->actorTransforms.clear();
 
-		VansClothSystem& clothSystem = VansClothSystem::GetInstance();
 		const bool hadResources =
 			(m_Native->controllerManager != nullptr) ||
 			(m_Native->defaultMaterial != nullptr) ||
@@ -338,15 +327,12 @@ namespace VansEngine
 			(m_Native->pvdTransport != nullptr) ||
 			(m_Native->foundation != nullptr) ||
 			(m_Native->cookingParams != nullptr) ||
-			(m_Native->eventCallback != nullptr) ||
-			clothSystem.IsInitialized();
+			(m_Native->eventCallback != nullptr);
 
 		// The singleton destructor can call Shutdown() after explicit engine shutdown.
 		// Other singleton dependencies may already be destroyed on that second call.
 		if (!hadResources)
 			return;
-
-		clothSystem.Shutdown();
 
 		// Release the controller manager before the PxScene.
 		if (m_Native->controllerManager)

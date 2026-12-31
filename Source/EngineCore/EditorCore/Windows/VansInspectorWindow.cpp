@@ -2812,7 +2812,12 @@ bool VansInspectorWindow::Impl::DrawClothData(Vans::EditorAPI::IClothEditorAPI& 
     if (ImGui::Button("Reset Cloth")) api.SetClothPreview(entityGuid,status.preview,true,draft.error);
     ImGui::EndDisabled();
     ImGui::TextWrapped("Fixed ticks %u | Integration samples %u",status.steps,status.substeps);
-    ImGui::TextWrapped("Native iterations %u | Dropped catch-up time %.4f s",status.nativeIterations,status.droppedSeconds);
+    ImGui::TextWrapped("Microsteps %u | Material sweeps %u | Contact passes %u | Retries %u",
+        status.microsteps,status.materialSweeps,status.contactIterations,status.retries);
+    ImGui::TextWrapped("Candidates %llu | Sweeps tested %llu | Scratch %llu KiB",
+        status.candidatePairs,status.continuousTests,status.scratchBytes/1024);
+    ImGui::TextWrapped("Strain %.4f | Gap %.3f mm | Dropped %.4f s | Unconsumed %.4f s",
+        status.maximumStrain,1000*status.minimumGap,status.droppedSeconds,status.unconsumedSeconds);
     if(status.maximumStretchRatio)
         ImGui::TextWrapped("Contacts %u | Stretch %.4f",status.contacts,*status.maximumStretchRatio);
     else ImGui::TextWrapped("Contacts %u | Stretch unavailable",status.contacts);

@@ -2942,12 +2942,29 @@ bool TestFramePhaseThreadLocalContract()
 
 thread_local bool g_TrackHeapAllocations = false;
 thread_local std::size_t g_TrackedHeapAllocationCount = 0;
+std::atomic<bool> g_TrackAllThreadAllocations{false};
+std::atomic<std::size_t> g_AllThreadAllocations{0};
 
 void RecordHeapAllocation() noexcept
 {
     if (g_TrackHeapAllocations)
         ++g_TrackedHeapAllocationCount;
+    if (g_TrackAllThreadAllocations.load(std::memory_order_relaxed))
+        g_AllThreadAllocations.fetch_add(1,std::memory_order_relaxed);
 }
+}
+
+namespace VansTests
+{
+    // Dedicated test-process probe. The caller joins the workers before returning.
+    std::size_t CountAllThreadHeapAllocations(const std::function<void()>& operation)
+    {
+        g_AllThreadAllocations.store(0);
+        g_TrackAllThreadAllocations.store(true);
+        struct End { ~End(){ g_TrackAllThreadAllocations.store(false); } } end;
+        operation();
+        return g_AllThreadAllocations.load();
+    }
 }
 
 void* operator new(std::size_t size)
@@ -35890,6 +35907,11 @@ int main(int argc, char** argv)
     if ((argc == 5 || argc == 6) && (std::string(argv[1]) == "--hanging-cloth-editor" || std::string(argv[1]) == "--hanging-cloth-play"))
         return TestMeshGeometryGpuContract(true, [&](VansGraphics::VansVKDevice& device) {
             TestHangingClothSceneGpu(device, argv[2], argv[3], argv[4], std::string(argv[1]) == "--hanging-cloth-play", argc == 6 ? argv[5] : ""); }, 512) ? 0 : 186;
+    if ((argc == 3 || argc == 4) && std::string(argv[1]) == "--cloth-kernel")
+        return TestClothKernel(argv[2],argc==4?argv[3]:"")?0:196;
+    if (argc == 6 && std::string(argv[1]) == "--cloth-workload")
+        return TestMeshGeometryGpuContract(true, [&](auto& device) {
+            TestClothWorkloadGpu(device, argv[2], argv[3], argv[4], argv[5]); }, 512) ? 0 : 186;
     if (argc == 7 && std::string(argv[1]) == "--cloth-source-bake")
         return TestClothSourceBake(argv[2],argv[3],argv[4],std::stof(argv[5]),std::stof(argv[6]))?0:196;
     if ((argc == 6 || argc == 7 || argc == 8 || argc == 9) && std::string(argv[1]) == "--cloth-source-physics")

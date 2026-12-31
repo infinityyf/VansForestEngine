@@ -104,7 +104,17 @@ ClothEditorStatus EngineAPIImpl::GetClothStatus(const std::string& entityGuid) c
     result.configured=status.configured;result.preview=status.preview;
     result.simulating=status.simulation.state==VansEngine::VansClothInstanceState::Active;
     result.steps=status.simulation.steps;result.substeps=status.simulation.substeps;result.contacts=status.simulation.contacts;
-    result.nativeIterations=status.simulation.nativeIterations;result.droppedSeconds=status.simulation.droppedSeconds;
+    result.microsteps=status.simulation.microsteps;
+    result.materialSweeps=status.simulation.materialSweeps;
+    result.contactIterations=status.simulation.contactIterations;
+    result.retries=status.simulation.retries;
+    result.candidatePairs=status.simulation.candidatePairs;
+    result.continuousTests=status.simulation.continuousTests;
+    result.scratchBytes=status.simulation.scratchBytes;
+    result.maximumStrain=status.simulation.maximumStrain;
+    result.minimumGap=status.simulation.minimumGap;
+    result.unconsumedSeconds=status.simulation.unconsumedSeconds;
+    result.droppedSeconds=status.simulation.droppedSeconds;
     result.presentationCorrections=status.simulation.presentationCorrections;
     result.maximumStretchRatio=status.maximumStretchRatio;
     result.maximumPresentationCorrection=status.simulation.maximumPresentationCorrection;

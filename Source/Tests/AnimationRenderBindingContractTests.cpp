@@ -19,7 +19,6 @@
 #include "../EngineCore/RenderCore/SceneBuild/VansSceneAssembly.h"
 #include "../EngineCore/RenderCore/SceneBuild/VansScenePhysicsComponentBuilder.h"
 #include "../EngineCore/PhysicsCore/VansPhysicsNativeAccess.h"
-#include "../EngineCore/PhysicsCore/VansClothSystem.h"
 #include "../EngineCore/PhysicsCore/Cloth/VansClothWorld.h"
 #include "../EngineCore/Util/VansJobSystem.h"
 #include "../EngineCore/AnimationCore/VansClothBindingResolver.h"
@@ -529,18 +528,15 @@ void TestAnimationClothBindingGpu(VansGraphics::VansVKDevice& device, const std:
     const auto opened = project.OpenProject(request);
     Require(opened.m_Opened, opened.m_Message.c_str());
     auto& physics = VansPhysicsSystem::GetInstance();
-    auto& clothSystem = VansClothSystem::GetInstance();
     struct Services
     {
         bool physicsOwned = !VansPhysicsNativeAccess::Physics(VansPhysicsSystem::GetInstance());
-        bool clothOwned = !VansClothSystem::GetInstance().IsInitialized();
         VansGraphicsDevice* previousDevice = m_GraphicsDevice;
 #ifdef _DEBUG
         VansFramePhase previousPhase = g_CurrentFramePhase;
 #endif
         ~Services()
         {
-            if (clothOwned) VansClothSystem::GetInstance().Shutdown();
             if (physicsOwned) VansPhysicsSystem::GetInstance().Shutdown();
             m_GraphicsDevice = previousDevice;
 #ifdef _DEBUG
@@ -549,7 +545,6 @@ void TestAnimationClothBindingGpu(VansGraphics::VansVKDevice& device, const std:
         }
     } services;
     Require(!services.physicsOwned || physics.Initialize(), "Cloth fixture PhysX initialization failed");
-    Require(clothSystem.IsInitialized() || clothSystem.Initialize(), "Cloth fixture NvCloth initialization failed");
     m_GraphicsDevice = &device;
     VANS_SET_FRAME_PHASE(VansFramePhase::GameLogic);
     VansMesh mesh(true, false);
@@ -808,8 +803,10 @@ void TestAnimationClothBindingGpu(VansGraphics::VansVKDevice& device, const std:
                 "Rejected Cloth frame start discarded the last valid presentation");
         }
         if(frameIndex==0) Require(world.Diagnostics(instance)->substeps==1 &&
-            world.Diagnostics(instance)->nativeIterations>=16,
-            "An unforced authored tick repeated external sampling or lost internal constraint iterations");
+            world.Diagnostics(instance)->microsteps>=1 &&
+            world.Diagnostics(instance)->materialSweeps>=world.Diagnostics(instance)->microsteps &&
+            world.Diagnostics(instance)->maximumStrain<1.e-4f && world.MeasureStretchRatio(instance).value_or(2.f)<1.0001f,
+            "Unforced cloth changed the external sampling cadence or failed to converge to the rest shape");
         if(frameIndex==1) Require(world.Diagnostics(instance)->resetReason==VansClothResetReason::Teleported,
             "A discontinuous pin pose did not use the component teleport policy");
         const auto* result=world.PresentationPositions(instance);

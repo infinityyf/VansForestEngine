@@ -23,7 +23,10 @@ struct ClothEditorStatus
 {
     bool configured = false, preview = false, simulating = false;
     std::uint32_t steps = 0, substeps = 0, contacts = 0, presentationCorrections = 0;
-    std::uint32_t nativeIterations = 0;
+    std::uint32_t microsteps=0,materialSweeps=0,contactIterations=0,retries=0;
+    std::uint64_t candidatePairs=0,continuousTests=0,scratchBytes=0;
+    float maximumStrain=0,minimumGap=0;
+    double unconsumedSeconds=0;
     double droppedSeconds = 0;
     float maximumPresentationCorrection = 0;
     // 最近完成固定 tick 的最大边长比；未就绪时没有样本，不以默认值伪装测量。

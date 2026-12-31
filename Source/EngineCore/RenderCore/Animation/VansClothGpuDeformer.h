@@ -13,6 +13,15 @@ class VansComputeShader;
 struct VansFrameSubmitNode;
 struct VansRenderClothGeometry;
 
+// 同一 UV 岛的切线手性由映射方向决定。折叠时相邻三角形的副切线可能
+// 相互抵消，不能根据接近零的合向量翻转手性。混合朝向的接缝保留几何判定。
+inline void AccumulateClothUvOrientation(std::vector<std::uint8_t>& orientation,
+    std::uint32_t a,std::uint32_t b,std::uint32_t c,float determinant)
+{
+    const std::uint8_t mask=determinant>1.e-8f?1:determinant< -1.e-8f?2:0;
+    orientation[a]|=mask;orientation[b]|=mask;orientation[c]|=mask;
+}
+
 // RenderThread owns all mutable GPU state. The solver's working memory is never mapped here.
 class VansClothGpuDeformer final
 {
