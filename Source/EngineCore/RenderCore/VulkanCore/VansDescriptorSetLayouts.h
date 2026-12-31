@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../../../../EngineAssets/Shaders/Lights/LightCapacity.h"
+#include "../../../../EngineAssets/Shaders/Smoke/VolumeBindings.h"
 #include <vulkan/vulkan.h>
 #include <array>
 #include <vector>
@@ -58,7 +59,8 @@ namespace VansGraphics
 		GLOBAL_BINDING_CLOUD_RESULT              = 28,
 		GLOBAL_BINDING_LOCAL_MEDIA_SCATTERING    = 29,
 		GLOBAL_BINDING_LOCAL_MEDIA_OPTICAL_DEPTH = 30,
-		GLOBAL_BINDING_LOCAL_MEDIA_UBO            = 32,
+		GLOBAL_BINDING_SURFACE_FIELDS            = 31,
+        GLOBAL_BINDING_LOCAL_MEDIA_UBO            = 32,
 		GLOBAL_BINDING_VOLUMETRIC_CLOUD_UBO       = 33,
 		GLOBAL_BINDING_CLOUD_DEPTH                = 34,
 		GLOBAL_BINDING_CLOUD_OPTICAL_DEPTH        = 35,
@@ -81,6 +83,8 @@ namespace VansGraphics
         GLOBAL_BINDING_WORLD_SHADOW_DEPTH        = LIGHT_WORLD_SHADOW_DEPTH_BINDING,
         GLOBAL_BINDING_WORLD_SHADOW_VIEW         = LIGHT_WORLD_SHADOW_VIEW_BINDING,
         GLOBAL_BINDING_PUNCTUAL_SHADOW_RAW       = LIGHT_PUNCTUAL_SHADOW_RAW_BINDING,
+        GLOBAL_BINDING_SMOKE_VIEWS               = LIGHT_SMOKE_VIEWS_BINDING,
+        GLOBAL_BINDING_SMOKE_MOMENTS             = LIGHT_SMOKE_MOMENTS_BINDING,
 	};
 
 	// ====================================================================
@@ -106,9 +110,7 @@ namespace VansGraphics
 	};
 
 	// ====================================================================
-	// Set 4 (Per-Node Skin Texture) Binding Indices
-	// Only used by VansCommonRenderNode when the material type is VAN_SKIN.
-	// Each skin node owns its descriptor set with dedicated skin textures.
+	// Set 4 (Per-Material Skin Texture) Binding Indices
 	// ====================================================================
 	enum SkinTextureBinding : uint32_t
 	{
@@ -121,9 +123,7 @@ namespace VansGraphics
 	};
 
 	// ====================================================================
-	// Set 4 (Per-Node Cloth Texture) Binding Indices
-	// Only used by VansCommonRenderNode when the material type is VAN_CLOTH.
-	// Each cloth node owns its descriptor set with dedicated albedo + normal textures.
+	// Set 4 (Per-Material Cloth Texture) Binding Indices
 	// ====================================================================
     enum ClothTextureBinding : uint32_t
     {
@@ -138,9 +138,7 @@ namespace VansGraphics
     };
 
 	// ====================================================================
-	// Set 4 (Per-Node Hair Texture) Binding Indices
-	// Only used by VansCommonRenderNode when the material type is VAN_HAIR.
-	// Each hair node owns its descriptor set with dedicated hair textures.
+	// Set 4 (Per-Material Hair Texture) Binding Indices
 	// ====================================================================
 	enum HairTextureBinding : uint32_t
 	{
@@ -154,22 +152,7 @@ namespace VansGraphics
 	};
 
 	// ====================================================================
-	// Set 4 (Per-Node Subsurface Texture) Binding Indices
-	// Only used by VansCommonRenderNode when the material type is VAN_SUBSURFACE.
-	// Each subsurface node owns its descriptor set with dedicated textures.
-	// ====================================================================
-	enum SubsurfaceTextureBinding : uint32_t
-	{
-		SUBSURFACE_TEXTURE_BINDING_ALBEDO    = 0,  // Base color texture (COMBINED_IMAGE_SAMPLER)
-		SUBSURFACE_TEXTURE_BINDING_NORMAL    = 1,  // Normal map texture (COMBINED_IMAGE_SAMPLER)
-		SUBSURFACE_TEXTURE_BINDING_THICKNESS = 2,  // Thickness map texture (COMBINED_IMAGE_SAMPLER)
-		SUBSURFACE_TEXTURE_BINDING_ROUGHNESS = 3,  // Roughness texture (COMBINED_IMAGE_SAMPLER)
-	};
-
-	// ====================================================================
-	// Set 4 (Per-Node Grass Texture) Binding Indices
-	// Only used by VansVegetationRenderNode when the material type is VAN_GRASS.
-	// Each grass node owns its descriptor set with dedicated vegetation textures.
+	// Set 4 (Per-Material Grass Texture) Binding Indices
 	// ====================================================================
 	enum GrassTextureBinding : uint32_t
 	{
@@ -188,11 +171,8 @@ namespace VansGraphics
 		VEG_SIM_BINDING_INSTANCE_DATA    = 0,  // SSBO (read) — per-instance position/scale/cosR/sinR
 		VEG_SIM_BINDING_BONE_DATA        = 1,  // SSBO (read/write) — bone positions + velocities
 		VEG_SIM_BINDING_BONE_MATRICES    = 2,  // SSBO (write) — output bone mat4 matrices
-		VEG_SIM_BINDING_TERRAIN_HEIGHTMAP = 3, // COMBINED_IMAGE_SAMPLER — terrain heightmap for ground placement
-		VEG_SIM_BINDING_LOD_FACTORS      = 4,  // SSBO (write) — per-instance LOD factor (1=full sim, 0=skip)
-		VEG_SIM_BINDING_SCATTER_OFFSETS  = 5,  // UBO (read) — shared sub-blade scatter offsets (P6a)
-		VEG_SIM_BINDING_VISIBILITY_FLAGS = 6,  // SSBO（读）— cull 结果，用于跳过不可见实例模拟
-		VEG_SIM_BINDING_WORKGROUPS       = 7,  // SSBO（读）— 当前帧槽的实例段工作表
+		VEG_SIM_BINDING_VISIBILITY_FLAGS = 3,  // SSBO（读）— cull 结果，用于跳过不可见实例模拟
+		VEG_SIM_BINDING_WORKGROUPS       = 4,  // SSBO（读）— 当前帧槽的实例段工作表
 	};
 
 	// ====================================================================
@@ -205,9 +185,7 @@ namespace VansGraphics
 		VEG_DRAW_BINDING_BONE_WEIGHTS     = 1,  // SSBO (read) — per-vertex vec4(boneIdx0, boneIdx1, w0, w1)
 		VEG_DRAW_BINDING_INSTANCE_REMAP   = 2,  // SSBO (read) — uint[] maps draw instance → global bone chain
 		VEG_DRAW_BINDING_SCATTER_OFFSETS  = 3,  // UBO (read) — shared sub-blade scatter offsets (P6a)
-		VEG_DRAW_BINDING_LOD_FACTORS      = 4,  // SSBO (read) — per-instance LOD factor
-		VEG_DRAW_BINDING_INSTANCE_DATA    = 5,  // SSBO (read) — per-instance position/scale/cosR/sinR
-		VEG_DRAW_BINDING_TERRAIN_HEIGHTMAP = 6, // COMBINED_IMAGE_SAMPLER — terrain heightmap for VS sub-blade Y
+		VEG_DRAW_BINDING_INSTANCE_DATA    = 4,  // SSBO (read) — per-instance position/scale/cosR/sinR
 	};
 
 	// ====================================================================
@@ -966,7 +944,6 @@ namespace VansGraphics
 		static void CreateAndAllocate_SkinTexture(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t setCount = 1);
 		static void CreateAndAllocate_ClothTexture(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t setCount = 1);
 		static void CreateAndAllocate_HairTexture(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t setCount = 1);
-		static void CreateAndAllocate_SubsurfaceTexture(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t setCount = 1);
 		static void CreateAndAllocate_GrassTexture(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t setCount = 1);
 		static void CreateAndAllocate_VegetationBoneSim(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t setCount = 1);
 		static void CreateAndAllocate_VegetationDraw(VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t setCount = 1);

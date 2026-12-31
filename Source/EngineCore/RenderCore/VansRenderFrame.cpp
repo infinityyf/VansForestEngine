@@ -317,7 +317,7 @@ bool VansGraphics::VansRenderFrameBuilder::SetScene(
 	if (m_Finalized || m_Scene.has_value() ||
 		(!scene.sceneReady &&
 			(HasLightPayload(scene.light) || HasPunctualShadowInput(scene.punctualShadow) ||
-				!scene.transforms.empty() ||
+				!scene.frameDraws.meshes.empty() || !scene.transforms.empty() ||
 				!scene.animations.empty() || !scene.cloth.empty() ||
 				!scene.particles.empty() || !scene.rectLightVideos.empty() ||
 				scene.materials.prepared ||

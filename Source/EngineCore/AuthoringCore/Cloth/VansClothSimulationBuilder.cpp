@@ -13,7 +13,7 @@ namespace Vans
 {
 namespace
 {
-enum class BakeAttempt { Complete, InvalidInput, NeedsMoreDetail };
+enum class BakeAttempt { Complete, InvalidInput, NeedsMoreDetail, RetryProtected };
 
 bool BuildMembraneSurface(const VansEngine::VansClothPreparedMesh& full,float maximumThickness,
     const std::vector<unsigned char>& locks,std::vector<std::vector<std::uint32_t>>& adjacent,
@@ -101,10 +101,54 @@ bool BuildMembraneSurface(const VansEngine::VansClothPreparedMesh& full,float ma
     return true;
 }
 
+// The rotation of a surface residual amplifies roundoff when oriented areas
+// cancel, or when the projected tangent is very short. Estimate the first-order
+// error for a micron of positional uncertainty and retain only affected vertices.
+bool ProtectUnstableBindings(const VansEngine::VansClothPreparedMesh& m,
+    const VansEngine::VansClothPreparedMesh& source,std::vector<unsigned char>& locked)
+{
+    if(!m.hasSurfaceSkinning)return false;
+    const auto count=m.cookParticles.size();
+    std::vector<glm::dvec3> normal(count,glm::dvec3(0));
+    std::vector<double> condition(count,0);
+    const auto point=[&](auto p){return glm::dvec3(m.cookParticles[p]);};
+    for(std::size_t t=0;t<m.particleTriangles.size();t+=3)
+    {
+        const auto* face=m.particleTriangles.data()+t;
+        auto a=point(face[0]),b=point(face[1]),c=point(face[2]);
+        auto n=glm::cross(b-a,c-a);
+        const auto perimeter=glm::length(b-a)+glm::length(c-b)+glm::length(a-c);
+        for(int i=0;i<3;++i)
+        {
+            normal[face[i]]+=n;
+            condition[face[i]]+=perimeter;
+        }
+    }
+    for(std::size_t p=0;p<count;++p)
+    {
+        const auto edge=point(m.surfaceFrameNeighbors[p])-point(p);
+        const double area=glm::length(normal[p]);
+        const double projected=area>0?glm::length(glm::cross(normal[p],edge))/area:0;
+        condition[p]=(condition[p]/std::max(area,1.e-12)*glm::length(edge)+2)/std::max(projected,1.e-12);
+    }
+    bool changed=false;
+    for(std::size_t i=0;i<m.surfaceEmbeddings.size();++i)
+    {
+        if(m.originalToParticle[i]!=UINT32_MAX)continue;
+        const auto& e=m.surfaceEmbeddings[i];
+        double gain=0;
+        for(int k=0;k<3;++k)gain+=condition[e.particles[k]]*e.weights[k];
+        const auto id=source.originalToParticle[i];
+        if(gain*glm::length(e.restOffset)>16 && !locked[id])
+        {locked[id]=1;changed=true;}
+    }
+    return changed;
+}
+
 BakeAttempt BuildAtDetail(const VansEngine::VansClothMeshInput& source,const std::string& fingerprint,
     const std::vector<std::vector<std::uint32_t>>& weldGroups,const std::vector<std::uint32_t>& pins,
     const VansEngine::VansClothSettings& material,const VansEngine::VansClothSimulationBakeSettings& settings,
-    VansEngine::VansClothSimulationMesh& output,VansClothSimulationBakeReport& report,std::string& error)
+    std::vector<unsigned char>& locked,VansEngine::VansClothSimulationMesh& output,VansClothSimulationBakeReport& report,std::string& error)
 {
     using namespace VansEngine;
     error.clear();report={};
@@ -114,7 +158,8 @@ BakeAttempt BuildAtDetail(const VansEngine::VansClothMeshInput& source,const std
     VansClothPreparedMesh full;
     if(!VansPrepareClothMesh(source,fingerprint,weldGroups,pins,material,std::nullopt,full,error))return BakeAttempt::InvalidInput;
     const auto count=full.cookParticles.size();
-    std::vector<unsigned char> locks(count,0);
+    locked.resize(count,0);
+    auto locks=locked;
     for(const auto p:full.pinnedParticles)locks[p]=1;
     std::vector<std::vector<std::uint32_t>> adjacent(count),incident(count);
     for(std::size_t t=0;t<full.particleTriangles.size();t+=3)for(unsigned k=0;k<3;++k)
@@ -222,6 +267,7 @@ BakeAttempt BuildAtDetail(const VansEngine::VansClothMeshInput& source,const std
     {error="Cloth surface mapping exceeds the requested geometric error; retain more simulation triangles";return BakeAttempt::NeedsMoreDetail;}
     VansClothPreparedMesh validated;
     if(!VansPrepareClothMesh(source,fingerprint,weldGroups,pins,material,next,validated,error))return BakeAttempt::InvalidInput;
+    if(ProtectUnstableBindings(validated,full,locked))return BakeAttempt::RetryProtected;
     output=std::move(next);return BakeAttempt::Complete;
 }
 }
@@ -232,9 +278,15 @@ bool VansBuildClothSimulationMesh(const VansEngine::VansClothMeshInput& source,c
     VansEngine::VansClothSimulationMesh& output,VansClothSimulationBakeReport& report,std::string& error)
 {
     auto detail=settings;
-    for(unsigned attempt=0;attempt<8;++attempt)
+    std::vector<unsigned char> locked;
+    for(unsigned attempt=0;attempt<16;++attempt)
     {
-        const auto result=BuildAtDetail(source,fingerprint,weldGroups,pins,material,detail,output,report,error);
+        const auto result=BuildAtDetail(source,fingerprint,weldGroups,pins,material,detail,locked,output,report,error);
+        if(result==BakeAttempt::RetryProtected)
+        {
+            error="Cloth bake could not stabilize the surface frame on collapsed vertices";
+            continue;
+        }
         if(result==BakeAttempt::Complete)return true;
         if(result==BakeAttempt::InvalidInput || detail.triangleRatio>=1)return false;
         // 比例是优化目标，表面误差和固定点是硬约束；各衣物独立增加必要的模拟细节。

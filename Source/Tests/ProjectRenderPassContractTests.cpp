@@ -31,9 +31,7 @@ VansRenderPassAsset Fixture()
 {
     VansRenderPassAsset asset;
     asset.passId = "project-mask";
-    asset.source = VansRenderPassSource::ProjectInstances;
-    asset.instanceStream = "marks";
-    asset.instanceMesh = VansAssetGuid::FromStableName("ProjectPassTest", "mesh");
+    asset.source = VansRenderPassSource::Scene;
     asset.shaders = {VansAssetGuid::FromStableName("ProjectPassTest", "shader")};
     asset.previousFrameHistory = true;
     VansRenderTargetAsset target;
@@ -45,7 +43,7 @@ VansRenderPassAsset Fixture()
     target.load = VansRenderTargetLoad::CopyPrevious;
     target.usage = RenderTargetColorAttachment | RenderTargetSampled | RenderTargetTransferSource | RenderTargetTransferDestination;
     asset.targets = {target};
-    asset.buffers = {{"marks", "instanceInput", "projectDrawInstance", 1, 96, 32}};
+    asset.buffers = {{"records", "storageInput", "vec4", 1, 16, 32}};
     asset.parameters = {{"projection", 0, {1, 2, 3, 4}}};
     return asset;
 }
@@ -69,8 +67,7 @@ bool CheckCameraWindowContract()
     invalid=asset; invalid.targets[0].load=VansRenderTargetLoad::Load; if(!reject(invalid))return false;
     VansSceneResourceBuildPlan resources;
     resources.projectRenderPasses.push_back({VansAssetGuid::FromStableName("ProjectPassTest","window"),asset});
-    VansSceneShaderResourceRequest shader; shader.name="window-test"; shader.assetGuid=asset.shaders[0].ToString(); shader.pushConstantSize=0; resources.shaders.push_back(shader);
-    VansSceneMeshResourceRequest mesh; mesh.name="window-mesh"; mesh.assetGuid=asset.instanceMesh.ToString(); resources.meshes.push_back(mesh);
+    VansSceneShaderResourceRequest shader; shader.usage = "Scene"; shader.name="window-test"; shader.assetGuid=asset.shaders[0].ToString(); shader.pushConstantSize=0; resources.shaders.push_back(shader);
     VansProjectRenderPassState state;
     if(!Check(state.Configure(resources,error),error.c_str()))return false;
     if(!Check(!state.SetParameter(asset.passId,"projection",{0,0,64,16},error),"script must not overwrite camera-owned window"))return false;
@@ -98,11 +95,9 @@ bool CheckFrameInputContract()
     asset.buffers.push_back({"auxiliary", "uniformInput", "vec4", 2, 16, 2});
     VansSceneResourceBuildPlan resources;
     resources.projectRenderPasses.push_back({VansAssetGuid::FromStableName("ProjectPassTest", "state"), asset});
-    VansSceneShaderResourceRequest shader;
+    VansSceneShaderResourceRequest shader; shader.usage = "Scene";
     shader.name="test-program"; shader.assetGuid=asset.shaders.front().ToString(); shader.pushConstantSize=0;
     resources.shaders.push_back(shader);
-    VansSceneMeshResourceRequest mesh; mesh.name="test-mesh"; mesh.assetGuid=asset.instanceMesh.ToString();
-    resources.meshes.push_back(mesh);
     VansProjectRenderPassState state;
     std::string error;
     if (!Check(state.Configure(resources,error),error.c_str())) return false;
@@ -120,28 +115,23 @@ bool CheckFrameInputContract()
         !state.SetBuffer(asset.passId,"auxiliary",std::vector<std::uint8_t>(48),error)&&
         !state.SetBuffer(asset.passId,"marks",std::vector<std::uint8_t>(96),error),
         "input buffers must enforce role, alignment and capacity")) return false;
-    std::vector<VansProjectDrawInstance> instances(31);
-    instances.front().data.x=17;
-    if (!Check(state.SubmitInstances(asset.passId,instances,error)&&
-        !state.SubmitInstances(asset.passId,std::vector<VansProjectDrawInstance>(2),error)&&
-        state.SubmitInstances(asset.passId,std::vector<VansProjectDrawInstance>(1),error),
-        "instance overflow must reject the whole append and retain prior records")) return false;
+    std::vector<std::uint8_t> records(32*16, 19);
+    if (!Check(state.SetBuffer(asset.passId, "records", records, error) &&
+        !state.SetBuffer(asset.passId, "records", std::vector<std::uint8_t>(33*16), error),
+        "over-budget buffer update must preserve accepted data")) return false;
     const auto frame=state.CaptureFrame();
-    if (!Check(frame.passes.size()==1&&frame.passes[0].instanceCount==32&&frame.passes[0].buffers[0].size()==32*96&&
+    if (!Check(frame.passes.size()==1 && frame.passes[0].buffers[0]==records &&
         frame.passes[0].buffers[1]==auxiliary,"captured frame must retain complete bounded inputs")) return false;
     std::array<float,4> parameters{};
     std::memcpy(parameters.data(),frame.passes[0].parameters.data(),sizeof(parameters));
     if (!Check(parameters==std::array<float,4>{9,8,7,6},"rejected updates must not replace accepted parameters")) return false;
-    auxiliary.front()=0; instances.front().data.x=0;
+    auxiliary.front()=0; records.front()=0;
     if (!Check(state.SetParameter(asset.passId,"projection",{1,1,1,1},error)&&state.SetEnabled(asset.passId,false,error),error.c_str())) return false;
     const auto next=state.CaptureFrame();
     if (!Check(frame.passes[0].enabled&&frame.passes[0].buffers[1][0]==71&&next.passes[0].instanceCount==0&&
         next.passes[0].buffers[0].empty()&&next.passes[0].buffers[1].empty()&&!next.passes[0].enabled,
         "snapshot must be isolated; per-frame data must expire while persistent settings remain")) return false;
-    auto nonfinite=VansProjectDrawInstance{}; nonfinite.model[1][2]=std::numeric_limits<float>::quiet_NaN();
-    if (!Check(!state.SubmitInstances(asset.passId,{nonfinite},error),"nonfinite instance matrix must fail")) return false;
-    if (!Check(state.SubmitInstances(asset.passId,{VansProjectDrawInstance{}},error)&&
-        state.SetBuffer(asset.passId,"auxiliary",auxiliary,error),error.c_str())) return false;
+    if (!Check(state.SetBuffer(asset.passId,"auxiliary",auxiliary,error),error.c_str())) return false;
     state.ResetForScene();
     const auto reset=state.CaptureFrame();
     std::memcpy(parameters.data(),reset.passes[0].parameters.data(),sizeof(parameters));
@@ -168,11 +158,9 @@ bool CheckLuaInputContract()
     VansSceneResourceBuildPlan resources;
     const auto guid = VansAssetGuid::FromStableName("ProjectPassTest", "lua");
     resources.projectRenderPasses.push_back({guid, asset});
-    VansSceneShaderResourceRequest shader;
+    VansSceneShaderResourceRequest shader; shader.usage = "Scene";
     shader.name = "lua-program"; shader.assetGuid = asset.shaders.front().ToString(); shader.pushConstantSize = 0;
     resources.shaders.push_back(shader);
-    VansSceneMeshResourceRequest mesh; mesh.name = "lua-mesh"; mesh.assetGuid = asset.instanceMesh.ToString();
-    resources.meshes.push_back(mesh);
     VansScene scene;
     std::string error;
     if (!Check(scene.ProjectRenderPasses().Configure(resources, error), error.c_str())) return false;
@@ -203,22 +191,19 @@ bool CheckLuaInputContract()
         rejected(p.set_buffer('project-mask', 'auxiliary', string.rep('x',17)))
         rejected(p.set_buffer('project-mask', 'auxiliary', string.rep('x',48)))
         rejected(p.set_buffer('project-mask', 'marks', string.rep('x',96)))
-        local instance = {model={1,0,0,0,0,1,0,0,0,0,1,0,0,0,0,1}, color={1,0,0,1}, data={17,0,0,0}}
-        local list = {}; for i=1,32 do list[i]=instance end
-        assert(p.submit_instances('project-mask',list))
-        rejected(p.submit_instances('project-mask',{instance}))
-        instance.data[1] = math.huge
-        rejected(p.submit_instances('project-mask',{instance}))
+        assert(p.submit_instances == nil and not pcall(function() p.submit_instances('project-mask',{}) end))
+        assert(type(graphics.draw) == "function")
+        assert(not graphics.draw{target="mask"})
+        assert(not graphics.draw{passId="project-mask"})
+        assert(not graphics.draw{mode="instanced",instances={}})
         assert(type(p.get_output_resource('project-mask','mask')) == 'string')
         assert(p.get_output_resource('project-mask','missing') == nil)
     )lua")) return false;
     const auto frame = scene.ProjectRenderPasses().CaptureFrame();
     std::array<float, 4> parameters{};
     std::memcpy(parameters.data(), frame.passes[0].parameters.data(), sizeof(parameters));
-    VansProjectDrawInstance first;
-    std::memcpy(&first, frame.passes[0].buffers[0].data(), sizeof(first));
-    if (!Check(parameters == std::array<float,4>{9,8,7,6} && frame.passes[0].instanceCount == 32 &&
-        frame.passes[0].buffers[1] == std::vector<std::uint8_t>(16,71) && first.data.x == 17,
+    if (!Check(parameters == std::array<float,4>{9,8,7,6} && frame.passes[0].instanceCount == 0 &&
+        frame.passes[0].buffers[1] == std::vector<std::uint8_t>(16,71),
         "real Lua bridge must publish bounded, copied values to the frame snapshot")) return false;
     const auto next = scene.ProjectRenderPasses().CaptureFrame();
     if (!Check(next.passes[0].instanceCount == 0 && next.passes[0].buffers[1].empty(),
@@ -274,7 +259,7 @@ bool CheckSampledTextureInputContract()
     if(!Check(ReadRenderPassAsset(WriteRenderPassAsset(asset),decoded,error) && decoded.textures.size()==1 &&
         decoded.textures[0].asset==texture && decoded.textures[0].binding==2,"sampled Texture must roundtrip")) return false;
     const auto dependencies=CollectRenderPassAssetDependencies(decoded);
-    if(!Check(dependencies.size()==3 && std::find(dependencies.begin(),dependencies.end(),texture)!=dependencies.end(),
+    if(!Check(dependencies.size()==2 && std::find(dependencies.begin(),dependencies.end(),texture)!=dependencies.end(),
         "sampled Texture must join authoring and packaged dependency closure")) return false;
     const auto reject=[&](VansRenderPassAsset invalid){return Check(!ReadRenderPassAsset(WriteRenderPassAsset(invalid),decoded,error),"invalid sampled Texture must fail");};
     auto invalid=asset;invalid.textures[0].binding=0;if(!reject(invalid))return false;
@@ -285,8 +270,7 @@ bool CheckSampledTextureInputContract()
     VansSceneResourceBuildPlan resources;
     const auto passGuid=VansAssetGuid::FromStableName("ProjectPassTest","textures-pass");
     resources.projectRenderPasses={{passGuid,asset}};
-    VansSceneMeshResourceRequest mesh;mesh.name="mesh";mesh.assetGuid=asset.instanceMesh.ToString();resources.meshes={mesh};
-    VansSceneShaderResourceRequest shader;shader.name="shader";shader.assetGuid=asset.shaders[0].ToString();shader.kind="graphics";shader.pushConstantSize=0;resources.shaders={shader};
+    VansSceneShaderResourceRequest shader; shader.usage = "Scene";shader.name="shader";shader.assetGuid=asset.shaders[0].ToString();shader.kind=VansShaderProgramKind::Graphics;shader.pushConstantSize=0;resources.shaders={shader};
     VansProjectRenderPassState state;
     if(!Check(!state.Configure(resources,error),"unresolved Texture must prevent Pass publication"))return false;
     VansSceneTextureResourceRequest request;request.name="tread";request.assetGuid=texture.ToString();resources.textures={request};
@@ -304,7 +288,23 @@ bool RunProjectRenderPassAssetContractTests()
     blendProgram.graphicsState.colorAttachmentBlends={"alpha","alpha","max"};
     std::string blendError;
     if (!Check(ValidateGraphicsAttachmentBlends(blendProgram.graphicsState,blendError),"valid MRT blend state")) return false;
+    blendProgram.kind = Vans::VansShaderProgramKind::Graphics;
+    blendProgram.materialPasses = {"SurfaceStamp"};
+    blendProgram.shaderBinaryHash = 13;
+    blendProgram.name = "first/SurfaceStamp";
     const auto maxKey=VansPipelineDescriptorBuilder::BuildPipelineKey(blendProgram,{});
+    auto identical = blendProgram;
+    identical.name = "second/SurfaceStamp";
+    identical.shaderPath = "second/Shader";
+    if (!Check(maxKey.text == VansPipelineDescriptorBuilder::BuildPipelineKey(identical, {}).text,
+        "Equivalent material programs did not share their graphics pipeline")) return false;
+    ++identical.shaderBinaryHash;
+    if (!Check(maxKey.text != VansPipelineDescriptorBuilder::BuildPipelineKey(identical, {}).text,
+        "Shader change did not invalidate the graphics pipeline")) return false;
+    identical = blendProgram;
+    identical.graphicsState.cullMode = VK_CULL_MODE_NONE;
+    if (!Check(maxKey.text != VansPipelineDescriptorBuilder::BuildPipelineKey(identical, {}).text,
+        "Back-face culling and two-sided state reused one pipeline")) return false;
     blendProgram.graphicsState.colorWriteMask=0;
     const auto depthOnlyKey=VansPipelineDescriptorBuilder::BuildPipelineKey(blendProgram,{});
     if (!Check(maxKey.hash!=depthOnlyKey.hash && maxKey.text!=depthOnlyKey.text,"color write mask must identify a separate Pipeline variant")) return false;
@@ -323,14 +323,37 @@ bool RunProjectRenderPassAssetContractTests()
     if (!Check(ReadRenderPassAsset(root, decoded, error), error.c_str()) ||
         !Check(EncodeSerializedValueJson<Json>(WriteRenderPassAsset(decoded)) == json, "canonical asset roundtrip lost declarations")) return false;
     const auto dependencies = CollectRenderPassAssetDependencies(decoded);
-    if (!Check(dependencies.size() == 2, "mesh and shader dependencies must be retained")) return false;
+    if (!Check(dependencies.size() == 1, "scene Shader dependency must be retained")) return false;
     const auto reject = [&](Json invalid) {
         VansRenderPassAsset output = fixture;
         std::string diagnostic;
         return Check(!ReadRenderPassAsset(DecodeSerializedValueJson(invalid), output, diagnostic) && !diagnostic.empty() &&
             EncodeSerializedValueJson<Json>(WriteRenderPassAsset(output)) == json, "invalid candidate must fail with diagnostic and preserve published asset");
     };
-    auto invalid = json; invalid["anchor"] = "BeforeGBuffer"; if (!reject(invalid)) return false;
+    auto stamp = fixture;
+    stamp.source = VansRenderPassSource::Submitted;
+    stamp.usage = "SurfaceStamp";
+    stamp.maxElements = stamp.maxDraws = 256;
+    stamp.shaders.clear(); stamp.buffers.clear();
+    stamp.cameraWorldRect = "projection";
+    for (unsigned slot = 1; slot <= 2; ++slot)
+    {
+        auto output = stamp.targets.front();
+        output.name = slot == 1 ? "normal" : "height";
+        output.exportChannel = "project." + output.name;
+        output.exportSlot = slot;
+        output.format = VansRenderTargetFormat::RGBA16F;
+        stamp.targets.push_back(std::move(output));
+    }
+    const auto submitted = EncodeSerializedValueJson<Json>(WriteRenderPassAsset(stamp));
+    if (!Check(ReadRenderPassAsset(DecodeSerializedValueJson(submitted), decoded, error) &&
+        decoded.maxElements == 256 && decoded.buffers.size() == 1 && decoded.buffers[0].stride == sizeof(VansStampInstanceGPU) &&
+        CollectRenderPassAssetDependencies(decoded).empty(), "submitted Pass must derive its stream from usage")) return false;
+    auto invalid = submitted; invalid["source"]["mesh"] = {{"guid", fixture.shaders[0].ToString()}}; if (!reject(invalid)) return false;
+    invalid = submitted; invalid["shaders"] = json["shaders"]; if (!reject(invalid)) return false;
+    invalid = submitted; invalid["source"]["maxElements"] = 0; if (!reject(invalid)) return false;
+    invalid = submitted; invalid["parameters"]["tireShape"] = {{"offset",32},{"value",{1,1,1,1}}}; if (!reject(invalid)) return false;
+    invalid = json; invalid["anchor"] = "BeforeGBuffer"; if (!reject(invalid)) return false;
     invalid = json; invalid["executor"] = "Compute"; if (!reject(invalid)) return false;
     invalid = json; invalid["targets"]["color"][0]["lifetime"] = "frameLocal"; if (!reject(invalid)) return false;
     invalid = json; invalid["targets"]["color"][0]["usage"] = {"colorAttachment", "sampled"}; if (!reject(invalid)) return false;

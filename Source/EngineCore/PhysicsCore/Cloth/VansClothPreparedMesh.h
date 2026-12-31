@@ -52,19 +52,16 @@ struct VansClothPreparedMesh
     std::vector<std::uint32_t> originalToParticle;
     std::vector<std::uint32_t> originalTriangles;
     std::vector<std::uint32_t> particleTriangles;
+    std::vector<float> particleArea;
     std::vector<float> aerodynamicAreaScale;
     std::vector<DynamicEdge> dynamicEdges;
     std::vector<std::uint32_t> pinnedParticles;
     std::vector<glm::vec3> pinnedLocalPositions;
     std::vector<float> texCoords;
-    std::vector<std::array<std::uint32_t, 4>> virtualParticles;
-    std::array<glm::vec3, 4> virtualWeights{{glm::vec3(1.0f/3.0f),
-        glm::vec3(0.5f,0.5f,0), glm::vec3(0,0.5f,0.5f), glm::vec3(0.5f,0,0.5f)}};
     glm::vec3 initialScale{1.0f};
     float massPerArea = 0.2f;
     float minimumEdgeLength = 0;
     std::uint32_t packedStride = 8;
-    std::uint32_t removedTriangles = 0;
 };
 
 bool VansClothGeometryFingerprint(const VansClothMeshInput& source, std::string& fingerprint, std::string& error);

@@ -10,6 +10,7 @@
 #ifdef _WIN32
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
+#include <share.h>
 #endif
 
 // -----------------------------------------------------------------------
@@ -50,7 +51,7 @@ void VansLog::SetUserKey(std::string key)
     std::lock_guard<std::mutex> lock(m_Mutex);
     if (m_UserKey == key) return;
     m_UserKey = std::move(key);
-    m_File = {};
+    m_File.reset();
     m_Initialized = false;
 }
 
@@ -63,7 +64,7 @@ std::filesystem::path VansLog::DiagnosticsDirectory()
 void VansLog::OpenLog()
 {
     m_Initialized = true;
-    m_File = {};
+    m_File.reset();
     if (m_UserKey.empty()) return;
     const auto file = Vans::LocalUserPath(m_UserKey + "/Logs/ForestEngine.log");
     if (file.empty()) return;
@@ -78,9 +79,20 @@ void VansLog::OpenLog()
         if (error) return;
     }
 
-    m_File.open(file, std::ios::out | std::ios::binary | std::ios::trunc);
+#ifdef _WIN32
+    // Driver helpers can outlive the runtime. Keep log sharing but never pass
+    // the file handle to a child process, including after log rotation.
+    m_File.reset(_wfsopen(file.c_str(), L"wbN", _SH_DENYNO));
+#else
+    m_File.reset(std::fopen(file.c_str(), "wb"));
+#endif
+    if (!m_File) return;
     const std::string header = "\xEF\xBB\xBF\nForestEngine Log  " + GetTimestamp(true) + "\n\n";
-    m_File << header;
+    if (std::fwrite(header.data(), 1, header.size(), m_File.get()) != header.size())
+    {
+        m_File.reset();
+        return;
+    }
     m_Bytes = header.size();
 }
 
@@ -118,13 +130,17 @@ void VansLog::Log(VansLogChannel channel, VansLogLevel level, const std::string&
     const auto line = "[" + timestamp + "] " + LevelTag(level) + " " + message;
     // Two bounded files. A failed rotation disables file I/O for this session only.
     constexpr size_t limit = 4 * 1024 * 1024;
-    if (m_File && m_File.is_open() && line.size() < limit - 128)
+    if (m_File && line.size() < limit - 128)
     {
         if (m_Bytes + line.size() + 1 > limit) OpenLog();
-        if (m_File.is_open())
+        if (m_File)
         {
-            m_File << line << std::endl;
-            m_Bytes += line.size() + 1;
+            auto* file = m_File.get();
+            if (std::fwrite(line.data(), 1, line.size(), file) != line.size() ||
+                std::fputc('\n', file) == EOF || std::fflush(file) != 0)
+                m_File.reset();
+            else
+                m_Bytes += line.size() + 1;
         }
     }
 

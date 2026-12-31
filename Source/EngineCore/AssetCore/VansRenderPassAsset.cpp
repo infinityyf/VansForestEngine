@@ -209,28 +209,28 @@ bool ReadRenderPassAsset(const VansSerializedValue& root, VansRenderPassAsset& a
     const auto* source = Field(root, "source");
     std::string kind;
     if (!source) return Fail(error, "renderPass.source", "required field");
-    if (!Object(*source, {"kind", "stream", "mesh", "overflow"}, "renderPass.source", error) ||
+    if (!Object(*source, {"kind", "usage", "maxElements"}, "renderPass.source", error) ||
         !Text(*source, "kind", kind, "renderPass.source", error)) return false;
     if (kind == "scene")
     {
         if (source->objectFields.size() != 1) return Fail(error, "renderPass.source", "scene source only accepts kind");
     }
-    else if (kind == "projectInstances")
+    else if (kind == "submitted")
     {
-        parsed.source = VansRenderPassSource::ProjectInstances;
-        std::string overflow;
-        if (!Text(*source, "stream", parsed.instanceStream, "renderPass.source", error) ||
-            !Text(*source, "overflow", overflow, "renderPass.source", error)) return false;
-        const auto* mesh = Field(*source, "mesh");
-        if (!mesh || !TryReadAssetGuidReference(*mesh, parsed.instanceMesh))
-            return Fail(error, "renderPass.source.mesh", "expected model GUID reference");
-        if (overflow != "rejectNew") return Fail(error, "renderPass.source.overflow", "only rejectNew is supported");
+        parsed.source = VansRenderPassSource::Submitted;
+        std::int64_t count = 0;
+        if (!Text(*source, "usage", parsed.usage, "renderPass.source", error) ||
+            !Integer(*source, "maxElements", count, 1, 1048576, "renderPass.source", error)) return false;
+        if (parsed.usage != "SurfaceStamp" || Field(root, "shaders") || Field(root, "buffers") || Field(root, "textures"))
+            return Fail(error, "renderPass.source", "submitted draws require SurfaceStamp and material-owned bindings");
+        parsed.maxElements = static_cast<std::uint32_t>(count);
+        parsed.buffers.push_back({"instances", "instanceInput", "StampInstance", 1, 96, parsed.maxElements});
     }
     else return Fail(error, "renderPass.source.kind", "unsupported object source");
     const auto* shaders = Field(root, "shaders");
-    if (!shaders || shaders->kind != Value::Kind::Array || shaders->arrayItems.empty() || shaders->arrayItems.size() > 64)
+    if (parsed.source == VansRenderPassSource::Scene && (!shaders || shaders->kind != Value::Kind::Array || shaders->arrayItems.empty() || shaders->arrayItems.size() > 64))
         return Fail(error, "renderPass.shaders", "expected 1..64 GUID references in priority order");
-    for (const auto& reference : shaders->arrayItems)
+    if (shaders) for (const auto& reference : shaders->arrayItems)
     {
         VansAssetGuid guid;
         if (!TryReadAssetGuidReference(reference, guid) ||
@@ -315,15 +315,11 @@ bool ReadRenderPassAsset(const VansSerializedValue& root, VansRenderPassAsset& a
             if (update != "perFrame" || lifetime != "frameLocal")
                 return Fail(error, "renderPass.buffers", "input buffers require perFrame/frameLocal");
             std::int64_t binding = 1, stride = 0, count = 0;
-            if (buffer.role == "instanceInput" && buffer.layout == "projectDrawInstance") stride = 96;
             if (!Integer(value, "binding", binding, 1, VansProjectRenderPassDescriptorBindingLimit, "renderPass.buffers", error, false) ||
                 !Integer(value, "stride", stride, 16, 65536, "renderPass.buffers", error, stride == 0) ||
                 !Integer(value, "maxElements", count, 1, 1048576, "renderPass.buffers", error)) return false;
-            if (stride % 16 != 0 || (buffer.role != "instanceInput" && buffer.role != "uniformInput" && buffer.role != "storageInput"))
+            if (stride % 16 != 0 || (buffer.role != "uniformInput" && buffer.role != "storageInput"))
                 return Fail(error, "renderPass.buffers", "unsupported role or unaligned stride");
-            if (buffer.role == "instanceInput" && (buffer.layout != "projectDrawInstance" || stride != 96 ||
-                parsed.source != VansRenderPassSource::ProjectInstances || buffer.name != parsed.instanceStream))
-                return Fail(error, "renderPass.buffers", "instance input must match source stream and projectDrawInstance ABI");
             buffer.binding = static_cast<std::uint32_t>(binding);
             buffer.stride = static_cast<std::uint32_t>(stride);
             buffer.maxElements = static_cast<std::uint32_t>(count);
@@ -356,9 +352,6 @@ bool ReadRenderPassAsset(const VansSerializedValue& root, VansRenderPassAsset& a
             parsed.textures.push_back(std::move(texture));
         }
     }
-    if (parsed.source == VansRenderPassSource::ProjectInstances &&
-        std::count_if(parsed.buffers.begin(), parsed.buffers.end(), [](const auto& b) { return b.role == "instanceInput"; }) != 1)
-        return Fail(error, "renderPass.buffers", "projectInstances requires exactly one instanceInput");
     if (const auto* parameters = Field(root, "parameters"))
     {
         if (parameters->kind != Value::Kind::Object || parameters->objectFields.size() > 64)
@@ -398,6 +391,15 @@ bool ReadRenderPassAsset(const VansSerializedValue& root, VansRenderPassAsset& a
                 target.load != VansRenderTargetLoad::CopyPrevious;
         })) return Fail(error, "renderPass.cameraWorldRect", "requires fixed-size color targets with copyPrevious history");
     }
+    if (parsed.source == VansRenderPassSource::Submitted)
+    {
+        if (parsed.cameraVisibleOnly || !parsed.layers.empty() || parsed.cameraWorldRect.empty() ||
+            parsed.parameters.size() != 1 || parsed.parameters.front().offset != 0 ||
+            parsed.targets.size() != 3 || parsed.targets[0].format != VansRenderTargetFormat::RGBA8 ||
+            parsed.targets[1].format != VansRenderTargetFormat::RGBA16F ||
+            parsed.targets[2].format != VansRenderTargetFormat::RGBA16F)
+            return Fail(error, "renderPass.source", "SurfaceStamp requires only the camera window and RGBA8, RGBA16F, RGBA16F history");
+    }
     asset = std::move(parsed);
     return true;
 }
@@ -405,7 +407,6 @@ bool ReadRenderPassAsset(const VansSerializedValue& root, VansRenderPassAsset& a
 std::vector<VansAssetGuid> CollectRenderPassAssetDependencies(const VansRenderPassAsset& asset)
 {
     std::vector<VansAssetGuid> result = asset.shaders;
-    if (asset.instanceMesh.IsValid()) result.push_back(asset.instanceMesh);
     for (const auto& texture : asset.textures) result.push_back(texture.asset);
     std::sort(result.begin(), result.end());
     result.erase(std::unique(result.begin(), result.end()), result.end());
@@ -459,12 +460,11 @@ VansSerializedValue WriteRenderPassAsset(const VansRenderPassAsset& asset)
     }
     Value targets = Value::Object({{"color", Value::Array(std::move(colors))}});
     if (!depth.IsNull()) targets.objectFields.emplace_back("depth", std::move(depth));
-    Value source = Value::Object({{"kind", Value::String(asset.source == VansRenderPassSource::Scene ? "scene" : "projectInstances")}});
-    if (asset.source == VansRenderPassSource::ProjectInstances)
+    Value source = Value::Object({{"kind", Value::String(asset.source == VansRenderPassSource::Scene ? "scene" : "submitted")}});
+    if (asset.source == VansRenderPassSource::Submitted)
     {
-        source.objectFields.emplace_back("stream", Value::String(asset.instanceStream));
-        source.objectFields.emplace_back("mesh", guid(asset.instanceMesh));
-        source.objectFields.emplace_back("overflow", Value::String("rejectNew"));
+        source.objectFields.emplace_back("usage", Value::String(asset.usage));
+        source.objectFields.emplace_back("maxElements", Value::Int(asset.maxElements));
     }
     for (const auto& buffer : asset.buffers) buffers.push_back(Value::Object({
         {"name", Value::String(buffer.name)}, {"role", Value::String(buffer.role)}, {"layout", Value::String(buffer.layout)},
@@ -481,6 +481,11 @@ VansSerializedValue WriteRenderPassAsset(const VansRenderPassAsset& asset)
         {"targets", std::move(targets)}, {"history", Value::String(asset.previousFrameHistory ? "previousFrame" : "none")},
         {"budgetBytes", Value::Int(asset.budgetBytes)}, {"maxDraws", Value::Int(asset.maxDraws)},
         {"buffers", Value::Array(std::move(buffers))}, {"parameters", std::move(parameters)}});
+    if (asset.source == VansRenderPassSource::Submitted)
+    {
+        EraseSerializedObjectField(result, "buffers");
+        EraseSerializedObjectField(result, "shaders");
+    }
     if (!asset.cameraWorldRect.empty()) result.objectFields.emplace_back("cameraWorldRect", Value::String(asset.cameraWorldRect));
     if (!asset.textures.empty())
     {

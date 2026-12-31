@@ -70,8 +70,9 @@ def main(sun):
     for name, position, scale, color, intensity in patches:
         decal = sun is not None and name == 'Gray0'
         parameters = dict(albedo=[.3,.2,.1], opacity=.6, colorWeight=.65, normalWeight=0,
-                          roughnessWeight=.24, roughness=.48, sortPriority=10) if decal else dict(albedo=color, intensity=intensity)
-        material = asset(f'Assets/Materials/{name}.mat', dict(schemaVersion=1, materialType='decal' if decal else 'emissive',
+                          roughnessWeight=.24, roughness=.48, sortPriority=10) if decal else dict(emissive_color=color, emissive_intensity=intensity)
+        material = asset(f'Assets/Materials/{name}.mat', dict(schemaVersion=2,
+            shader=dict(guid='740e0715-dc98-5662-be39-08e7d51a8c65' if decal else '8615ca80-1022-5077-8a75-ad4ba6963036'),
             parameters=parameters, textures={}), 'MaterialImporter')
         renderer = dict(model=dict(guid=guid(mesh)), materialOverrides=dict(default=dict(guid=material)),
                         castShadows=not decal, receiveShadows=True, renderType='decal' if decal else 'opaque',

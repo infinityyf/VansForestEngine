@@ -1,3 +1,8 @@
+#include "../EngineCore/AssetCore/VansBuiltInAssetCatalog.h"
+#include "../EngineCore/AssetCore/Serialization/VansSerializedValueAccess.h"
+#include "MaterialTestSurface.h"
+#include "../EngineCore/RenderCore/SceneBuild/VansSceneMaterialBuilder.h"
+#include "../EngineCore/SceneCore/VansSceneRenderNodeConfig.h"
 #include "ClothEditorFrameSource.h"
 #include <sstream>
 #include "../EngineCore/RenderCore/VulkanCore/VansVKMemoryAllocator.h"
@@ -133,9 +138,9 @@ struct Project
                 const auto file = root / "Assets/Materials" / (std::string(name) + ".mat");
                 nlohmann::json glassMaterial;
                 std::ifstream(file) >> glassMaterial;
-                glassMaterial["materialType"] = "pbr_transmission";
-                glassMaterial["parameters"] = {{"baseColor",{1.,1.,1.}},{"ior",1.5},{"roughness",0.},
-                    {"refractionMode",std::string(name) == "Gray1" ? 1. : 0.},{"transmission",1.},{"thickness",.1},
+                glassMaterial["shader"] = {{"guid", Vans::VansBuiltInAssetCatalog::GlassShader}};
+                glassMaterial["parameters"] = {{"albedo",{1.,1.,1.}},{"ior",1.5},{"roughness",0.},
+                    {"refractionMode",std::string(name) == "Gray1" ? 1 : 0},{"transmission",1.},{"thickness",.1},
                     {"attenuationColor",{.5,1.,1.}},{"attenuationDistance",.2},{"scatteringColor",{0.,1.,0.}}};
                 std::ofstream(file) << glassMaterial;
             }
@@ -256,10 +261,12 @@ struct Project
                 else components[1]["data"]["emissive_texture_guid"] = pattern;
                 scene["entities"].push_back(std::move(panel));
             }
-            const auto materialId = [&](std::string name, const char* type, nlohmann::json params, nlohmann::json maps) {
-                const auto id = next();
+            using Catalog = Vans::VansBuiltInAssetCatalog;
+            const auto materialId = [&](std::string name, const char* shader, nlohmann::json params,
+                nlohmann::json maps, std::string id = {}) {
+                if (id.empty()) id = next();
                 const auto file = root / "Assets/Materials" / (name+".mat");
-                std::ofstream(file) << nlohmann::json{{"schemaVersion",1},{"guid",id},{"materialType",type},
+                std::ofstream(file) << nlohmann::json{{"schemaVersion",2},{"guid",id},{"shader",{{"guid",shader}}},
                     {"parameters",std::move(params)},{"textures",std::move(maps)}};
                 std::ofstream(file.string()+".meta") << nlohmann::json{{"guid",id},{"importer","MaterialImporter"},{"version",1}};
                 return id;
@@ -277,24 +284,41 @@ struct Project
                 }
                 scene["entities"].push_back(std::move(entity));
             };
-            addSurface("Motion",600.,materialId("Motion","pbr",{{"roughness",.6}},nlohmann::json::object()),"opaque");
-            addSurface("Lens",510.,materialId("Lens","transparent",nlohmann::json::object(),nlohmann::json::array({
-                {{"slot","diffuse"},{"texture",white}},{{"slot","normal"},{"texture",white}}})),"transparent");
-            addSurface("Slab",520.,materialId("Slab","skin",
+            addSurface("Motion",600.,materialId("Motion",Catalog::LitShader,{{"roughness",.6}},nlohmann::json::object()),"opaque");
+            addSurface("Lens",510.,materialId("Lens",Catalog::SimpleColorShader,nlohmann::json::object(),{{"Diffuse",white}}),"transparent");
+            addSurface("Slab",520.,materialId("Slab",Catalog::SkinShader,
                 {{"scatterColor",{1.,1.,1.}},{"scatterAmount",0.},{"specularScale",0.},{"roughness",.65},
                  {"transmissionScale",1.},{"profileScatterRadius",{1.,1.,1.}}},
-                {{"baseColor",white},{"scatterMask",white},{"roughness",white}}));
-            addSurface("Wax",530.,materialId("Wax","subsurface",
+                {{"BaseMap",white},{"ScatterMask",white},{"RoughnessMap",white}}));
+            addSurface("Wax",530.,materialId("Wax",Catalog::SubsurfaceShader,
                 {{"subsurfaceColor",{1.,.5,.25}},{"scatteringDistance",1.},{"subsurfaceAmount",1.},{"ior",1.}},
-                {{"baseColor",white},{"thickness",white},{"roughness",white}}));
-            addSurface("Card",540.,materialId("Card","hair",
+                {{"BaseMap",white},{"ThicknessMap",white},{"RoughnessMap",white}}));
+            addSurface("Card",540.,materialId("Card",Catalog::HairShader,
                 {{"longitudinalRoughness",.45},{"azimuthalRoughness",.4},{"cuticleTiltDegrees",2.},{"normalScale",0.},
                  {"coverageCutoff",0.},{"coverageScale",1.},{"flowStrength",0.},{"aoStrength",0.},{"castShadows",true}},
-                {{"basecolor",white},{"alpha",white},{"roughness",white},{"flow",white}}),"opaque");
+                {{"BaseMap",white},{"AlphaMap",white},{"RoughnessMap",white},{"FlowMap",white}}),"opaque");
+            // 用显式项目依赖让两种运行时 PCG 形态走与场景相同的材质创建和程序选择。
+            const auto mask = nlohmann::json{{"guid","2287a177-5033-4a4f-9ca9-bebdc1b8288f"}};
+            const auto card = materialId("GrassCard", Catalog::GrassShader, {{"transmissionStrength",0.}},
+                {{"BaseMap",mask}}, "424a2baf-4608-439d-90b7-fa4a72628a1b");
+            const auto blade = materialId("GrassBlade", Catalog::GrassShader, {{"transmissionStrength",0.}},
+                nlohmann::json::object(), "bfc6cd15-adc0-48f6-a109-207da6ae14cb");
+            const auto input = [](const std::string& guid) {
+                return nlohmann::json{{"guid",guid},{"assetType","material"},{"domain","ProjectAsset"}};
+            };
+            fs::create_directories(root / "Scripts");
+            std::ofstream(root / "Scripts/Plants.lua") << "return {Plants={}}\n";
+            auto plants = clone("Plants");
+            auto& parts = plants["components"];
+            parts.erase(parts.begin()+1, parts.end());
+            parts.push_back({{"type","Script"},{"version",1},{"enabled",true},{"id",next()},
+                {"data",{{"path","Scripts/Plants.lua"},{"language","lua"},{"entry","Plants"},
+                    {"fields",{{"card", input(card)},{"blade", input(blade)}}}}}});
+            scene["entities"].push_back(std::move(plants));
             // Cross a 32-layer page with only two projectors overlapping the test receiver.
             for (int layer : {0, 1})
             {
-                const auto id = materialId(layer ? "Blue" : "Green","decal",
+                const auto id = materialId(layer ? "Blue" : "Green",Catalog::DecalShader,
                     {{"albedo",{0,1-layer,layer}},{"opacity",layer ? .5 : 1.},{"roughness",.75},
                      {"roughnessWeight",1-layer},{"normalWeight",0},{"sortPriority",layer}},nlohmann::json::object());
                 for (int i = 0; i < (layer ? 1 : 32); ++i)
@@ -328,13 +352,13 @@ struct Project
         nlohmann::json material;
         const auto path = root / "Assets/Materials/Gray4.mat";
         std::ifstream(path) >> material;
-        material["materialType"] = "pbr";
+        material["shader"] = {{"guid", Vans::VansBuiltInAssetCatalog::LitShader}};
         material["parameters"] = {{"albedo", {0.8, 0.8, 0.8}}, {"roughness", 0.6}, {"metallic", 0.0}, {"specular", 0.5}};
         if (glass)
         {
             material["parameters"] = {{"albedo", {1.,1.,1.}}, {"roughness",0.}, {"metallic",1.},
                 {"edgeRefraction",true}, {"refractionGlitch",true}};
-            material["textures"]["metallic"]["guid"] = "34a4e372-93c5-44a1-a985-768a099c3c95"; // linear white
+            material["textures"]["MetalMap"]["guid"] = "34a4e372-93c5-44a1-a985-768a099c3c95"; // linear white
         }
         std::ofstream(path) << material.dump(2);
 
@@ -342,7 +366,7 @@ struct Project
         std::ifstream(masked) >> material;
         if (glass)
         {
-            material["materialType"] = "cloth";
+            material["shader"] = {{"guid", Vans::VansBuiltInAssetCatalog::ClothShader}};
             material["parameters"] = {{"albedo",{0.,0.,0.}},{"roughness",.6},{"ao",1.},{"specularWeight",0.},
                 {"sheenColor",{1.,1.,1.}},{"sheenWeight",0.},{"sheenRoughness",.6},{"anisotropy",.5},
                 {"fiberRotationRadians",.3},{"diffuseTransmittance",{.25,.5,1.}},{"alphaMode","opaque"},
@@ -366,14 +390,24 @@ struct Project
         std::ifstream(fs::current_path() / "EngineAssets/Textures/Default/particleWhite.png.meta") >> meta;
         meta["guid"] = guid;
         std::ofstream(root / "Assets/Mask.tga.meta") << meta;
-        material["materialType"] = "pbr";
+        material["shader"] = {{"guid", Vans::VansBuiltInAssetCatalog::LitShader}};
         material["parameters"] = {{"albedo", {1., 1., 1.}}, {"roughness", .5}, {"metallic", 0.},
             {"specular", .5}, {"alphaTest", true}, {"alphaCutoff", .5}};
-        material["textures"]["basecolor"]["guid"] = guid;
+        material["textures"]["BaseMap"]["guid"] = guid;
         if (glass)
             material["parameters"] = {{"albedo",{1.,1.,1.}},{"roughness",.5},{"metallic",0.},
-                {"leaf",{{"alphaClip",.9},{"transmission",.75}}}};
-        else material["textures"]["normal"]["guid"] = guid;
+                {"leafAlphaClip",.9},{"leafTransmission",.75}};
+        else
+        {
+            // 遮罩图的 mip 会改变候选覆盖，法线图的 mip 只更新视图。相同像素分成独立资源以分别验证。
+            texture.close();
+            const auto normal = root / "Assets/Normal.tga";
+            fs::copy_file(root / "Assets/Mask.tga", normal);
+            const std::string normalGuid = "2287a177-5033-4a4f-9ca9-bebdc1b82890";
+            meta["guid"] = normalGuid;
+            std::ofstream(normal.string() + ".meta") << meta;
+            material["textures"]["NormalMap"]["guid"] = normalGuid;
+        }
         std::ofstream(masked) << material;
     }
     ~Project()
@@ -471,21 +505,15 @@ struct AddGrass final : IVansRenderThreadTransaction
         VansPcgBatchUpdate update;
         update.replaceAll = true; update.cellSize = 64;
         auto plan = std::make_shared<VansPcgResourcePlan>();
-        const auto* mask = static_cast<VansPBRMaterial*>(scene.FindMaterialAsset("045f8c89-9df0-5448-bf22-96784178be91"));
         for (bool blade : {false, true})
         {
             VansAssetGuid mesh, material;
             Check(VansAssetGuid::TryParse("cf8bd81d-a0fb-4868-90ed-bd775473de38", mesh) &&
                 VansAssetGuid::TryParse(blade ? "bfc6cd15-adc0-48f6-a109-207da6ae14cb" :
                     "424a2baf-4608-439d-90b7-fa4a72628a1b", material), "Grass fixture GUID");
-            auto grass = std::make_unique<VansGrassMaterial>();
-            grass->SetName(material.ToString()); grass->m_MaterialType = VAN_GRASS;
-            grass->SetPassShader(VansPass::GBUFFER, VansShaderManager::Get().FindGraphicsShader("GrassGBuffer"));
-            grass->m_AlbedoTexture = blade ? static_cast<VansTexture*>(scene.GetTextureAsset("defaultAlbedo")) : mask->m_BaseColorTexture;
-            grass->m_NormalTexture = mask->m_NormalTexture; grass->m_RoughnessTexture = mask->m_RoughnessTexture;
-            grass->m_AOTexture = grass->m_TranslucencyTexture = mask->m_AoTexture;
-            grass->m_GrassParams.transmissionStrength = 0.f;
-            scene.AddMaterialAsset(grass.release());
+            auto* grass = static_cast<VansMaterial*>(scene.FindMaterialAsset(material.ToString()));
+            Check(grass && grass->m_Grass && grass->GetPassShader(VansPass::GBUFFER),
+                "Declared PCG grass material did not resolve its surface program");
             plan->resources.push_back({material, VansAssetType::Material, false, false, true});
             auto plant = std::make_shared<VansPlantTypeAsset>();
             plant->category = VansPlantCategory::Grass;
@@ -1015,7 +1043,7 @@ struct CheckReGIRScene final : IVansRenderThreadTransaction
         return false;
     }
 };
-void CheckSurfaceParticles(ScenePreviewFixture& fixture,const fs::path& path,const fs::path& output)
+void CheckSurfaceParticles(ScenePreviewFixture& fixture,const fs::path& path,const fs::path& output, bool particlesOnly)
 {
     const auto base = ReadRaw(fixture,path,10);
     const auto capture = [&](const std::string& name)
@@ -1027,15 +1055,25 @@ void CheckSurfaceParticles(ScenePreviewFixture& fixture,const fs::path& path,con
     };
     const auto background = capture("off");
     auto& pool = fixture.scene.GetParticleManager();
-    for (std::string kind : {"UnlitFlipbook","SpriteCard"})
+    for (std::string kind : {"UnlitFlipbook","SpriteCard","SixWayLit"})
     {
+        if (kind == "SixWayLit" && !particlesOnly) continue;
         auto source = nlohmann::json::parse(R"({"name":"PTCard","global":{"duration":5,"fixedStep":0},
             "emitters":[{"name":"card","maxParticles":1,"spawn":{"type":"Burst","bursts":[{"time":0,"count":1}]},
             "initialize":[{"module":"InitLifetime","lifetime":{"mode":"Constant","value":4}},
                 {"module":"InitSize","size":{"mode":"Constant","value":0.34}},
                 {"module":"InitColor","color":[1,0,0,1]}],
-            "renderer":{"type":"Billboard","textureGuid":"2287a177-5033-4a4f-9ca9-bebdc1b8288f"}}]})");
-        source["emitters"][0]["renderer"]["lightingMode"]=kind;
+            "outputs":[{"type":"Billboard","textureGuid":"2287a177-5033-4a4f-9ca9-bebdc1b8288f"}]}]})");
+        source["emitters"][0]["outputs"][0]["lightingMode"]=kind;
+        if (kind == "SixWayLit")
+        {
+            auto& emitter = source["emitters"][0];
+            emitter["initialize"][2]["color"] = {1,1,1,1};
+            auto& material = emitter["outputs"][0];
+            const auto texture = material.at("textureGuid");
+            material["sixWayLighting"]={{"positiveAxesTextureGuid",texture},{"negativeAxesTextureGuid",texture},
+                {"ambientIntensity",0},{"emissiveIntensity",0},{"lightIntensity",1}};
+        }
         auto asset = std::make_shared<VansParticleAsset>();
         std::string error;
         Check(VansParticleAssetJsonCodec::Decode(Vans::DecodeSerializedValueJson(source),{},*asset,error),error);
@@ -1052,12 +1090,19 @@ void CheckSurfaceParticles(ScenePreviewFixture& fixture,const fs::path& path,con
             Check(fixture.scene.CaptureParticleDiagnostics().rendering.drawCount==unsigned(z!=0),"Particle was not submitted");
             Check(ReadRaw(fixture,path,10)==base,"Particle changed the converged raw image");
             const auto frame = capture(kind+label);
-            int changed=0;
+            int changed=0, point=0, spot=0;
             for (int y=60;y<78;++y) for (int x=151;x<169;++x)
             {
                 const auto i=(y*320+x)*3;
+                if (int(frame.rgb[i]) > int(frame.rgb[i+2])+30) ++point;
+                if (int(frame.rgb[i+1]) > int(frame.rgb[i+2])+30) ++spot;
                 if (std::abs(int(frame.rgb[i+1])-background.rgb[i+1])>8 ||
                     std::abs(int(frame.rgb[i])-background.rgb[i])>8) ++changed;
+            }
+            if (kind=="SixWayLit" && std::string(label)=="Front")
+            {
+                std::cout<<"PT_SIX_WAY point="<<point<<" spot="<<spot<<std::endl;
+                Check(point>40 && spot>40,"PT six-way smoke did not receive both local lights");
             }
             return changed;
         };
@@ -1066,6 +1111,7 @@ void CheckSurfaceParticles(ScenePreviewFixture& fixture,const fs::path& path,con
         Check(front>80 && behind==0 && off==0,"Particle visibility, depth occlusion or retirement failed");
         Check(pool.Destroy(handle),"Particle removal failed");
     }
+    if (particlesOnly) return;
     const auto original = fixture.scene.GetRainSettings();
     auto rain = original;
     rain.enabled = true;
@@ -1529,7 +1575,16 @@ void CheckRealtimePreview(ScenePreviewFixture& fixture, const fs::path& path, Va
             Frame(fixture,0.);
             ReadRaw(fixture,path/"signals",1);
             Check(historyPeak("directM")==1,"Texture replacement retained stale light history");
-            std::cout<<"PT_TEXTURE_REALTIME mip_M=2 content_M=1 spp=1"<<std::endl;
+            auto* coverage = static_cast<VansTexture*>(fixture.scene.FindTextureAssetByGuid("2287a177-5033-4a4f-9ca9-bebdc1b8288f"));
+            Check(coverage && coverage != streamed, "Missing distinct coverage texture");
+            Frame(fixture,0.);
+            ReadRaw(fixture,path/"signals",1);
+            Check(historyPeak("directM")==2,"Light history did not resume after content change");
+            fixture.scene.GetMaterialManager()->OnTextureViewChanged(*coverage,false);
+            Frame(fixture,0.);
+            ReadRaw(fixture,path/"signals",1);
+            Check(historyPeak("directM")==1,"Coverage mip retained stale light history");
+            std::cout<<"PT_TEXTURE_REALTIME mip_M=2 content_M=1 mask_mip_M=1 spp=1"<<std::endl;
         }
         if (indirect==Indirect::PathTrace) raw=std::move(image);
         else Check(raw==image,"Indirect reuse changed disabled or direct-only HDR");
@@ -1747,7 +1802,197 @@ void TestPathTracingProjectGpu(VansGraphics::VansVKDevice& device,const char* ro
     }
 }
 
-void TestPathTracingSceneGpu(VansGraphics::VansVKDevice& device, bool glass)
+// 同为不裁剪的 Lit 也可能更换参数行、纹理段和法线标志。实际读回第一命中，不能只核对节点指针。
+void TestMaterialRayBindingsGpu(VansGraphics::VansVKDevice& device)
+{
+    VANS_INIT_MAIN_THREAD();
+    VANS_SET_FRAME_PHASE(VansFramePhase::GameLogic);
+    Project project(false);
+    const auto file = project.root / "Assets/Materials/Gray0.mat";
+    nlohmann::json asset;
+    std::ifstream(file) >> asset;
+    asset["parameters"]["alphaTest"] = false;
+    std::ofstream(file) << asset;
+    auto fixtureOwner = std::make_unique<ScenePreviewFixture>(device);
+    auto& fixture = *fixtureOwner;
+    fixture.Load(project.root.generic_string());
+    auto view = fixture.camera.CaptureView();
+    view.pose.position = {496.f, 66.8f, 381.2f};
+    view.pose.rotationDegrees = Vans::VansCameraLookRotation({0.f,0.f,-1.f}, {0.f,1.f,0.f});
+    view.lens.fieldOfView = 60.f;
+    fixture.camera.ApplyView(view);
+    PrepareNativePreview(fixture,device);
+    Frame(fixture);
+    auto& scene = fixture.scene;
+    const auto& nodes = scene.GetOpaqueRenderNodes();
+    const auto target = std::find_if(nodes.begin(), nodes.end(), [](auto* n) {
+        return n && n->m_EntityGuid == "b40cec2d-4984-50a8-a3d5-4b12d235d3c3";
+    });
+    Check(target != nodes.end(), "Missing center receiver");
+    auto* node = *target;
+    auto* first = node->m_Material;
+    auto* second = static_cast<VansMaterial*>(scene.FindMaterialAsset(asset.at("guid").get<std::string>()));
+    Check(first && second && first != second && first->m_Lit && second->m_Lit &&
+        !first->m_Lit->m_AlphaTestEnabled && !second->m_Lit->m_AlphaTestEnabled, "Distinct unclipped inputs required");
+    const auto index = [&] {
+        const auto& owners = scene.GetRayTracingGeometry().instanceNodes;
+        const auto it = std::find(owners.begin(), owners.end(), node);
+        Check(it != owners.end(), "Missing shared ray tracing instance");
+        return size_t(it - owners.begin());
+    };
+    const auto slot = index();
+    const auto checkBinding = [&](VansMaterial* expected, float cutoff) {
+        const auto& geometry = scene.GetRayTracingGeometry();
+        Check(node->m_Material == expected && index() == slot, "Shared instance prefix moved");
+        const auto& row = geometry.materials.at(slot);
+        const auto base = row.packedTextureIndex & GIInstanceMaterialGPU::TextureIndexMask;
+        const auto range = ResolvePbrRayTextureBindings(*expected->m_Lit);
+        Check(base + range.size() <= geometry.textureBindings.size() &&
+            std::equal(range.begin(), range.end(), geometry.textureBindings.begin() + base),
+            "Ray texture range differs from the active material");
+        const auto flags = GIInstanceMaterialGPU::Resolve(0, cutoff > 0.f, cutoff).InstanceFlags();
+        Check(row.alphaCutoff == cutoff && row.InstanceFlags() == flags, "GI coverage diverged from shared Lit");
+        for (unsigned i = 0; i < device.GetConfiguredFramesInFlight(); ++i)
+            Check(geometry.slots.at(i).instanceData.Rows().at(slot).flags == flags, "Stale TLAS flags");
+    };
+    auto config = fixture.project.GetProjectSettings().GetPathTracingConfig();
+    config.mode = VansRenderMode::PathTracingReference;
+    config.samplesPerPixel = 4; config.targetSamples = 64; config.seed = 123;
+    const auto selected = fixture.api.ApplyPathTracingSettings(config);
+    Check(selected.accepted, selected.message);
+    const auto capture = [&](const char* label, unsigned expected) {
+        Frame(fixture);
+        const auto raw = project.root / "ray-inputs";
+        Check(fixture.renderer.ExecuteRenderThreadTransaction(std::make_unique<CaptureRaw>(raw)), "Capture failed");
+        const auto color = ReadImage(raw / "albedo_roughness.rgba32f")[69*320+160];
+        const auto normal = ReadImage(raw / "normal_depth.rgba32f");
+        const auto n = normal[69*320+160];
+        const auto samples = ReadImage(raw / "accumulation.rgba32f");
+        std::cout << "RAY_BIND " << label << " revision=" << scene.GetRayTracingGeometryRevision()
+            << " samples=" << samples.front().w << " red=" << color.x << " roughness=" << color.w
+            << " nz=" << n.z << " depth=" << n.w << " left=" << normal[69*320+83].w << std::endl;
+        Check(std::all_of(samples.begin(),samples.end(),[&](const auto& v){return v.w==float(expected);}),
+            "Incorrect accepted PT history after material change");
+        const auto left = normal[69*320+83].w;
+        if (second->m_Lit->m_AlphaTestEnabled && second->m_Lit->m_AlphaCutoff > 0.f)
+            Check(left > 10.f, "Coverage did not reach the other material user");
+        else Check(left > 6.f && left < 8.f, "Other shared material user disappeared");
+        return std::make_pair(color, n);
+    };
+    const auto replace = [&](VansMaterial* from, VansMaterial* to) {
+        auto transaction = VansSceneMaterialBuilder::PrepareRendererMaterialBindings(scene, node->m_EntityGuid,
+            {from->m_Config.guid.ToString()}, {to->m_Config.guid.ToString()});
+        Check(transaction && fixture.renderer.ExecuteRenderThreadTransaction(std::move(transaction)), "Lit replacement failed");
+        checkBinding(to, 0.f);
+    };
+    checkBinding(first, 0.f);
+    const auto before = capture("base",4);
+    Check(std::abs(before.first.x-.8f)<.01f && std::abs(before.first.w-.6f)<.01f, "Wrong receiver before swap");
+    capture("stable",8);
+    replace(first,second);
+    const auto changed = capture("other",4);
+    Check(std::abs(changed.first.w-.5f)<.01f && changed.second.z>.85f && changed.second.z<.97f,
+        "Opaque material swap did not change the PT row and normal map");
+    const auto edit = [&](bool enabled, float cutoff) {
+        using Value = Vans::VansSerializedValue;
+        std::string error;
+        Check(VansSceneMaterialBuilder::EditSession(scene,*second,Value::Object({
+            {"alphaTest",Value::Bool(enabled)},{"alphaCutoff",Value::Float(cutoff)}}),{},error),error);
+        checkBinding(second,enabled ? cutoff : 0.f);
+    };
+    edit(true,.5f);
+    const auto clipped = capture("clip",4);
+    Check(clipped.second.w > 10.f, "PT did not reveal the opening");
+    const auto maskedTop = scene.GetTopAS(0);
+    edit(true,.25f);
+    capture("positive",4);
+    Check(maskedTop == scene.GetTopAS(0), "Same-opacity threshold rebuilt acceleration structures");
+    edit(true,0.f);
+    const auto restored = capture("zero",4);
+    Check(std::abs(restored.second.w - changed.second.w)<.001f, "Zero threshold still cut the shared instance");
+    edit(false,.5f);
+    capture("off",4);
+    replace(second,first);
+    const auto after = capture("restore",4);
+    Check(glm::distance(before.first,after.first)<.001f && glm::distance(before.second,after.second)<.001f,
+        "PT inputs not restored after swapping back");
+    const auto original = first->m_Config;
+    const auto updateMap = [&](bool mapped) {
+        auto next = original;
+        if (mapped)
+        {
+            const auto* map = FindObjectField(second->m_Config.values.textures, "NormalMap");
+            Check(map != nullptr, "Missing normal map input");
+            SetSerializedObjectField(next.values.textures, "NormalMap", *map);
+        }
+        std::unordered_set<std::string> resources;
+        std::string error;
+        auto transaction = VansSceneMaterialBuilder::PrepareTextureBindings(scene, first->m_Config, next, resources, error);
+        Check(transaction && fixture.renderer.ExecuteRenderThreadTransaction(std::move(transaction)), "Normal replacement failed");
+    };
+    const auto originalTop = scene.GetTopAS(0);
+    updateMap(true);
+    const auto mapped = capture("normal",4);
+    Check(std::abs(mapped.second.z-changed.second.z)<.001f && glm::distance(mapped.first, before.first)<.001f,
+        "Default-to-real normal failed to refresh PT layout");
+    updateMap(false);
+    Check(glm::distance(capture("default",4).second,before.second)<.001f, "Default normal did not return");
+    const auto stable = scene.GetRayTracingGeometryRevision();
+    Check(scene.GetMaterialManager()->ApplyMaterialParameter(*first, "roughness", .35f), "Scalar change failed");
+    Check(std::abs(capture("scalar",4).first.w-.35f)<.001f, "Scalar did not reach PT");
+    capture("accepted",8);
+    Check(stable == scene.GetRayTracingGeometryRevision() && originalTop == scene.GetTopAS(0),
+        "Scalar or texture change rebuilt geometry");
+    config.mode = VansRenderMode::Raster;
+    Check(fixture.api.ApplyPathTracingSettings(config).accepted, "Raster restore failed");
+    Frame(fixture);
+    // 同一组对象再启用八个探针，确保有实例缓冲和没有探针时都能换绑。
+    auto gi = scene.GetGISettings();
+    gi.regions = {GIProbeRegionDesc{}};
+    auto& region = gi.regions.front();
+    region.center = {496.f,66.8f,376.f};
+    region.overrideGridDimensions = true;
+    region.gridDimensions = glm::uvec3(2);
+    region.size = glm::vec3(2.f);
+    region.raysPerProbe = 100;
+    scene.SetGISettings(gi);
+    Frame(fixture);
+    auto& rt = device.GetRayTracingContext();
+    Check(rt.IsReady() && rt.GetGIRegionCount() == 1, "Missing live GI probes");
+    replace(first,second);
+    Frame(fixture);
+    edit(true,.5f);
+    Frame(fixture);
+    const auto top = scene.GetTopAS(0);
+    auto* radiance = rt.GetGIRegionRadianceAtlas(0);
+    edit(true,.25f);
+    Frame(fixture);
+    const auto& geometry = scene.GetRayTracingGeometry();
+    Check(!geometry.emissiveInstances.empty(), "No emissive instance in GI prefix");
+    const auto emitter = geometry.emissiveInstances.front();
+    auto* source = geometry.instanceNodes.at(emitter)->m_Material;
+    const auto revision = scene.GetRayTracingGeometryRevision();
+    auto* manager = scene.GetMaterialManager();
+    Check(manager->ApplyMaterialParameter(*source, "emissive_intensity", 0.f), "Zero emission rejected");
+    Frame(fixture);
+    Check(geometry.lighting.emission.at(emitter) == glm::vec4(0.f), "GI kept stale emission");
+    Check(manager->ApplyMaterialParameter(*source, "emissive_intensity", 3.f), "Emission change rejected");
+    Frame(fixture);
+    const auto scale = glm::vec3(geometry.lighting.emission.at(emitter));
+    const auto expected = source->m_Emission->lit ? glm::vec3(3.f) : source->m_Emission->m_BasePBRParam.m_albedo * 3.f;
+    Check(glm::length(expected) > 0.f && glm::distance(expected, scale)<.001f, "GI scale differs from source");
+    Check(rt.IsReady() && radiance && radiance == rt.GetGIRegionRadianceAtlas(0) &&
+        top == scene.GetTopAS(0) && revision == scene.GetRayTracingGeometryRevision(),
+        "GI numeric edit rebuilt geometry or probe resources");
+    std::cout << "RAY_BIND gi probes=" << rt.GetGIRegionPhysicalProbeCount(0) << " scale=" << scale.x
+        << " topology=retained" << std::endl;
+    edit(false,.5f);
+    replace(second,first);
+    Frame(fixture);
+    std::cout << "MATERIAL_RAY_BINDINGS_PASS slot=" << slot << " frames=" << device.GetConfiguredFramesInFlight() << std::endl;
+}
+
+void TestPathTracingSceneGpu(VansGraphics::VansVKDevice& device, bool glass, bool particlesOnly)
 {
     VANS_INIT_MAIN_THREAD();
     VANS_SET_FRAME_PHASE(VansFramePhase::GameLogic);
@@ -1767,7 +2012,7 @@ void TestPathTracingSceneGpu(VansGraphics::VansVKDevice& device, bool glass)
     {
         const auto& nodes = fixture.scene.GetOpaqueRenderNodes();
         const auto cloth = std::find_if(nodes.begin(), nodes.end(), [](auto* node) {
-            return node && node->m_Material && node->m_Material->m_MaterialType == VAN_CLOTH;
+            return node && node->m_Material && node->m_Material->m_Cloth;
         });
         Check(cloth != nodes.end(), "Expected an imported cloth material");
         const auto clothEntity = (*cloth)->m_EntityGuid;
@@ -1817,9 +2062,9 @@ void TestPathTracingSceneGpu(VansGraphics::VansVKDevice& device, bool glass)
             Check(glm::length(pixels-expected)<.05f,"Skinned and rigid RELAX motion differ from projection");
         }
         Check(fixture.scene.GetTransparentRenderNodes().size() == 3, "Expected two glass meshes and an ordinary transparent plane");
-        auto* leaves = static_cast<VansPBRMaterial*>(fixture.scene.FindMaterialAsset("045f8c89-9df0-5448-bf22-96784178be91"));
-        Check(leaves && !leaves->m_AlphaTestEnabled &&
-            fixture.scene.GetMaterialManager()->ApplyMaterialParameter(*leaves, "leaf/alphaClip", .9f), "Leaf cutoff initialization failed");
+        auto* leaves = static_cast<VansMaterial*>(fixture.scene.FindMaterialAsset("045f8c89-9df0-5448-bf22-96784178be91"));
+        Check(leaves && !leaves->m_Lit->m_AlphaTestEnabled &&
+            fixture.scene.GetMaterialManager()->ApplyMaterialParameter(*leaves, "leafAlphaClip", .9f), "Leaf cutoff initialization failed");
         const auto result = fixture.api.ApplyPathTracingSettings(config);
         Check(result.accepted, result.message);
         for (bool solid : {true, false})
@@ -1873,6 +2118,25 @@ void TestPathTracingSceneGpu(VansGraphics::VansVKDevice& device, bool glass)
             }
             Check(fixture.api.ApplyPathTracingSettings(config).accepted,"Glass depth restore failed");
         }
+        {
+            using Value = Vans::VansSerializedValue;
+            const auto start = fixture.scene.GetRayTracingGeometryRevision();
+            std::string rejection;
+            Check(!materials->ApplyMaterialParameters(*thin->m_Material,Value::Object({{"unlit",Value::Bool(true)}}),rejection)
+                && rejection.find("unlit") != std::string::npos && thin->m_Material->m_CustomMaterialPayload.values[7].x == 0.f,
+                "PT accepted unsupported unlit glass or lost the old value");
+            Check(!materials->ApplyMaterialParameter(*thin->m_Material, "scatteringStrength", 1.f) &&
+                fixture.scene.GetRayTracingGeometryRevision() == start, "PT accepted participating thin glass");
+            for (float intensity : {1.f, 2.f, 0.f})
+            {
+                Check(materials->ApplyMaterialParameter(*thin->m_Material,"emissive_intensity",intensity),
+                    "Glass light edit rejected");
+                renderFrame();
+                const auto revision = fixture.scene.GetRayTracingGeometryRevision();
+                Check(revision == start + (intensity > 0.f ? 1 : 2), "Stale or redundant glass light membership");
+                std::cout << "PT_GLASS_MEMBER intensity=" << intensity << " revision=" << revision << std::endl;
+            }
+        }
         Check(materials->ApplyMaterialParameter(*thin->m_Material, "alphaCoverage", 0.f), "Live glass coverage rejected");
         for (unsigned frame = 1; frame <= 2; ++frame)
         {
@@ -1898,7 +2162,7 @@ void TestPathTracingSceneGpu(VansGraphics::VansVKDevice& device, bool glass)
             }
         }
         auto* light = fixture.scene.GetAnimationRenderNodes(&animation).at(0)->m_Material;
-        Check(materials->ApplyMaterialParameter(*light, "intensity", 3.f), "Live emission rejected");
+        Check(materials->ApplyMaterialParameter(*light, "emissive_intensity", 3.f), "Live emission rejected");
         for (unsigned frame = 1; frame <= 2; ++frame)
         {
             renderFrame();
@@ -1935,7 +2199,7 @@ void TestPathTracingSceneGpu(VansGraphics::VansVKDevice& device, bool glass)
             "Cloth stream, transmission or direct/BSDF sampling differs from a unit-distance square emitter");
         for (float cutoff : {.5f, .1f, .9f})
         {
-            Check(materials->ApplyMaterialParameter(*leaves, "leaf/alphaClip", cutoff), "Leaf cutoff edit rejected");
+            Check(materials->ApplyMaterialParameter(*leaves, "leafAlphaClip", cutoff), "Leaf cutoff edit rejected");
             renderFrame(); renderFrame();
             const double blue = centerMean(ReadRaw(fixture, project.root / "cloth", 128)).z;
             std::cout << "PT_LEAF cutoff=" << cutoff << " shadow=" << blue << '\n';
@@ -1944,12 +2208,12 @@ void TestPathTracingSceneGpu(VansGraphics::VansVKDevice& device, bool glass)
         }
         config.rrStartBounce = config.maxBounces = 2;
         Check(fixture.api.ApplyPathTracingSettings(config).accepted, "Leaf scattering depth rejected");
-        Check(materials->ApplyMaterialParameter(*leaves, "leaf/alphaClip", .1f), "Leaf coverage edit rejected");
+        Check(materials->ApplyMaterialParameter(*leaves, "leafAlphaClip", .1f), "Leaf coverage edit rejected");
         double blueByStrength[3]{};
         for (int i = 0; i < 3; ++i)
         {
             const float transmission = .5f * i;
-            Check(materials->ApplyMaterialParameter(*leaves, "leaf/transmission", transmission), "Leaf transmission edit rejected");
+            Check(materials->ApplyMaterialParameter(*leaves, "leafTransmission", transmission), "Leaf transmission edit rejected");
             renderFrame(); renderFrame();
             blueByStrength[i] = centerMean(ReadRaw(fixture, project.root / "cloth", 128)).z;
             std::cout << "PT_LEAF transmission=" << transmission << " blue=" << blueByStrength[i] << '\n';
@@ -1981,7 +2245,7 @@ void TestPathTracingSceneGpu(VansGraphics::VansVKDevice& device, bool glass)
             "Realtime first-hit leaf transmission disagrees with the path integral");
         // A correct time average can still hide a tile pulsing between reflection
         // and transmission. Measure the 8x8 region before denoising at 1 SPP.
-        Check(materials->ApplyMaterialParameter(*leaves,"leaf/transmission",.5f),"Leaf midpoint rejected");
+        Check(materials->ApplyMaterialParameter(*leaves,"leafTransmission",.5f),"Leaf midpoint rejected");
         Check(fixture.api.ApplyPathTracingSettings(config).accepted,"Leaf reference rejected");
         renderFrame();
         renderFrame();
@@ -2004,11 +2268,11 @@ void TestPathTracingSceneGpu(VansGraphics::VansVKDevice& device, bool glass)
         std::cout<<"PT_LEAF_TEMPORAL reference="<<midpoint<<" mean="<<meanBlue<<" sigma="<<sigmaBlue<<std::endl;
         Check(midpoint>.1 && std::abs(meanBlue/midpoint-1.)<.12 && sigmaBlue<.12*midpoint,
             "First-hit foliage transmission drift or temporal instability");
-        Check(materials->ApplyMaterialParameter(*leaves,"leaf/transmission",1.f),"Leaf restore failed");
+        Check(materials->ApplyMaterialParameter(*leaves,"leafTransmission",1.f),"Leaf restore failed");
         view.pose.position = clothEye;
         fixture.camera.ApplyView(view);
         Check(fixture.api.ApplyPathTracingSettings(config).accepted,"Could not resume reference mode");
-        Check(materials->ApplyMaterialParameter(*leaves, "leaf/alphaClip", .9f), "Leaf opening edit rejected");
+        Check(materials->ApplyMaterialParameter(*leaves, "leafAlphaClip", .9f), "Leaf opening edit rejected");
         Check(fixture.scene.SetClothPreview(clothEntity, true, true), "Could not start cloth simulation");
         clock.renderDelta = 1.0 / 30.0;
         for (int i = 0; i < 8; ++i) renderFrame();
@@ -2043,7 +2307,7 @@ void TestPathTracingSceneGpu(VansGraphics::VansVKDevice& device, bool glass)
         const float restored = depth();
         std::cout << "PT_CLOTH_SIM moving=" << moving << " restored=" << restored << '\n';
         Check(moving > z + .015f && moving < 5.15f && std::abs(restored - z) < .003f, "Path tracing did not follow the hanging cloth");
-        Check(materials->ApplyMaterialParameter(*leaves, "leaf/alphaClip", .5f), "Leaf mask reset failed");
+        Check(materials->ApplyMaterialParameter(*leaves, "leafAlphaClip", .5f), "Leaf mask reset failed");
         view.pose.position.x = 475.f;
         fixture.camera.ApplyView(view);
         renderFrame();
@@ -2097,11 +2361,11 @@ void TestPathTracingSceneGpu(VansGraphics::VansVKDevice& device, bool glass)
                           "967c9f52-6a6f-51d4-b05a-ba7e04ffeb13"})
         {
             auto* adjacent = static_cast<VansMaterial*>(fixture.scene.FindMaterialAsset(guid));
-            Check(adjacent && materials->ApplyMaterialParameter(*adjacent, "intensity", 0.f), "Emitter isolation failed");
+            Check(adjacent && materials->ApplyMaterialParameter(*adjacent, "emissive_intensity", 0.f), "Emitter isolation failed");
         }
         view.pose.position.x = 496.f;
         fixture.camera.ApplyView(view);
-        auto* blade = static_cast<VansGrassMaterial*>(fixture.scene.FindMaterialAsset("bfc6cd15-adc0-48f6-a109-207da6ae14cb"));
+        auto* blade = static_cast<VansMaterial*>(fixture.scene.FindMaterialAsset("bfc6cd15-adc0-48f6-a109-207da6ae14cb"));
         double reflectedGrass[3]{};
         for (int i = 0; i < 3; ++i)
         {
@@ -2134,7 +2398,7 @@ void TestPathTracingSceneGpu(VansGraphics::VansVKDevice& device, bool glass)
             Check(glm::distance(a, expected) < .02f && std::abs(depth()-5.f)<.2f, "Incorrect decal blend, receiver or depth");
         };
         probe({0,.5f,.5f,.75f});
-        Check(materials->ApplyMaterialParameter(*projectors[32]->m_Material, "sortPriority", -1.f), "Decal reorder failed");
+        Check(materials->ApplyMaterialParameter(*projectors[32]->m_Material, "sortPriority", -1), "Decal reorder failed");
         probe({0,1,0,.75f});
         projectors[0]->SetDecalReceiverId(256);
         probe({.5f,.5f,1,0});
@@ -2207,7 +2471,7 @@ void TestPathTracingSceneGpu(VansGraphics::VansVKDevice& device, bool glass)
             glm::distance(terrainColor,glm::vec4(64,0,191,191)/255.f)<.01f, "Terrain material or primary intersection failed");
         auto* bulb = static_cast<VansMaterial*>(fixture.scene.FindMaterialAsset("dacf7c3b-20dd-575f-89c4-2adecc961dba"));
         const auto lamp = std::find_if(nodes.begin(), nodes.end(), [&](auto* n) { return n && n->m_Material == bulb; });
-        Check(lamp != nodes.end() && materials->ApplyMaterialParameter(*bulb, "intensity", 64.f), "Terrain lamp setup failed");
+        Check(lamp != nodes.end() && materials->ApplyMaterialParameter(*bulb, "emissive_intensity", 64.f), "Terrain lamp setup failed");
         (*lamp)->SetTransformData({4,4,0}, {}, {.5f,.5f,.5f});
         auto sampleCenter = [&] {
             renderFrame(); renderFrame();
@@ -2315,7 +2579,7 @@ void TestPathTracingSceneGpu(VansGraphics::VansVKDevice& device, bool glass)
         Check(std::abs(front-.4)<.025 && std::abs(back-.8)<.025 && std::abs(inMirror-.4)<.025,
             "SimpleColor coverage does not follow the incident ray");
         const auto slab = std::find_if(nodes.begin(),nodes.end(),[](auto* n) {
-            return n && n->m_Material && n->m_Material->m_MaterialType == VAN_SKIN;
+            return n && n->m_Material && n->m_Material->m_Skin;
         });
         Check(slab != nodes.end(), "Skin slab missing");
         (*slab)->SetTransformData({0,15,0},{},{.15f,.15f,.0005f});
@@ -2400,7 +2664,7 @@ void TestPathTracingSceneGpu(VansGraphics::VansVKDevice& device, bool glass)
         Check(shadow.x<.01 && spread.x>spread.y && spread.y>spread.z && wider.x>spread.x+.03,
             "Skin did not diffuse light across a shadow edge");
         const auto wax = std::find_if(nodes.begin(),nodes.end(),[](auto* n) {
-            return n && n->m_Material && n->m_Material->m_MaterialType == VAN_SUBSURFACE;
+            return n && n->m_Material && n->m_Material->m_Subsurface;
         });
         Check(wax != nodes.end(),"Subsurface slab missing");
         (*receiver)->SetTransformData({510.f,67.7f,377.f},{},{1,1,.04f});
@@ -2473,7 +2737,7 @@ void TestPathTracingSceneGpu(VansGraphics::VansVKDevice& device, bool glass)
         hairCard->SetTransformData({540,67.7f,377},{},{1,1,1});
         (*slab)->SetTransformData({0,15,0},{},{.15f,.15f,.0005f});
         config.maxBounces = config.rrStartBounce = 1;
-        Check(materials->ApplyMaterialParameter(*bulb,"intensity",0.f) && fixture.api.ApplyPathTracingSettings(config).accepted,
+        Check(materials->ApplyMaterialParameter(*bulb,"emissive_intensity",0.f) && fixture.api.ApplyPathTracingSettings(config).accepted,
             "Analytic light isolation failed");
         TestAnalyticLights(*fixture.scene.GetLightManager(),[&] { return slabLight(-1.f)*glm::pi<double>(); });
         TestRectLights(fixture.scene,[&](unsigned expected) { return slabLight(-1.f,.5f,expected); });
@@ -2530,7 +2794,29 @@ void TestPathTracingSceneGpu(VansGraphics::VansVKDevice& device, bool glass)
     Check(!fixture.api.ApplyPathTracingSettings(VansPathTracingConfig{VansRenderMode::PathTracing, 9u}).accepted &&
         fixture.api.GetPathTracingSettings().effectiveMode == VansRenderMode::Raster, "Invalid real-time SPP changed the raster mode");
     Frame(fixture);
-    const auto output = fs::current_path().parent_path().parent_path() / "EngineDoc/07_Evidence/Rendering/PathTracing_GPU_Contract";
+    const auto output = particlesOnly ? project.root / "captures" :
+        fs::current_path().parent_path().parent_path() / "EngineDoc/07_Evidence/Rendering/PathTracing_GPU_Contract";
+    if (particlesOnly)
+    {
+        fs::create_directories(output);
+        auto& lights = *fixture.scene.GetLightManager();
+        VansPointLight point{};
+        point.m_Position={496.f,67.08f,379.95f};
+        point.m_Color={1,0,0};
+        point.m_Radius=1.5f;
+        point.m_Intensity=4.f;
+        point.m_IESProfileIndex=-1.f;
+        VansSpotLight spot{};
+        spot.m_Position=point.m_Position;
+        spot.m_Direction={0,0,1};
+        spot.m_OuterCutOff=.75f;
+        spot.m_Color={0,1,0};
+        spot.m_Radius=point.m_Radius;
+        spot.m_Intensity=point.m_Intensity;
+        spot.m_IESProfileIndex=-1.f;
+        Check(lights.AddPointLight(point) && lights.AddSpotLight(spot),"Particle local lights unavailable");
+        Frame(fixture);
+    }
     Check(fixture.renderer.ExecuteRenderThreadTransaction(std::make_unique<CaptureEditorFrame>(output / "raster.ppm")),
         "Baseline raster capture is black or unavailable");
     auto config = fixture.project.GetProjectSettings().GetPathTracingConfig();
@@ -2550,7 +2836,16 @@ void TestPathTracingSceneGpu(VansGraphics::VansVKDevice& device, bool glass)
         std::cout << "PATH_TRACING_NATIVE_SPP frame_spp=" << status.sampling.lastFrameSpp
             << " accepted_samples=" << status.sampling.accumulatedSamples << '\n';
     }
-    CheckSurfaceParticles(fixture,project.root/"raw",output);
+    CheckSurfaceParticles(fixture,project.root/"raw",output,particlesOnly);
+    if (particlesOnly)
+    {
+        config.mode=VansRenderMode::Raster;
+        Check(fixture.api.ApplyPathTracingSettings(config).accepted,"Particle test could not restore raster");
+        Frame(fixture);
+        Check(fixture.api.GetPathTracingSettings().effectiveMode == VansRenderMode::Raster,"Raster mode not restored");
+        std::cout << "PT_PARTICLE_PASS extent=320x180 rawUnchanged=1 restoredRaster=1\n";
+        return;
+    }
     auto* streamed = static_cast<VansTexture*>(fixture.scene.FindTextureAssetByGuid("2287a177-5033-4a4f-9ca9-bebdc1b8288f"));
     Check(streamed,"Expected a sampled material texture");
     fixture.scene.GetMaterialManager()->OnTextureViewChanged(*streamed,false);
@@ -2627,7 +2922,9 @@ void TestPathTracingSceneGpu(VansGraphics::VansVKDevice& device, bool glass)
         }
     }
     std::cout << "PT_RIGID slots=2 history=reset build=pass refit=pass raster_instances=unchanged\n";
-    CheckRealtimePreview(fixture,project.root/"realtime",config,streamed);
+    auto* normalMip = static_cast<VansTexture*>(fixture.scene.FindTextureAssetByGuid("2287a177-5033-4a4f-9ca9-bebdc1b82890"));
+    Check(normalMip && normalMip != streamed, "Missing independent ordinary mip reference");
+    CheckRealtimePreview(fixture,project.root/"realtime",config,normalMip);
     config.mode = VansRenderMode::Raster;
     Check(fixture.api.ApplyPathTracingSettings(config).accepted, "Switching back to raster failed");
     Frame(fixture);

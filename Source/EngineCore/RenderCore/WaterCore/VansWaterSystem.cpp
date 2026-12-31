@@ -24,8 +24,8 @@ VansWaterSystem::ResourceImages VansWaterSystem::GetResourceImages()
 {
     if (!m_Initialized)
         return {};
-    const bool fftReady = m_WaterMaterial != nullptr &&
-        m_WaterMaterial->m_Config.m_Spectrum.m_Mode == VansWaveMode::FFT &&
+    const bool fftReady = m_WaterConfig != nullptr &&
+        m_WaterConfig->m_Spectrum.m_Mode == VansWaveMode::FFT &&
         m_WaterFFT != nullptr && m_WaterFFT->IsReady();
     return {
         m_WaveDisplacementImage.GetImage(), m_WaveDerivativeImage.GetImage(),
@@ -376,8 +376,8 @@ void VansWaterSystem::Initialize(VansVKDevice* device,
 
     // V2 fixed 2:1 geometry clipmap.
     VansWaterGeometryConfig geometryConfig;
-    if (m_WaterMaterial)
-        geometryConfig = m_WaterMaterial->m_Config.m_Geometry;
+    if (m_WaterConfig)
+        geometryConfig = m_WaterConfig->m_Geometry;
     m_GeometryClipmap = new VansWaterGeometryClipmap();
     if (!m_GeometryClipmap->Initialize(device, geometryConfig))
         VANS_LOG_ERROR("[VansWaterSystem] geometry clipmap initialization failed");
@@ -429,8 +429,8 @@ void VansWaterSystem::Initialize(VansVKDevice* device,
             sizeof(WaterGBufferParamsGPU), VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT);
 
     VansWaterConfig initialConfig;
-    if (m_WaterMaterial)
-        initialConfig = m_WaterMaterial->m_Config;
+    if (m_WaterConfig)
+        initialConfig = *m_WaterConfig;
 
     VansTexture* sampledDetailNormal = m_DetailNormalTexture != nullptr
         ? m_DetailNormalTexture
@@ -729,8 +729,8 @@ void VansWaterSystem::Initialize(VansVKDevice* device,
             VK_BUFFER_USAGE_STORAGE_BUFFER_BIT);
 
         VansWaterConfig initialConfig;
-        if (m_WaterMaterial)
-            initialConfig = m_WaterMaterial->m_Config;
+        if (m_WaterConfig)
+            initialConfig = *m_WaterConfig;
         const auto& spectrum = initialConfig.m_Spectrum;
         std::vector<GerstnerWaveGPU> waves;
         AutoGenerateGerstnerWaves(waves, spectrum.m_GerstnerWaveCount,
@@ -1312,7 +1312,7 @@ void VansWaterSystem::ReinitializeResolutionResources(
         return;
 
     VansVKDevice* device = m_Device;
-    VansWaterMaterial* material = m_WaterMaterial;
+    const VansWaterConfig* material = m_WaterConfig;
     VansTexture* detailNormal = m_DetailNormalTexture;
     VansTexture* neutralNormal = m_NeutralNormalTexture;
     const double preservedTime = m_Time;
@@ -1320,7 +1320,7 @@ void VansWaterSystem::ReinitializeResolutionResources(
 
     Shutdown();
     m_Time = preservedTime;
-    m_WaterMaterial = material;
+    m_WaterConfig = material;
     SetDetailNormalTextures(detailNormal, neutralNormal);
     Initialize(device, renderWidth, renderHeight);
     m_RiverWaves=std::move(preservedRiverWaves);
@@ -1457,7 +1457,7 @@ void VansWaterSystem::Shutdown()
 
     m_Initialized      = false;
     m_DescriptorsReady = false;
-    m_WaterMaterial    = nullptr;
+    m_WaterConfig    = nullptr;
     m_DetailNormalTexture = nullptr;
     m_NeutralNormalTexture = nullptr;
     m_Device           = nullptr;
@@ -1473,10 +1473,10 @@ void VansWaterSystem::UpdateWaveSSBO()
 {
     if (!m_Initialized || !m_WaveSSBOCreated)
         return;
-    if (!m_WaterMaterial)
+    if (!m_WaterConfig)
         return;
 
-    const VansWaterConfig& config = m_WaterMaterial->m_Config;
+    const VansWaterConfig& config = *m_WaterConfig;
     const auto& spectrum = config.m_Spectrum;
     std::vector<GerstnerWaveGPU> waves;
     AutoGenerateGerstnerWaves(waves, spectrum.m_GerstnerWaveCount,
@@ -1489,10 +1489,10 @@ void VansWaterSystem::UpdateWaveSSBO()
 
 void VansWaterSystem::UpdateWaveParticleSSBO()
 {
-    if (!m_Initialized || !m_WaveParticleSSBOCreated || !m_WaterMaterial)
+    if (!m_Initialized || !m_WaveParticleSSBOCreated || !m_WaterConfig)
         return;
 
-    const VansWaterConfig& config = m_WaterMaterial->m_Config;
+    const VansWaterConfig& config = *m_WaterConfig;
     std::vector<WaveParticleGPU> particles;
     AutoGenerateWaveParticles(particles, config);
     m_WaveParticleSSBO.SetBufferData(
@@ -1509,8 +1509,8 @@ void VansWaterSystem::Update(std::uint32_t frameSlot, float deltaTime, const glm
                              const glm::vec3& mainLightColor)
 {
     m_Time += deltaTime;
-    if (!m_WaterMaterial) return;
-    const VansWaterConfig& config = m_WaterMaterial->m_Config;
+    if (!m_WaterConfig) return;
+    const VansWaterConfig& config = *m_WaterConfig;
     const auto& geometry = config.m_Geometry;
     const auto& spectrum = config.m_Spectrum;
     const auto& particle = config.m_WaveParticle;
@@ -1971,7 +1971,7 @@ void VansWaterSystem::RecordPreCompute(VansVKCommandBuffer& cmd, std::uint32_t f
 void VansWaterSystem::DispatchWaterSSR(VansVKCommandBuffer& cmd, const FrameResources& frame)
 {
     // Inspector optimization: SSR enable guard
-    if (m_WaterMaterial && !m_WaterMaterial->m_Config.m_SSR.m_Enabled)
+    if (m_WaterConfig && !m_WaterConfig->m_SSR.m_Enabled)
         return;
 
     if (m_WaterSSRShader != nullptr && frame.ssrSet != VK_NULL_HANDLE)
@@ -2098,7 +2098,7 @@ void VansWaterSystem::DispatchRefractionCS(VansVKCommandBuffer& cmd, const Frame
 {
 
     // Inspector optimization: Refraction enable guard
-    if (m_WaterMaterial && !m_WaterMaterial->m_Config.m_Refraction.m_Enabled)
+    if (m_WaterConfig && !m_WaterConfig->m_Refraction.m_Enabled)
         return;
 
     if (m_WaterRefractionShader == nullptr || frame.refractionSet == VK_NULL_HANDLE)

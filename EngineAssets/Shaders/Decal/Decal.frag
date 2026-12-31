@@ -16,6 +16,9 @@ layout(location = 0) out vec4 outDecalColor;
 layout(location = 1) out vec4 outDecalNormal;
 layout(location = 2) out vec4 outDecalRoughness;
 
+#define FOREST_TEXTURE_TABLE
+#include "../Common/TangentNormal.glsl"
+// @ForestSurface
 void main()
 {
     VansDrawData drawData = VansGetDrawData();
@@ -52,7 +55,9 @@ void main()
     vec3 T = DecalSafeNormal(model[0].xyz - N * dot(model[0].xyz, N), vec3(1.0, 0.0, 0.0));
     vec3 B = DecalSafeNormal(cross(N, T), vec3(0.0, 0.0, -1.0));
     vec3 normalWS = DecalSafeNormal(mat3(T, B, N) * (normalSample.rgb * 2.0 - 1.0), N);
-    outDecalColor = vec4(clamp(material.values[0].rgb * colorSample.rgb, 0.0, 1.0), coverage.x);
+    SurfaceData data = ForestSurface(drawData.materialIndex, uv, surface.xyz,
+        material.values[0].rgb * colorSample.rgb, material.values[1].x * roughnessSample.r, coverage.x, 1.0);
+    outDecalColor = vec4(data.baseColor, data.opacity);
     outDecalNormal = vec4(normalWS, coverage.y);
-    outDecalRoughness = vec4(clamp(material.values[1].x * roughnessSample.r, 0.0, 1.0), 0.0, 0.0, coverage.z);
+    outDecalRoughness = vec4(clamp(data.roughness, 0.0, 1.0), 0.0, 0.0, coverage.z);
 }

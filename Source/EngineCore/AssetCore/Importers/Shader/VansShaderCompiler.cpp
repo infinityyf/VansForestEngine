@@ -1,9 +1,11 @@
+#include "../../VansSurfaceTemplate.h"
 #include "VansShaderCompiler.h"
 #include "VansShaderSpirvReader.h"
 #include "VansShaderScratchDirectory.h"
 #include "../../../Util/VansFileFingerprint.h"
 
 #include "../../Storage/VansFileStorage.h"
+#include "../../Storage/VansShaderAuthoringAssetStorage.h"
 
 #include <windows.h>
 
@@ -13,6 +15,7 @@
 #include <cwctype>
 #include <cstdlib>
 #include <iomanip>
+#include <deque>
 #include <limits>
 #include <map>
 #include <mutex>
@@ -467,7 +470,7 @@ namespace Vans
 	bool VansShaderCompiler::IsShaderSourceExtension(const std::filesystem::path& path)
 	{
 		const std::string extension = LowerExtension(path);
-		return IsSupportedStage(extension) || extension == "glsl" || extension == "hlsl" || extension == "hlsli";
+		return IsSupportedStage(extension) || extension == "vshader" || extension == "glsl" || extension == "hlsl" || extension == "hlsli";
 	}
 
 
@@ -490,7 +493,35 @@ namespace Vans
 				dependencies.unresolvedDependencies.push_back(path);
 		};
 
-		const auto capture = [&](auto&& self, const std::filesystem::path& inputPath) -> std::size_t
+		VansShaderAuthoringAsset definition;
+        if (!request.definitionPath.empty())
+        {
+            std::string source, error;
+            const auto path = NormalizePath(request.definitionPath);
+            if (!VansFileStorage::ReadAllBytes(path, source, error, 4u << 20))
+            {
+                recordMissing(path);
+                dependencies.diagnostics.emplace_back(path.u8string() + ": " + error);
+                return snapshot;
+            }
+            dependencies.resolvedDependencies.push_back(path);
+            if (!ParseShaderSource(source, definition, error) ||
+                (std::find(request.featureDefines.begin(), request.featureDefines.end(), OrdinaryLightingTarget) !=
+                    request.featureDefines.end() && !CompileOrdinaryLighting(definition, error)))
+            {
+                dependencies.diagnostics.emplace_back(path.u8string() + ": " + error);
+                return snapshot;
+            }
+            if (!request.publishedLayout.empty() &&
+                request.publishedLayout != VansShaderAuthoringAssetStorage::EncodeLayout(definition, true))
+            {
+                dependencies.diagnostics.emplace_back(path.u8string() +
+                    ": shader declaration or required surface inputs changed. Reload the scene to rebind its materials.");
+                return snapshot;
+            }
+        }
+
+        const auto capture = [&](auto&& self, const std::filesystem::path& inputPath) -> std::size_t
 		{
 			const auto path = NormalizePath(inputPath);
 			const auto key = PathKey(path);
@@ -504,7 +535,17 @@ namespace Vans
 				visited.emplace(key, missing);
 				return missing;
 			}
-			const auto index = snapshot.m_Files.size();
+			if (!request.definitionPath.empty() && !definition.surface.empty() &&
+                bytes.find("// @ForestSurface") != std::string::npos && !ExpandSurfaceStage(definition, bytes, error))
+            {
+                dependencies.diagnostics.emplace_back(request.definitionPath.u8string() + ": " + error);
+                return missing;
+            }
+            if (!request.definitionPath.empty() && path == NormalizePath(request.definitionPath) &&
+                !definition.body.empty() && definition.programs.front().kind == VansShaderProgramKind::Compute)
+                bytes = definition.body.find("#version") == std::string::npos ?
+                    "#version 460\n" + definition.body : definition.body;
+            const auto index = snapshot.m_Files.size();
 			std::vector<IncludeToken> includes;
 			if (!ParseIncludes(bytes, includes))
 			{
@@ -581,7 +622,13 @@ namespace Vans
 		options = snapshot.m_Hlsl
 			? L"-spirv -fspv-target-env=vulkan1.2 -fvk-use-dx-layout -enable-16bit-types -HV 2021 -O3"
 			: std::wstring(SpirvArgument) + L" " + std::wstring(TargetArguments);
-		for (const auto& define : request.featureDefines)
+        if (!request.definitionPath.empty() && snapshot.m_Stages.size() == 1 &&
+            snapshot.m_Stages.front().name == "comp")
+            options += L" --auto-map-bindings";
+        auto defines = request.featureDefines;
+        std::sort(defines.begin(), defines.end());
+        defines.erase(std::unique(defines.begin(), defines.end()), defines.end());
+        for (const auto& define : defines)
 		{
 			if (define.empty() || std::isdigit(static_cast<unsigned char>(define.front())) ||
 				!std::all_of(define.begin(), define.end(), [](unsigned char c) { return std::isalnum(c) || c == '_'; }))
@@ -620,6 +667,46 @@ namespace Vans
 		return snapshot;
 	}
 
+    namespace
+    {
+        // 同次导入、热更或 Cook 中复用阶段。持久化和发布仍只走程序产物缓存。
+        class CompiledStages
+        {
+            static constexpr std::size_t Budget = 32u << 20;
+            std::mutex mutex;
+            std::unordered_map<std::uint64_t, VansCompiledShaderStage> entries;
+            std::deque<std::uint64_t> order;
+            std::size_t bytes = 0;
+        public:
+            bool Read(std::uint64_t key, VansCompiledShaderStage& output)
+            {
+                std::lock_guard lock(mutex);
+                const auto it = entries.find(key);
+                if (it == entries.end()) return false;
+                output = it->second;
+                return true;
+            }
+
+            void Store(std::uint64_t key, const VansCompiledShaderStage& stage)
+            {
+                const auto size = stage.spirv.size() * sizeof(std::uint32_t);
+                if (size > Budget) return;
+                std::lock_guard lock(mutex);
+                if (entries.count(key)) return;
+                while (bytes + size > Budget && !order.empty())
+                {
+                    const auto oldest = order.front();
+                    bytes -= entries.at(oldest).spirv.size() * sizeof(std::uint32_t);
+                    entries.erase(oldest);
+                    order.pop_front();
+                }
+                order.push_back(key);
+                entries.emplace(key, stage);
+                bytes += size;
+            }
+        };
+    }
+
 	VansShaderCompileResult VansShaderCompiler::Compile(const VansShaderSourceSnapshot& snapshot) const
 	{
 		VansShaderCompileResult result;
@@ -631,6 +718,37 @@ namespace Vans
 			result.diagnostics = result.dependencies.diagnostics;
 			return result;
 		}
+
+        static CompiledStages cache;
+        std::vector<std::uint64_t> keys;
+        std::vector<VansCompiledShaderStage> stages(snapshot.m_Stages.size());
+        bool complete = true;
+        for (const auto& stage : snapshot.m_Stages)
+        {
+            std::uint64_t hash = VANS_FNV1A64_OFFSET_BASIS;
+            HashField(hash, snapshot.m_CompilerFingerprint);
+            HashField(hash, stage.name);
+            HashField(hash, stage.entryPoint);
+            std::unordered_set<std::size_t> seen;
+            const auto visit = [&](auto&& self, std::size_t index) -> void {
+                const auto& file = snapshot.m_Files[index];
+                HashField(hash, file.path.generic_u8string());
+                if (!seen.insert(index).second) return;
+                HashField(hash, file.bytes);
+                hash = ContinueUint64LittleEndianFnv1a64(hash, file.includes.size());
+                for (const auto& include : file.includes)
+                    self(self, include.fileIndex);
+            };
+            visit(visit, stage.fileIndex);
+            if (!cache.Read(hash, stages[keys.size()])) complete = false;
+            keys.push_back(hash);
+        }
+        if (complete)
+        {
+            result.stages = std::move(stages);
+            result.success = true;
+            return result;
+        }
 
 		std::error_code ec;
 		const auto root = snapshot.m_ArtifactRoot.empty()
@@ -664,6 +782,7 @@ namespace Vans
 
 		for (std::size_t index = 0; index < snapshot.m_Stages.size(); ++index)
 		{
+            if (!stages[index].spirv.empty()) continue;
 			const auto& stage = snapshot.m_Stages[index];
 			const auto& originalPath = snapshot.m_Files[stage.fileIndex].path;
 
@@ -701,9 +820,11 @@ namespace Vans
 				result.diagnostics.push_back(std::move(diagnostic));
 				break;
 			}
-			result.stages.push_back(std::move(compiled));
+            cache.Store(keys[index], compiled);
+            stages[index] = std::move(compiled);
 		}
-		result.success = result.stages.size() == snapshot.m_Stages.size();
+		result.success = result.diagnostics.empty();
+        if (result.success) result.stages = std::move(stages);
 		return result;
 	}
 }

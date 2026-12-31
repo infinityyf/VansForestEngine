@@ -422,39 +422,24 @@ foreach ($duplicate in $duplicateShaderNames) {
     })
 }
 
-$materialPassPattern = 'reg\.RegisterMaterialPasses\(\s*(?<material>[^,]+),\s*\{(?<body>.*?)\}\s*\);'
-$materialPassRows = [System.Collections.Generic.List[object]]::new()
-foreach ($registration in [regex]::Matches(
-    $registrationText,
-    $materialPassPattern,
-    [System.Text.RegularExpressions.RegexOptions]::Singleline)) {
-    $material = $registration.Groups['material'].Value.Trim() -replace '^VansGraphics::', ''
-    $body = $registration.Groups['body'].Value
-    foreach ($mapping in [regex]::Matches($body, '\{\s*VansGraphics::VansPass::(?<pass>[A-Za-z0-9_]+)\s*,\s*"(?<shader>[^"]+)"\s*\}')) {
-        $materialPassRows.Add([pscustomobject]@{
-            path = $registrationPath
-            line = Get-LineNumber -Text $registrationText -Offset ($registration.Index + $mapping.Index)
-            materialType = $material
-            pass = $mapping.Groups['pass'].Value
-            shader = $mapping.Groups['shader'].Value
-        })
+# 只列出作者定义。可执行用途和变体由实际目标的 Cook 结果确认。
+$surfaceRows = [System.Collections.Generic.List[object]]::new()
+$surfaces = Join-Path $SourceRoot 'EngineAssets/Shaders/Surfaces'
+foreach ($file in Get-ChildItem -LiteralPath $surfaces -File -Filter '*.vshader') {
+    $declaration = Select-String -LiteralPath $file.FullName -Pattern '^\s*#pragma\s+forest\s+surface\s+(\w+)\s*$'
+    if (@($declaration).Count -ne 1 -or -not (Test-Path -LiteralPath ($file.FullName + '.meta'))) {
+        $issues.Add([pscustomobject]@{rule='InvalidSurfaceDefinition';subject=$file.Name;detail='Expected surface declaration and metadata'})
+        continue
     }
+    $metadata = Get-Content -Raw -LiteralPath ($file.FullName + '.meta') | ConvertFrom-Json
+    $surfaceRows.Add([pscustomobject]@{
+        path = "EngineAssets/Shaders/Surfaces/$($file.Name)"
+        line = $declaration.LineNumber
+        surface = $declaration.Matches[0].Groups[1].Value
+        guid = $metadata.guid
+    })
 }
-$materialPassRows | Sort-Object materialType, pass | Export-Csv -LiteralPath (Join-Path $OutputRoot 'material-passes.csv') -NoTypeInformation -Encoding utf8
-
-$registeredShaderNames = [System.Collections.Generic.HashSet[string]]::new([StringComparer]::Ordinal)
-foreach ($row in $shaderRegistrationRows) {
-    [void]$registeredShaderNames.Add($row.registrationName)
-}
-foreach ($row in $materialPassRows) {
-    if (-not $registeredShaderNames.Contains($row.shader)) {
-        $issues.Add([pscustomobject]@{
-            rule = 'MaterialPassReferencesUnknownShader'
-            subject = "$($row.materialType)/$($row.pass)"
-            detail = $row.shader
-        })
-    }
-}
+$surfaceRows | Sort-Object surface, guid | Export-Csv -LiteralPath (Join-Path $OutputRoot 'surface-definitions.csv') -NoTypeInformation -Encoding utf8
 
 # GLSL descriptor declarations. This is deliberately labelled source-only:
 # CPU offsetof/sizeof and SPIR-V reflection parity remain an explicit later
@@ -803,7 +788,7 @@ $summary = [ordered]@{
     atmosphereDescriptorContractPass = @($atmosphereDescriptorRows | Where-Object contractPass -eq $true).Count -eq $atmosphereBindingContract.Count
     shaderRegistrationCount = $shaderRegistrationRows.Count
     unresolvedShaderRegistrationCount = @($shaderRegistrationRows | Where-Object resolution -eq 'unresolved-expression').Count
-    materialPassCount = $materialPassRows.Count
+    surfaceDefinitionCount = $surfaceRows.Count
     glslDescriptorDeclarationCount = $descriptorRows.Count
     persistentCommandBufferCount = $commandBufferRows.Count
     lifecycleCompleteCommandBufferCount = @($commandBufferRows | Where-Object lifecycleComplete -eq $true).Count

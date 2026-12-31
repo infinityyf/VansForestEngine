@@ -124,6 +124,11 @@ struct VansSceneLocalVolumetricFogComponentConfig
 	float anisotropy = 0.2f;
 	std::array<float, 3> emissivePerMeter{ 0.0f, 0.0f, 0.0f };
 	float edgeFadeDistanceMeters = 2.0f;
+	bool castSmokeShadow = false;
+	float noiseScaleMeters = 1.0f;
+	float noiseStrength = 0.0f;
+	std::array<float, 3> noiseVelocity{0.f, .35f, 0.f};
+	float rollSpeed = .6f;
 	float distanceFadeStartMeters = 0.0f;
 	float distanceFadeEndMeters = 2000.0f;
 	float directLightingScale = 1.0f;
@@ -336,6 +341,10 @@ inline void NormalizeLocalVolumetricFogConfig(
 	config.visibilityDistanceMeters = (std::max)(config.visibilityDistanceMeters, 0.1f);
 	config.anisotropy = std::clamp(config.anisotropy, -0.95f, 0.95f);
 	config.edgeFadeDistanceMeters = (std::max)(config.edgeFadeDistanceMeters, 0.0f);
+	config.noiseScaleMeters = std::clamp(config.noiseScaleMeters, .01f, 1000.f);
+	config.noiseStrength = std::clamp(config.noiseStrength, 0.f, 1.f);
+	config.rollSpeed = std::clamp(config.rollSpeed, -20.f, 20.f);
+	for (auto& v : config.noiseVelocity) v = std::clamp(v, -100.f, 100.f);
 	config.distanceFadeStartMeters = (std::max)(config.distanceFadeStartMeters, 0.0f);
 	config.distanceFadeEndMeters = (std::max)(
 		config.distanceFadeEndMeters, config.distanceFadeStartMeters + 0.01f);

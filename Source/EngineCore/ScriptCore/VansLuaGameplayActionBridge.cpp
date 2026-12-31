@@ -9,7 +9,6 @@
 #include "../RenderCore/VansScene.h"
 #include "../GameplayActionAdapters/Decal/VansDecalActionService.h"
 #include "../SceneRuntime/VansRuntimeWorld.h"
-#include "../Util/VansLog.h"
 
 #include <cstdint>
 #include <algorithm>
@@ -35,6 +34,7 @@ struct LuaActionSubscription
 {
 	lua_State* state = nullptr;
 	Vans::VansEntityHandle owner;
+	Vans::VansComponentHandle source;
 	std::string event;
 	int callback = LUA_NOREF;
 };
@@ -42,7 +42,6 @@ struct LuaActionSubscription
 std::unordered_map<std::uint64_t, LuaActionSubscription> g_Subscriptions;
 std::uint64_t g_NextSubscription = 1;
 Vans::VansScopedEventConnections g_EventConnections;
-bool g_EventConnectionsInitialized = false;
 
 int Fail(lua_State* state, const std::string& message)
 {
@@ -614,8 +613,11 @@ void DispatchLifecycle(const char* name, const Event& event)
 		const auto found = g_Subscriptions.find(token);
 		if (found == g_Subscriptions.end()) continue;
 		lua_State* state = found->second.state;
-		const int callback = found->second.callback;
-		lua_rawgeti(state, LUA_REGISTRYINDEX, callback);
+		auto* context = VansScriptContext::GetInstance();
+		if (!context || context->GetLuaState() != state) continue;
+		auto* script = context->FindScript(found->second.source, true);
+		if (!script) continue;
+		lua_rawgeti(state, LUA_REGISTRYINDEX, found->second.callback);
 		lua_pushstring(state, name);
 		lua_createtable(state, 0, 5);
 		PushHandle(state, event.action.value); lua_setfield(state, -2, "handle");
@@ -636,17 +638,13 @@ void DispatchLifecycle(const char* name, const Event& event)
 			lua_pushstring(state, Vans::VansActionEndReasonName(event.reason)); lua_setfield(state, -2, "end_reason_name");
 			lua_pushinteger(state, static_cast<lua_Integer>(event.error)); lua_setfield(state, -2, "error_code");
 		}
-		if (lua_pcall(state, 2, 0, 0) != LUA_OK)
-		{
-			VANS_LOG_ERROR("[GAF Lua] action event callback failed: " << lua_tostring(state, -1));
-			lua_pop(state, 1);
-		}
+		script->ProtectedCall(state, 2, "action event");
 	}
 }
 
 void EnsureEventConnections()
 {
-	if (g_EventConnectionsInitialized) return;
+	if (g_Subscriptions.size() != 1) return;
 	auto& events = Vans::VansEventBus::Get();
 	g_EventConnections.Add(events.Subscribe<Vans::VansActionEventNotification>(
 		[](const auto& notification) { DispatchLifecycle(notification.event.stableName.c_str(), notification); },
@@ -660,7 +658,6 @@ void EnsureEventConnections()
 	g_EventConnections.Add(events.Subscribe<Vans::VansActionEndedEvent>(
 		[](const auto& event) { DispatchLifecycle("ended", event); },
 		Vans::VansEventLane::GameLogic, 0));
-	g_EventConnectionsInitialized = true;
 }
 
 int SubscribeActionEvent(lua_State* state)
@@ -671,10 +668,16 @@ int SubscribeActionEvent(lua_State* state)
 	if (!ResolveHost(state, 1, runtime, host, error)) return Fail(state, error);
 	const char* event = luaL_optstring(state, 2, "*");
 	luaL_checktype(state, 3, LUA_TFUNCTION);
+	auto* script = VansLuaScriptComponent::Current(state);
+	if (!script || (!script->IsLoaded() && script->m_State != VansLuaScriptState::Loading))
+		return Fail(state, "Action subscription requires a live script instance");
+	auto* context = VansScriptContext::GetInstance();
+	const auto source = context->RuntimeHandle(script);
+	if (!source.IsValid()) return Fail(state, "Action subscription requires a registered script");
 	lua_pushvalue(state, 3);
 	const int callback = luaL_ref(state, LUA_REGISTRYINDEX);
 	const std::uint64_t token = g_NextSubscription++;
-	g_Subscriptions.emplace(token, LuaActionSubscription{ state, host->Owner(), event, callback });
+	g_Subscriptions.emplace(token, LuaActionSubscription{ context->GetLuaState(), host->Owner(), source, event, callback });
 	EnsureEventConnections();
 	lua_pushinteger(state, static_cast<lua_Integer>(token));
 	return 1;
@@ -684,10 +687,23 @@ int UnsubscribeActionEvent(lua_State* state)
 {
 	const std::uint64_t token = static_cast<std::uint64_t>(luaL_checkinteger(state, 1));
 	const auto found = g_Subscriptions.find(token);
-	if (found == g_Subscriptions.end() || found->second.state != state)
+	lua_rawgeti(state, LUA_REGISTRYINDEX, LUA_RIDX_MAINTHREAD);
+	auto* main = lua_tothread(state, -1);
+	lua_pop(state, 1);
+	if (found == g_Subscriptions.end() || found->second.state != main)
 		{ lua_pushboolean(state, false); return 1; }
+	// 自己的 on_disable 仍可退订。先前已退出的挂载不能再交出有效 token。
+	auto* context = VansScriptContext::GetInstance();
+	if (context && context->IsStoppingScripts() &&
+		context->RuntimeHandle(VansLuaScriptComponent::Current(state)) != found->second.source)
+	{
+		auto* source = context->FindScript(found->second.source);
+		if (!source || source->m_InstanceRef == LUA_NOREF)
+			{ lua_pushboolean(state, false); return 1; }
+	}
 	luaL_unref(state, LUA_REGISTRYINDEX, found->second.callback);
 	g_Subscriptions.erase(found);
+	if (g_Subscriptions.empty()) g_EventConnections.DisconnectAll();
 	lua_pushboolean(state, true);
 	return 1;
 }
@@ -884,18 +900,20 @@ void VansLuaGameplayActionBridge::Register(lua_State* state)
 	lua_setfield(state, -2, "target");
 }
 
-void VansLuaGameplayActionBridge::Shutdown(lua_State* state)
+void VansLuaGameplayActionBridge::Shutdown(lua_State* state, VansLuaScriptComponent* source)
 {
+	if (g_Subscriptions.empty()) return;
+	// 整批退出已停止派发，保留显式退订机会，最后按 VM 一次性释放剩余引用。
+	auto* context = VansScriptContext::GetInstance();
+	if (source && context->IsStoppingScripts() && source->m_State == VansLuaScriptState::Unloaded) return;
+	const auto handle = source ? context->RuntimeHandle(source) : Vans::VansComponentHandle{};
+	if (source && !handle.IsValid()) return;
 	for (auto iterator = g_Subscriptions.begin(); iterator != g_Subscriptions.end();)
 	{
-		if (iterator->second.state != state) { ++iterator; continue; }
+		if (iterator->second.state != state || (source && iterator->second.source != handle)) { ++iterator; continue; }
 		luaL_unref(state, LUA_REGISTRYINDEX, iterator->second.callback);
 		iterator = g_Subscriptions.erase(iterator);
 	}
-	if (g_Subscriptions.empty())
-	{
-		g_EventConnections.DisconnectAll();
-		g_EventConnectionsInitialized = false;
-	}
+	if (g_Subscriptions.empty()) g_EventConnections.DisconnectAll();
 }
 }

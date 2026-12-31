@@ -43,23 +43,10 @@ struct VansMaterialContentEvents final
 };
 }
 
-VansGraphics::VansMaterial::VansMaterial() : m_MaterialType(VAN_PBR),m_ContentPublication(std::make_shared<VansMaterialContentPublication>())
+VansGraphics::VansMaterial::VansMaterial() : m_ContentPublication(std::make_shared<VansMaterialContentPublication>())
 {
     static std::atomic<std::uint64_t> next{1};
     m_ContentPublication->identity=next.fetch_add(1,std::memory_order_relaxed);
-}
-
-VansGraphics::VansMaterial::VansMaterial(const VansMaterial& other) : VansMaterial()
-{
-    // 材质实例复制值和资源关系；每个新 owner 独立身份、独立订阅，绝不复制 Scene/Node 借用。
-    m_AssetName=other.m_AssetName;m_MaterialType=other.m_MaterialType;
-    m_PassShaders=other.m_PassShaders;m_ShadowPassBinding=other.m_ShadowPassBinding;
-    m_PunctualShadowPassBinding=other.m_PunctualShadowPassBinding;m_GBufferPassBinding=other.m_GBufferPassBinding;
-    m_PassShaderOverrides=other.m_PassShaderOverrides;m_CustomShaderDepthWrite=other.m_CustomShaderDepthWrite;
-    m_MaterialIndex=other.m_MaterialIndex;m_CustomMaterialPayload=other.m_CustomMaterialPayload;
-    m_CustomParameterSlots=other.m_CustomParameterSlots;m_CustomTextureSlots=other.m_CustomTextureSlots;
-    m_CustomTextures=other.m_CustomTextures;RefreshShaderSubscriptions();
-    m_SampledTextureSources=other.m_SampledTextureSources;RefreshSampledTextureSubscriptions();
 }
 
 std::uint64_t VansGraphics::VansMaterial::GetRenderResourceId() const
@@ -240,90 +227,6 @@ bool BuildSkinProfilePresetPayload(
 	return false;
 }
 
-bool ReadMaterialVec3(const VansMaterialParameterValue& value, glm::vec3& out)
-{
-	return std::visit([&](const auto& typedValue) -> bool
-		{
-			using T = std::decay_t<decltype(typedValue)>;
-			if constexpr (std::is_same_v<T, glm::vec3>)
-			{
-				out = typedValue;
-				return true;
-			}
-			else if constexpr (std::is_same_v<T, glm::vec4>)
-			{
-				out = glm::vec3(typedValue);
-				return true;
-			}
-			else
-			{
-				return false;
-			}
-		}, value);
-}
-
-bool ReadMaterialFloat(const VansMaterialParameterValue& value, float& out)
-{
-	return std::visit([&](const auto& typedValue) -> bool
-		{
-			using T = std::decay_t<decltype(typedValue)>;
-			if constexpr (std::is_same_v<T, float>)
-			{
-				out = typedValue;
-				return true;
-			}
-			else if constexpr (std::is_same_v<T, std::int32_t> || std::is_same_v<T, std::uint32_t>)
-			{
-				out = static_cast<float>(typedValue);
-				return true;
-			}
-			else
-			{
-				return false;
-			}
-		}, value);
-}
-
-bool ReadMaterialBool(const VansMaterialParameterValue& value, bool& out)
-{
-	if (const auto* enabled = std::get_if<bool>(&value))
-	{
-		out = *enabled;
-		return true;
-	}
-	return false;
-}
-
-bool ReadMaterialString(const VansMaterialParameterValue& value, std::string& out)
-{
-	if (const auto* text = std::get_if<std::string>(&value))
-	{
-		out = *text;
-		return true;
-	}
-	return false;
-}
-
-glm::vec4 ReadMaterialVec4Value(const VansMaterialParameterValue& value)
-{
-	return std::visit([](const auto& typedValue) -> glm::vec4
-		{
-			using T = std::decay_t<decltype(typedValue)>;
-			if constexpr (std::is_same_v<T, float>)
-				return glm::vec4(typedValue, 0.0f, 0.0f, 0.0f);
-			else if constexpr (std::is_same_v<T, std::int32_t> || std::is_same_v<T, std::uint32_t>)
-				return glm::vec4(static_cast<float>(typedValue), 0.0f, 0.0f, 0.0f);
-			else if constexpr (std::is_same_v<T, glm::vec2>)
-				return glm::vec4(typedValue, 0.0f, 0.0f);
-			else if constexpr (std::is_same_v<T, glm::vec3>)
-				return glm::vec4(typedValue, 0.0f);
-			else if constexpr (std::is_same_v<T, glm::vec4>)
-				return typedValue;
-			else
-				return glm::vec4(0.0f);
-		}, value);
-}
-
 float Saturate(float value)
 {
 	return std::clamp(value, 0.0f, 1.0f);
@@ -493,24 +396,8 @@ bool VansGraphics::GenerateBuiltInSkinProfileLUTLayer(
 
 bool VansGraphics::VansMaterial::RequiresGlobalMaterialIndex() const
 {
-	using namespace VansGraphics;
-	switch (m_MaterialType)
-	{
-	case VAN_HAIR:
-	case VAN_PBR:
-	case VAN_COAT:
-	case VAN_SKIN:
-	case VAN_CLOTH:
-	case VAN_SUBSURFACE:
-	case VAN_EMISSIVE:
-	case VAN_PBR_EMISSIVE:
-	case VAN_DECAL:
-	case VAN_CUSTOM_SHADER:
-	case VAN_PBR_TRANSMISSION:
-		return true;
-	default:
-		return false;
-	}
+    return IsSimpleColor() || m_Grass || m_Lit || m_Emission || m_Skin || m_Cloth || m_Subsurface || m_Hair || m_Glass ||
+        HasPass(VansPass::DECAL_MODIFIER);
 }
 
 void VansGraphics::VansMaterial::SetPassShader(const std::string& passName,VansGraphicsShader* shader)
@@ -651,24 +538,17 @@ bool VansGraphics::VansMaterial::HasPass(const std::string& passName) const
 }
 
 // ============================================================
-// Material subclass destructors release owned Vulkan resources.
+// 各输入记录释放自己持有的描述符资源。
 // ============================================================
 
-VansGraphics::VansTransparentMaterial::~VansTransparentMaterial()
-{
-	auto* descMgr = VansVKDescriptorManager::GetInstance();
-	descMgr->DestroyDescriptorSet(m_TransparentOwnedDescSets);
-	descMgr->ReleaseDescriptorSetLayout(m_TransparentOwnedLayout);
-}
-
-VansGraphics::VansSkinMaterial::~VansSkinMaterial()
+VansGraphics::VansSkinInputs::~VansSkinInputs()
 {
 	auto* descMgr = VansVKDescriptorManager::GetInstance();
 	descMgr->DestroyDescriptorSet(m_SkinOwnedDescSets);
 	descMgr->ReleaseDescriptorSetLayout(m_SkinOwnedLayout);
 }
 
-bool VansGraphics::VansSkinMaterial::ApplySkinProfilePreset(const std::string& profileName)
+bool VansGraphics::VansSkinInputs::ApplySkinProfilePreset(const std::string& profileName)
 {
 	const std::string normalizedProfile = NormalizeSkinProfileName(profileName);
 	VansBasePBRParam legacy = m_BasePBRParam;
@@ -683,7 +563,7 @@ bool VansGraphics::VansSkinMaterial::ApplySkinProfilePreset(const std::string& p
 	return true;
 }
 
-VansGraphics::VansSkinGPUParam VansGraphics::VansSkinMaterial::BuildGPUParam() const
+VansGraphics::VansSkinGPUParam VansGraphics::VansSkinInputs::BuildGPUParam() const
 {
 	VansSkinGPUParam payload = m_SkinParams;
 	payload.scatterColorAmount = glm::vec4(
@@ -725,14 +605,14 @@ VansGraphics::VansSkinGPUParam VansGraphics::VansSkinMaterial::BuildGPUParam() c
 	return payload;
 }
 
-VansGraphics::VansClothMaterial::~VansClothMaterial()
+VansGraphics::VansClothInputs::~VansClothInputs()
 {
 	auto* descMgr = VansVKDescriptorManager::GetInstance();
 	descMgr->DestroyDescriptorSet(m_ClothOwnedDescSets);
 	descMgr->ReleaseDescriptorSetLayout(m_ClothOwnedLayout);
 }
 
-VansGraphics::VansClothGPUParam VansGraphics::VansClothMaterial::BuildGPUParam() const
+VansGraphics::VansClothGPUParam VansGraphics::VansClothInputs::BuildGPUParam() const
 {
     auto rgb = [](const std::array<float, 3>& v) { return glm::vec3(v[0], v[1], v[2]); };
     return {glm::vec4(rgb(m_Params.sheenColor), m_Params.sheenWeight),
@@ -743,27 +623,20 @@ VansGraphics::VansClothGPUParam VansGraphics::VansClothMaterial::BuildGPUParam()
             m_Params.doubleSided ? 1u : 0u, m_FiberDirectionTexture ? 1u : 0u, 0u)};
 }
 
-VansGraphics::VansBasePBRParam VansGraphics::VansClothMaterial::BuildBasePBRParam() const
+VansGraphics::VansBasePBRParam VansGraphics::VansClothInputs::BuildBasePBRParam() const
 {
     return {glm::vec3(m_Params.albedo[0], m_Params.albedo[1], m_Params.albedo[2]),
         0.5f, m_Params.roughness, 0.0f, m_Params.ao, 0.0f};
 }
 
-VansGraphics::VansHairMaterial::~VansHairMaterial()
+VansGraphics::VansHairInputs::~VansHairInputs()
 {
 	auto* descMgr = VansVKDescriptorManager::GetInstance();
 	descMgr->DestroyDescriptorSet(m_HairOwnedDescSets);
 	descMgr->ReleaseDescriptorSetLayout(m_HairOwnedLayout);
 }
 
-VansGraphics::VansSubsurfaceMaterial::~VansSubsurfaceMaterial()
-{
-	auto* descMgr = VansVKDescriptorManager::GetInstance();
-	descMgr->DestroyDescriptorSet(m_SubsurfaceOwnedDescSets);
-	descMgr->ReleaseDescriptorSetLayout(m_SubsurfaceOwnedLayout);
-}
-
-VansGraphics::VansGrassMaterial::~VansGrassMaterial()
+VansGraphics::VansGrassInputs::~VansGrassInputs()
 {
 	auto* descMgr = VansVKDescriptorManager::GetInstance();
 	descMgr->DestroyDescriptorSet(m_GrassOwnedDescSets);
@@ -778,7 +651,7 @@ VansGraphics::VansMaterialManager::VansMaterialManager()
 VansGraphics::VansMaterialManager::~VansMaterialManager()
 {
     ResetMaterialContentObservers();
-	ClearRuntimeMaterialInstances();
+
 }
 
 void VansGraphics::VansMaterialManager::RegisterMaterialContentObserver(VansMaterial& material)
@@ -815,59 +688,12 @@ std::vector<std::uint64_t> VansGraphics::VansMaterialManager::ConsumeChangedMate
     m_MaterialContentEvents->changed.clear();std::sort(changed.begin(),changed.end());return changed;
 }
 
-namespace
+void VansGraphics::VansMaterialManager::ReserveGeneratedPbrRows(
+    std::size_t count, VansTexture* fallbackTexture)
 {
-std::unique_ptr<VansGraphics::VansMaterial> CloneRuntimeMaterial(
-	const VansGraphics::VansMaterial& source)
-{
-	using namespace VansGraphics;
-	std::unique_ptr<VansMaterial> result;
-	if (const auto* material = dynamic_cast<const VansPBRMaterial*>(&source))
-		result = std::make_unique<VansPBRMaterial>(*material);
-	else if (const auto* material = dynamic_cast<const VansEmissiveMaterial*>(&source))
-		result = std::make_unique<VansEmissiveMaterial>(*material);
-	else if (const auto* material = dynamic_cast<const VansDecalMaterial*>(&source))
-		result = std::make_unique<VansDecalMaterial>(*material);
-	else if (const auto* material = dynamic_cast<const VansSkinMaterial*>(&source))
-	{
-		auto clone = std::make_unique<VansSkinMaterial>(*material);
-		clone->m_SkinOwnedLayout = VK_NULL_HANDLE;
-		clone->m_SkinOwnedDescSets.clear();
-		result = std::move(clone);
-	}
-	else if (const auto* material = dynamic_cast<const VansClothMaterial*>(&source))
-	{
-		auto clone = std::make_unique<VansClothMaterial>(*material);
-		clone->m_ClothOwnedLayout = VK_NULL_HANDLE;
-		clone->m_ClothOwnedDescSets.clear();
-		result = std::move(clone);
-	}
-	else if (const auto* material = dynamic_cast<const VansSubsurfaceMaterial*>(&source))
-	{
-		auto clone = std::make_unique<VansSubsurfaceMaterial>(*material);
-		clone->m_SubsurfaceOwnedLayout = VK_NULL_HANDLE;
-		clone->m_SubsurfaceOwnedDescSets.clear();
-		result = std::move(clone);
-	}
-	else if (const auto* material = dynamic_cast<const VansTransmissionMaterial*>(&source))
-		result = std::make_unique<VansTransmissionMaterial>(*material);
-	else if (source.m_MaterialType == VansMaterialType::VAN_CUSTOM_SHADER)
-		result = std::make_unique<VansMaterial>(source);
-	return result;
-}
-
-}
-
-void VansGraphics::VansMaterialManager::InitializeRuntimeMaterialPools(
-	std::size_t pbrInstanceCount,
-	std::size_t customInstanceCount,
-	VansTexture* fallbackTexture)
-{
-	ClearRuntimeMaterialInstances();
-	m_FreeRuntimePBRIndices.clear();
-	m_FreeRuntimeCustomIndices.clear();
+    m_FreeRuntimePBRIndices.clear();
 	m_RuntimePbrFallback = fallbackTexture;
-	for (std::size_t count = 0; count < pbrInstanceCount; ++count)
+	for (std::size_t i = 0; i < count; ++i)
 	{
 		const int index = static_cast<int>(m_GlobalPBRParamData.size());
 		m_GlobalPBRParamData.emplace_back();
@@ -876,99 +702,23 @@ void VansGraphics::VansMaterialManager::InitializeRuntimeMaterialPools(
 		if (m_LightingFeatures.skin) m_GlobalSkinParamData.emplace_back();
 		m_FreeRuntimePBRIndices.push_back(index);
 	}
-	for (std::size_t count = 0; count < customInstanceCount; ++count)
-	{
-		const int index = static_cast<int>(m_GlobalCustomMaterialParamData.size());
-		m_GlobalCustomMaterialParamData.emplace_back();
-		m_FreeRuntimeCustomIndices.push_back(index);
-	}
 	std::reverse(m_FreeRuntimePBRIndices.begin(), m_FreeRuntimePBRIndices.end());
-	std::reverse(m_FreeRuntimeCustomIndices.begin(), m_FreeRuntimeCustomIndices.end());
+
 	m_MaterialTextureBindingsChanged = true;
 }
 
-VansGraphics::VansMaterial* VansGraphics::VansMaterialManager::AcquireRuntimeMaterialInstance(
-	const std::string& instanceKey,
-	const VansMaterial& source)
-{
-	if (instanceKey.empty()) return nullptr;
-	if (const auto found = m_RuntimeMaterialInstances.find(instanceKey);
-		found != m_RuntimeMaterialInstances.end()) return found->second.material.get();
-
-	std::unique_ptr<VansMaterial> clone = CloneRuntimeMaterial(source);
-	if (!clone) return nullptr;
-	const bool customPayload = source.m_MaterialType == VansMaterialType::VAN_CUSTOM_SHADER ||
-		source.m_MaterialType == VansMaterialType::VAN_PBR_TRANSMISSION || source.m_MaterialType == VansMaterialType::VAN_DECAL;
-	std::vector<int>& freeIndices = customPayload ? m_FreeRuntimeCustomIndices : m_FreeRuntimePBRIndices;
-	if (freeIndices.empty()) return nullptr;
-	const int poolIndex = freeIndices.back();
-	freeIndices.pop_back();
-	clone->m_AssetName = "RuntimeTimelineMaterial:" + instanceKey;
-
-	if (customPayload)
-	{
-		const int sourceIndex = source.m_MaterialIndex;
-		if (sourceIndex < 0 || sourceIndex >= static_cast<int>(m_GlobalCustomMaterialParamData.size()))
-		{
-			freeIndices.push_back(poolIndex);
-			return nullptr;
-		}
-		clone->m_MaterialIndex = poolIndex;
-		m_GlobalCustomMaterialParamData[poolIndex] = m_GlobalCustomMaterialParamData[sourceIndex];
-	}
-	else
-	{
-		const int sourceIndex = source.GetGlobalMaterialIndex();
-		if (sourceIndex < 0 || sourceIndex >= static_cast<int>(m_GlobalPBRParamData.size()))
-		{
-			freeIndices.push_back(poolIndex);
-			return nullptr;
-		}
-		clone->SetGlobalMaterialIndex(poolIndex);
-		m_GlobalPBRParamData[poolIndex] = m_GlobalPBRParamData[sourceIndex];
-		if (m_LightingFeatures.cloth) m_GlobalClothParamData[poolIndex] = m_GlobalClothParamData[sourceIndex];
-		if (m_LeafPayloads) m_GlobalTreeLeafParamData[poolIndex] = m_GlobalTreeLeafParamData[sourceIndex];
-		if (m_LightingFeatures.skin) m_GlobalSkinParamData[poolIndex] = m_GlobalSkinParamData[sourceIndex];
-		if (auto* skinClone = dynamic_cast<VansSkinMaterial*>(clone.get()))
-			ResolveSkinProfileLUTForMaterial(*skinClone, m_GlobalSkinParamData[poolIndex], nullptr);
-		{
-			std::lock_guard<std::mutex> lock(m_GlobalPBRTexturesMutex);
-			const auto& textures = m_GlobalBindlessTable.Textures();
-			for (int texture = 0; texture < 5; ++texture)
-				SetGlobalBindlessTextureLocked(poolIndex * 5 + texture, textures[sourceIndex * 5 + texture]);
-		}
-	}
-
-	VansMaterial* result = clone.get();
-	m_RuntimeMaterialInstances.emplace(instanceKey,
-		RuntimeMaterialInstance{ std::move(clone), poolIndex, customPayload });
-	return result;
-}
-
-bool VansGraphics::VansMaterialManager::ReleaseRuntimeMaterialInstance(const std::string& instanceKey)
-{
-	const auto found = m_RuntimeMaterialInstances.find(instanceKey);
-	if (found == m_RuntimeMaterialInstances.end()) return false;
-	if (found->second.customPayload)
-		m_FreeRuntimeCustomIndices.push_back(found->second.poolIndex);
-	else
-	{
-		ReleaseSkinProfileLUTLayerForMaterial(found->second.poolIndex);
-		RecyclePbrMaterialSlot(found->second.poolIndex);
-	}
-	m_RuntimeMaterialInstances.erase(found);
-	return true;
-}
-
-bool VansGraphics::VansMaterialManager::AcquirePbrMaterialSlot(VansPBRMaterial& material)
+bool VansGraphics::VansMaterialManager::AcquirePbrMaterialSlot(VansLitInputs& material)
 {
 	const std::array<VansTexture*, 5> bindings{material.m_BaseColorTexture, material.m_NormalTexture,
 		material.m_MetalTexture, material.m_RoughnessTexture, material.m_AoTexture};
-	if (material.GetGlobalMaterialIndex() >= 0 || m_FreeRuntimePBRIndices.empty() ||
+	if (material.owner.GetGlobalMaterialIndex() >= 0 || m_FreeRuntimePBRIndices.empty() ||
 		std::find(bindings.begin(), bindings.end(), nullptr) != bindings.end())
 		return false;
 
 	const int index = m_FreeRuntimePBRIndices.back();
+    if (!material.owner.m_Config.definition || !m_SurfaceFields.at(index * 4u)) return false;
+    material.owner.m_FieldBase = m_SurfaceFields.at(index * 4u);
+    WriteSurfaceParameters(material.owner);
 	const auto first = static_cast<std::size_t>(index) * bindings.size();
 	std::lock_guard<std::mutex> lock(m_GlobalPBRTexturesMutex);
 	if (first + bindings.size() > m_GlobalBindlessTable.Textures().size())
@@ -980,15 +730,15 @@ bool VansGraphics::VansMaterialManager::AcquirePbrMaterialSlot(VansPBRMaterial& 
 	if (m_LeafPayloads) m_GlobalTreeLeafParamData[index] = material.m_TreeLeafParams;
 	if (m_LightingFeatures.skin) m_GlobalSkinParamData[index] = {};
 	m_FreeRuntimePBRIndices.pop_back();
-	material.SetGlobalMaterialIndex(index);
-    material.SetSampledTextureDependencies(VansMaterialTextureDomain::Bindless,{bindings.begin(),bindings.end()});
+	material.owner.SetGlobalMaterialIndex(index);
+    material.owner.SetSampledTextureDependencies(VansMaterialTextureDomain::Bindless,{bindings.begin(),bindings.end()});
 	return true;
 }
 
-void VansGraphics::VansMaterialManager::ReleasePbrMaterialSlot(VansPBRMaterial& material)
+void VansGraphics::VansMaterialManager::ReleasePbrMaterialSlot(VansLitInputs& material)
 {
-	const int index = material.GetGlobalMaterialIndex();
-	material.SetGlobalMaterialIndex(-1);
+	const int index = material.owner.GetGlobalMaterialIndex();
+	material.owner.SetGlobalMaterialIndex(-1);
 	if (index >= 0)
 		RecyclePbrMaterialSlot(index);
 }
@@ -1002,16 +752,6 @@ void VansGraphics::VansMaterialManager::RecyclePbrMaterialSlot(int index)
 	for (std::size_t slot = 0; slot < 5; ++slot)
 		SetGlobalBindlessTextureLocked(first + slot, m_RuntimePbrFallback);
 	m_FreeRuntimePBRIndices.push_back(index);
-}
-
-void VansGraphics::VansMaterialManager::ClearRuntimeMaterialInstances()
-{
-	for (const auto& [_, instance] : m_RuntimeMaterialInstances)
-	{
-		if (!instance.customPayload)
-			ReleaseSkinProfileLUTLayerForMaterial(instance.poolIndex);
-	}
-	m_RuntimeMaterialInstances.clear();
 }
 
 void VansGraphics::VansMaterialManager::ReleaseSkinProfileLUTLayerForMaterial(int materialIndex)
@@ -1040,11 +780,11 @@ void VansGraphics::VansMaterialManager::ResetSkinProfileLUTCache()
 }
 
 bool VansGraphics::VansMaterialManager::ResolveSkinProfileLUTForMaterial(
-	VansSkinMaterial& skin,
+	VansSkinInputs& skin,
 	VansSkinGPUParam& payload,
 	VansVKCommandBuffer* immediateCommandBuffer)
 {
-	const int materialIndex = skin.m_MaterialIndex;
+	const int materialIndex = skin.owner.m_MaterialIndex;
 	if (materialIndex < 0)
 		return false;
 
@@ -1221,7 +961,7 @@ bool VansGraphics::VansMaterialManager::ResolveSkinProfileLUTForMaterial(
 		if (immediateCommandBuffer)
 		{
 			VANS_LOG_WARN("[SkinProfileLUT] Dynamic Skin profile LUT cache is full; material '"
-				<< skin.m_AssetName << "' keeps legacy 2D LUT fallback.");
+				<< skin.owner.m_AssetName << "' keeps legacy 2D LUT fallback.");
 		}
 		return fallbackToLegacyLUT();
 	}
@@ -1231,7 +971,7 @@ bool VansGraphics::VansMaterialManager::ResolveSkinProfileLUTForMaterial(
 		if (immediateCommandBuffer)
 		{
 			VANS_LOG_WARN("[SkinProfileLUT] Dynamic Skin profile LUT generation failed; material '"
-				<< skin.m_AssetName << "' keeps legacy 2D LUT fallback.");
+				<< skin.owner.m_AssetName << "' keeps legacy 2D LUT fallback.");
 		}
 		return fallbackToLegacyLUT();
 	}
@@ -1345,8 +1085,7 @@ int VansGraphics::VansMaterialManager::FindCustomTextureBindingIndex(const VansM
     const int materialIndex = material.GetGlobalMaterialIndex();
     if (materialIndex < 0 || static_cast<std::size_t>(materialIndex) >= m_GlobalCustomMaterialParamData.size() ||
         slot < 0 || slot >= VANS_CUSTOM_MATERIAL_TEXTURE_COUNT ||
-        (material.m_MaterialType != VAN_CUSTOM_SHADER && material.m_MaterialType != VAN_PBR_TRANSMISSION &&
-            material.m_MaterialType != VAN_DECAL))
+        (!material.m_Glass && !material.HasPass(VansPass::DECAL_MODIFIER)))
         return -1;
     const auto& payload = m_GlobalCustomMaterialParamData[materialIndex];
     return slot < 4 ? payload.textureIndices[slot] : static_cast<int>(payload.values[5][slot - 4]);
@@ -1374,9 +1113,9 @@ bool VansGraphics::VansMaterialManager::ReplaceGlobalBindlessTexture(std::size_t
 }
 
 std::optional<std::size_t> VansGraphics::VansMaterialManager::GetPreparedClothTextureBase(
-    const VansClothMaterial& cloth) const
+    const VansClothInputs& cloth) const
 {
-    const int index = cloth.GetGlobalMaterialIndex();
+    const int index = cloth.owner.GetGlobalMaterialIndex();
     if (index < 0 || static_cast<std::size_t>(index) >= m_GlobalClothParamData.size() ||
         static_cast<std::size_t>(index) >= m_GlobalPBRParamData.size())
         return std::nullopt;
@@ -1386,27 +1125,11 @@ std::optional<std::size_t> VansGraphics::VansMaterialManager::GetPreparedClothTe
     return first;
 }
 
-bool VansGraphics::VansMaterialManager::ReplacePbrTextureBindings(const VansPBRMaterial& material,
-	const std::array<VansTexture*, 5>& before, const std::array<VansTexture*, 5>& after)
+void VansGraphics::VansMaterialManager::InitializeGlobalTextureBindings(
+    const std::vector<VansAsset*>& materials, std::vector<VansTexture*> textures)
 {
-	std::lock_guard<std::mutex> lock(m_GlobalPBRTexturesMutex);
-	if (material.m_MaterialIndex < 0)
-		return false;
-	const auto first = static_cast<std::size_t>(material.m_MaterialIndex) * after.size();
-	const auto& textures = m_GlobalBindlessTable.Textures();
-	if (first + after.size() > (std::min)(textures.size(), std::size_t{MAX_BINDLESS_TEXTURES}))
-		return false;
-	for (std::size_t i = 0; i < after.size(); ++i)
-		if (!after[i] || textures[first + i] != before[i])
-			return false;
-	for (std::size_t i = 0; i < after.size(); ++i)
-		SetGlobalBindlessTextureLocked(first + i, after[i]);
-    material.SetSampledTextureDependencies(VansMaterialTextureDomain::Bindless,{after.begin(),after.end()});
-	return true;
-}
-
-void VansGraphics::VansMaterialManager::InitializeGlobalTextureBindings(std::vector<VansTexture*> textures)
-{
+    if (!m_RuntimePbrFallback && !textures.empty()) m_RuntimePbrFallback = textures.front();
+    PrepareSurfaceFields(materials, textures);
 	std::lock_guard<std::mutex> lock(m_GlobalPBRTexturesMutex);
 	m_GlobalBindlessTable.Reset(std::move(textures));
 }
@@ -1434,10 +1157,10 @@ bool VansGraphics::VansMaterialManager::ApplyGlobalBindlessReplica(
 
 void VansGraphics::VansMaterialManager::ClearScenePBRData(VkDevice device)
 {
-	ClearRuntimeMaterialInstances();
+
 	ResetSkinProfileLUTCache();
 	m_FreeRuntimePBRIndices.clear();
-	m_FreeRuntimeCustomIndices.clear();
+
 
 	// Clear CPU PBR arrays. Material objects are owned by VansScene.
     m_GIVoxelMaterials.reset();
@@ -1448,6 +1171,7 @@ void VansGraphics::VansMaterialManager::ClearScenePBRData(VkDevice device)
 	m_GlobalTreeLeafParamData.clear();
 	m_GlobalSkinParamData.clear();
 	m_GlobalCustomMaterialParamData.clear();
+    m_SurfaceFields.clear();
 	m_MaterialTextureBindingsChanged = false;
 	m_RuntimePbrFallback = nullptr;
 	m_GlobalBindlessTable = {};
@@ -1463,48 +1187,51 @@ void VansGraphics::VansMaterialManager::ClearScenePBRData(VkDevice device)
     TrimFramesAtIdle(device, 0);
 }
 
-void VansGraphics::VansMaterialManager::RegisterGIVoxelMaterial(const VansPBRMaterial& material)
+void VansGraphics::VansMaterialManager::RegisterGIVoxelMaterial(const VansLitInputs& material)
 {
     const auto& p=material.m_BasePBRParam;
     const VansGIVoxelMaterial next{p.m_albedo,p.m_metallic,p.m_roughness,
         material.m_AlphaTestEnabled,material.m_AlphaCutoff,
         material.m_BaseColorTexture ? material.m_BaseColorTexture->GetSampledReference() : nullptr,
-        std::clamp(material.m_TreeLeafParams.scattering.w,0.f,1.f)};
+        std::clamp(material.m_TreeLeafParams.scattering.w,0.f,1.f),
+        material.owner.m_Config.definition && material.owner.m_Config.definition->standardVoxelInputs};
     if(m_GIVoxelMaterials)
     {
-        const auto found=m_GIVoxelMaterials->find(&material);
+        const auto found=m_GIVoxelMaterials->find(&material.owner);
         if(found!=m_GIVoxelMaterials->end() && found->second==next)return;
         if(!m_GIVoxelMaterials.unique())
             m_GIVoxelMaterials=std::make_shared<VansGIVoxelMaterialInputs>(*m_GIVoxelMaterials);
     }
     else m_GIVoxelMaterials=std::make_shared<VansGIVoxelMaterialInputs>();
-    (*m_GIVoxelMaterials)[&material]=next;
+    (*m_GIVoxelMaterials)[&material.owner]=next;
 }
 
-void VansGraphics::VansMaterialManager::UnregisterGIVoxelMaterial(const VansPBRMaterial& material)
+void VansGraphics::VansMaterialManager::UnregisterGIVoxelMaterial(const VansLitInputs& material)
 {
-    if(!m_GIVoxelMaterials || !m_GIVoxelMaterials->count(&material))return;
+    if(!m_GIVoxelMaterials || !m_GIVoxelMaterials->count(&material.owner))return;
     if(!m_GIVoxelMaterials.unique())
         m_GIVoxelMaterials=std::make_shared<VansGIVoxelMaterialInputs>(*m_GIVoxelMaterials);
-    m_GIVoxelMaterials->erase(&material);
+    m_GIVoxelMaterials->erase(&material.owner);
 }
 
 bool VansGraphics::VansMaterialManager::FlushMaterialPayload(VansMaterial& material)
 {
+    if (material.m_FieldValuesDirty && material.m_FieldBase) WriteSurfaceParameters(material);
     const auto stageValue=[&](auto& destination,const auto& value)
     {
         if(std::memcmp(&destination,&value,sizeof(value))!=0)
         { destination=value;material.NotifyRenderNodeMaterialParametersChanged();material.NotifyMaterialContentChanged(); }
     };
-    // 仅跟踪场景注册资产；临时 renderer instance 不进入体素材质表。
-    auto* pbr=dynamic_cast<VansPBRMaterial*>(&material);
+    // 仅跟踪已注册到 GI 的记录。
+    auto* pbr=material.m_Lit.get();
     if(pbr)
-        if(m_GIVoxelMaterials && m_GIVoxelMaterials->count(pbr))RegisterGIVoxelMaterial(*pbr);
+        if(m_GIVoxelMaterials && m_GIVoxelMaterials->count(&material))RegisterGIVoxelMaterial(*pbr);
 	const int index = material.GetGlobalMaterialIndex();
 	if (index < 0)
 		return false;
 
-    if (auto* hair = dynamic_cast<VansHairMaterial*>(&material))
+    if (material.m_Grass || material.IsSimpleColor()) return true;
+    if (auto* hair = material.m_Hair.get())
     {
         if (index >= static_cast<int>(m_GlobalHairParamData.size())) return false;
         stageValue(m_GlobalHairParamData[index],hair->BuildGPUParams());
@@ -1525,12 +1252,12 @@ bool VansGraphics::VansMaterialManager::FlushMaterialPayload(VansMaterial& mater
 			stageValue(m_GlobalTreeLeafParamData[index],pbr->m_TreeLeafParams);
 		return stagePbrPayload(pbr->m_BasePBRParam);
 	}
-	if (auto* emissive = dynamic_cast<VansEmissiveMaterial*>(&material))
+	if (auto* emissive = material.m_Emission.get())
 		return stagePbrPayload(emissive->m_BasePBRParam);
 
-	if (auto* sss = dynamic_cast<VansSubsurfaceMaterial*>(&material))
+	if (auto* sss = material.m_Subsurface.get())
 		return stagePbrPayload(sss->m_BasePBRParam);
-	if (auto* skin = dynamic_cast<VansSkinMaterial*>(&material))
+	if (auto* skin = material.m_Skin.get())
 	{
 		const bool pbrUpdated = stagePbrPayload(skin->m_BasePBRParam);
 		VansSkinGPUParam skinPayload = skin->BuildGPUParam();
@@ -1540,7 +1267,7 @@ bool VansGraphics::VansMaterialManager::FlushMaterialPayload(VansMaterial& mater
 		stageValue(m_GlobalSkinParamData[index],skinPayload);
 		return pbrUpdated;
 	}
-	if (auto* cloth = dynamic_cast<VansClothMaterial*>(&material))
+	if (auto* cloth = material.m_Cloth.get())
 	{
 		if (index >= static_cast<int>(m_GlobalClothParamData.size()) ||
 			index >= static_cast<int>(m_GlobalPBRParamData.size()))
@@ -1562,13 +1289,8 @@ bool VansGraphics::VansMaterialManager::FlushMaterialPayload(VansMaterial& mater
 	auto& payload = m_GlobalCustomMaterialParamData[index];
     auto stagedPayload = material.m_CustomMaterialPayload;
     stagedPayload.textureIndices = payload.textureIndices;
-    for (const auto& [name, slot] : material.m_CustomTextureSlots)
-    {
-        const auto texture = material.m_CustomTextures.find(name);
-        if (slot >= 4 && slot < VANS_CUSTOM_MATERIAL_TEXTURE_COUNT &&
-            texture != material.m_CustomTextures.end() && texture->second)
-            stagedPayload.values[5][slot - 4] = payload.values[5][slot - 4];
-    }
+    for (std::size_t i = 4; i < material.m_AuxTextures.size(); ++i)
+        if (material.m_AuxTextures[i]) stagedPayload.values[5][i - 4] = payload.values[5][i - 4];
     stageValue(payload,stagedPayload);
 	return true;
 }
@@ -1621,6 +1343,7 @@ VansGraphics::VansMaterialManager::CaptureUniqueOwnerRenderMaterialFrameData(
         publish(m_GlobalTreeLeafParamData, frameData.treeLeaf);
         publish(m_GlobalSkinParamData, frameData.skin);
         publish(m_GlobalCustomMaterialParamData, frameData.custom);
+        publish(m_SurfaceFields, frameData.surfaceFields);
     }
 	{
 		std::lock_guard<std::mutex> lock(m_GlobalPBRTexturesMutex);
@@ -1664,590 +1387,11 @@ bool VansGraphics::VansMaterialManager::UploadRenderMaterialFrameData(
 		upload(frameData.hair, target.hair, sizeof(VansHairParamsGPU)) &&
 		upload(frameData.treeLeaf, target.treeLeaf, sizeof(VansTreeLeafParamsGPU)) &&
 		upload(frameData.skin, target.skin, sizeof(VansSkinGPUParam)) &&
-		upload(frameData.custom, target.custom, sizeof(VansCustomMaterialPayload));
+		upload(frameData.custom, target.custom, sizeof(VansCustomMaterialPayload)) &&
+        upload(frameData.surfaceFields, target.surfaceFields, sizeof(std::uint32_t));
 }
 
-bool VansGraphics::VansMaterialManager::ApplyMaterialParameter(
-	VansMaterial& material,
-	const std::string& parameterPath,
-	const VansMaterialParameterValue& value)
-{
-	const std::string key = parameterPath;
-    if (auto* hair = dynamic_cast<VansHairMaterial*>(&material))
-    {
-        Vans::VansSerializedValue input;
-        float scalar = 0.0f;
-        bool boolean = false;
-        if (key == "castShadows" && ReadMaterialBool(value, boolean))
-            input = Vans::VansSerializedValue::Bool(boolean);
-        else if (ReadMaterialFloat(value, scalar)) input = Vans::VansSerializedValue::Float(scalar);
-        else return false;
-        auto candidate = hair->m_Params;
-        std::string error;
-        if (!Vans::ApplyHairMaterialParameter(candidate, key, input, error)) return false;
-        if (candidate.flowStrength > 0.0f && !hair->m_FlowTexture) return false;
-        const auto previous = hair->m_Params;
-        hair->m_Params = candidate;
-        if (FlushMaterialPayload(*hair)) return true;
-        hair->m_Params = previous;
-        return false;
-    }
-
-	if (key.rfind("customParameters/", 0) == 0)
-	{
-		const std::string customName = key.substr(std::string("customParameters/").size());
-		auto slot = material.m_CustomParameterSlots.find(customName);
-		if (slot != material.m_CustomParameterSlots.end() &&
-			slot->second >= 0 && slot->second < VANS_CUSTOM_MATERIAL_VEC4_COUNT)
-		{
-			material.m_CustomMaterialPayload.values[slot->second] = ReadMaterialVec4Value(value);
-			FlushMaterialPayload(material);
-			return true;
-		}
-	}
-	if (material.m_MaterialType == VansMaterialType::VAN_CUSTOM_SHADER)
-	{
-		auto slot = material.m_CustomParameterSlots.find(key);
-		if (slot != material.m_CustomParameterSlots.end() &&
-			slot->second >= 0 && slot->second < VANS_CUSTOM_MATERIAL_VEC4_COUNT)
-		{
-			material.m_CustomMaterialPayload.values[slot->second] = ReadMaterialVec4Value(value);
-			FlushMaterialPayload(material);
-			return true;
-		}
-	}
-	if (material.m_MaterialType == VansMaterialType::VAN_PBR_TRANSMISSION)
-	{
-		glm::vec3 color;
-		float scalar = 0.0f;
-		bool changed = false;
-
-		if ((key == "color" || key == "albedo" || key == "baseColor" || key == "basecolor") && ReadMaterialVec3(value, color))
-		{
-			material.m_CustomMaterialPayload.values[0].x = color.x;
-			material.m_CustomMaterialPayload.values[0].y = color.y;
-			material.m_CustomMaterialPayload.values[0].z = color.z;
-			changed = true;
-		}
-		else if (key == "alphaCoverage" && ReadMaterialFloat(value, scalar))
-		{
-			material.m_CustomMaterialPayload.values[0].w = std::clamp(scalar, 0.0f, 1.0f);
-			changed = true;
-		}
-		else if (key == "roughness" && ReadMaterialFloat(value, scalar))
-		{
-			material.m_CustomMaterialPayload.values[1].x = std::clamp(scalar, 0.0f, 1.0f);
-			changed = true;
-		}
-		else if (key == "transmission" && ReadMaterialFloat(value, scalar))
-		{
-			material.m_CustomMaterialPayload.values[1].y = std::clamp(scalar, 0.0f, 1.0f);
-			changed = true;
-		}
-		else if (key == "ior" && ReadMaterialFloat(value, scalar))
-		{
-			material.m_CustomMaterialPayload.values[1].z = std::max(scalar, 1.0001f);
-			changed = true;
-		}
-		else if (key == "thickness" && ReadMaterialFloat(value, scalar))
-		{
-			material.m_CustomMaterialPayload.values[1].w = std::max(scalar, 0.0f);
-			changed = true;
-		}
-		else if (key == "attenuationColor" && ReadMaterialVec3(value, color))
-		{
-			material.m_CustomMaterialPayload.values[2].x = color.x;
-			material.m_CustomMaterialPayload.values[2].y = color.y;
-			material.m_CustomMaterialPayload.values[2].z = color.z;
-			changed = true;
-		}
-		else if (key == "attenuationDistance" && ReadMaterialFloat(value, scalar))
-		{
-			material.m_CustomMaterialPayload.values[2].w = std::max(scalar, 0.0f);
-			changed = true;
-		}
-		else if (key == "normalScale" && ReadMaterialFloat(value, scalar))
-		{
-			material.m_CustomMaterialPayload.values[3].x = scalar;
-			changed = true;
-		}
-		else if (key == "refractionStrength" && ReadMaterialFloat(value, scalar))
-		{
-			material.m_CustomMaterialPayload.values[3].y = std::clamp(scalar, 0.0f, 1.0f);
-			changed = true;
-		}
-		else if (key == "reflectionStrength" && ReadMaterialFloat(value, scalar))
-		{
-			material.m_CustomMaterialPayload.values[3].z = std::clamp(scalar, 0.0f, 1.0f);
-			changed = true;
-		}
-		else if (key == "refractionMode" && ReadMaterialFloat(value, scalar))
-		{
-			material.m_CustomMaterialPayload.values[3].w = std::clamp(scalar, 0.0f, 2.0f);
-			changed = true;
-		}
-		else if (key == "scatteringColor" && ReadMaterialVec3(value, color))
-		{
-			material.m_CustomMaterialPayload.values[4].x = std::max(color.x, 0.0f);
-			material.m_CustomMaterialPayload.values[4].y = std::max(color.y, 0.0f);
-			material.m_CustomMaterialPayload.values[4].z = std::max(color.z, 0.0f);
-			changed = true;
-		}
-		else if (key == "scatteringStrength" && ReadMaterialFloat(value, scalar))
-		{
-			material.m_CustomMaterialPayload.values[4].w = std::max(scalar, 0.0f);
-			changed = true;
-		}
-
-		if (changed)
-		{
-			FlushMaterialPayload(material);
-			return true;
-		}
-	}
-	if (auto* pbr = dynamic_cast<VansPBRMaterial*>(&material))
-	{
-		if (key.rfind("leaf/", 0) == 0)
-		{
-			Vans::VansSerializedValue input;
-			glm::vec3 color;
-			float scalar;
-			if (key == "leaf/subsurfaceColor" && ReadMaterialVec3(value, color))
-				input = Vans::VansSerializedValue::Array({Vans::VansSerializedValue::Float(color.x),
-					Vans::VansSerializedValue::Float(color.y), Vans::VansSerializedValue::Float(color.z)});
-			else if (ReadMaterialFloat(value, scalar)) input = Vans::VansSerializedValue::Float(scalar);
-			else return false;
-			auto parameters = pbr->m_TreeLeafParams.Parameters();
-			std::string error;
-			if (!Vans::ApplyTreeLeafMaterialParameter(parameters, key.substr(5), input, error)) return false;
-			pbr->m_TreeLeafParams = VansTreeLeafParamsGPU(parameters);
-			FlushMaterialPayload(material);
-			return true;
-		}
-		if (material.m_MaterialType == VansMaterialType::VAN_PBR)
-		{
-			bool enabled = false;
-			if ((key == "edgeRefraction" || key == "refractionGlitch") && ReadMaterialBool(value, enabled))
-			{
-				bool& flag = key == "edgeRefraction" ? pbr->m_EdgeRefraction : pbr->m_RefractionGlitch;
-				if (flag != enabled)
-				{
-					flag = enabled;
-					material.NotifyRenderNodeDrawStateChanged();
-					material.NotifyMaterialContentChanged();
-				}
-				return true;
-			}
-			bool alphaTestEnabled = false;
-			if (key == "alphaTest" && ReadMaterialBool(value, alphaTestEnabled))
-			{
-				struct AlphaTestPassBinding
-				{
-					const char* passName;
-					const char* enabledShaderName;
-					const char* disabledShaderName;
-					VansGraphicsShader* shader = nullptr;
-					bool replace = false;
-				};
-
-				AlphaTestPassBinding bindings[] = {
-					{ VansPass::GBUFFER, "UnlitAlphaTest", "Unlit" },
-					{ VansPass::SHADOW, "ShadowAlphaTest", "Shadow" },
-					{ VansPass::PUNCTUAL_SHADOW, "PunctualShadowAlphaTest", "PunctualShadow" },
-				};
-
-				for (AlphaTestPassBinding& binding : bindings)
-				{
-					if (!material.HasPass(binding.passName))
-						continue;
-
-					const auto overrideIt = material.m_PassShaderOverrides.find(binding.passName);
-					if (overrideIt != material.m_PassShaderOverrides.end() &&
-						overrideIt->second != binding.enabledShaderName &&
-						overrideIt->second != binding.disabledShaderName)
-					{
-						// 显式自定义 Pass 由其自身负责 Alpha Test，不覆盖用户路由。
-						continue;
-					}
-
-					binding.shader = VansShaderManager::Get().FindGraphicsShader(
-						alphaTestEnabled ? binding.enabledShaderName : binding.disabledShaderName);
-					if (!binding.shader)
-						return false;
-					binding.replace = true;
-				}
-
-				pbr->m_AlphaTestEnabled = alphaTestEnabled;
-				pbr->m_BasePBRParam.padding = alphaTestEnabled ? pbr->m_AlphaCutoff : 0.0f;
-				for (const AlphaTestPassBinding& binding : bindings)
-				{
-					if (!binding.replace)
-						continue;
-					material.m_PassShaderOverrides[binding.passName] =
-						alphaTestEnabled ? binding.enabledShaderName : binding.disabledShaderName;
-					material.SetPassShader(binding.passName,binding.shader);
-				}
-				FlushMaterialPayload(material);
-				return true;
-			}
-
-			float alphaCutoff = 0.0f;
-			if (key == "alphaCutoff" && ReadMaterialFloat(value, alphaCutoff))
-			{
-				pbr->m_AlphaCutoff = std::clamp(alphaCutoff, 0.0f, 1.0f);
-				pbr->m_BasePBRParam.padding = pbr->m_AlphaTestEnabled ? pbr->m_AlphaCutoff : 0.0f;
-				FlushMaterialPayload(material);
-				return true;
-			}
-		}
-
-		glm::vec3 color;
-		if ((key == "albedo" || key == "baseColor" || key == "basecolor") && ReadMaterialVec3(value, color))
-		{
-			pbr->m_BasePBRParam.m_albedo = color;
-			FlushMaterialPayload(material);
-			return true;
-		}
-		float scalar = 0.0f;
-		if (key == "roughness" && ReadMaterialFloat(value, scalar))
-		{
-			pbr->m_BasePBRParam.m_roughness = scalar;
-			FlushMaterialPayload(material);
-			return true;
-		}
-		if (key == "metallic" && ReadMaterialFloat(value, scalar))
-		{
-			pbr->m_BasePBRParam.m_metallic = scalar;
-			FlushMaterialPayload(material);
-			return true;
-		}
-		if (key == "ao" && ReadMaterialFloat(value, scalar))
-		{
-			pbr->m_BasePBRParam.m_ao = scalar;
-			FlushMaterialPayload(material);
-			return true;
-		}
-	}
-	else if (auto* skin = dynamic_cast<VansSkinMaterial*>(&material))
-	{
-		std::string profileName;
-		if ((key == "skinProfile" || key == "skinProfileName" || key == "profile") &&
-			ReadMaterialString(value, profileName))
-		{
-			if (!skin->ApplySkinProfilePreset(profileName))
-				return false;
-			skin->m_UseExplicitSkinProfileLUTLayer = false;
-			FlushMaterialPayload(material);
-			return true;
-		}
-		glm::vec3 color;
-		auto markSkinProfileLUTDirty = [&]()
-		{
-			if (!skin->m_UseExplicitSkinProfileLUTLayer)
-				skin->m_SkinParams.profileLUT.x = -1.0f;
-		};
-		if ((key == "scatterColor" || key == "subsurfaceColor" || key == "sssColor") && ReadMaterialVec3(value, color))
-		{
-			skin->m_BasePBRParam.m_albedo = glm::max(color, glm::vec3(0.0f));
-			markSkinProfileLUTDirty();
-			FlushMaterialPayload(material);
-			return true;
-		}
-		float scalar = 0.0f;
-		if (key == "roughness" && ReadMaterialFloat(value, scalar))
-		{
-			skin->m_BasePBRParam.m_roughness = std::clamp(scalar, 0.045f, 1.0f);
-			FlushMaterialPayload(material);
-			return true;
-		}
-		if (key == "normalStrength" && ReadMaterialFloat(value, scalar))
-		{
-			skin->m_BasePBRParam.m_metallic = std::clamp(scalar, 0.0f, 2.0f);
-			FlushMaterialPayload(material);
-			return true;
-		}
-		if ((key == "scatterAmount" || key == "subsurfaceAmount" || key == "sssAmount") && ReadMaterialFloat(value, scalar))
-		{
-			skin->m_BasePBRParam.m_ao = std::clamp(scalar, 0.0f, 1.0f);
-			markSkinProfileLUTDirty();
-			FlushMaterialPayload(material);
-			return true;
-		}
-		if (key == "specularScale" && ReadMaterialFloat(value, scalar))
-		{
-			skin->m_BasePBRParam.padding = std::clamp(scalar, 0.0f, 4.0f);
-			FlushMaterialPayload(material);
-			return true;
-		}
-		if ((key == "transmissionScale" || key == "backTransmissionScale") && ReadMaterialFloat(value, scalar))
-		{
-			skin->m_SkinParams.roughnessNormalSpecular.w = std::clamp(scalar, 0.0f, 4.0f);
-			FlushMaterialPayload(material);
-			return true;
-		}
-		if (key == "primaryRoughnessScale" && ReadMaterialFloat(value, scalar))
-		{
-			skin->m_SkinParams.lobeIOR.x = std::clamp(scalar, 0.1f, 4.0f);
-			FlushMaterialPayload(material);
-			return true;
-		}
-		if (key == "secondaryRoughnessScale" && ReadMaterialFloat(value, scalar))
-		{
-			skin->m_SkinParams.lobeIOR.y = std::clamp(scalar, 0.1f, 4.0f);
-			FlushMaterialPayload(material);
-			return true;
-		}
-		if ((key == "ior" || key == "skinIor") && ReadMaterialFloat(value, scalar))
-		{
-			skin->m_SkinParams.lobeIOR.z = std::clamp(scalar, 1.0f, 2.5f);
-			FlushMaterialPayload(material);
-			return true;
-		}
-		if ((key == "specularLobeMix" || key == "primaryLobeWeight") && ReadMaterialFloat(value, scalar))
-		{
-			skin->m_SkinParams.lobeIOR.w = std::clamp(scalar, 0.0f, 1.0f);
-			FlushMaterialPayload(material);
-			return true;
-		}
-		if ((key == "diffusionRadiusScale" || key == "scatterRadiusScale" || key == "skinScatterRadius") &&
-			ReadMaterialFloat(value, scalar))
-		{
-			skin->m_SkinParams.profileControls.x = std::clamp(scalar, 0.05f, 4.0f);
-			markSkinProfileLUTDirty();
-			FlushMaterialPayload(material);
-			return true;
-		}
-		if ((key == "thinnessScale" || key == "skinThinnessScale") && ReadMaterialFloat(value, scalar))
-		{
-			skin->m_SkinParams.profileControls.y = std::clamp(scalar, 0.10f, 4.0f);
-			FlushMaterialPayload(material);
-			return true;
-		}
-		if ((key == "transmissionDepthScale" || key == "opticalDepthScale" || key == "skinOpticalDepthScale") &&
-			ReadMaterialFloat(value, scalar))
-		{
-			skin->m_SkinParams.profileControls.z = std::clamp(scalar, 0.05f, 4.0f);
-			markSkinProfileLUTDirty();
-			FlushMaterialPayload(material);
-			return true;
-		}
-		if ((key == "ambientScatterScale" || key == "skinAmbientScatterScale") && ReadMaterialFloat(value, scalar))
-		{
-			skin->m_SkinParams.profileControls.w = std::clamp(scalar, 0.0f, 1.0f);
-			FlushMaterialPayload(material);
-			return true;
-		}
-		if ((key == "scatterRadiusRGB" || key == "profileScatterRadius") &&
-			ReadMaterialVec3(value, color))
-		{
-			skin->m_SkinParams.profileShape.x = std::clamp(color.x, 0.05f, 4.0f);
-			skin->m_SkinParams.profileShape.y = std::clamp(color.y, 0.05f, 4.0f);
-			skin->m_SkinParams.profileShape.z = std::clamp(color.z, 0.05f, 4.0f);
-			markSkinProfileLUTDirty();
-			FlushMaterialPayload(material);
-			return true;
-		}
-		if ((key == "boundaryColorBleed" || key == "skinBoundaryBleed") && ReadMaterialFloat(value, scalar))
-		{
-			skin->m_SkinParams.profileShape.w = std::clamp(scalar, 0.0f, 2.0f);
-			markSkinProfileLUTDirty();
-			FlushMaterialPayload(material);
-			return true;
-		}
-		if ((key == "skinProfileLutLayer" || key == "profileLutLayer" || key == "skinLutLayer") &&
-			ReadMaterialFloat(value, scalar))
-		{
-			skin->m_SkinParams.profileLUT.x = std::clamp(
-				scalar,
-				-1.0f,
-				static_cast<float>(VANS_SKIN_PROFILE_LUT_LAYER_COUNT - 1));
-			skin->m_UseExplicitSkinProfileLUTLayer = skin->m_SkinParams.profileLUT.x >= 0.0f;
-			FlushMaterialPayload(material);
-			return true;
-		}
-		if (VansGraphics::kRenderDiagnostics && (key == "skinDebugView" || key == "debugView") && ReadMaterialFloat(value, scalar))
-		{
-			skin->m_SkinParams.debugControls.x = std::clamp(scalar, 0.0f, 16.0f);
-			FlushMaterialPayload(material);
-			return true;
-		}
-	}
-	else if (auto* sss = dynamic_cast<VansSubsurfaceMaterial*>(&material))
-	{
-		glm::vec3 color;
-		if ((key == "subsurfaceColor" || key == "color" || key == "albedo" || key == "baseColor" || key == "basecolor") &&
-			ReadMaterialVec3(value, color))
-		{
-			sss->m_SubsurfaceColor = color;
-			sss->m_BasePBRParam.m_albedo = color;
-			FlushMaterialPayload(material);
-			return true;
-		}
-		float scalar = 0.0f;
-		if ((key == "subsurfacePower" || key == "scatteringDistance") && ReadMaterialFloat(value, scalar))
-		{
-			sss->m_SubsurfacePower = std::max(scalar, 0.01f);
-			sss->m_BasePBRParam.m_roughness = sss->m_SubsurfacePower;
-			FlushMaterialPayload(material);
-			return true;
-		}
-		if (key == "thickness" && ReadMaterialFloat(value, scalar))
-		{
-			sss->m_Thickness = std::max(scalar, 0.0f);
-			sss->m_BasePBRParam.m_metallic = sss->m_Thickness;
-			FlushMaterialPayload(material);
-			return true;
-		}
-		if (key == "subsurfaceAmount" && ReadMaterialFloat(value, scalar))
-		{
-			sss->m_SubsurfaceAmount = std::clamp(scalar, 0.0f, 1.0f);
-			sss->m_BasePBRParam.m_ao = sss->m_SubsurfaceAmount;
-			FlushMaterialPayload(material);
-			return true;
-		}
-		if (key == "curvatureInfluence" && ReadMaterialFloat(value, scalar))
-		{
-			sss->m_CurvatureInfluence = scalar;
-			// Retained as a no-op legacy parameter. Curvature is not thickness
-			// and must not alter the physical diffusion profile or IOR payload.
-			return true;
-		}
-		if (key == "ior" && ReadMaterialFloat(value, scalar))
-		{
-			sss->m_IOR = std::clamp(scalar, 1.0f, 2.5f);
-			sss->m_BasePBRParam.padding = sss->m_IOR;
-			FlushMaterialPayload(material);
-			return true;
-		}
-	}
-    else if (auto* decal = dynamic_cast<VansDecalMaterial*>(&material))
-    {
-        auto& payload = decal->m_CustomMaterialPayload;
-        glm::vec3 color;
-        float scalar = 0.0f;
-        if (key == "albedo" && ReadMaterialVec3(value, color))
-            payload.values[0] = glm::vec4(color, payload.values[0].w);
-        else if (ReadMaterialFloat(value, scalar))
-        {
-            const float unit = std::clamp(scalar, 0.0f, 1.0f);
-            if (key == "opacity") payload.values[0].w = unit;
-            else if (key == "roughness") payload.values[1].x = unit;
-            else if (key == "colorWeight") payload.values[1].y = unit;
-            else if (key == "normalWeight") payload.values[1].z = unit;
-            else if (key == "roughnessWeight") payload.values[1].w = unit;
-            else if (key == "sortPriority") payload.values[2].x = std::round(std::clamp(scalar, -32768.0f, 32767.0f));
-            else return false;
-        }
-        else return false;
-        FlushMaterialPayload(material);
-        return true;
-    }
-	else if (auto* emissive = dynamic_cast<VansEmissiveMaterial*>(&material))
-	{
-		glm::vec3 color;
-		if ((key == "albedo" || key == "color") && ReadMaterialVec3(value, color))
-		{
-			emissive->m_BasePBRParam.m_albedo = color;
-			FlushMaterialPayload(material);
-			return true;
-		}
-		if ((key == "emissive" || key == "emissive_color") && ReadMaterialVec3(value, color) &&
-			material.m_MaterialType == VansMaterialType::VAN_EMISSIVE)
-		{
-			emissive->m_BasePBRParam.m_albedo = color;
-			FlushMaterialPayload(material);
-			return true;
-		}
-		float scalar = 0.0f;
-		if ((key == "intensity" || key == "emissiveIntensity" || key == "emissive_intensity") &&
-			ReadMaterialFloat(value, scalar))
-		{
-			if (material.m_MaterialType == VansMaterialType::VAN_PBR_EMISSIVE)
-				emissive->m_BasePBRParam.padding = std::max(scalar, 0.0f);
-			else
-			{
-				emissive->m_BasePBRParam.m_roughness = scalar;
-				emissive->m_BasePBRParam.padding = -1.0f - std::max(scalar, 0.0f);
-			}
-			FlushMaterialPayload(material);
-			return true;
-		}
-		if (key == "roughness" && ReadMaterialFloat(value, scalar))
-		{
-			emissive->m_BasePBRParam.m_roughness = scalar;
-			FlushMaterialPayload(material);
-			return true;
-		}
-		if (key == "metallic" && ReadMaterialFloat(value, scalar))
-		{
-			emissive->m_BasePBRParam.m_metallic = scalar;
-			FlushMaterialPayload(material);
-			return true;
-		}
-		if (key == "ao" && ReadMaterialFloat(value, scalar))
-		{
-			emissive->m_BasePBRParam.m_ao = scalar;
-			FlushMaterialPayload(material);
-			return true;
-		}
-	}
-    else if (auto* cloth = dynamic_cast<VansClothMaterial*>(&material))
-    {
-        Vans::VansSerializedValue input;
-        glm::vec3 color;
-        float scalar;
-        bool boolean;
-        std::string text;
-        if ((key == "doubleSided" || key == "gpuSkinning") && ReadMaterialBool(value, boolean))
-            input = Vans::VansSerializedValue::Bool(boolean);
-        else if (key == "alphaMode" && ReadMaterialString(value, text))
-            input = Vans::VansSerializedValue::String(text);
-        else if (ReadMaterialVec3(value, color))
-            input = Vans::VansSerializedValue::Array({Vans::VansSerializedValue::Float(color.x),
-                Vans::VansSerializedValue::Float(color.y), Vans::VansSerializedValue::Float(color.z)});
-        else if (ReadMaterialFloat(value, scalar)) input = Vans::VansSerializedValue::Float(scalar);
-        else return false;
-        auto candidate = cloth->m_Params;
-        std::string error;
-        if (!Vans::ApplyClothMaterialParameter(candidate, key, input, error)) return false;
-        if (candidate.alphaMode == Vans::VansClothAlphaMode::Mask && !cloth->m_OpacityTexture)
-            return false;
-        const auto previous = cloth->m_Params;
-        cloth->m_Params = candidate;
-        if (FlushMaterialPayload(material)) return true;
-        cloth->m_Params = previous;
-        return false;
-    }
-
-	if (auto* grass = dynamic_cast<VansGrassMaterial*>(&material))
-	{
-		float scalar = 0.0f;
-		if (key == "aoStrength" && ReadMaterialFloat(value, scalar))
-		{
-			grass->m_GrassParams.aoStrength = std::clamp(scalar, 0.0f, 1.0f);
-			return true;
-		}
-		if (key == "normalStrength" && ReadMaterialFloat(value, scalar))
-		{
-			grass->m_GrassParams.normalStrength = std::clamp(scalar, 0.0f, 2.0f);
-			return true;
-		}
-		if (key == "transmissionStrength" && ReadMaterialFloat(value, scalar))
-		{
-			grass->m_GrassParams.transmissionStrength = std::clamp(scalar, 0.0f, 1.0f);
-			return true;
-		}
-        if (key == "indirectDiffuseStrength" && ReadMaterialFloat(value, scalar))
-        {
-            grass->m_GrassParams.indirectDiffuseStrength = std::clamp(scalar, 0.0f, 2.0f);
-            return true;
-        }
-	}
-
-	return false;
-}
-
-void VansGraphics::VansClothMaterial::BuildClothTextureDescriptors()
+void VansGraphics::VansClothInputs::BuildClothTextureDescriptors()
 {
     static_assert(CLOTH_TEXTURE_BINDING_COUNT == Vans::VansClothTextureSlots.size());
     VansDescriptorSetLayoutFactory::CreateAndAllocate_ClothTexture(m_ClothOwnedLayout, m_ClothOwnedDescSets);
@@ -2255,7 +1399,7 @@ void VansGraphics::VansClothMaterial::BuildClothTextureDescriptors()
         throw std::runtime_error("Cloth texture descriptor initialization failed");
 }
 
-bool VansGraphics::VansClothMaterial::RefreshClothTextureDescriptors()
+bool VansGraphics::VansClothInputs::RefreshClothTextureDescriptors()
 {
     if (m_ClothOwnedLayout == VK_NULL_HANDLE || m_ClothOwnedDescSets.empty()) return false;
     // 无方向图仍绑定有效资源，是否采样由扩展参数的存在标记决定。
@@ -2275,16 +1419,8 @@ bool VansGraphics::VansClothMaterial::RefreshClothTextureDescriptors()
             {{image.GetSampler(), image.GetImageView(), VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL}});
     }
     manager->CommitDescriptorUpdates();
-    SetSampledTextureDependencies(VansMaterialTextureDomain::Owned,{textures.begin(),textures.end()});
+    owner.SetSampledTextureDependencies(VansMaterialTextureDomain::Owned,{textures.begin(),textures.end()});
     return true;
-}
-
-void VansGraphics::VansTransparentMaterial::CreateTransparentDescriptorLayout(const std::vector<VkDescriptorSetLayoutBinding>& bindings)
-{
-	VansDescriptorSetLayoutFactory::CreateAndAllocate_Custom(
-		bindings,
-		m_TransparentOwnedLayout,
-		m_TransparentOwnedDescSets);
 }
 
 namespace
@@ -2316,22 +1452,10 @@ void WriteMaterialImages(const VansGraphics::VansMaterial& material,const std::v
     material.SetSampledTextureDependencies(VansGraphics::VansMaterialTextureDomain::Owned,std::move(textures));
 }
 
-void WriteTransparentTextures(const VansGraphics::VansTransparentMaterial& material)
-{
-    if (material.m_TransparentOwnedDescSets.empty())
-        return;
-    auto& manager = *VansGraphics::VansVKDescriptorManager::GetInstance();
-    manager.BeginDescriptorUpdate();
-    for (uint32_t i = 0; i < material.m_TransparentTextures.size(); ++i)
-        QueueMaterialImage(manager, material.m_TransparentOwnedDescSets.front(), i, material.m_TransparentTextures[i]);
-    manager.CommitDescriptorUpdates();
-    material.SetSampledTextureDependencies(VansGraphics::VansMaterialTextureDomain::Owned,material.m_TransparentTextures);
-}
-
-void WriteSkinTextures(const VansGraphics::VansSkinMaterial& material)
+void WriteSkinTextures(const VansGraphics::VansSkinInputs& material)
 {
     using namespace VansGraphics;
-    WriteMaterialImages(material,material.m_SkinOwnedDescSets, {
+    WriteMaterialImages(material.owner,material.m_SkinOwnedDescSets, {
         {SKIN_TEXTURE_BINDING_ALBEDO, material.m_BaseColorTexture},
         {SKIN_TEXTURE_BINDING_NORMAL, material.m_NormalTexture},
         {SKIN_TEXTURE_BINDING_ROUGHNESS, material.m_RoughnessTexture},
@@ -2340,11 +1464,11 @@ void WriteSkinTextures(const VansGraphics::VansSkinMaterial& material)
         {SKIN_TEXTURE_BINDING_THICKNESS, material.m_ThicknessTexture}});
 }
 
-void WriteHairTextures(const VansGraphics::VansHairMaterial& material)
+void WriteHairTextures(const VansGraphics::VansHairInputs& material)
 {
     using namespace VansGraphics;
     // 没有 flow 时复用已绑定法线图，提供有效的采样描述符。
-    WriteMaterialImages(material,material.m_HairOwnedDescSets, {
+    WriteMaterialImages(material.owner,material.m_HairOwnedDescSets, {
         {HAIR_TEXTURE_BINDING_ALBEDO, material.m_AlbedoTexture},
         {HAIR_TEXTURE_BINDING_ALPHA, material.m_AlphaTexture},
         {HAIR_TEXTURE_BINDING_NORMAL, material.m_NormalTexture},
@@ -2352,50 +1476,26 @@ void WriteHairTextures(const VansGraphics::VansHairMaterial& material)
         {HAIR_TEXTURE_BINDING_AO, material.m_AOTexture},
         {HAIR_TEXTURE_BINDING_FLOW, material.m_FlowTexture ? material.m_FlowTexture : material.m_NormalTexture}});
 }
-
-void WriteSubsurfaceTextures(const VansGraphics::VansSubsurfaceMaterial& material)
-{
-    using namespace VansGraphics;
-    WriteMaterialImages(material,material.m_SubsurfaceOwnedDescSets, {
-        {SUBSURFACE_TEXTURE_BINDING_ALBEDO, material.m_BaseColorTexture},
-        {SUBSURFACE_TEXTURE_BINDING_NORMAL, material.m_NormalTexture},
-        {SUBSURFACE_TEXTURE_BINDING_THICKNESS, material.m_ThicknessTexture},
-        {SUBSURFACE_TEXTURE_BINDING_ROUGHNESS, material.m_RoughnessTexture}});
-}
 }
 
 void VansGraphics::VansMaterial::RefreshOwnedTextureDescriptorsAtIdle()
 {
-    if (auto* transparent = dynamic_cast<VansTransparentMaterial*>(this))
-        WriteTransparentTextures(*transparent);
-    else if (auto* skin = dynamic_cast<VansSkinMaterial*>(this))
+    if (auto* skin = m_Skin.get())
         WriteSkinTextures(*skin);
-    else if (auto* hair = dynamic_cast<VansHairMaterial*>(this))
+    else if (auto* hair = m_Hair.get())
         WriteHairTextures(*hair);
-    else if (auto* subsurface = dynamic_cast<VansSubsurfaceMaterial*>(this))
-        WriteSubsurfaceTextures(*subsurface);
-    else if (auto* grass = dynamic_cast<VansGrassMaterial*>(this))
+    else if (auto* grass = m_Grass.get())
         for (const auto set : grass->m_GrassOwnedDescSets)
             grass->WriteGrassTextureDescriptors(set);
 }
 
-void VansGraphics::VansTransparentMaterial::BuildTransparentTextureDescriptors()
-{
-    // binding 按作者态纹理顺序排列。空材质仍创建有效的 Set 1。
-    std::vector<VkDescriptorSetLayoutBinding> bindings(m_TransparentTextures.size());
-    for (uint32_t i = 0; i < bindings.size(); ++i)
-        bindings[i] = {i, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr};
-    CreateTransparentDescriptorLayout(bindings);
-    WriteTransparentTextures(*this);
-}
-
-void VansGraphics::VansSkinMaterial::BuildSkinTextureDescriptors()
+void VansGraphics::VansSkinInputs::BuildSkinTextureDescriptors()
 {
     VansDescriptorSetLayoutFactory::CreateAndAllocate_SkinTexture(m_SkinOwnedLayout, m_SkinOwnedDescSets);
     WriteSkinTextures(*this);
 }
 
-VansGraphics::VansHairParamsGPU VansGraphics::VansHairMaterial::BuildGPUParams() const
+VansGraphics::VansHairParamsGPU VansGraphics::VansHairInputs::BuildGPUParams() const
 {
     return { glm::vec4(m_Params.longitudinalRoughness, m_Params.azimuthalRoughness,
         glm::radians(m_Params.cuticleTiltDegrees), m_Params.normalScale),
@@ -2404,7 +1504,7 @@ VansGraphics::VansHairParamsGPU VansGraphics::VansHairMaterial::BuildGPUParams()
         glm::vec4(m_Params.aoStrength, 0.0f, 0.0f, 0.0f) };
 }
 
-void VansGraphics::VansHairMaterial::BuildHairDescriptors(VansMaterialManager& materialManager)
+void VansGraphics::VansHairInputs::BuildHairDescriptors(VansMaterialManager& materialManager)
 {
     VansDescriptorSetLayoutFactory::CreateAndAllocate_HairTexture(
         m_HairOwnedLayout, m_HairOwnedDescSets, VansCommandRecordingConfig::MaximumFramesInFlight);
@@ -2417,7 +1517,7 @@ void VansGraphics::VansHairMaterial::BuildHairDescriptors(VansMaterialManager& m
     BindFrameBuffers(materialManager);
 }
 
-void VansGraphics::VansHairMaterial::BindFrameBuffers(const VansMaterialManager& materialManager)
+void VansGraphics::VansHairInputs::BindFrameBuffers(const VansMaterialManager& materialManager)
 {
     if (m_HairOwnedDescSets.empty()) return;
     auto& manager = *VansVKDescriptorManager::GetInstance();
@@ -2431,19 +1531,13 @@ void VansGraphics::VansHairMaterial::BindFrameBuffers(const VansMaterialManager&
     manager.CommitDescriptorUpdates();
 }
 
-void VansGraphics::VansSubsurfaceMaterial::BuildSubsurfaceTextureDescriptors()
-{
-    VansDescriptorSetLayoutFactory::CreateAndAllocate_SubsurfaceTexture(m_SubsurfaceOwnedLayout, m_SubsurfaceOwnedDescSets);
-    WriteSubsurfaceTextures(*this);
-}
-
-void VansGraphics::VansGrassMaterial::BuildGrassTextureDescriptors()
+void VansGraphics::VansGrassInputs::BuildGrassTextureDescriptors()
 {
 	VansDescriptorSetLayoutFactory::CreateAndAllocate_GrassTexture(m_GrassOwnedLayout, m_GrassOwnedDescSets);
 	WriteGrassTextureDescriptors(m_GrassOwnedDescSets[0]);
 }
 
-void VansGraphics::VansGrassMaterial::WriteGrassTextureDescriptors(VkDescriptorSet set) const
+void VansGraphics::VansGrassInputs::WriteGrassTextureDescriptors(VkDescriptorSet set) const
 {
 	auto* descManager = VansVKDescriptorManager::GetInstance();
 	descManager->BeginDescriptorUpdate();
@@ -2514,5 +1608,10 @@ void VansGraphics::VansGrassMaterial::WriteGrassTextureDescriptors(VkDescriptorS
 	}
 
 	descManager->CommitDescriptorUpdates();
-    SetSampledTextureDependencies(VansMaterialTextureDomain::Owned,{m_AlbedoTexture,m_NormalTexture,m_RoughnessTexture,m_TranslucencyTexture,m_AOTexture});
+    owner.SetSampledTextureDependencies(VansMaterialTextureDomain::Owned,{m_AlbedoTexture,m_NormalTexture,m_RoughnessTexture,m_TranslucencyTexture,m_AOTexture});
+}
+
+bool VansGraphics::VansMaterial::IsSimpleColor() const
+{
+    return m_Config.definition && m_Config.definition->surface == "SimpleColor";
 }

@@ -47,7 +47,7 @@ public:
         }
         try
         {
-            std::vector<VansGrassMaterial*> grass;
+            std::vector<VansGrassInputs*> grass;
             for (const auto& resource : m_Projection.resources->resources)
             {
                 if (resource.type != Vans::VansAssetType::Material)
@@ -60,7 +60,7 @@ public:
                     return false;
                 }
                 if (resource.requiresFixedTextures)
-                    if (auto* value = dynamic_cast<VansGrassMaterial*>(material))
+                    if (auto* value = static_cast<VansMaterial*>(material)->m_Grass.get())
                         grass.push_back(value);
             }
 
@@ -92,7 +92,7 @@ public:
                 if (material->m_GrassOwnedLayout == VK_NULL_HANDLE)
                     material->BuildGrassTextureDescriptors();
                 else
-                    material->RefreshOwnedTextureDescriptorsAtIdle();
+                    material->owner.RefreshOwnedTextureDescriptorsAtIdle();
             }
             if (!vegetation->Apply(m_Scene, *device, *m_Projection.update, *m_Error, m_Projection.resources))
                 return false;

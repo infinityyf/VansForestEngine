@@ -1,4 +1,5 @@
 #include "ClothEditorContractTests.h"
+#include "../EngineCore/AnimationCore/MotionMatching/VansMotionMatching.h"
 #include "../EngineCore/AssetCore/Importers/VansMultiMeshSource.h"
 #include "ClothRenderReference.h"
 #include "ClothEditorFrameSource.h"
@@ -10,7 +11,9 @@
 #include "../EngineCore/RenderCore/VulkanCore/VansMesh.h"
 #include "../EngineCore/PhysicsCore/VansCharacterControllerNode.h"
 #include "../EngineCore/PhysicsCore/VansPhysicsNativeAccess.h"
-#include "../EngineCore/PhysicsCore/VansClothSystem.h"
+#include "../EngineCore/PhysicsCore/Cloth/VansClothTopology.h"
+#include "../EngineCore/PhysicsCore/Cloth/VansClothMaterial.h"
+#include "../EngineCore/PhysicsCore/Cloth/VansClothCompute.h"
 #include "../EngineCore/WeatherCore/VansWind.h"
 #include "../EngineCore/Util/VansJobSystem.h"
 #include "../EngineCore/Util/VansProfiler.h"
@@ -26,9 +29,13 @@
 #include <cmath>
 #include <cstring>
 #include <limits>
+#include <map>
 #include <set>
 #include <unordered_map>
 #include <unordered_set>
+#include <functional>
+
+namespace VansTests { std::size_t CountAllThreadHeapAllocations(const std::function<void()>&); }
 
 namespace
 {
@@ -38,8 +45,9 @@ float MeasuredStretch(const std::optional<float>& sample)
     return *sample;
 }
 bool AdvanceClothFrame(VansEngine::VansClothWorld& world,double delta,double fixedStep,std::uint32_t maximumSteps,
-    const std::vector<VansEngine::VansClothFrameInput>& inputs,std::string& error)
-{return world.BeginAdvance(delta,fixedStep,maximumSteps,inputs,error) && world.CompleteAdvance(error);}
+    const std::vector<VansEngine::VansClothFrameInput>& inputs,std::string& error,
+    VansEngine::VansClothStepObserver* observer=nullptr)
+{return world.BeginAdvance(delta,fixedStep,maximumSteps,inputs,error,observer) && world.CompleteAdvance(error);}
 
 void VerifyClothCharacterPrefab(const std::string& projectRoot)
 {
@@ -354,8 +362,19 @@ bool TestClothSourceBake(const std::string& projectRoot,const std::string& nativ
                 VansClothRestPositions(prepared,model,particles);
                 VansClothSurfacePositions(prepared,particles,model,scratch,rendered);
                 for(std::size_t v=0;v<rendered.size();++v)
-                    Check(glm::distance(rendered[v],glm::vec3(model*glm::vec4(prepared.restLocalVertices[v],1)))<2.e-5f,
-                        "Cloth surface binding changed the rest shape or failed rigid motion");
+                {
+                    const float delta=glm::distance(rendered[v],glm::vec3(model*glm::vec4(prepared.restLocalVertices[v],1)));
+                    if(!(delta<2.e-5f))
+                    {
+                        const auto& embedding=prepared.surfaceEmbeddings[v];
+                        for(auto p:embedding.particles)
+                            std::cout<<"[ClothBake] particle="<<p<<" normal="<<glm::length(scratch.normals[p])
+                                <<" tri="<<prepared.surfaceFrameTriangles[p]<<" rotationError="
+                                <<glm::length(scratch.rotations[p]*embedding.restOffset-glm::mat3(rigid)*embedding.restOffset)<<'\n';
+                        Check(false,"Cloth rigid binding mismatch at vertex "+std::to_string(v)+
+                            " micrometers="+std::to_string(delta*1.e6f));
+                    }
+                }
             }
             auto stale=simulation;stale.sourceBindingFingerprint[0]=stale.sourceBindingFingerprint[0]=='0'?'1':'0';
             VansClothPreparedMesh rejected;
@@ -395,17 +414,15 @@ bool TestClothSourcePhysics(const std::string& projectRoot,const std::string& na
         const unsigned maximumSteps=physicsSettings.at("simulation").at("clothMaximumSteps");
         struct Services
         {
-            bool physics=false,cloth=false,jobs=false;
+            bool physics=false,jobs=false;
             ~Services()
             {
                 if(jobs)Vans::VansJobSystem::Get().Shutdown();
-                if(cloth)VansClothSystem::GetInstance().Shutdown();
                 if(physics)VansPhysicsSystem::GetInstance().Shutdown();
             }
         } services;
         Check(!VansPhysicsNativeAccess::Physics(VansPhysicsSystem::GetInstance()),"Source fixture requires private Physics services");
         Check(VansPhysicsSystem::GetInstance().Initialize(),"Source fixture Physics initialization failed");services.physics=true;
-        Check(VansClothSystem::GetInstance().Initialize(),"Source fixture Cloth initialization failed");services.cloth=true;
         Check(!Vans::VansJobSystem::Get().IsRunning(),"Source fixture requires private JobSystem");
         Vans::VansJobSystem::Get().Initialize();services.jobs=true;
         Vans::VansWindSettings weather;
@@ -418,6 +435,7 @@ bool TestClothSourcePhysics(const std::string& projectRoot,const std::string& na
         struct Surface
         {
             std::string name;std::shared_ptr<VansClothPreparedMesh> mesh;VansClothFrameInput input;
+            VansClothSettings settings;
             unsigned diagnosticFrames=0;float pinError=0,stretch=1,renderStretch=1;double firstMean=0,lastMean=0;
             bool renderQuality=true;float maximumElongationAbovePrimaryLimit=0;
             std::vector<VansClothPreparedMesh::DynamicEdge> renderEdges;
@@ -426,6 +444,9 @@ bool TestClothSourcePhysics(const std::string& projectRoot,const std::string& na
             Json worstRenderEdge;
         };
         std::vector<Surface> surfaces;
+        const auto focus=placement.value("focusGarment",std::string{});
+        if(!focus.empty())Check(placement.at("rows").size()==1 && !placement.contains("frozenTrace"),
+            "Cloth diagnostic requires one placement and no benchmark replay");
         for(const auto& entity:prefab.at("entities"))
         {
             const Json *cloth=nullptr,*transform=nullptr;
@@ -434,6 +455,7 @@ bool TestClothSourcePhysics(const std::string& projectRoot,const std::string& na
             if(!cloth)continue;
             Vans::VansSceneClothConfig config;Check(Vans::VansReadClothData(Vans::DecodeSerializedValueJson(*cloth),config,error),error);
             const auto name=entity.at("name").get<std::string>();
+            if(!focus.empty() && name!=focus)continue;
             const auto report=load(std::filesystem::path(nativeReports)/(name+".json"));
             Vans::VansFileFingerprint fingerprint;
             Check(Vans::ComputeFileFingerprint((root/"Assets/ClothesLine/Meshes"/(name+".obj")).string(),fingerprint,&error),error);
@@ -467,16 +489,176 @@ bool TestClothSourcePhysics(const std::string& projectRoot,const std::string& na
                     const float rest=glm::length((surface.mesh->restLocalVertices[a]-surface.mesh->restLocalVertices[b])*surface.mesh->initialScale);
                     if(rest>1.e-7f)surface.renderEdges.push_back({a,b,rest});
                 }
+                surface.settings=config.settings;
                 surface.input.instance=world.Create(surface.mesh,config.settings,error);Check(surface.input.instance.IsValid(),error);
                 surface.input.rootWorld=model;surface.input.gravityWorld=VansPhysicsSystem::GetInstance().GetGravity();
                 for(const auto& pin:surface.mesh->pinnedLocalPositions)surface.input.pinnedWorld.push_back(glm::vec3(model*glm::vec4(pin,1)));
                 surfaces.push_back(std::move(surface));
             }
         }
-        Check(surfaces.size()==45,"Source fixture did not construct all 45 Cloth instances");
-        Json result={{"frames",frames},{"wind",authoredWind},{"fixedTimeStep",h},{"profileEnabled",captureProfile},{"advanceMs",Json::array()},{"samples",Json::array()}};
+        Check(surfaces.size()==(focus.empty()?45u:1u),"Source fixture lost Cloth instances");
+        if(placement.contains("frozenTrace"))
+        {
+            Check(!captureProfile,"Offline replay must not produce timing results");
+            const std::filesystem::path frozen=placement.at("frozenTrace").get<std::string>();
+            const auto reference=load(frozen/"cloth-source-physics.json");
+            std::ifstream stream(frozen/"positions.f32",std::ios::binary);
+            Check(stream && reference.at("layout").size()==surfaces.size() &&
+                reference.at("recordFrames").size()==frames,"Incomplete Cloth replay");
+            Json audit;unsigned freeCount=0,faceCount=0,bendCount=0,edgeCount=0;
+            for(std::size_t i=0;i<surfaces.size();++i)
+            {
+                const auto& s=surfaces[i];
+                const auto& m=*s.mesh;
+                const auto& layout=reference.at("layout").at(i);
+                Check(layout.at("name")==s.name && layout.at("source")==m.geometryFingerprint &&
+                    layout.at("pins")==m.pinnedParticles && layout.at("particles")==m.cookParticles.size() &&
+                    layout.at("vertices")==m.restLocalVertices.size(),"Frozen proxy or pin correspondence changed");
+                VansClothTopology t;
+                Check(VansBuildClothTopology(m,t,error),error);
+                const auto verify=[&](const auto& elements,const auto& batches){
+                    Check(!batches.empty() && batches.front()==0 && batches.back()==elements.size(),"Incomplete coloring");
+                    for(std::size_t k=1;k<batches.size();++k)
+                    {
+                        std::set<unsigned> writes;
+                        for(unsigned j=batches[k-1];j<batches[k];++j)
+                            for(auto p:elements[j].points)if(m.cookParticles[p].w>0)
+                                Check(writes.insert(p).second,"Conflicting Cloth color batch");
+                    }
+                };
+                verify(t.strains,t.strainBatches);verify(t.bends,t.bendBatches);
+                Json seams=Json::array();
+                for(const auto& sm:t.seams)
+                    seams.push_back({t.edges[sm.edge].a,t.edges[sm.edge].b,sm.face});
+                Json tethers=Json::array();
+                for(const auto& link:t.tethers)
+                {
+                    const auto& v=m.cookParticles;
+                    Check(v[link.point].w>0 && v[link.pin].w==0 &&
+                          link.length+1.e-6f>=glm::distance(glm::vec3(v[link.point]),glm::vec3(v[link.pin])),
+                          "Invalid geodesic attachment");
+                    tethers.push_back({link.point,link.pin,link.length});
+                }
+                std::vector<float> invMass;
+                for(const auto& p:m.cookParticles)invMass.push_back(p.w);
+                freeCount+=unsigned(t.freePoints.size());faceCount+=unsigned(t.strains.size());
+                bendCount+=unsigned(t.bends.size());edgeCount+=unsigned(t.edges.size());
+                audit["garments"][s.name]={{"strainBatches",t.strainBatches},{"bendBatches",t.bendBatches},
+                    {"inverseKg",invMass},{"particleAreaM2",m.particleArea},{"massPerArea",m.massPerArea},
+                    {"facePatch",t.facePatch},{"seams",seams},{"tethers",tethers},{"envelope",m.surfaceEnvelope}};
+            }
+            Check(freeCount==5700 && faceCount==13885 && edgeCount==42920,"Topology totals drifted");
+            std::vector<glm::vec3> proxy,visible;
+            const auto readPoints=[&](auto& dst,std::size_t count){
+                static_assert(sizeof(glm::vec3)==3*sizeof(float),"Cloth trace requires packed points");
+                dst.resize(count);stream.read(reinterpret_cast<char*>(dst.data()),count*sizeof(glm::vec3));
+                Check(bool(stream),"Truncated Cloth trace");
+            };
+            float peak=0;
+            for(unsigned f=0;f<frames;++f)
+            {
+                Check(reference.at("recordFrames").at(f)==f,"Incomplete frozen timeline");
+                for(auto& s:surfaces)
+                {
+                    readPoints(proxy,s.mesh->cookParticles.size());readPoints(visible,s.mesh->restLocalVertices.size());
+                    VansClothSurfacePositions(*s.mesh,proxy,s.input.rootWorld,s.surfaceScratch,s.rendered);
+                    for(std::size_t v=0;v<visible.size();++v)
+                    {
+                        const float d=glm::distance(visible[v],s.rendered[v]);
+                        if(!(d<=1.e-6f))Check(false,"Frozen surface mismatch "+s.name+" frame="+
+                            std::to_string(f)+" vertex="+std::to_string(v)+" error="+std::to_string(d));
+                        peak=std::max(d,peak);
+                    }
+                }
+            }
+            Check(stream.peek()==std::char_traits<char>::eof(),"Extra frozen trace bytes");
+            audit["summary"]={{"frames",frames},{"peakMeters",peak},{"strains",faceCount},
+                {"bends",bendCount},{"edges",edgeCount},{"free",freeCount}};
+            std::ofstream(output/"replay.json")<<audit.dump(2)<<'\n';
+            std::cout<<"CLOTH_FROZEN_TRACE_PASS "<<audit["summary"].dump()<<'\n';return true;
+        }
+        Json result={{"frames",frames},{"wind",authoredWind},{"fixedTimeStep",h},{"profileEnabled",captureProfile},{"advanceMs",Json::array()}};
+        const auto compute=VansEngine::GetClothComputeSelection();
+        result["compute"]={{"mode",compute.mode==VansEngine::ClothComputeMode::Auto?"Auto":"Scalar"},
+            {"kernel",compute.kernel},{"compiled",compute.compiled},{"reason",compute.reason}};
+        // 只在指定帧且在计时区间外写入。各行按实例顺序先存代理点，再存高模点。
+        const auto record=placement.value("recordFrames",std::set<unsigned>{});
+        std::ofstream trace;
+        if(!record.empty())
+        {
+            Check(*record.rbegin()<frames,"Cloth trace frame outside input");
+            trace.open(output/"positions.f32",std::ios::binary);
+            Check(bool(trace),"Cannot open Cloth trace");
+            result["recordFrames"]=record;
+            result["layout"]=Json::array();
+            for(const auto& s:surfaces)
+            {
+                const auto t=s.input.rootWorld[3];
+                result["layout"].push_back({{"name",s.name},{"source",s.mesh->geometryFingerprint},
+                    {"origin",{t.x,t.y,t.z}},{"particles",s.mesh->initialWorldParticles.size()},
+                    {"vertices",s.mesh->restLocalVertices.size()},{"pins",s.mesh->pinnedParticles}});
+            }
+        }
         auto& profiler=Vans::VansProfiler::Get();profiler.SetCaptureEnabled(captureProfile);
+        // 可选的逐微步局部坐标。每件独立流，各自顺序写入，帧次只在任务完成后修改。
+        struct Recorder final : VansClothStepObserver
+        {
+            struct Stream
+            {
+                Surface* surface=nullptr;
+                std::ofstream file;
+                VansClothSurfaceScratch scratch;
+                std::vector<glm::vec3> points,vertices;
+                std::vector<double> times;
+                std::vector<unsigned> frames;
+                glm::dvec3 origin{0};
+                bool valid=true;
+                void Write(const Cloth::Points& x,const glm::mat4& root)
+                {
+                    points.resize(x.x.size());
+                    for(std::uint32_t i=0;i<x.x.size();++i)points[i]=x.Get(i);
+                    VansClothSurfacePositions(*surface->mesh,points,root,scratch,vertices);
+                    static_assert(sizeof(glm::vec3)==12);
+                    for(auto v:{&points,&vertices})
+                        file.write(reinterpret_cast<const char*>(v->data()),v->size()*sizeof(glm::vec3));
+                }
+            };
+            std::vector<Stream> streams;
+            unsigned frame=0;
+            void Accepted(VansClothInstanceHandle handle,double start,double end,glm::dvec3 origin,
+                const glm::mat4& from,const glm::mat4& to,const Cloth::Points& previous,const Cloth::Points& next)override
+            {
+                for(auto& s:streams)if(s.surface->input.instance==handle)
+                {
+                    if(s.times.empty())
+                    {
+                        s.origin=origin;s.times.push_back(start);s.Write(previous,from);
+                    }
+                    s.valid=s.valid && s.origin==origin && std::abs(start-s.times.back())<1.e-9 && end>start;
+                    s.times.push_back(end);s.frames.push_back(frame);s.Write(next,to);
+                    return;
+                }
+            }
+        } recorder;
+        const bool microTrace=placement.value("recordMicrosteps",false);
+        const bool measureHeap=placement.value("measureHeap",false);
+        if(microTrace)
+        {
+            Check(!captureProfile && record.size()==frames,"Microstep trace requires complete unprofiled positions");
+            recorder.streams.resize(surfaces.size());
+            for(std::size_t i=0;i<surfaces.size();++i)
+            {
+                auto& row=recorder.streams[i];
+                row.surface=&surfaces[i];
+                row.file.open(output/("steps-"+std::to_string(i)+".f32"),std::ios::binary);
+                Check(bool(row.file),"Cannot create microstep trace");
+            }
+        }
         std::vector<VansClothFrameInput> inputs;inputs.reserve(surfaces.size());
+        // Preserve the per-frame diagnostics without retaining a JSON tree for every instance.
+        struct Sample { VansClothDiagnostics status; float renderStretch,stretch; double mean; };
+        std::vector<Sample> samples;
+        samples.reserve(frames*surfaces.size());
         unsigned diagnosticFrames=0;
         for(unsigned frame=0;frame<frames;++frame)
         {
@@ -487,18 +669,47 @@ bool TestClothSourcePhysics(const std::string& projectRoot,const std::string& na
                 s.input.wind=sample;inputs.push_back(s.input);
             }
             VANS_SET_FRAME_PHASE(VansFramePhase::RenderPrep);profiler.BeginFrame();
+            recorder.frame=frame;
+            const auto advance=[&](){
+                Check(AdvanceClothFrame(world,1.0/60,h,maximumSteps,inputs,error,microTrace?&recorder:nullptr),error);
+            };
             const auto start=std::chrono::steady_clock::now();
-            Check(AdvanceClothFrame(world,1.0/60,h,maximumSteps,inputs,error),error);
+            std::size_t allocations=0;
+            if(measureHeap)allocations=VansTests::CountAllThreadHeapAllocations(advance);else advance();
             const double milliseconds=std::chrono::duration<double,std::milli>(std::chrono::steady_clock::now()-start).count();
+            if(measureHeap)result["advanceAllocations"].push_back(allocations);
             profiler.EndFrame();result["advanceMs"].push_back(milliseconds);
+            const bool recording=record.count(frame)!=0;
+            if(recording)result["weatherSamples"].push_back({{"frame",frame},{"time",sample.timeSeconds},
+                {"direction",sample.direction},{"speed",sample.speedMetersPerSecond},
+                {"length",sample.turbulenceLengthMeters},{"turbulence",sample.turbulenceIntensity},{"advection",sample.advectionMeters}});
             for(auto& s:surfaces)
             {
                 const auto& status=*world.Diagnostics(s.input.instance);const auto& positions=*world.PresentationPositions(s.input.instance);
+                if(status.state!=VansClothInstanceState::Active)
+                {
+                    for(const auto& item:surfaces)if(const auto* d=world.Diagnostics(item.input.instance);
+                        d && d->state!=VansClothInstanceState::Active)
+                        std::cout<<"[ClothFailure] "<<item.name<<" frame="<<frame<<" "<<d->diagnostic
+                            <<" microsteps="<<d->microsteps<<" pairs="<<d->candidatePairs<<" retry="<<d->retries<<'\n';
+                    Check(false,s.name+" at frame "+std::to_string(frame)+": "+status.diagnostic);
+                }
                 const float stretch=MeasuredStretch(world.MeasureStretchRatio(s.input.instance));
                 const bool invalid=!status.diagnostic.empty()||status.state!=VansClothInstanceState::Active;
                 s.diagnosticFrames+=invalid?1u:0u;diagnosticFrames+=invalid?1u:0u;s.stretch=std::max(s.stretch,stretch);
                 VansClothSurfacePositions(*s.mesh,positions,s.input.rootWorld,s.surfaceScratch,s.rendered);
                 const auto& rendered=s.rendered;
+                if(recording)
+                {
+                    const auto write=[&](const std::vector<glm::vec3>& points){
+                        for(const auto& p:points)
+                        {
+                            const float xyz[]={p.x,p.y,p.z};
+                            trace.write(reinterpret_cast<const char*>(xyz),sizeof(xyz));
+                        }
+                    };
+                    write(positions);write(rendered);
+                }
                 for(const auto& p:rendered)
                     Check(std::isfinite(p.x)&&std::isfinite(p.y)&&std::isfinite(p.z),"Source Cloth render surface became nonfinite");
                 float renderStretch=1;
@@ -528,13 +739,11 @@ bool TestClothSourcePhysics(const std::string& projectRoot,const std::string& na
                 mean/=free;
                 if(frame>=frames/2-20 && frame<frames/2)s.firstMean+=mean/20;
                 if(frame>=frames-20)s.lastMean+=mean/20;
-                result["samples"].push_back({{"frame",frame},{"name",s.name},{"steps",status.steps},{"substeps",status.substeps},
-                    {"nativeIterations",status.nativeIterations},{"droppedSeconds",status.droppedSeconds},
-                    {"renderStretch",renderStretch},
-                    {"stretch",stretch},{"meanZ",mean},{"diagnostic",status.diagnostic}});
+                samples.push_back({status,renderStretch,stretch,mean});
             }
             if(frame%30==0)std::cout<<"[ClothSource] frame="<<frame<<" advanceMs="<<milliseconds<<" diagnosticFrames="<<diagnosticFrames<<std::endl;
         }
+        if(!record.empty()){trace.close();Check(bool(trace),"Incomplete Cloth motion trace");}
         result["surfaces"]=Json::array();bool accepted=diagnosticFrames==0;
         for(const auto& s:surfaces)
         {
@@ -546,11 +755,98 @@ bool TestClothSourcePhysics(const std::string& projectRoot,const std::string& na
                 {"visualEdgeLimitsPassed",s.renderQuality},{"maximumElongationAbovePrimaryLimitMeters",s.maximumElongationAbovePrimaryLimit},
                 {"pinError",s.pinError},{"maximumStretch",s.stretch},{"windResponseMeters",response},{"diagnosticFrames",s.diagnosticFrames}});
         }
+        if(microTrace)
+        {
+            result["recordMicrosteps"]=true;
+            for(std::size_t i=0;i<surfaces.size();++i)
+            {
+                auto& row=recorder.streams[i];
+                std::size_t total=0;
+                for(std::size_t k=i;k<samples.size();k+=surfaces.size())
+                    total+=samples[k].status.microsteps;
+                row.file.close();
+                Check(row.valid && bool(row.file) && row.times.size()==total+1 &&
+                    row.frames.size()==total && total>0,"Non-contiguous or incomplete microstep trace");
+                Json meta={{"times",row.times},{"frames",row.frames},{"name",row.surface->name},
+                    {"origin",{row.origin.x,row.origin.y,row.origin.z}}};
+                std::ofstream f(output/("steps-"+std::to_string(i)+".json"));
+                Check(bool(f<<meta.dump()<<'\n'),"Cannot save microstep metadata");
+            }
+        }
+        const auto reloadCount=placement.value("reloadCount",0u);
+        if(reloadCount)
+        {
+            Check(!captureProfile && !microTrace && record.empty(),"Reload probe requires a separate replay");
+            std::vector<std::vector<glm::vec3>> previous(surfaces.size());
+            std::size_t firstBytes=0;
+            for(unsigned cycle=0;cycle<reloadCount;++cycle)
+            {
+                world.Clear();
+                Check(!world.InstanceCount(),"Cloth instances survived Clear");
+                for(std::size_t i=0;i<surfaces.size();++i)
+                {
+                    const auto& s=surfaces[i];
+                    inputs[i].instance=world.Create(s.mesh,s.settings,error);
+                    Check(inputs[i].instance.IsValid(),error);
+                }
+                // Refill every slot before checking that old handles are invalid.
+                for(std::size_t i=0;i<surfaces.size();++i)
+                {
+                    auto& handle=surfaces[i].input.instance;
+                    Check(!world.Diagnostics(handle),"Cloth handle revived on reload");
+                    handle=inputs[i].instance;
+                }
+                for(unsigned tick=0;tick<120;++tick)
+                    Check(AdvanceClothFrame(world,1.0/60,h,maximumSteps,inputs,error),error);
+                std::size_t bytes=0;
+                for(std::size_t i=0;i<inputs.size();++i)
+                {
+                    const auto* status=world.Diagnostics(inputs[i].instance);
+                    const auto* positions=world.PresentationPositions(inputs[i].instance);
+                    Check(status && positions && status->state==VansClothInstanceState::Active &&
+                        status->diagnostic.empty() && !positions->empty(),"Invalid Cloth after reload");
+                    if(!cycle)previous[i]=*positions;
+                    else Check(previous[i]==*positions,"Cloth state leaked across reloads");
+                    bytes+=status->scratchBytes;
+                }
+                if(!cycle)firstBytes=bytes;
+                Check(bytes==firstBytes,"Cloth scratch size changed across identical reloads");
+                result["reloadScratchBytes"].push_back(bytes);
+                std::cout<<"[ClothReload] cycle="<<cycle<<" scratch="<<bytes<<std::endl;
+            }
+        }
         result["accepted"]=accepted;result["diagnosticFrames"]=diagnosticFrames;
         result["visualEdgeLimits"]={{"primaryStretchRatio",1.25},{"smallDetailMaximumStretchRatio",1.5},{"smallDetailMaximumElongationMeters",.01}};
-        std::ofstream(output/"cloth-source-physics.json")<<result.dump(2)<<'\n';
+        std::ofstream report(output/"cloth-source-physics.json");
+        report<<"{\"samples\":[";
+        for(std::size_t k=0;k<samples.size();++k)
+        {
+            const auto& [status,renderStretch,stretch,mean]=samples[k];
+            const auto& s=surfaces[k%surfaces.size()];
+            const auto frame=k/surfaces.size();
+            if(k)report<<',';
+            report<<Json{{"frame",frame},{"name",s.name},{"steps",status.steps},{"substeps",status.substeps},
+                {"microsteps",status.microsteps},
+                {"materialSweeps",status.materialSweeps},
+                {"contactIterations",status.contactIterations},
+                {"retries",status.retries},
+                {"candidatePairs",status.candidatePairs},
+                {"continuousTests",status.continuousTests},
+                {"scratchBytes",status.scratchBytes},
+                {"maximumStrain",status.maximumStrain},
+                {"minimumGap",status.minimumGap},
+                {"unconsumedSeconds",status.unconsumedSeconds},
+                {"droppedSeconds",status.droppedSeconds},
+                {"renderStretch",renderStretch},
+                {"stretch",stretch},{"meanZ",mean},{"diagnostic",status.diagnostic}};
+        }
+        report<<']';
+        for(const auto& entry:result.items())report<<','<<Json(entry.key())<<':'<<entry.value();
+        report<<"}\n";
+        report.close();
+        Check(bool(report),"Cannot save Cloth source physics report");
         if(captureProfile){profiler.BeginFrame();profiler.EndFrame();profiler.SetCaptureEnabled(false);profiler.DumpTraceJson(output.string().c_str());}
-        std::cout<<"CLOTH_SOURCE_PHYSICS_"<<(accepted?"PASS":"FAIL")<<" instances=45 frames="<<frames<<" diagnostics="<<diagnosticFrames<<std::endl;
+        std::cout<<"CLOTH_SOURCE_PHYSICS_"<<(accepted?"PASS":"FAIL")<<" instances="<<surfaces.size()<<" frames="<<frames<<" diagnostics="<<diagnosticFrames<<std::endl;
         return accepted;
     }
     catch(const std::exception& error){std::cerr<<"CLOTH_SOURCE_PHYSICS_ERROR: "<<error.what()<<std::endl;return false;}
@@ -701,21 +997,31 @@ void TestHangingClothSceneGpu(VansGraphics::VansVKDevice& device,const std::stri
         auto found=std::find_if(surfaces.begin(),surfaces.end(),[&](const auto& s){return s.node->m_EntityGuid==frame.entityGuid;});
         Check(found!=surfaces.end(),"Unowned hanging Cloth frame");found->initial=frame.geometry->currentWorldPositions;
     }
-    auto wind=fixture.api.GetWindWeatherSettings();wind.directionX=0;wind.directionZ=-1;
-    wind.speedMetersPerSecond=options.value("windSpeedMetersPerSecond",3.f);
+    auto wind=fixture.api.GetWindWeatherSettings();
+    if(!options.value("sceneWind",false))
+    {
+        wind.directionX=0;wind.directionZ=-1;
+        wind.speedMetersPerSecond=options.value("windSpeedMetersPerSecond",3.f);
+    }
+    const float reverseZ=wind.directionZ>0?-1.f:1.f;
     Check(fixture.api.ApplyWindWeatherSettings(wind).accepted,"Hanging Cloth weather rejected");
     nlohmann::json samples=nlohmann::json::array();
     std::uint64_t steps=0;
     const unsigned Frames=options.value("frames",120u),Reverse=Frames/2,Average=20;
-    Check(Frames>=60 && Frames<=600,"Hanging Cloth replay frame budget is invalid");
+    Check(Frames>=60 && Frames<=1200,"Hanging Cloth replay frame budget is invalid");
+    const unsigned recordBegin=options.value("recordBegin",Frames);
+    const unsigned recordEnd=options.value("recordEnd",Frames);
+    Check(recordBegin<=recordEnd && recordEnd<=Frames,"Invalid Hanging Cloth capture range");
     for(unsigned index=0;index<Frames;++index)
     {
         if(index%30==0)std::cout<<"[HangingClothProgress] frame="<<index<<'/'<<Frames<<std::endl;
         if(index==Reverse)
         {
-            wind.directionZ=1;Check(fixture.api.ApplyWindWeatherSettings(wind).accepted,"Hanging Cloth weather reversal rejected");
+            wind.directionZ=-wind.directionZ;wind.directionX=-wind.directionX;
+            Check(fixture.api.ApplyWindWeatherSettings(wind).accepted,"Hanging Cloth weather reversal rejected");
         }
-        const auto frames=render(1.0/60,(play && index%4==3) || index==59 || index==Reverse-1 || index==Reverse+59 || index==Frames-1,
+        const bool record=index>=recordBegin && index<recordEnd;
+        const auto frames=render(1.0/60,record || (play && index%4==3) || index==59 || index==Reverse-1 || index==Reverse+59 || index==Frames-1,
             "frame_"+std::to_string(index));
         for(const auto& frame:frames)
         {
@@ -820,7 +1126,7 @@ void TestHangingClothSceneGpu(VansGraphics::VansVKDevice& device,const std::stri
         {"visualEdgeLimitsPassed",s.visualEdgesValid},
         {"worstEdge",s.worstEdge},{"diagnosticFrames",s.diagnosticFrames},
         {"negativeWindMeanZ",s.negativeMean},{"positiveWindMeanZ",s.positiveMean},
-        {"windResponseMeters",s.positiveMean-s.negativeMean}});
+        {"windResponseMeters",reverseZ*(s.positiveMean-s.negativeMean)}});
     std::ofstream(std::filesystem::path(artifactDirectory)/"hanging-cloth-quality.json")<<nlohmann::json{
         {"mode",play?"Play":"EditorPreview"},{"frames",Frames},{"steps",steps},{"surfaces",metrics},{"samples",samples}}.dump(2);
     std::cout<<"[HangingClothQuality] "<<metrics.dump()<<'\n';
@@ -831,7 +1137,7 @@ void TestHangingClothSceneGpu(VansGraphics::VansVKDevice& device,const std::stri
         Check(s.maximumPinError<.001f,"Hanging Cloth suspension drifted: "+s.node->m_NodeName);
         Check(s.visualEdgesValid,"Hanging Cloth has visible edge stretching/tearing: "+s.node->m_NodeName);
         Check(s.maximumSolverStretch<1.25f,"Hanging Cloth physical constraints overstretched: "+s.node->m_NodeName);
-        Check(s.maximumDisplacement>.002f && s.positiveMean-s.negativeMean>VansTests::ClothMinimumWindResponseMeters,
+        Check(s.maximumDisplacement>.002f && reverseZ*(s.positiveMean-s.negativeMean)>VansTests::ClothMinimumWindResponseMeters,
             "Hanging Cloth did not respond to weather reversal: "+s.node->m_NodeName);
     }
     std::cout<<"HANGING_CLOTH_SCENE_PASS mode="<<(play?"Play":"EditorPreview")<<" instances="<<surfaces.size()<<'\n';
@@ -1151,7 +1457,7 @@ void TestClothEditorPlayGpu(VansGraphics::VansVKDevice& device,const std::string
     VANS_SET_FRAME_PHASE(VansFramePhase::GameLogic);
     const auto original=storage->Get(components.front())->config;
     auto edited=original;edited.settings.dragCoefficient=.75f;edited.settings.massPerArea=.3f;
-    edited.settings.convergenceFrequencyHz=960;
+    edited.settings.shearStiffness=.85f;
     RuntimeEntityPreviewChange preview;
     const auto componentGuid=world.GetComponentHeader(components.front())->stableGuid;
     preview.clothComponentEdits.push_back({nodes.front()->m_EntityGuid,componentGuid,Vans::VansWriteClothData(edited)});
@@ -1162,7 +1468,7 @@ void TestClothEditorPlayGpu(VansGraphics::VansVKDevice& device,const std::string
         "Rejected Cloth batch partially changed its first component");
     Check(fixture.api.ApplyRuntimeEntityPreviewChange(preview),"Cloth response Apply failed");
     Check(storage->Get(components.front())->instance==instances.front() && nodes.front()->m_ClothRenderBinding==bindings.front() &&
-        storage->Get(components.front())->config.settings.convergenceFrequencyHz==960,
+        storage->Get(components.front())->config.settings==edited.settings,
         "Response edit recreated Cloth simulation or GPU ownership");
     preview.clothComponentEdits.front().data=Vans::VansWriteClothData(original);
     Check(fixture.api.ApplyRuntimeEntityPreviewChange(preview),"Cloth response restoration failed");
@@ -1423,4 +1729,336 @@ void TestClothEditorPlayGpu(VansGraphics::VansVKDevice& device,const std::string
     }
     std::cout<<"CLOTH_EDITOR_PLAY_PASS mode="<<(play?"PlayDomain":"Editor")<<" displacement="<<maximumDisplacement
         <<" stretch="<<maximumStretch<<" correction="<<maximumCorrection<<'\n';
+}
+
+// 使用与正式 Play 相同的场景、动画、PhysX 和提交路径。计时不包括验收回读。
+void TestClothWorkloadGpu(VansGraphics::VansVKDevice& device,const std::string& projectRoot,
+    const std::string& scenePath,const std::string& artifactDirectory,const std::string& optionsPath)
+{
+    using namespace VansGraphics;
+    using VansTests::Check;
+    using Clock=std::chrono::steady_clock;
+    using Json=nlohmann::json;
+    const auto output=std::filesystem::path(artifactDirectory);
+    Check(!std::filesystem::exists(output),"Workload output already exists");
+    std::filesystem::create_directories(output);
+    Json options;std::ifstream(optionsPath)>>options;
+    const unsigned actors=options.at("actors"),hanging=options.at("hanging"),frames=options.at("frames");
+    Check((actors==1 && !hanging) || (actors==8 && !hanging) || (actors==4 && hanging==45) ||
+        (!actors && hanging==100),"Unknown Cloth workload");
+    Check(frames==(actors?600u:240u),"Incorrect Cloth workload length");
+    const bool brake=options.value("brakeBeforeTurn",false);
+    const bool captureContact=options.value("recordActorContacts",false);
+    Check(!captureContact || actors>0,"Contact recording requires an actor");
+    // 额外单人动作回放与冻结计时脚本分开，是否生效由实际播放片段和重置事件确认。
+    const bool actions=options.value("exerciseActions",false);
+    Check(!actions || actors==1,"Additional poses require the solo workload");
+    unsigned crouchFrames=0,jumpFrames=0,teleported=0;
+    Json actionsPlayed=Json::array();
+    std::string lastAction;
+    VANS_INIT_MAIN_THREAD();VANS_SET_FRAME_PHASE(VansFramePhase::GameLogic);
+    ClothEditorFrameSource source;
+    auto owner=std::make_unique<VansTests::ScenePreviewFixture>(device,&source);
+    auto& fixture=*owner;source.scene=&fixture.scene;
+    fixture.Load(projectRoot,scenePath,false,Vans::EditorAPI::RuntimeSceneLoadMode::Runtime);
+    auto& world=*fixture.scene.GetRuntimeWorld();
+    auto* storage=world.FindStorage<Vans::VansRuntimeClothComponent>(Vans::VansRuntimeComponentType_Cloth);
+    Check(storage!=nullptr,"Missing Cloth runtime storage");
+    struct Actor
+    {
+        VansEngine::VansCharacterControllerNode* controller=nullptr;
+        VansAnimationNode* animator=nullptr;
+        glm::vec3 last{0};
+        float yaw=0,travel=0;
+        unsigned panels=0;
+    };
+    struct Item
+    {
+        VansRenderNode* node=nullptr;
+        const Vans::VansSceneClothConfig* config=nullptr;
+        float pin=0,stretch=1,render=1,initialStretch=1;
+        unsigned peakStretchFrame=0,peakDisplayFrame=0;
+        double gap=1e6,rawGap=1e6,rawAtWorst=1e6,packingError=0;
+        unsigned gapFrame=0,gapVertex=0,contacts=0,steps=0;
+        bool edges=true;
+        std::vector<std::pair<size_t,size_t>> capsules;
+        std::ofstream trace;
+        unsigned recorded=0;
+    };
+    std::map<std::string,Actor> drivers;
+    std::map<std::string,Item> items;
+    std::unordered_map<std::string,VansClothRenderBinding*> bindings;
+    std::vector<std::string> names;
+    for(auto* node:fixture.scene.GetOpaqueRenderNodes()) if(node && node->m_ClothRenderBinding)
+    {
+        const auto& id=node->m_EntityGuid;
+        const auto handle=world.FindComponentOwnedBy(world.Entities().FindByGuid(id),Vans::VansRuntimeComponentType_Cloth);
+        auto* component=storage->Get(handle);Check(component!=nullptr,"Unbound Cloth workload instance");
+        const auto& cfg=component->config;
+        Check(items.emplace(id,Item{}).second,"Duplicate Cloth workload owner");
+        auto& item=items.at(id);item.node=node;item.config=&cfg;
+        bindings.emplace(id,node->m_ClothRenderBinding);names.push_back(node->m_NodeName);
+        Check(cfg.settings.selfCollisionDistance>0,"Missing self-collision in Cloth workload");
+        if(!cfg.animationSource)continue;
+        Check(cfg.pins.size()==21 && cfg.spheres.size()==3 && cfg.capsules.size()==1,"Invalid actor attachments");
+        const auto& actorId=cfg.animationSource->entityGuid;
+        auto& driver=drivers[actorId];++driver.panels;
+        auto* actor=fixture.scene.FindObjectByGuid(actorId);
+        auto* cct=actor?actor->GetComponent<VansScriptCharacterControllerComponent>():nullptr;
+        auto* anim=actor?actor->GetComponent<VansScriptAnimationComponent>():nullptr;
+        Check(cct && cct->m_ControllerNode && anim && anim->m_AnimNode,"Missing character driver");
+        driver.controller=cct->m_ControllerNode;driver.animator=anim->m_AnimNode;
+        const auto& pose=Vans::VansTransformStore::Read(driver.controller->GetTransformID());
+        driver.last=pose.m_Position;driver.yaw=pose.m_Rotation.y;
+        for(const auto& capsule:cfg.capsules)
+        {
+            auto index=[&](const auto& key){
+                auto it=std::find_if(cfg.spheres.begin(),cfg.spheres.end(),[&](auto& s){return s.id==key;});
+                Check(it!=cfg.spheres.end(),"Invalid capsule references");return size_t(it-cfg.spheres.begin());};
+            item.capsules.emplace_back(index(capsule.sphereA),index(capsule.sphereB));
+        }
+    }
+    Check(items.size()==2*actors+hanging && drivers.size()==actors,"Wrong Cloth workload cardinality");
+    for(const auto& row:drivers)Check(row.second.panels==2,"Expected independent pairs of actor panels");
+    auto view=fixture.camera.CaptureView();fixture.camera.DetachTransformPreservingPose();
+    view.pose.rotationDegrees={0,-90,0};view.lens.nearClip=.1f;view.lens.fieldOfView=55;
+    auto wind=fixture.api.GetWindWeatherSettings();
+    wind.directionX=0;wind.directionZ=-1;wind.speedMetersPerSecond=4;
+    auto accepted=std::make_shared<AcceptedClothFrames>();
+    VansTests::ClothReferenceCache reference;
+    Json times=Json::array(),samples=Json::array();
+    const auto ms=[](auto t0,auto t1){return std::chrono::duration<double,std::milli>(t1-t0).count();};
+    constexpr double dt=1.0/60;
+    for(unsigned frame=0;frame<frames;++frame)
+    {
+        VANS_SET_FRAME_PHASE(VansFramePhase::GameLogic);
+        if(frame==0 || frame==frames/2 || frame==frames-30)
+        {
+            if(frame==frames/2)wind.directionZ=1;
+            if(frame==frames-30)wind.speedMetersPerSecond=0;
+            Check(fixture.api.ApplyWindWeatherSettings(wind).accepted,"Workload wind change rejected");
+        }
+        const auto start=Clock::now();
+        if(actors)
+        {
+            fixture.scene.UpdatePhysicsTransforms();
+            unsigned ordinal=0;
+            for(auto& entry:drivers)
+            {
+                auto& driver=entry.second;
+                const double t=frame*dt-.065*ordinal++;
+                Vans::VansCharacterMotionIntent intent;intent.valid=true;intent.hasFacing=true;
+                intent.desiredSpeed=t<1 || t>8.5?0:t<3?2.f:6.f;
+                if(brake && t>5.25 && t<6.5)intent.desiredSpeed=0;
+                intent.moveInputLocal=t<6?glm::vec2(0,1):glm::vec2(1,0);
+                const float turn=brake?std::clamp(float((t-5.5)*1.25),0.f,1.f):float(t>=6);
+                intent.movementReferenceYaw=driver.yaw;intent.desiredFacingYaw=driver.yaw+90*turn;
+                const bool crouch=actions && frame>=24 && frame<142;
+                if(actions)
+                {
+                    intent.jumpRequested=frame==265;
+                    if(frame==548)
+                        driver.controller->SetPosition(driver.controller->GetPosition()+glm::vec3(2.5f,0,0));
+                }
+                driver.controller->SetMotionIntent(intent);
+                auto* graph=driver.animator->GetController();Check(graph!=nullptr,"No animation graph");
+                graph->SetFloat("Speed",intent.desiredSpeed/7);graph->SetFloat("Direction",t<6?0:-1.5707963f);
+                if(actions)
+                {
+                    graph->SetFloat("IsCrouching",crouch?1.f:0.f);
+                    graph->SetFloat("IsAirborne",frame>=265 && frame<325 && !driver.controller->IsGrounded()?1.f:0.f);
+                }
+                graph->SetInt("MoveState",crouch?4:intent.desiredSpeed==0?0:intent.desiredSpeed>3?2:1);
+            }
+            fixture.scene.PrepareCharacterLocomotion(float(dt));fixture.scene.UpdateCharControllerTransforms();
+            auto& physics=VansEngine::VansPhysicsSystem::GetInstance();
+            {std::lock_guard<std::mutex> lock(physics.GetSimulationMutex());
+             auto* scene=VansEngine::VansPhysicsNativeAccess::Scene(physics);
+             scene->simulate(float(dt));scene->fetchResults(true);}
+            for(auto& pair:drivers)
+            {
+                auto& d=pair.second;
+                const auto pos=Vans::VansTransformStore::Read(d.controller->GetTransformID()).m_Position;
+                if(!actions || frame!=548)d.travel+=glm::distance(d.last,pos);
+                d.last=pos;
+            }
+        }
+        glm::vec3 lo(1.e8f),hi(-1.e8f);
+        for(const auto& pair:items)
+        {
+            const auto& bounds=pair.second.node->GetWorldBounds();
+            lo=glm::min(lo,bounds.aabb.min);hi=glm::max(hi,bounds.aabb.max);
+        }
+        // 瞬移提交前包围盒仍对应上一帧，镜头须同时覆盖两个位置。
+        if(actions && frame>=547 && frame<=550){lo.x-=2.5f;hi.x+=2.5f;}
+        view.pose.position=(lo+hi)*.5f+glm::vec3(0,0,glm::distance(lo,hi)*1.3f+1.f);
+        fixture.camera.ApplyView(view);
+        source.gameplayDelta=source.renderDelta=dt;
+        const auto before=Clock::now();
+        Check(fixture.renderer.BeginFrame(fixture.camera),"Cloth workload BeginFrame failed");
+        const auto prepared=Clock::now();
+        const auto snapshot=fixture.renderer.GetOpenFrameForDiagnostics()->Scene().cloth;
+        const auto submit=Clock::now();
+        auto ticket=fixture.renderer.SubmitFrame(std::make_unique<ClothEditorOverlay>(names,items.size()));
+        Check(bool(ticket) && fixture.renderer.WaitForIdle(),"Cloth workload submit failed");
+        const auto finish=Clock::now();
+        const auto outcome=fixture.renderer.GetFrameOutcome(ticket.frameId);
+        Check(outcome && outcome->status==VansRenderFrameStatus::PresentQueued,"Workload frame dropped");
+        times.push_back({{"frame",frame},{"beginMs",ms(before,prepared)},{"submitWaitMs",ms(submit,finish)},
+            {"frameMs",ms(start,finish)}});
+        const auto evaluated=reference.Evaluate(snapshot);
+        Check(evaluated.size()==items.size(),"Workload output count changed");
+        if(actions)
+        {
+            auto* node=drivers.begin()->second.animator;
+            auto* sourceGraph=node->GetRetargetSourceController();
+            const auto* data=(sourceGraph?sourceGraph:node->GetController())->GetMotionMatchingDebugData();
+            Check(data!=nullptr,"Missing actual pose diagnostics");
+            const auto& clip=data->activeClip;
+            if(frame>=24 && frame<180 && clip.find("Crouch")!=std::string::npos)++crouchFrames;
+            if(frame>=265 && frame<340 && clip.find("Jump")!=std::string::npos)++jumpFrames;
+            if(clip!=lastAction)
+            {
+                actionsPlayed.push_back({{"frame",frame},{"clip",clip}});
+                lastAction=clip;
+            }
+            if(frame>=548 && frame<=549)
+                for(const auto& f:evaluated)
+                    if(fixture.scene.GetClothStatus(f.entityGuid).simulation.resetReason==
+                        VansEngine::VansClothResetReason::Teleported)++teleported;
+        }
+        Check(fixture.renderer.ExecuteRenderThreadTransaction(std::make_unique<VerifyClothUploads>(bindings,accepted)),
+            "Cloth workload current/history readback mismatch");
+        if(frame==0 || frame==frames/2 || frame==frames-1)
+            Check(fixture.renderer.ExecuteRenderThreadTransaction(std::make_unique<VansTests::CaptureEditorFrame>(
+                output/("view_"+std::to_string(frame)+".ppm"))),"Workload frame capture failed");
+        for(const auto& f:evaluated)
+        {
+            auto& item=items.at(f.entityGuid);const auto& cfg=*item.config;
+            const auto status=fixture.api.GetClothStatus(f.entityGuid);
+            Check(status.configured && status.simulating && status.diagnostic.empty(),
+                "Workload stopped "+item.node->m_NodeName+" frame "+std::to_string(frame)+" "+status.diagnostic);
+            item.steps+=status.steps;const float stretch=MeasuredStretch(status.maximumStretchRatio);
+            if(frame==0)item.initialStretch=stretch;
+            if(stretch>item.stretch){item.stretch=stretch;item.peakStretchFrame=frame;}
+            const auto& raw=item.node->m_Mesh->GetMeshRawPositionData();
+            const auto& triangles=item.node->m_Mesh->GetMeshTriangleIndex();
+            const auto& positions=f.geometry->currentWorldPositions;
+            const auto rest=[&](size_t v){return glm::vec3(raw[8*v],raw[8*v+1],raw[8*v+2]);};
+            for(const auto& pin:cfg.pins)item.pin=std::max(item.pin,glm::distance(
+                glm::vec3(f.model*glm::vec4(rest(pin.vertex),1)),glm::vec3(positions[pin.vertex])));
+            for(size_t t=0;t<triangles.size();t+=3)for(unsigned k=0;k<3;++k)
+            {
+                const auto a=triangles[t+k],b=triangles[t+(k+1)%3];
+                const float l=glm::length(glm::vec3(f.model*glm::vec4(rest(a)-rest(b),0)));
+                if(l<=1.e-7f)continue;
+                const float d=glm::distance(glm::vec3(positions[a]),glm::vec3(positions[b]));
+                if(d/l>item.render){item.render=d/l;item.peakDisplayFrame=frame;}
+                item.edges=item.edges && VansTests::ClothRenderEdgeWithinVisualLimits(d,l);
+            }
+            std::vector<glm::vec4> spheres;
+            for(const auto& proxy:cfg.spheres)
+            {
+                auto* obj=fixture.scene.FindObjectByGuid(proxy.entityGuid);Check(obj!=nullptr,"Missing actor proxy");
+                const auto m=Vans::VansTransformStore::Read(obj->m_TransformID).GetModelMatrix();
+                spheres.emplace_back(glm::vec3(m[3]),proxy.radius*std::max({glm::length(glm::vec3(m[0])),
+                    glm::length(glm::vec3(m[1])),glm::length(glm::vec3(m[2]))}));
+            }
+            // 计时结束后对照同一顶点的物理展示副本与渲染打包结果，避免把量化偏差当作解算穿入。
+            VansClothSurfaceSnapshot surface;
+            if(!spheres.empty())
+            {
+                std::string why;
+                Check(fixture.scene.CaptureClothSurface(f.entityGuid,surface,why),why);
+                Check(surface.worldPositions.size()==positions.size() && surface.collisionSpheres.size()==spheres.size(),
+                    "Raw surface unavailable during gap measurement");
+                // 仅为离线独立检查保存未量化位置、显示位置与实际骨骼代理，不进入计时回放。
+                if(captureContact)
+                {
+                    Check(item.recorded==frame,"Out of order Cloth contact recording");
+                    if(frame==0)
+                    {
+                        const auto prefix="contact-"+std::to_string(std::distance(items.begin(),items.find(f.entityGuid)));
+                        item.trace.open(output/(prefix+".f32"),std::ios::binary);
+                        Json meta={{"entity",f.entityGuid},{"name",item.node->m_NodeName},
+                            {"frames",frames},{"vertices",positions.size()},{"indices",triangles},
+                            {"spheres",spheres.size()},{"capsules",item.capsules},{"thickness",cfg.settings.thickness}};
+                        std::ofstream file(output/(prefix+".json"));
+                        Check(bool(file<<meta.dump()<<'\n'),"Cloth contact layout unavailable");
+                    }
+                    auto write=[&](float v){item.trace.write(reinterpret_cast<const char*>(&v),sizeof(v));};
+                    for(const auto& s:spheres){write(s.x);write(s.y);write(s.z);write(s.w);}
+                    for(const auto& v:surface.worldPositions){write(v.x);write(v.y);write(v.z);}
+                    for(const auto& v:positions){write(v.x);write(v.y);write(v.z);}
+                    ++item.recorded;
+                }
+                for(size_t i=0;i<spheres.size();++i)
+                    Check(glm::distance(surface.collisionSpheres[i],spheres[i])<1.e-5f,"Inconsistent collision sample");
+            }
+            const auto clearance=[&](const glm::vec3& p){
+                double gap=1e6;
+                for(const auto& s:spheres)gap=std::min(gap,glm::distance(glm::dvec3(p),glm::dvec3(s))-s.w);
+                for(const auto& cap:item.capsules)gap=std::min(gap,CapsuleGap(p,spheres[cap.first],spheres[cap.second]));
+                return gap-cfg.settings.thickness;
+            };
+            for(size_t vertex=0;vertex<positions.size();++vertex)
+            {
+                const auto p=glm::vec3(positions[vertex]);
+                Check(std::isfinite(p.x)&&std::isfinite(p.y)&&std::isfinite(p.z),"Nonfinite workload result");
+                if(spheres.empty())continue;
+                const double gap=clearance(p),rawGap=clearance(surface.worldPositions[vertex]);
+                const auto rounding=glm::distance(p,surface.worldPositions[vertex]);
+                Check(std::isfinite(rawGap) && std::abs(rawGap-gap)<=rounding+1.e-6,"Invalid contact separation");
+                item.rawGap=std::min(item.rawGap,rawGap);item.contacts+=gap<.005;
+                if(gap<item.gap)
+                {
+                    item.gap=gap;item.rawAtWorst=rawGap;item.gapFrame=frame;
+                    item.gapVertex=unsigned(vertex);item.packingError=rounding;
+                }
+            }
+            if(frame%10==0)samples.push_back({{"frame",frame},{"id",f.entityGuid},{"stretch",stretch},
+                {"root",{f.model[3].x,f.model[3].y,f.model[3].z}},{"minGapSoFar",item.gap}});
+        }
+        if(frame%60==0)std::cout<<"[ClothWorkload] "<<frame<<"/"<<frames<<std::endl;
+    }
+    Json result={{"options",options},{"times",std::move(times)},{"samples",std::move(samples)}};
+    bool ok=true;
+    for(const auto& entry:drivers)
+    {
+        result["travel"][entry.first]=entry.second.travel;
+        ok=ok && entry.second.travel>10;
+    }
+    for(auto& entry:items)
+    {
+        auto& i=entry.second;
+        const bool actor=i.config->animationSource.has_value();
+        if(captureContact && actor)
+            Check(i.recorded==frames && i.trace.flush().good(),"Incomplete Cloth contact recording");
+        const bool good=i.steps>0 && i.pin<.001f && i.stretch<1.25f && i.edges &&
+            (!actor || (i.initialStretch<1.03f && i.render<1.25f && i.gap>=-.001));
+        result["surfaces"].push_back({{"entity",i.node->m_NodeName},{"steps",i.steps},{"pin",i.pin},{"stretch",i.stretch},
+            {"peakStretchFrame",i.peakStretchFrame},{"peakDisplayFrame",i.peakDisplayFrame},
+            {"display",i.render},{"initial",i.initialStretch},{"gap",i.gap},{"near",i.contacts},{"accepted",good}});
+        if(!i.config->spheres.empty())
+            result["surfaces"].back()["gapAudit"]={{"frame",i.gapFrame},{"vertex",i.gapVertex},
+                {"rawAtWorst",i.rawAtWorst},{"packingError",i.packingError},{"rawMinimum",i.rawGap}};
+        ok=ok && good;
+    }
+    for(const auto& driver:drivers)
+    {
+        unsigned count=0;
+        for(const auto& entry:items)if(entry.second.config->animationSource &&
+            entry.second.config->animationSource->entityGuid==driver.first)count+=entry.second.contacts;
+        ok=ok && count>0;
+    }
+    if(actions)
+    {
+        result["actions"]={{"crouchFrames",crouchFrames},{"jumpFrames",jumpFrames},
+            {"teleportedPanels",teleported},{"clips",actionsPlayed}};
+        ok=ok && crouchFrames>0 && jumpFrames>0 && teleported==2;
+    }
+    result["accepted"]=ok;
+    std::ofstream(output/"workload.json")<<result.dump(2)<<'\n';
+    Check(ok,"Cloth workload quality or animation travel failed");
+    std::cout<<"CLOTH_WORKLOAD_PASS actors="<<actors<<" cloth="<<items.size()<<" frames="<<frames<<std::endl;
 }

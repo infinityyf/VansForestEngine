@@ -27,11 +27,10 @@ public:
         VkDevice& device,
         const Vans::VansPcgRecipeAsset& vegetationConfig,
         const Vans::VansAssetObjectRepository& repository, std::string& error);
-    static bool BuildWaterNode(
+    static bool BuildWaterSystem(
         VansScene& scene,
         VansVKDevice& device,
         const Vans::VansSceneWaterNodeConfig& waterConfig,
-        std::shared_ptr<const Vans::VansTerrainAsset> effectiveTerrain,
         std::string& error);
 };
 }

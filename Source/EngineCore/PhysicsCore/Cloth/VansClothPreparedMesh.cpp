@@ -1,4 +1,5 @@
 #include "VansClothPreparedMesh.h"
+#include "VansClothSurfaceFrame.h"
 #include "../../Util/VansFileFingerprint.h"
 
 #include <algorithm>
@@ -13,14 +14,7 @@ namespace VansEngine
 {
 namespace
 {
-glm::mat3 SurfaceFrame(glm::vec3 normal,glm::vec3 tangent,const glm::mat3& fallback)
-{
-    if(glm::dot(normal,normal)<1.e-14f)normal=fallback[2];
-    normal=glm::normalize(normal);tangent-=normal*glm::dot(tangent,normal);
-    if(glm::dot(tangent,tangent)<1.e-14f)tangent=fallback[0]-normal*glm::dot(fallback[0],normal);
-    if(glm::dot(tangent,tangent)<1.e-14f)tangent=glm::cross(normal,std::abs(normal.y)<.9f?glm::vec3(0,1,0):glm::vec3(1,0,0));
-    tangent=glm::normalize(tangent);return {tangent,glm::cross(normal,tangent),normal};
-}
+using Cloth::SurfaceFrame;
 
 bool SourceValid(const VansClothMeshInput& s, std::string& error)
 {
@@ -173,7 +167,7 @@ bool VansPrepareClothMesh(const VansClothMeshInput& source, const std::string& e
         if (a==b || b==c || a==c || area<=1.0e-12)
         {
             if(simulationMesh){error="Cloth baked simulation triangle is degenerate";return false;}
-            ++next.removedTriangles;continue;
+            continue;
         }
         if (!std::isfinite(area)) { error="Cloth scaled triangle area is not finite"; return false; }
         for(const float edge:{glm::distance(pa,pb),glm::distance(pb,pc),glm::distance(pc,pa)})
@@ -183,11 +177,9 @@ bool VansPrepareClothMesh(const VansClothMeshInput& source, const std::string& e
         }
         for (auto vertex:{a,b,c}) mass[vertex]+=area*settings.massPerArea/3.0;
         next.particleTriangles.insert(next.particleTriangles.end(),{a,b,c});
-        next.virtualParticles.push_back({a,b,c,0});
-        const std::array<std::pair<std::uint32_t,std::uint32_t>,3> edges{{{a,b},{b,c},{c,a}}};
-        for (std::size_t edge=0;edge<edges.size();++edge)
-            if (sampledEdges.emplace(std::min(edges[edge].first,edges[edge].second),std::max(edges[edge].first,edges[edge].second)).second)
-                next.virtualParticles.push_back({a,b,c,std::uint32_t(edge+1)});
+        sampledEdges.insert(std::minmax(a,b));
+        sampledEdges.insert(std::minmax(b,c));
+        sampledEdges.insert(std::minmax(c,a));
     }
     if (next.particleTriangles.empty()) { error="Cloth mesh has no valid simulation triangles"; return false; }
     next.surfaceEmbeddings.resize(source.vertexCount);
@@ -252,9 +244,11 @@ bool VansPrepareClothMesh(const VansClothMeshInput& source, const std::string& e
             next.aerodynamicAreaScale.push_back(float(ratio));
         }
     }
+    next.particleArea.reserve(mass.size());
     for (std::size_t particle=0;particle<mass.size();++particle)
     {
         const double inverse=1.0/mass[particle];
+        next.particleArea.push_back(float(mass[particle]/settings.massPerArea));
         if (!std::isfinite(inverse) || inverse>(std::numeric_limits<float>::max)() || inverse<(std::numeric_limits<float>::min)())
         { error="Cloth particle has zero area or invalid mass"; return false; }
         next.cookParticles[particle].w=next.initialWorldParticles[particle].w=float(inverse);
@@ -326,9 +320,8 @@ void VansClothSurfacePositions(const VansClothPreparedMesh& mesh,
         {
             const auto t=mesh.surfaceFrameTriangles[p];
             const auto a=particles[mesh.particleTriangles[t]],b=particles[mesh.particleTriangles[t+1]],c=particles[mesh.particleTriangles[t+2]];
-            const auto fallback=SurfaceFrame(glm::cross(b-a,c-a),b-a,rootRotation*mesh.restSurfaceFrames[p]);
-            const auto current=SurfaceFrame(scratch.normals[p],particles[mesh.surfaceFrameNeighbors[p]]-particles[p],fallback);
-            scratch.rotations[p]=current*glm::transpose(mesh.restSurfaceFrames[p]);
+            scratch.rotations[p]=Cloth::VansClothSurfaceRotation(scratch.normals[p],
+                particles[mesh.surfaceFrameNeighbors[p]]-particles[p],b-a,c-a,rootRotation,mesh.restSurfaceFrames[p]);
         }
     }
     for(std::size_t vertex=0;vertex<positions.size();++vertex)

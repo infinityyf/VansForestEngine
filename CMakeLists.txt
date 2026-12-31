@@ -11,11 +11,28 @@ option(
 list(APPEND CMAKE_MODULE_PATH "${CMAKE_CURRENT_SOURCE_DIR}/cmake")
 
 option(FOREST_SHIPPING "Restrict player automation in Release builds" OFF)
+option(FOREST_CLOTH_ENABLE_SIMD "Compile optional CPU cloth vector kernels" ON)
+set_property(SOURCE Source/EngineCore/PhysicsCore/Cloth/VansClothCollision.cpp APPEND
+    PROPERTY COMPILE_DEFINITIONS "FOREST_CLOTH_ENABLE_SIMD=$<BOOL:${FOREST_CLOTH_ENABLE_SIMD}>")
 include(ForestBuildOptions)
 include(ForestThirdParty)
 include(ForestSourceGroups)
 
 forest_collect_engine_sources()
+# Keep CPU detection in the baseline translation unit. The vector kernel must
+# never enable an extended ISA on the rest of the runtime or on Scalar builds.
+set(forest_cloth_batch "${CMAKE_CURRENT_SOURCE_DIR}/Source/EngineCore/PhysicsCore/Cloth/VansClothContactAvx2.cpp")
+if(FOREST_CLOTH_ENABLE_SIMD AND CMAKE_CXX_COMPILER_ID STREQUAL "MSVC" AND
+   MSVC_VERSION GREATER_EQUAL 1940 AND CMAKE_CXX_COMPILER_ARCHITECTURE_ID STREQUAL "x64")
+    set_property(SOURCE Source/EngineCore/PhysicsCore/Cloth/VansClothCollision.cpp
+        Source/EngineCore/PhysicsCore/Cloth/VansClothMaterial.cpp
+        Source/EngineCore/PhysicsCore/Cloth/VansClothWorld.cpp
+        Source/Tests/ClothKernelContractTests.cpp APPEND PROPERTY COMPILE_DEFINITIONS FOREST_CLOTH_AVX2=1)
+    set_property(SOURCE "${forest_cloth_batch}" APPEND PROPERTY COMPILE_OPTIONS /arch:AVX2 /fp:precise)
+else()
+    list(REMOVE_ITEM FOREST_RUNTIME_CORE_SOURCES "${forest_cloth_batch}")
+endif()
+unset(forest_cloth_batch)
 add_subdirectory(Source/EngineCore/IOCore)
 include(ForestRuntimeDependencies)
 include(ForestPcgSplineCompiler)
@@ -38,12 +55,12 @@ set_property(SOURCE External/RTXDI/Source/ReGIR.cpp External/RTXDI/Source/RISBuf
 forest_apply_common_settings(ForestRuntimeCommon)
 forest_apply_source_groups(ForestRuntimeCommon)
 if(MSVC)
-    target_link_options(ForestRuntimeCommon INTERFACE "$<$<NOT:$<CONFIG:Debug>>:/DELAYLOAD:amd_fidelityfx_vk.dll>")
     target_link_libraries(ForestRuntimeCommon INTERFACE delayimp "${FOREST_EXTERNAL_DIR}/NRD/Lib/NRD.lib"
         "${FOREST_EXTERNAL_DIR}/NRC/Lib/x64/NRC_Vulkan.lib")
 endif()
 
 target_link_libraries(ForestRuntimeCommon
+    PRIVATE ForestZstd
     PUBLIC
         Forest::IOCore
         ForestUICore
@@ -219,7 +236,8 @@ if(MSVC)
     target_compile_options(ForestContractTests PRIVATE /bigobj)
     # Authoring tools pull renderer objects into the link before dead-code elimination.
     foreach(target ForestEditor ForestRuntime ForestRuntimeCompact ForestContractTests ForestAssetTool ForestPackageTool)
-        target_link_options(${target} PRIVATE /DELAYLOAD:NRD.dll /DELAYLOAD:NRC_Vulkan.dll)
+        target_link_options(${target} PRIVATE /DELAYLOAD:NRD.dll /DELAYLOAD:NRC_Vulkan.dll
+            "$<$<NOT:$<CONFIG:Debug>>:/DELAYLOAD:amd_fidelityfx_vk.dll>")
     endforeach()
 endif()
 add_dependencies(ForestContractTests ForestRuntimeFiles ForestEngineBuiltInAssets)

@@ -1,3 +1,4 @@
+#include "../AssetCore/Storage/VansShaderAuthoringAssetStorage.h"
 #include "../NavigationCore/Storage/VansNavigationSettingsStorage.h"
 #include "VansGamePackageBuilder.h"
 #include "VansAudioCooker.h"
@@ -22,7 +23,7 @@
 #include "../ProjectSystem/VansProjectConfigValidator.h"
 #include "../ProjectSystem/Storage/VansProjectConfigStorage.h"
 #include "../AssetCore/Storage/VansJsonFileStorage.h"
-#include "../AssetCore/VansMaterialAuthoringAsset.h"
+#include "../AssetCore/VansSurfaceTemplate.h"
 #include "../ProjectSystem/Storage/VansProjectSettingsStorage.h"
 #include "../AssetCore/Storage/VansFileStorage.h"
 #include "../RuntimeUI/Format/VansUIAsset.h"
@@ -186,8 +187,12 @@ namespace
 				files.emplace_back(stage.second);
 
 			Vans::VansShaderArtifactSelection selection;
+            std::vector<std::string> defines;
+            if (shader.definition && !shader.definition->inactiveFields.empty())
+                defines.emplace_back(Vans::OrdinaryLightingTarget);
 			if (!VansGraphics::PrepareShaderProgramForCook(shader.name, shader.relativePath, files,
-				includeRoot, authoringArtifactRoot, selection, error))
+				includeRoot, authoringArtifactRoot, selection, error, nullptr, defines, shader.definitionPath,
+                shader.kind == Vans::VansShaderProgramKind::Compute && files.empty()))
 				return false;
 
 			programs.push_back(std::move(selection));
@@ -437,24 +442,32 @@ namespace
 		// Filter only the package copy, before dependency discovery and cooking. Never edit the authoring scene.
 		const auto& features = renderSettings.startupResources.features;
 		const auto& lighting = renderSettings.startupResources.lightingFeatures;
-		// Specialize only the private cook repository. The dependency walk and the
-		// frozen material must agree, including textures omitted by the PBR variant.
-		std::unordered_map<std::string, std::string> pbrMaterials;
-		if (!lighting.skin || !lighting.cloth || !lighting.subsurface)
-			for (const auto& entry : database.All())
-			{
-				if (entry.type != Vans::VansAssetType::Material) continue;
-				using Material = Vans::VansMaterialAuthoringAsset;
-				const auto asset = objectRepository.ResolveLatest<Material>(entry.guid);
-				if (!asset || !((!lighting.skin && asset->materialType == "skin") ||
-					(!lighting.cloth && asset->materialType == "cloth") ||
-					(!lighting.subsurface && asset->materialType == "subsurface"))) continue;
-				auto variant = std::make_shared<Material>(Vans::MakeOpaquePbrVariant(*asset));
-				auto& bytes = pbrMaterials[entry.guid.ToString()];
-				bytes = Vans::EncodeSerializedValueJson<nlohmann::ordered_json>(Vans::WriteMaterialAuthoringAssetRoot(*variant)).dump();
-				if (!objectRepository.Publish<Material>(entry.guid, entry.type, Vans::ComputeMemoryFnv1a64(bytes.data(), bytes.size()),
-					variant, {}, error).IsValid()) return false;
-			}
+        // 依赖收集和 Cook 使用同一个目标布局，保留原作者资产及其 GUID。
+        if (!lighting.skin || !lighting.cloth || !lighting.subsurface)
+        {
+            for (const auto& record : collectAssets())
+            {
+                if (record.type != Vans::VansAssetType::Shader) continue;
+                const auto source = objectRepository.ResolveLatest<Vans::VansShaderAuthoringAsset>(record.guid);
+                if (!source || !((source->surface == "Skin" && !lighting.skin) ||
+                    (source->surface == "Cloth" && !lighting.cloth) ||
+                    (source->surface == "Subsurface" && !lighting.subsurface))) continue;
+                auto target = std::make_shared<Vans::VansShaderAuthoringAsset>(*source);
+                std::string reason;
+                // 不可降档的定义由用途检查在真正被引用时诊断。
+                if (!Vans::CompileOrdinaryLighting(*target, reason)) continue;
+                std::string omitted;
+                for (const auto& field : target->inactiveFields) omitted += " " + field.key;
+                VANS_LOG("[PackageShaderCook] " << record.guid.ToString() << " " << source->surface <<
+                    " -> ordinary lighting; inactive:" << omitted);
+                const auto metadata = objectRepository.ResolveLatest<Vans::VansAssetMeta>(record.guid);
+                const auto targetHash = Vans::ContinueUint64LittleEndianFnv1a64(Vans::AssetObjectContentHash(record), 1);
+                if (!objectRepository.Publish<Vans::VansShaderAuthoringAsset>(record.guid, record.type,
+                        targetHash, target, {}, error).IsValid() ||
+                    !objectRepository.PublishView<Vans::VansAssetMeta>(record.guid, record.type,
+                        targetHash, metadata, error).IsValid()) return false;
+            }
+        }
 		if (!features.terrain || !features.vegetation || !features.pcg || !features.water || !lighting.rectLight || !lighting.localReflectionProbe)
 		{
 			nlohmann::ordered_json staged;
@@ -536,7 +549,10 @@ namespace
 			}
 			const auto context = Vans::VansSceneResourceLoadContext::ForEditor(projectRoot, engineRoot,
 				shaderRecords, database.ArtifactRoot(), builtInDatabase.ArtifactRoot());
-			if (!VansGraphics::PrepareSceneShaderPrograms(shaderRequests, context, cookedPlan.projectShaders, error))
+			VansGraphics::VansShaderTargetCapabilities target;
+            target.features = features;
+            target.lightingFeatures = lighting;
+            if (!VansGraphics::PrepareSceneShaderPrograms(shaderRequests, context, cookedPlan.projectShaders, error, &target))
 				return false;
 		}
 
@@ -598,6 +614,10 @@ namespace
 		indexedAssets.erase(std::remove_if(indexedAssets.begin(), indexedAssets.end(),
 			[&](const Vans::VansAssetRecord& record)
 			{
+                // 只发布依赖闭包中的程序和共享材质。脚本项目资产和动态绑定已在场景依赖收集中展开。
+                if (record.type == Vans::VansAssetType::Shader || record.type == Vans::VansAssetType::Material ||
+                    record.type == Vans::VansAssetType::SkinProfile)
+                    return dependencyResult.requiredAssets.count(record.guid.ToString()) == 0;
 				return Vans::VansGameplayAssetSchemaRegistry::IsGameplayAssetType(record.type) &&
 					packagedGameplayGuids.find(record.guid.ToString()) == packagedGameplayGuids.end();
 			}), indexedAssets.end());
@@ -712,14 +732,17 @@ namespace
 				});
 				continue;
 			}
-			if (auto it = pbrMaterials.find(sourceAsset.guid.ToString()); it != pbrMaterials.end())
-			{
-				record->authoringPath = record->artifactPath = Vans::VansDerivedArtifactLayout::PackagedSourceCache(
-					sourceAsset.guid, sourceAsset.sourcePath.filename(), false).path.generic_u8string();
-				record->artifactFormat = "source";
-				cookedPlan.generatedArtifacts.emplace(record->artifactPath, std::move(it->second));
-				continue;
-			}
+            if (type == Type::Shader)
+            {
+                const auto definition = objectRepository.ResolveLatest<Vans::VansShaderAuthoringAsset>(sourceAsset.guid);
+                if (!definition) { error = "Missing shader layout: " + sourceAsset.guid.ToString(); return false; }
+                record->artifactPath = Vans::VansDerivedArtifactLayout::PackagedSourceCache(
+                    sourceAsset.guid, "layout.fsl", false).path.generic_u8string();
+                record->artifactFormat = "shader-layout";
+                cookedPlan.generatedArtifacts.emplace(record->artifactPath,
+                    Vans::VansShaderAuthoringAssetStorage::EncodeLayout(*definition));
+                continue;
+            }
 			if (type == Type::UIXaml)
 			{
 				const auto asset = objectRepository.ResolveLatest<VansRuntime::VansUIXamlAsset>(sourceAsset.guid);
@@ -911,6 +934,8 @@ namespace
             if (!registerMedia(audio, Vans::VansAssetType::Audio)) return false;
         for (const auto& video : cookedPlan.packagePlan.resourcePlan.videos)
             if (!registerMedia(video, Vans::VansAssetType::Video)) return false;
+        for (const auto& volume : cookedPlan.packagePlan.resourcePlan.sparseVolumes)
+            if (!registerMedia(volume, Vans::VansAssetType::SparseVolume)) return false;
 
         // Project shader descriptors are indexed memory assets. The renderer selects
         // compiled stages by program ID and never needs a copy of a GLSL directory.

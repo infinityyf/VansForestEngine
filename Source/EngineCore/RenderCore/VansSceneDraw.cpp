@@ -1,3 +1,4 @@
+#include "VansRenderDiagnostics.h"
 #include "VansScene.h"
 #include "PathTracingCore/VansPathPrimary.h"
 #include "Decal/VansTerrainRvtDecals.h"
@@ -138,6 +139,9 @@ void VansGraphics::VansScene::BuildCascadeShadowSubmission(int cascade,const Van
     const auto& selected=cascade>=0 && cascade<static_cast<int>(plan.cascades.size())
         ?plan.cascades[cascade]:device.GetShadowCasterStore().CascadeSources();
     m_CascadeShadowStates.Build(selected,dynamicOnly,cascade,submission,device.GetFrameResourceSlot());
+    const auto& lights = device.GetCurrentRenderSceneSnapshot().light.directionalLights;
+    if (!lights.empty() && cascade >= 0 && cascade < LIGHT_CASCADE_COUNT)
+        AppendFrameShadows(lights.front().m_ShadowMatrix[cascade], false, cascade, submission);
     if(!submission.Upload(device.GetDrawInstanceArena()))throw std::runtime_error("Published cascade shadow instance upload failed");
 }
 
@@ -216,6 +220,7 @@ void VansGraphics::VansScene::DrawPunctualShadowJob(
 
     auto& submission=m_ShadowDrawSubmissionScratch;
     m_PunctualShadowStates.Build(selectedNodes,false,shaderViewIndex,submission,vkDevice->GetFrameResourceSlot());
+    if (job.shadowCasterMask) AppendFrameShadows(job.worldToShadow, true, shaderViewIndex, submission);
     if(!submission.Upload(vkDevice->GetDrawInstanceArena()))throw std::runtime_error("Published punctual shadow instance upload failed");
     {
         VANS_PROFILE_SCOPE("Shadow::RecordBatches",Vans::ProfileCategory::CommandRecord);
@@ -293,7 +298,7 @@ bool VansGraphics::VansScene::BuildOpaqueDrawSubmission(
     }
 
     const auto& snapshot=vkDevice->GetCurrentRenderSceneSnapshot();
-    submission.packets.reserve(snapshot.opaqueDraws.size());
+    submission.packets.reserve(snapshot.opaqueDraws.size() + m_PreparedFrameDraws.size());
     const glm::mat4 viewMatrix = vkDevice->GetCurrentRenderViewSnapshot().view;
     {
         VANS_PROFILE_SCOPE("GBuffer::BuildPublishedPackets",Vans::ProfileCategory::CommandRecord);
@@ -315,18 +320,45 @@ bool VansGraphics::VansScene::BuildOpaqueDrawSubmission(
                 return true;
             });
         }
+        if (!m_PreparedFrameDraws.empty())
+        {
+            const VansRenderClipFrustum frustum(vkDevice->GetCurrentRenderViewSnapshot().projection * viewMatrix);
+            for (size_t index = 0; index < m_PreparedFrameDraws.size(); ++index)
+            {
+                const auto& draw = snapshot.frameDraws.meshes[index];
+                if (!frustum.Intersects(draw.bounds)) continue;
+                packetWriter.Append([&](VansDrawPacket& packet) {
+                    packet = m_PreparedFrameDraws[index][0];
+                    packet.cameraDepth = -(viewMatrix * draw.transform[3]).z;
+                    return true;
+                });
+            }
+        }
     }
 
-    if(gpuVisibility)
+    if (gpuVisibility)
     {
-        // Keep exactly the original state/depth/source ordering, but freeze all
-        // enabled instances before applying retired GPU visibility. No arena alias.
         VansDrawSubmission::SortPackets(VansDrawSortPolicy::StateThenFrontToBack,submission);
         VansDrawSubmission::BuildBatches(submission);
-        return true;
     }
-    const bool finalized = FinalizeDrawSubmission(VansDrawSortPolicy::StateThenFrontToBack, submission);
-    return finalized;
+    else if (!FinalizeDrawSubmission(VansDrawSortPolicy::StateThenFrontToBack, submission)) return false;
+    if (!m_PreparedFrameDraws.empty() && ProfileDrawPackets())
+    {
+        unsigned batches = 0, visible = 0;
+        for (const auto& batch : submission.batches)
+        {
+            if (submission.packets[batch.packetIndex].mainCameraProxy.IsValid()) continue;
+            ++batches;
+            visible += batch.instanceCount;
+        }
+        const auto& stats = snapshot.frameDraws.stats;
+        VANS_LOG("[SubmitDraw] GBuffer accepted=" << stats.accepted << " rejected=" << stats.rejected
+            << " meshInstances=" << stats.instances << " culled=" << stats.instances - visible
+            << " groups=" << stats.draws << " batches=" << batches << " visible=" << visible
+            << " transformBytes=" << stats.instances * sizeof(ModelDataStruct)
+            << " instanceBytes=" << visible * sizeof(VansDrawInstanceDataGPU));
+    }
+    return true;
 }
 
 void VansGraphics::VansScene::DrawTerrainNode(bool shadowPass)
@@ -386,15 +418,6 @@ void VansGraphics::VansScene::DrawTransParentNodes()
     VansVKCommandBuffer& cmd = vkDevice->GetCommandBuffer();
     GlobalStateData globalStateData = vkDevice->GetGlobalRenderStateData();
     const glm::mat4 viewMatrix = vkDevice->GetCurrentRenderViewSnapshot().view;
-    const bool glassOverflow = vkDevice->GetCurrentRenderSceneSnapshot().features.usesUnifiedTransparency;
-    const auto* glassProgram = glassOverflow ? VansShaderManager::Get().FindGraphicsShader("TransmissionGlass") : nullptr;
-    const auto* captureProgram = glassOverflow ? VansShaderManager::Get().FindGraphicsShader("TransmissionGlassCapture") : nullptr;
-    const auto usesProgram = [](const VansGraphicsShader* shader, const VansGraphicsShader* reference)
-    {
-        return shader && reference && (shader == reference ||
-            (shader->GetShaderBinaryHash() != 0u && shader->GetShaderBinaryHash() == reference->GetShaderBinaryHash()));
-    };
-
     struct TransparentItem
     {
         VansRenderNode* node = nullptr;
@@ -406,16 +429,12 @@ void VansGraphics::VansScene::DrawTransParentNodes()
     for (auto* node : m_TransParentRenderNodes)
     {
         if (!IsRenderNodeEnabledForCurrentFrame(node) || !ShouldDrawMainCameraNode(node)) continue;
-        if (glassOverflow &&
-            (!node->m_Material || !usesProgram(node->m_Material->GetPassShader(VansPass::TRANSPARENCY_CAPTURE), captureProgram) ||
-             !usesProgram(node->m_Material->GetPassShader(VansPass::FORWARD_TRANSPARENT), glassProgram))) continue;
         const auto* transform = FindRenderNodeTransformForCurrentFrame(node);
         const glm::vec3 center = transform ? glm::vec3(transform->position) : glm::vec3(0);
         sorted.push_back({node,nullptr,-(viewMatrix*glm::vec4(center,1)).z});
     }
-    if (!glassOverflow)
-        for (const auto& particle : m_ParticleRenderSystem.DrawItems())
-            sorted.push_back({nullptr,&particle,-(viewMatrix*glm::vec4(particle.center,1)).z});
+    for (const auto& particle : m_ParticleRenderSystem.DrawItems())
+        sorted.push_back({nullptr,&particle,-(viewMatrix*glm::vec4(particle.center,1)).z});
     std::stable_sort(sorted.begin(),sorted.end(),[](const auto& a,const auto& b) { return a.depth > b.depth; });
 
     VansDrawSubmissionList submission;
@@ -441,7 +460,7 @@ void VansGraphics::VansScene::DrawTransParentNodes()
         VansDrawPacket packet;
         if (node->BuildPrimaryDrawPacket(
             vkDevice->GetLogicDevice(), globalStateData, VansPass::FORWARD_TRANSPARENT,
-            static_cast<int>(glassOverflow), 0, stableOrder++, 0.0f, packet))
+            0, 0, stableOrder++, 0.0f, packet))
         {
             submission.packets.push_back(std::move(packet));
         }
@@ -519,9 +538,7 @@ bool VansGraphics::VansScene::BuildTransparencyCaptureSubmission(GlobalStateData
             group = VansTransparencyFrozenFrame::Hair;
             // 查询使用原 Hair BSDF；直接画面的相机域均值仍由原 Lighting pass 生产。
             const auto* localPass = hair.usesGI ? VansPass::HAIR_QUERY_CAPTURE : VansPass::HAIR_QUERY_CAPTURE_SKY;
-            const auto* expectedShader = hair.usesGI ? "HairQueryCapture" : "HairQueryCaptureSky";
-            const auto* shader = node->m_Material->GetPassShader(localPass);
-            if (hair && shader && shader->m_AssetName == expectedShader)
+            if (hair && node->m_Material->HasPass(localPass))
             {
                 capturePass = localPass;
                 node->OverridePassDescriptorSet(1u, hair.layout, hair.set);
@@ -529,11 +546,8 @@ bool VansGraphics::VansScene::BuildTransparencyCaptureSubmission(GlobalStateData
             else if (preflight.RequiresRadianceQueries())
             { error = "Hair capture cannot provide local radiance for this frame"; return false; }
         }
-        else if (const auto* shader = node->m_Material->GetPassShader(capturePass))
-        {
-            if (shader->m_AssetName == "TransmissionGlassCapture" || shader->m_AssetName == "AssetsvilleGlassTwoSidedCapture")
-                group = VansTransparencyFrozenFrame::Glass;
-        }
+        else if (node->m_Material->m_Glass)
+            group = VansTransparencyFrozenFrame::Glass;
         VansDrawPacket packet;
         if (!node->BuildPrimaryDrawPacket(device->GetLogicDevice(), globalState,
             capturePass, tokenBits, group, stableOrder++, 0.0f, packet))
@@ -586,20 +600,6 @@ bool VansGraphics::VansScene::QueryTransparencyCaptureInput(std::uint32_t width,
     auto* device = dynamic_cast<VansVKDevice*>(m_GraphicsDevice);
     if (!device || !width || !height)
     { error = "Transparency coverage requires a valid current Vulkan view"; return false; }
-    // 以当前实际顶点程序证明位置语义；材质实例的名称与双面光栅状态不改变这份证明。
-    // 结果仅在本次不可变场景查询内复用，热更新后的下一次查询重新比较实际字节。
-    std::vector<std::pair<const VansShader*,bool>> positionContracts;
-    const auto hasBuiltinPosition = [&](const VansShader* shader)
-    {
-        for (const auto& entry : positionContracts)
-            if (entry.first == shader)
-                return entry.second;
-
-        const bool matches = VansShaderManager::Get().MatchesRegisteredVertexProgram(*shader,
-            { "SimpleColorCapture", "TransmissionGlassCapture", "HairCapture" });
-        positionContracts.emplace_back(shader, matches);
-        return matches;
-    };
     for (const auto* nodes : {&m_TransParentRenderNodes, &m_HairRenderNodes})
     for (auto* node : *nodes)
     {
@@ -608,23 +608,14 @@ bool VansGraphics::VansScene::QueryTransparencyCaptureInput(std::uint32_t width,
         if (!CaptureTriangleCount(*node, triangles, error)) return false;
         if (triangles && nodes==&m_HairRenderNodes && m_VolumetricCloudSystem && GetEnvironmentSettings().volumetricClouds.enabled)
         {
-            // 当前前缀适配器只证明内建相同几何/coverage/BSDF；自定义导出不得被静默替换。
-            struct RequiredHairPass { const char* pass; const char* shader; };
-            for (const auto& required : {
-                RequiredHairPass{VansPass::TRANSPARENCY_CAPTURE,"HairCapture"},
-                RequiredHairPass{VansPass::HAIR_VISIBILITY,"HairVisibility"},
-                RequiredHairPass{VansPass::HAIR_LIGHTING,"HairLighting"},
-                RequiredHairPass{VansPass::HAIR_LIGHTING_SKY,"HairLightingSky"},
-                RequiredHairPass{VansPass::HAIR_LIGHTING_MEDIA,"HairLightingMedia"},
-                RequiredHairPass{VansPass::HAIR_LIGHTING_MEDIA_SKY,"HairLightingMediaSky"}})
-            {
-                const auto* shader=node->m_Material->GetPassShader(required.pass);
-                if (!shader || shader->m_AssetName!=required.shader)
+            for (const auto* pass : {VansPass::TRANSPARENCY_CAPTURE, VansPass::HAIR_VISIBILITY,
+                VansPass::HAIR_LIGHTING, VansPass::HAIR_LIGHTING_SKY, VansPass::HAIR_LIGHTING_MEDIA,
+                VansPass::HAIR_LIGHTING_MEDIA_SKY})
+                if (!node->m_Material->HasPass(pass))
                 {
-                    error="Hair/Cloud prefix requires the validated builtin pass '"+std::string(required.pass)+"' on node '"+node->m_NodeName+"'";
+                    error = "Missing hair/cloud output " + std::string(pass) + " on " + node->m_NodeName;
                     return false;
                 }
-            }
         }
         if (std::uint64_t(primitiveCount) + triangles > UINT32_MAX)
         {
@@ -644,7 +635,8 @@ bool VansGraphics::VansScene::QueryTransparencyCaptureInput(std::uint32_t width,
         std::optional<VansRasterSkinningBounds> skinningBounds;
         const auto featureMask=node->BuildVertexFeatureMask();
         const bool builtinPositionContract = transform && mesh->HasLocalOBB() &&
-            hasBuiltinPosition(shader) &&
+            shader && node->m_Material->m_Config.definition &&
+            !node->m_Material->m_Config.definition->surface.empty() &&
             !shader->GetPipelineProgramDesc().graphicsState.depthClamp &&
             position != mesh->m_VertexInputAttributeDescriptions.end() &&
             (position->format == VK_FORMAT_R16G16B16_SFLOAT || position->format == VK_FORMAT_R32G32B32_SFLOAT);
@@ -679,8 +671,8 @@ bool VansGraphics::VansScene::QueryTransparencyCaptureInput(std::uint32_t width,
             }
             else projected = projector->Project(bounds);
         }
-        // 内建 transmission 材质声明查询需求；最终准入仍由任意 Capture producer 的同帧能力标记决定。
-        const bool queries = node->m_Material->m_MaterialType == VansMaterialType::VAN_PBR_TRANSMISSION;
+        // 所有玻璃捕获入口共用模板的透射量，包括双面变体。
+        const bool queries = node->m_Material->m_Glass && node->m_Material->m_CustomMaterialPayload.values[1].y > 0.0f;
         const auto parent = projected.value_or(VansRasterPixelBounds{full.x, full.y, full.width, full.height});
         if (!parent.width)
         {
@@ -697,6 +689,12 @@ bool VansGraphics::VansScene::QueryTransparencyCaptureInput(std::uint32_t width,
         { error = "Transparency primitive identities exceed the full 32-bit key range"; return false; }
         primitiveCount += triangles;
         if (!triangles) continue;
+        if (item.instanceBuffer)
+        {
+            // Positions are evaluated on the GPU. Measurement supplies their exact coverage.
+            footprints.push_back({full.x,full.y,full.width,full.height,triangles,item.material->SamplesOpaque()});
+            continue;
+        }
         const auto& camera = device->GetCameraData();
         const VansRasterBoundsProjector projector(glm::mat4(1.0f),camera.viewMatrix,
             camera.projectionMatrix,width,height,device->GetCurrentRenderViewSnapshot().nearClip,false);
@@ -708,8 +706,9 @@ bool VansGraphics::VansScene::QueryTransparencyCaptureInput(std::uint32_t width,
         {
             const auto bounds=m_ParticleRenderSystem.QueryCaptureBounds(item,device->GetCurrentRenderViewSnapshot(),instance);
             const auto projected=projector.Project(bounds);
-            if (projected) footprints.push_back({projected->x,projected->y,projected->width,projected->height,instanceTriangles});
-            else footprints.push_back({full.x,full.y,full.width,full.height,instanceTriangles});
+            const bool samplesOpaque=item.material->SamplesOpaque();
+            if (projected) footprints.push_back({projected->x,projected->y,projected->width,projected->height,instanceTriangles,samplesOpaque});
+            else footprints.push_back({full.x,full.y,full.width,full.height,instanceTriangles,samplesOpaque});
         }
     }
     if (!m_ParticleRenderSystem.DrawItems().empty() && !m_ParticleRenderSystem.UploadBuffer())
@@ -722,7 +721,7 @@ bool VansGraphics::VansScene::QueryTransparencyCaptureInput(std::uint32_t width,
     { error="Rain source owner or global primitive identity range is unavailable";return false; }
     auto candidate = VansTransparencyCaptureWorkload::Build(width,height,std::move(footprints),error,
         m_VolumetricCloudSystem && GetEnvironmentSettings().volumetricClouds.enabled,
-        m_VolumetricCloudSystem && GetEnvironmentSettings().volumetricClouds.enabled && hairPrimitives,rainKernelSources, &workload,m_ParticleRenderSystem.MotionResourceBytesPerSlot());
+        m_VolumetricCloudSystem && GetEnvironmentSettings().volumetricClouds.enabled && hairPrimitives,rainKernelSources, m_ParticleRenderSystem.MotionResourceBytesPerSlot());
     if (!candidate) return false;
 
     if (candidate->RequiresRadianceQueries())
@@ -733,14 +732,12 @@ bool VansGraphics::VansScene::QueryTransparencyCaptureInput(std::uint32_t width,
             std::uint32_t triangles = 0u;
             if (!CaptureTriangleCount(*node, triangles, error)) return false;
             if (!triangles) continue;
-            for (const auto& required : {
-                std::pair<const char*,const char*>{VansPass::HAIR_QUERY_CAPTURE,"HairQueryCapture"},
-                std::pair<const char*,const char*>{VansPass::HAIR_QUERY_CAPTURE_SKY,"HairQueryCaptureSky"}})
-            {
-                const auto* shader = node->m_Material->GetPassShader(required.first);
-                if (!shader || shader->m_AssetName != required.second)
-                { error = "Hair local-radiance query requires validated builtin capture passes"; return false; }
-            }
+            for (const auto* pass : {VansPass::HAIR_QUERY_CAPTURE, VansPass::HAIR_QUERY_CAPTURE_SKY})
+                if (!node->m_Material->HasPass(pass))
+                {
+                    error = "Missing hair radiance capture " + std::string(pass) + " on " + node->m_NodeName;
+                    return false;
+                }
         }
     }
     workload = std::move(*candidate);

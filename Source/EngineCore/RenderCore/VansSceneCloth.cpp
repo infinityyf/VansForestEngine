@@ -457,8 +457,8 @@ bool VansScene::ApplyClothComponents(const std::vector<VansClothComponentUpdate>
             const auto entity=m_RuntimeWorld->Entities().FindByGuid(value.entityGuid);
             m_RuntimeWorld->Commands().AddClothComponent(entity,value.componentGuid,
                 Vans::VansRuntimeClothComponent{std::move(*edit.value.config),runtime.instance},value.enabled);
-            m_RuntimeWorld->CommitCommands(m_SceneState==VansSceneState::Ready?
-                Vans::VansRuntimeCommandCommitPoint::AuthoringTransaction:Vans::VansRuntimeCommandCommitPoint::SceneAssembly);
+            ApplyRuntimeActivity(m_RuntimeWorld->CommitCommands(m_SceneState==VansSceneState::Ready?
+                Vans::VansRuntimeCommandCommitPoint::AuthoringTransaction:Vans::VansRuntimeCommandCommitPoint::SceneAssembly));
             runtime.component=m_RuntimeWorld->FindComponentByGuid(value.componentGuid,Vans::VansRuntimeComponentType_Cloth);
             if(!runtime.component.IsValid())throw std::logic_error("Prevalidated Cloth component publication failed");
         }
@@ -643,7 +643,7 @@ void VansScene::CompleteClothSimulation(VansRenderFrameId frameId,VansRenderScen
         if(r.reset || mode!=r.presentationMode || r.status.simulation.resetReason!=VansEngine::VansClothResetReason::None)
             r.historyResetFrame=frameId;
         frame.historyResetFrame=r.historyResetFrame;
-        const auto* material=dynamic_cast<const VansClothMaterial*>(r.renderNode->m_Material);
+        const auto* material=(r.renderNode->m_Material ? r.renderNode->m_Material->m_Cloth.get() : nullptr);
         const bool gpuSkinning=!material || material->m_Params.gpuSkinning;
         geometryJobs.emplace_back([binding=r.renderBinding.get(),positions,model=r.input.rootWorld,gpuSkinning,
             thickness=component->config.settings.thickness,output=&frame,outputError=&geometryErrors[frameIndex]]

@@ -17,7 +17,7 @@ class VansVKImage;
 class VansComputeShader;
 class VansGraphicsShader;
 class VansMesh;
-class VansPBRMaterial;
+class VansMaterial;
 struct GlobalStateData;
 struct VansFrameSubmitNode;
 struct VertexBoneData;
@@ -41,7 +41,7 @@ public:
         float minDistanceMeters = 0.f;
         std::vector<Section> sections;
     };
-    using MaterialSets = std::vector<std::vector<const VansPBRMaterial*>>;
+    using MaterialSets = std::vector<std::vector<const VansMaterial*>>;
     bool Initialize(VansVKDevice& device, std::string representationId, const MaterialSets& materials, std::uint32_t count,
         std::uint32_t boneCount, const std::vector<glm::mat4>& baked,
         const std::vector<GeometryLod>& lods, std::string& error);

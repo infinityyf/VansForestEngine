@@ -23,6 +23,9 @@ layout(location=0) out vec4 outDecalColor;
 layout(location=1) out vec4 outDecalNormal;
 layout(location=2) out vec4 outDecalRoughness;
 
+#define FOREST_TEXTURE_TABLE
+#include "../Common/TangentNormal.glsl"
+// @ForestSurface
 void main()
 {
     VansDrawData drawData=VansGetDrawData();
@@ -48,7 +51,10 @@ void main()
     VansPcgDecalModifier modifier;
     if (!VansSamplePcgMaterialDecal(triangle, projected, splineFadeRange, surface.xyz, dpdx, dpdy,
         VansPcgDecalGeometricNormal(dpdx, dpdy), response, material.values, material.textureIndices, modifier)) discard;
-    outDecalColor = modifier.color;
+    SurfaceData data = ForestSurface(drawData.materialIndex, projected.uv, surface.xyz,
+        modifier.color.rgb, modifier.roughness.x, modifier.color.a, 1.0);
+    modifier.roughness.x = data.roughness;
+    outDecalColor = vec4(data.baseColor, data.opacity);
     outDecalNormal = modifier.normal;
     outDecalRoughness = modifier.roughness;
 }

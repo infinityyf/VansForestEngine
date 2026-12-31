@@ -59,6 +59,28 @@ namespace
             std::vector<VansTransparencyCaptureFootprint>{},error);
         Check(value.has_value(),error.c_str()); return std::move(*value);
     }
+    void TestParticleProbeReads()
+    {
+        for (bool capture : {false,true}) for (bool probes : {false,true}) for (bool sixWay : {false,true})
+        {
+            VansRenderFeatureFrameFlags flags{};
+            flags.usesUnifiedTransparency = capture;
+            flags.usesRayTracingGI = probes;
+            flags.usesParticleGI = sixWay;
+            VansRenderFramePlan plan;
+            VansRenderPassCatalog::BuildCompatibilityFramePlan(plan,flags,1u,true);
+            for (const auto* name : {VansRenderPassNames::TransparentPostProcess,
+                VansRenderPassNames::TransparencyRawCapture,VansRenderPassNames::TransparencyCapture})
+            {
+                const auto* pass = plan.FindPass(name);
+                if (!pass || !pass->enabled) continue;
+                const auto reads = std::count_if(pass->reads.begin(),pass->reads.end(),[](const auto& read) {
+                    return read.name == "RayTracingGI" && read.usage == VansRenderResourceUsage::SampledRead;
+                });
+                Check(reads == (probes && sixWay ? 1 : 0), "Particle probe reads must follow frame and material capabilities");
+            }
+        }
+    }
     void TestRawCaptureOrder()
     {
         unsigned combinations=0u;
@@ -658,7 +680,7 @@ namespace
         const auto mixed=VansTransparencyCaptureWorkload::Build(320u,180u,
             {{0,0,0,0,900000u,true},{144,80,32,32,3u}},error);
         const auto changed=VansTransparencyCaptureWorkload::Build(320u,180u,
-            {{0,0,0,0,800000u,true},{144,80,32,32,3u}},error,false,false,0u,&*mixed);
+            {{0,0,0,0,800000u,true},{144,80,32,32,3u}},error,false,false,0u);
         Check(mixed && changed && mixed->PrimitiveCount()==900003u && changed->PrimitiveCount()==800003u &&
             !(*mixed==*changed) && mixed->MaximumPixelPrimitiveCount()==3u && mixed->Footprints().size()==1u &&
             !mixed->RequiresRadianceQueries(),"Clipped primitive count escaped workload cache invalidation");
@@ -691,7 +713,7 @@ namespace
             std::vector<VansTransparencyCaptureFootprint> inputs, bool media, bool hair, std::uint32_t rain)
         {
             const auto cold = VansTransparencyCaptureWorkload::Build(width,height,inputs,error,media,hair,rain);
-            const auto reused = VansTransparencyCaptureWorkload::Build(width,height,std::move(inputs),error,media,hair,rain,&*previous);
+            const auto reused = VansTransparencyCaptureWorkload::Build(width,height,std::move(inputs),error,media,hair,rain);
             Check(cold.has_value()==reused.has_value(),"Reused workload changed admission/rejection");
             if (!cold) return;
             Check(*cold==*reused && cold->MaximumPixelPrimitiveCount()==reused->MaximumPixelPrimitiveCount() &&
@@ -814,7 +836,7 @@ namespace
             {{0u,0u,0u,0u,4u},{2u,3u,4u,5u,2u},{0u,0u,0u,0u,6u}},error);
         Check(identities.has_value(),error.c_str());
         const auto movedIdentities=VansTransparencyCaptureWorkload::Build(16u,16u,
-            {{0u,0u,0u,0u,6u},{2u,3u,4u,5u,2u},{0u,0u,0u,0u,4u}},error,false,false,0u,&*identities);
+            {{0u,0u,0u,0u,6u},{2u,3u,4u,5u,2u},{0u,0u,0u,0u,4u}},error,false,false,0u);
         Check(identities && movedIdentities && !(*identities==*movedIdentities) &&
             identities->PrimitiveCoverage(4u,2u)->width==4u && !movedIdentities->PrimitiveCoverage(4u,2u)->width &&
             !identities->PrimitiveCoverage(0u,4u)->width && !identities->PrimitiveCoverage(8u,4u)->width &&
@@ -889,7 +911,7 @@ namespace
             indexed->MaximumPixelPrimitiveCount()==*std::max_element(density.begin(),density.end()) &&
             indexed->QueryCapacity().maximumQueryPrimitives==*std::max_element(glass.begin(),glass.end()),
             "Compressed unequal cells changed global statistics");
-        auto reused=VansTransparencyCaptureWorkload::Build(width,height,input,error,false,false,0u,&*indexed);
+        auto reused=VansTransparencyCaptureWorkload::Build(width,height,input,error,false,false,0u);
         Check(reused && *reused==*indexed,"Immutable indexed statistics changed during exact reuse");
         std::vector<VansTransparencyCaptureFootprint> overflow(4096u,{0u,0u,16u,16u,1048575u,false});
         const auto huge=VansTransparencyCaptureWorkload::Build(16u,16u,std::move(overflow),error);
@@ -1121,7 +1143,7 @@ namespace
         };
         std::string error;
         const auto workload=VansTransparencyCaptureWorkload::Build(1280u,720u,std::move(footprints),error,
-            true,true,0u,nullptr,69050u);
+            true,true,0u,69050u);
         Check(workload && workload->PrimitiveCount()==170u && workload->RecordCountUpperBound()==28209614u,
             "Original source pressure fixture changed its immutable bound");
         const auto upper=workload->QueryCapacity().maximumSuffixRecords;
@@ -1200,7 +1222,7 @@ namespace
         Check(!source->WithMeasurement(invalid,71u,1u,error),"Measurement exceeded the frozen primitive count");
         invalid=input;invalid.queryTileCounts[0]=UINT32_MAX;
         Check(!source->WithMeasurement(invalid,71u,1u,error),"Glass count exceeded the same-tile surface demand");
-        auto reset=VansTransparencyCaptureWorkload::Build(35u,19u,source->Footprints(),error,true,true,0u,&*measured);
+        auto reset=VansTransparencyCaptureWorkload::Build(35u,19u,source->Footprints(),error,true,true,0u);
         Check(reset && reset->RecordCountUpperBound()==source->RecordCountUpperBound(),"A geometry cache retained stale measured counts");
         auto malformed=input;malformed.activeTiles[1]=malformed.activeTiles[0];
         Check(!source->WithMeasurement(malformed,71u,1u,error),"Duplicate sparse measurement tiles were admitted");
@@ -1298,19 +1320,20 @@ namespace
             "The query arena omitted the conservative full-record integral");
         const auto base=VansBuildTransparencyCaptureLayout(32u,16u,2u,512u*37u,2u,UINT32_MAX,unlimited,error,false,deepWorkload->QueryCapacity());
         const auto resident=VansBuildTransparencyCaptureLayout(32u,16u,2u,512u*37u,2u,UINT32_MAX,unlimited,error,false,deepWorkload->QueryCapacity(),true);
-        constexpr std::uint64_t saved=512u*2u*4u+(512u*40u-512u)*24u;
+        constexpr std::uint64_t saved=512u*2u*4u+512u*40u*24u;
         Check(base && resident && base->suffixEntryCount==512u*40u && base->suffixHeadWordCount==512u*2u &&
             resident->residentQueries && resident->suffixEntryCount==512u && !resident->suffixHeadWordCount &&
             !resident->suffixPageTableOffsetWords &&
             resident->suffixOffsetWords == resident->queryPayloadOffsetWords + resident->queryPayloadWordCount &&
             resident->workspaceBytes+saved<=base->workspaceBytes &&
             base->workspaceBytes-(resident->workspaceBytes+saved)<=256u,
-            "Resident background and complete sparse nodes have inconsistent all-slot storage");
+            "Resident queries should reserve a tile mask instead of copying every background pixel");
         const auto spare = VansBuildTransparencyCaptureLayout(32u, 32u, 3u, 0u, 2u, UINT32_MAX, unlimited,
             error, false, VansTransparencyQueryCapacity{1u, 1u, false}, true);
         Check(spare && spare->suffixPixelCapacity == spare->activePixelCapacity &&
-            spare->suffixEntryCount == 3u * VANS_TRANSPARENCY_TILE_SIZE * VANS_TRANSPARENCY_TILE_SIZE,
-            "Resident background cannot address the full Capture page reservation");
+            spare->suffixEntryCount == 3u * VANS_TRANSPARENCY_TILE_SIZE * VANS_TRANSPARENCY_TILE_SIZE &&
+            spare->rainParametersOffsetWords == ((spare->suffixOffsetWords + 4u + 63u) & ~std::uint64_t(63u)),
+            "Resident demand storage must fit one global and three per-page flags");
         const auto peeling=VansBuildTransparencyCaptureLayout(17u,17u,1u,0u,2u,unlimited,unlimited,error,true,query);
         Check(peeling && peeling->queryPayloadOffsetWords==peeling->resolveStateOffsetWords+peeling->resolveStateWordCount+1u,
             "Complete query storage aliases the peel accumulator");
@@ -1401,9 +1424,9 @@ namespace
         Check(edge && edge->tileCount == 4 && edge->activePixelCapacity == 1024 &&
             edge->frontRecordBytes == 1024u * 3u * 48u && edge->protectedRecordBytes == 9u * 48u &&
             edge->protectedCountOffsetWords == 40u && edge->scanScratchOffsetWords == 3112u && edge->scanScratchWordCount == 4u &&
-            edge->captureMetadataBytes == 18476u * sizeof(std::uint32_t) &&
-            edge->resolveStateOffsetWords == 3116u && edge->resolveStateWordCount == 15360u &&
-            edge->rainParametersOffsetWords == 18496u && edge->metadataBytes == 18524u * sizeof(std::uint32_t) &&
+            edge->captureMetadataBytes == 15404u * sizeof(std::uint32_t) &&
+            edge->resolveStateOffsetWords == 3116u && edge->resolveStateWordCount == 12288u &&
+            edge->rainParametersOffsetWords == 15424u && edge->metadataBytes == 15452u * sizeof(std::uint32_t) &&
             edge->workspaceBytes == edge->metadataBytes + edge->keyBytes + edge->recordBytes,
             "Edge tiles or shared GPU workspace budget incorrect");
         const auto singleSlot=VansBuildTransparencyCaptureLayout(17u,17u,4u,9u,1u,unlimited,unlimited,error);
@@ -1440,14 +1463,15 @@ bool RunTransparencyContractTests()
         {
             std::string error;
             const std::vector<VansGraphics::VansTransparencyCaptureFootprint> inputs{{0u,0u,16u,16u,3u}};
-            auto first=VansGraphics::VansTransparencyCaptureWorkload::Build(64u,64u,inputs,error,false,false,0u,nullptr,4096u);
-            auto changed=VansGraphics::VansTransparencyCaptureWorkload::Build(64u,64u,inputs,error,false,false,0u,&*first,8192u);
+            auto first=VansGraphics::VansTransparencyCaptureWorkload::Build(64u,64u,inputs,error,false,false,0u,4096u);
+            auto changed=VansGraphics::VansTransparencyCaptureWorkload::Build(64u,64u,inputs,error,false,false,0u,8192u);
             Check(first && changed && changed->ProducerMotionBytesPerSlot()==8192u && !(*changed==*first) &&
                 changed->RecordCountUpperBound()==first->RecordCountUpperBound(),"Motion reservation reused a stale workload or changed geometry coverage");
             const auto mapped=VansGraphics::VansRenderGraphVulkanSyncMapper::MapResourceUsage(VansGraphics::VansRenderResourceUsage::VertexInputStorageRead);
             Check((mapped.stageMask&VK_PIPELINE_STAGE_VERTEX_SHADER_BIT)!=0u && (mapped.accessMask&VK_ACCESS_SHADER_READ_BIT)!=0u && !mapped.imageLayoutRelevant,
                 "Particle history read is missing from the graph's vertex-stage storage contract");
         }
+        TestParticleProbeReads();
         TestRawCaptureOrder();
         TestTransport();
         TestKeysAndCaptureBudget();

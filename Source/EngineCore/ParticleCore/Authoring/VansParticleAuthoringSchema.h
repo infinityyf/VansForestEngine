@@ -11,6 +11,7 @@ class VansParticleAuthoringSchema
 public:
     static const std::vector<VansParticleFieldRule>& Fields();
     static Vans::VansSerializedValue Defaults();
+    static Vans::VansSerializedValue NewEffect(const std::string& name);
     static void ValidateFields(const Vans::VansSerializedValue& root);
 };
 }

@@ -60,13 +60,20 @@ std::vector<VansRenderNode*> Nodes(const VansRuntimeRenderComponent& component)
     return nodes;
 }
 
-bool Supported(const VansRenderNode* node)
+bool CanIndex(const VansRenderNode* node)
 {
-    const auto* material = node ? dynamic_cast<const VansPBRMaterial*>(node->m_Material) : nullptr;
-    return material && material->m_MaterialType == VAN_PBR && !material->m_AlphaTestEnabled &&
+    const auto* material = node && node->m_Material ? node->m_Material->m_Lit.get() : nullptr;
+    return material && material->owner.m_Config.definition &&
+        material->owner.m_Config.definition->standardCoverage &&
 		node->GetNodeType() == OPAQUE_NODE && node->m_Mesh && !node->m_HasSkeletonBone &&
 		!node->m_AnimationEnabled &&
         node->BuildVertexFeatureMask() == 0;
+}
+
+// AlphaClip 可以在场景准备后关闭。网格只索引一次，查询和碰撞体覆盖按当前共享材质判断。
+bool Supported(const VansRenderNode* node)
+{
+    return CanIndex(node) && !node->m_Material->m_Lit->m_AlphaTestEnabled;
 }
 
 }
@@ -132,7 +139,7 @@ bool VansSceneSurfaceQuery::Prepare(VansVKDevice& device, std::string& error)
         for (std::size_t renderIndex = 0; renderIndex < nodes.size(); ++renderIndex)
         {
             auto* node = nodes[renderIndex];
-            if (moving || !Supported(node))
+            if (moving || !CanIndex(node))
             {
                 if (collider.IsValid()) unsupportedOwners.insert(EntityKey(colliderOwner));
                 continue;

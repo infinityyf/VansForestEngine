@@ -78,7 +78,7 @@ namespace VansGraphics
 	};
 	struct GrassPageUploadLayout
 	{
-		VkDeviceSize instanceOffset, boneOffset, matrixOffset, lodOffset, byteCount;
+		VkDeviceSize instanceOffset, boneOffset, matrixOffset, byteCount;
 		std::vector<GrassPageUploadRegion> regions;
 	};
 	// Staging data is dense; the destination retains each page's bone-plane stride
@@ -92,16 +92,15 @@ namespace VansGraphics
 		GrassPageUploadLayout result{};
 		result.boneOffset = VkDeviceSize(count) * sizeof(GrassInstance);
 		result.matrixOffset = result.boneOffset + VkDeviceSize(count) * boneCount * sizeof(GrassBone);
-		result.lodOffset = result.matrixOffset + VkDeviceSize(count) * boneCount * 2u * sizeof(glm::mat4);
-		result.byteCount = result.lodOffset + VkDeviceSize(count) * sizeof(float);
+		result.byteCount = result.matrixOffset + VkDeviceSize(count) * boneCount * 2u * sizeof(glm::mat4);
 		result.regions.push_back({GrassStateBuffer::Instances, 0,
 			VkDeviceSize(destination.baseInstance) * sizeof(GrassInstance), result.boneOffset});
 		for (const auto& copy : copies)
 		{
 			const auto stride = copy.buffer == GrassStateBuffer::Bones ? sizeof(GrassBone) :
-				copy.buffer == GrassStateBuffer::Matrices ? sizeof(glm::mat4) : sizeof(float);
+				sizeof(glm::mat4);
 			const auto base = copy.buffer == GrassStateBuffer::Bones ? result.boneOffset :
-				copy.buffer == GrassStateBuffer::Matrices ? result.matrixOffset : result.lodOffset;
+				result.matrixOffset;
 			result.regions.push_back({copy.buffer, base + copy.sourceElement * stride,
 				copy.destinationElement * stride, copy.elementCount * stride});
 		}
@@ -112,27 +111,13 @@ namespace VansGraphics
 	struct GrassSimPushConstants
 	{
 		float deltaTime;
-		float time;
-        float windSpeedMetersPerSecond;
-        float windDirX;
-        float windDirZ;
-		float stiffness;
-		float damping;
-		float softness;        // 0.0 = rigid (hard), 1.0 = fully soft
-
-
-
-
-		// LOD distances (camera position comes from global CameraData UBO, not push constant)
-		float lodFullDist;
-		float lodFadeDist;
-		int   subBladeCount;   // number of sub-blades per main instance (matches m_SubBladeCount)
-		float grassHeight;     // blade height in world units (controls segment length)
-		uint32_t cullVisibilityEnabled; // Grass cull 已产生本帧可见性掩码时为 1
-		uint32_t boneCount;    // bones per instance — must match m_BoneCountPerInstance
-		uint32_t workgroupOffset;
+		float velocityX, velocityZ;
+		float stiffness, damping, softness;
+		float lodFullDist, lodFadeDist, grassHeight;
+		uint32_t cullVisibilityEnabled, boneCount, workgroupOffset;
+		Vans::VansWindHarmonics gust;
 	};
-	static_assert(sizeof(GrassSimPushConstants) == 60);
+	static_assert(sizeof(GrassSimPushConstants) == 100);
 
 	// Push constants for VS-skinning draw (grass vertex shader)
 	struct GrassDrawPushConstants
@@ -151,8 +136,11 @@ namespace VansGraphics
         uint32_t instanceCount;
         float indirectDiffuseStrength;
         uint32_t visibleOffset;
+        float rootAoStrength;
+        float rootAoFalloff;
     };
-    static_assert(sizeof(GrassDrawPushConstants) == 56);
+    static_assert(sizeof(GrassDrawPushConstants) == 64);
+    static_assert(offsetof(GrassDrawPushConstants, rootAoStrength) == 56);
     static_assert(offsetof(GrassDrawPushConstants, indirectDiffuseStrength) == 48);
 
 	// P0: Push constants for GPU cull compute pass
@@ -282,6 +270,14 @@ namespace VansGraphics
 	};
 	static_assert(sizeof(GrassShadowPushConstants) == 16);
 
+    struct TreeWindOwnerGPU
+    {
+        uint32_t instance=0, frame=0;
+        float age=0.f, previousAge=0.f;
+        glm::vec4 velocity{}; // current and previous XZ at the root, shared by all leaves
+    };
+    static_assert(sizeof(TreeWindOwnerGPU)==32);
+
     struct TreeWindPushConstants
     {
         glm::vec4 directionSpeed{};
@@ -289,9 +285,11 @@ namespace VansGraphics
         float deltaTime=0;
         uint32_t boneCount=0,instanceCount=0,cooperative=0;
         float warmupSeconds=TreeWindWarmupSeconds;
-        uint32_t frameSerial=0,padding[2]{};
+        uint32_t frameSerial=0;
+        Vans::VansWindHarmonics gust{};
+        uint32_t padding=0;
     };
-    static_assert(sizeof(TreeWindPushConstants)==80);
+    static_assert(sizeof(TreeWindPushConstants)==128);
 	struct TreeDrawPushConstants
 	{
 		int materialIndex;
@@ -301,7 +299,6 @@ namespace VansGraphics
         uint32_t windBoneCount=0;
         float windFullDistance=0,windExitDistance=0;
         float windWarmupSeconds=TreeWindWarmupSeconds;
-        glm::vec4 windDirectionSpeed{},previousWindDirectionSpeed{};
         glm::vec4 windPhase{},previousWindPhase{};
         glm::vec4 billboardAnchorRadius{},billboardLayout{};
 	};
@@ -318,10 +315,9 @@ namespace VansGraphics
         float windWarmupSeconds=TreeWindWarmupSeconds;
         float alphaFootprintScale=1.0f;
         uint32_t padding[2]{};
-        glm::vec4 windDirectionSpeed{},previousWindDirectionSpeed{};
-        glm::vec4 windPhase{},previousWindPhase{};
+        glm::vec4 windPhase{};
 	};
-    static_assert(sizeof(TreeDrawPushConstants)==128 && sizeof(TreeShadowPushConstants)==112);
+    static_assert(sizeof(TreeDrawPushConstants)==96 && sizeof(TreeShadowPushConstants)==64);
 
 	class VansMesh;
 	class VansMaterial;
@@ -330,6 +326,7 @@ namespace VansGraphics
 	struct GrassRenderConfigGPU
 	{
         uint32_t lod=0;
+        bool hasHeightRange = false;
 		// Mesh — always valid; points to the system's template blade or an external mesh.
 		VansMesh* mesh = nullptr;
 
@@ -395,8 +392,8 @@ namespace VansGraphics
         void SetTreeMaximumRenderDistance(float distance){m_TreeMaximumRenderDistance=distance;}
         void SetTreeBillboardRadiusRatio(float ratio){m_TreeBillboardRadiusRatio=ratio;}
         // Render preparation publishes this once before parallel command recording.
-        void PrepareWindFrame(const VansTreeWindFrame& wind)
-        { m_TreeWindPrevious=m_TreeWindCurrent;m_TreeWindCurrent=wind; }
+        void PrepareWindFrame(const VansVegetationWindFrame& wind)
+        { m_PreviousWindPhase=m_WindCurrent.phase;m_WindCurrent=wind; }
         // Called after the frame-slot fence, before culling/simulation recording.
         // Reserves only the conservative LOD0 neighbourhood; TreeCull remains LOD authority.
         void PrepareTreeWindView(const glm::vec3& cameraPosition,uint32_t frameSlot);
@@ -423,7 +420,7 @@ namespace VansGraphics
 		bool CastsShadows() const { return m_CastShadows; }
 
 		// 草骨骼与树木风场分别录制，不能让树的成本和调度隐藏在草的入口内。
-		void UpdateGrassSimulation(VansVKCommandBuffer& computeCmd, float deltaTime, float time, const Vans::VansWindSample& wind,
+		void UpdateGrassSimulation(VansVKCommandBuffer& computeCmd, float deltaTime,
 		            bool useCullVisibilityMask = false,
 		            bool sameQueueGraphicsConsumer = true, uint32_t frameSlot = 0u);
         void UpdateTreeWind(VansVKCommandBuffer& command,float deltaTime,bool sameQueue,uint32_t frameSlot);
@@ -574,7 +571,6 @@ namespace VansGraphics
 			emit(m_TreeSpeciesInfoBuffer, VansVegetationBufferUse::ComputeRead);
 			emit(m_BoneBuffer, VansVegetationBufferUse::ComputeOnly);
 			emit(m_BoneMatrixBuffer, VansVegetationBufferUse::Draw);
-			emit(m_LodFactorsBuffer, VansVegetationBufferUse::Draw);
 			emit(m_VisibilityBuffer, VansVegetationBufferUse::ComputeOnly);
 			emit(m_VisibleCountBuffer, VansVegetationBufferUse::ComputeOnly);
 			emit(m_VisibleIndexBuffer, VansVegetationBufferUse::Draw);
@@ -662,15 +658,14 @@ namespace VansGraphics
 			{
 				if (upload->accepted) continue;
 				visit(upload->staging.GetNativeBuffer(), VansVegetationBufferUse::TransferRead);
-				for (const auto* buffer : {&m_InstanceBuffer, &m_BoneBuffer, &m_BoneMatrixBuffer, &m_LodFactorsBuffer})
+				for (const auto* buffer : {&m_InstanceBuffer, &m_BoneBuffer, &m_BoneMatrixBuffer})
 					visit(buffer->GetNativeBuffer(), VansVegetationBufferUse::TransferWrite);
 			}
 			if (m_GrassStateTransferAccepted) return;
 			for (const auto& group : m_GrassStateSources)
 			{
 				const auto& source = *group.owner;
-				for (const auto* buffer : { &source.m_BoneBuffer, &source.m_BoneMatrixBuffer,
-					&source.m_LodFactorsBuffer })
+				for (const auto* buffer : { &source.m_BoneBuffer, &source.m_BoneMatrixBuffer })
 				{
 					visit(buffer->GetNativeBuffer(), VansVegetationBufferUse::TransferRead);
 					if (source.HasGrassStateTransfer() && !source.m_GrassStateTransferAccepted)
@@ -679,7 +674,6 @@ namespace VansGraphics
 				source.ForEachGrassTransferBuffer(visit);
 			}
 		}
-		void CreateLodFactorsBuffer(VkDevice device);
 		void CreateScatterOffsetUBO(VkDevice device);
 		void CreateCullBuffers(VkDevice device);
 		void CreateDescriptorSets();
@@ -777,7 +771,8 @@ namespace VansGraphics
         std::vector<VkDescriptorSet> m_TreeWindSets;
         VansComputeShader* m_TreeWindShader=nullptr;
         uint32_t m_TreeWindBoneCount=0;
-        VansTreeWindFrame m_TreeWindCurrent,m_TreeWindPrevious;
+        VansVegetationWindFrame m_WindCurrent;
+        glm::vec4 m_PreviousWindPhase{};
 		VansVKBuffer m_TreeLodStateBuffer;
 		struct TreeFrameBuffers
 		{
@@ -792,7 +787,6 @@ namespace VansGraphics
 		VkDescriptorSetLayout m_TreeCullLayout = VK_NULL_HANDLE;
 		std::vector<VkDescriptorSet> m_TreeCullDescSets;
 		VansGraphicsShader* m_GrassShadowShader = nullptr;
-		VansGraphicsShader* m_GrassGBufferShader = nullptr;
 		VansGraphicsShader* m_GrassDepthShader = nullptr;
 		VansGraphicsShader* m_GrassVisibleShader = nullptr;
         float m_TreeMaximumRenderDistance=0;
@@ -808,7 +802,6 @@ namespace VansGraphics
 		VansVKBuffer m_InstanceBuffer;
 		VansVKBuffer m_BoneBuffer;
 		VansVKBuffer m_BoneMatrixBuffer;
-		VansVKBuffer m_LodFactorsBuffer;
 		VansVKBuffer m_VisibleIndexBuffer;
         uint32_t m_GrassLodCount=1;
 		std::array<VansVKBuffer, VansCommandRecordingConfig::MaximumFramesInFlight> m_GrassWorkBuffers;

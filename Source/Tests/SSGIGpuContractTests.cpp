@@ -1,4 +1,5 @@
 #define VK_NO_PROTOTYPES
+#include "MaterialTestSurface.h"
 #include "../Graphics/Vulkan/VansVKFunctions.h"
 #include "../EngineCore/RenderCore/VansCameraFrameData.h"
 #include "../EngineCore/RenderCore/VansTemporalProjection.h"
@@ -2688,16 +2689,26 @@ bool TestGrassLightingGpuContract()
     try {
         {
             VansMaterialManager materials;
-            VansGrassMaterial grass;
-            Expect(grass.m_GrassParams.indirectDiffuseStrength==1.0f,"Grass indirect default must preserve unit lighting");
+            VansMaterial grass; ForestTests::InitSurface(grass, "Grass");
+            Expect(grass.m_Grass->m_GrassParams.indirectDiffuseStrength==1.0f,"Grass indirect default must preserve unit lighting");
+            Expect(grass.m_Grass->m_GrassParams.rootAoStrength == 0.f && grass.m_Grass->m_GrassParams.rootAoFalloff == 1.f,
+                "Existing grass must keep height AO disabled");
+            Expect(materials.ApplyMaterialParameter(grass,"rootAoStrength",0.65f)
+                && materials.ApplyMaterialParameter(grass,"rootAoFalloff",1.4f)
+                && grass.m_Grass->m_GrassParams.rootAoStrength == 0.65f && grass.m_Grass->m_GrassParams.rootAoFalloff == 1.4f
+                && grass.m_Grass->m_GrassParams.aoStrength == 1.f, "Grass root AO must preserve texture strength");
+            Expect(!materials.ApplyMaterialParameter(grass,"rootAoStrength",-1.f)
+                && !materials.ApplyMaterialParameter(grass,"rootAoFalloff",0.f)
+                && grass.m_Grass->m_GrassParams.rootAoStrength == .65f && grass.m_Grass->m_GrassParams.rootAoFalloff == 1.4f,
+                "Rejected grass input changed active root AO");
             Expect(materials.ApplyMaterialParameter(grass,"indirectDiffuseStrength",0.35f)
-                && grass.m_GrassParams.indirectDiffuseStrength==0.35f
-                && grass.m_GrassParams.transmissionStrength==0.5f
-                && grass.m_GrassParams.normalStrength==1.0f,"Grass indirect parameter affects unrelated material controls");
-            Expect(materials.ApplyMaterialParameter(grass,"indirectDiffuseStrength",-1.0f)
-                && grass.m_GrassParams.indirectDiffuseStrength==0.0f,"Grass indirect strength lower bound");
-            Expect(materials.ApplyMaterialParameter(grass,"indirectDiffuseStrength",3.0f)
-                && grass.m_GrassParams.indirectDiffuseStrength==2.0f,"Grass indirect strength upper bound");
+                && grass.m_Grass->m_GrassParams.indirectDiffuseStrength==0.35f
+                && grass.m_Grass->m_GrassParams.transmissionStrength==0.5f
+                && grass.m_Grass->m_GrassParams.normalStrength==1.0f,"Grass indirect parameter affects unrelated material controls");
+            Expect(!materials.ApplyMaterialParameter(grass,"indirectDiffuseStrength",-1.0f)
+                && !materials.ApplyMaterialParameter(grass,"indirectDiffuseStrength",3.0f)
+                && grass.m_Grass->m_GrassParams.indirectDiffuseStrength == 0.35f,
+                "Grass range validation must preserve the previous value");
             std::cout<<"Grass indirect material parameter default, runtime edit, bounds, isolation: PASS\n";
         }
         validationErrors=0;
@@ -2774,7 +2785,6 @@ bool TestGrassWorksetGpuContract()
             std::vector<GrassInstance> instances(capacity);
             std::vector<GrassBone> bones(capacity * boneCount);
             std::vector<glm::mat4> matrices(capacity * boneCount * 2u, glm::mat4(9.0f));
-            std::vector<float> lod(capacity, 42.0f);
             std::vector<uint32_t> flags(capacity, 1u), indices(capacity * 2u, UINT32_MAX);
             std::array<uint32_t, 2> counts{};
             std::vector<bool> active(capacity, false), occupiedBones(capacity * boneCount, false);
@@ -2795,12 +2805,12 @@ bool TestGrassWorksetGpuContract()
                     }
                 }
             flags[3] = 0u;
-            const void* payloads[] = {instances.data(), bones.data(), matrices.data(), lod.data(),
+            const void* payloads[] = {instances.data(), bones.data(), matrices.data(),
                 flags.data(), groups.data(), counts.data(), indices.data()};
             const size_t bytes[] = {instances.size()*sizeof(GrassInstance), bones.size()*sizeof(GrassBone),
-                matrices.size()*sizeof(glm::mat4), lod.size()*sizeof(float), flags.size()*sizeof(uint32_t),
+                matrices.size()*sizeof(glm::mat4), flags.size()*sizeof(uint32_t),
                 groups.size()*sizeof(GrassWorkgroupGPU), sizeof(counts), indices.size()*sizeof(uint32_t)};
-            for (uint32_t index = 0; index < 8; ++index)
+            for (uint32_t index = 0; index < 7; ++index)
             {
                 gpu.CreateBuffer(4u + index, bytes[index]);
                 std::memcpy(gpu.buffers[4u + index].mapped, payloads[index], bytes[index]);
@@ -2809,10 +2819,9 @@ bool TestGrassWorksetGpuContract()
             gpu.camera.unjitteredViewProjectionMatrix = glm::mat4(1);
             std::memcpy(gpu.buffers[0].mapped, &gpu.camera, sizeof(gpu.camera));
             constexpr auto storage = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
-            constexpr auto uniform = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
             constexpr auto texture = VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER;
             gpu.CreatePipeline(2, "GrassBoneSim/GrassBoneSimcomp.spv",
-                {storage, storage, storage, texture, storage, uniform, storage, storage}, sizeof(GrassSimPushConstants));
+                {storage, storage, storage, storage, storage}, sizeof(GrassSimPushConstants));
             gpu.CreatePipeline(3, "GrassCull/GrassCullcomp.spv",
                 {storage, storage, storage, storage, texture, texture, storage}, sizeof(GrassCullPushConstants));
             const auto simSet = gpu.Allocate(gpu.pipelines[2].setLayout);
@@ -2820,16 +2829,14 @@ bool TestGrassWorksetGpuContract()
             gpu.BindBuffer(simSet, VEG_SIM_BINDING_INSTANCE_DATA, 4, storage);
             gpu.BindBuffer(simSet, VEG_SIM_BINDING_BONE_DATA, 5, storage);
             gpu.BindBuffer(simSet, VEG_SIM_BINDING_BONE_MATRICES, 6, storage);
-            gpu.BindBuffer(simSet, VEG_SIM_BINDING_LOD_FACTORS, 7, storage);
-            gpu.BindBuffer(simSet, VEG_SIM_BINDING_SCATTER_OFFSETS, 2, uniform, 32u * sizeof(glm::vec4));
-            gpu.BindBuffer(simSet, VEG_SIM_BINDING_VISIBILITY_FLAGS, 8, storage);
-            gpu.BindBuffer(simSet, VEG_SIM_BINDING_WORKGROUPS, 9, storage);
+            gpu.BindBuffer(simSet, VEG_SIM_BINDING_VISIBILITY_FLAGS, 7, storage);
+            gpu.BindBuffer(simSet, VEG_SIM_BINDING_WORKGROUPS, 8, storage);
             gpu.BindBuffer(cullSet, VEG_CULL_BINDING_INSTANCE_DATA, 4, storage);
-            gpu.BindBuffer(cullSet, VEG_CULL_BINDING_VISIBILITY, 8, storage);
-            gpu.BindBuffer(cullSet, VEG_CULL_BINDING_VISIBLE_COUNT, 10, storage);
-            gpu.BindBuffer(cullSet, VEG_CULL_BINDING_VISIBLE_INDICES, 11, storage);
+            gpu.BindBuffer(cullSet, VEG_CULL_BINDING_VISIBILITY, 7, storage);
+            gpu.BindBuffer(cullSet, VEG_CULL_BINDING_VISIBLE_COUNT, 9, storage);
+            gpu.BindBuffer(cullSet, VEG_CULL_BINDING_VISIBLE_INDICES, 10, storage);
             gpu.BindImage(cullSet, VEG_CULL_BINDING_HIZ, ImageSlot::Normal);
-            gpu.BindBuffer(cullSet, VEG_CULL_BINDING_WORKGROUPS, 9, storage);
+            gpu.BindBuffer(cullSet, VEG_CULL_BINDING_WORKGROUPS, 8, storage);
             const auto submitRead = [&] {
                 VkMemoryBarrier host{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
                 host.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
@@ -2848,9 +2855,11 @@ bool TestGrassWorksetGpuContract()
                 vkCmdDispatch(gpu.command, count, 1, 1);
             };
             GrassSimPushConstants sim{};
-            sim.deltaTime = 1.f/60; sim.time = 3.25f; sim.stiffness = 21; sim.damping = .87f; sim.softness = .43f;
-            sim.windSpeedMetersPerSecond = 2.75f;
-            sim.windDirX = -.6f; sim.windDirZ = .8f; sim.subBladeCount = 1; sim.grassHeight = 1;
+            sim.deltaTime = 1.f/60; sim.stiffness = 21; sim.damping = .87f; sim.softness = .43f;
+            const Vans::VansWindSample gustWind{{-.6f,0.f,.8f},2.75f,0.,.25f,4.67f,{1.,0.,-2.}};
+            sim.velocityX = -.6f * 2.75f; sim.velocityZ = .8f * 2.75f;
+            sim.gust = gustWind.HorizontalHarmonics(sim.deltaTime);
+            sim.grassHeight = 1;
             sim.lodFullDist = .5f; sim.lodFadeDist = 1; sim.cullVisibilityEnabled = 1; sim.boneCount = boneCount;
             gpu.Begin();
             dispatch(2, simSet, &sim, sizeof(sim), static_cast<uint32_t>(groups.size()));
@@ -2872,7 +2881,7 @@ bool TestGrassWorksetGpuContract()
                     else Expect(output[index] == glm::mat4(9.0f), "Grass sim touched an inactive or culled instance");
                 }
             const std::vector<glm::mat4> previous(output, output + capacity * boneCount);
-            static_cast<uint32_t*>(gpu.buffers[8].mapped)[3] = 1u;
+            static_cast<uint32_t*>(gpu.buffers[7].mapped)[3] = 1u;
             sim.lodFullDist = 100; sim.lodFadeDist = 200;
             gpu.Begin();
             dispatch(2, simSet, &sim, sizeof(sim), static_cast<uint32_t>(groups.size()));
@@ -2895,7 +2904,15 @@ bool TestGrassWorksetGpuContract()
                 if (!occupiedBones[address])
                     Expect(std::memcmp(outputBones + address, bones.data() + address, sizeof(GrassBone)) == 0,
                         "Sparse Verlet update overwrote another page's reserved bone state");
-            std::memset(gpu.buffers[8].mapped, 0, bytes[4]);
+            // The first dispatch froze all roots at z=-5. The second integrates one step.
+            const auto air=gustWind.VelocityAt({0.f,0.f,-5.f},gustWind.timeSeconds);
+            const float factor=.65f*(.7f+.3f*sim.softness)*.5f*sim.deltaTime*sim.deltaTime;
+            const glm::vec3 expectedSegment=.5f*glm::normalize(glm::vec3(
+                air[0]*factor, .5f-.0098f*sim.deltaTime*sim.deltaTime, air[2]*factor));
+            const auto firstSegment=glm::vec3(outputBones[ranges[1].capacity].position-outputBones[0].position);
+            Expect(glm::length(firstSegment-expectedSegment)<2.e-6f,
+                "Grass root wind differs from weather or uses the wrong coordinate space");
+            std::memset(gpu.buffers[7].mapped, 0, bytes[3]);
             GrassCullPushConstants cull{};
             cull.cullDistance = -1; cull.instanceCount = capacity; cull.subBladeCount = 2; cull.shadowEnabled = 1;
             cull.lodCount = 1;
@@ -2904,9 +2921,9 @@ bool TestGrassWorksetGpuContract()
             cull.workgroupOffset = 1;
             dispatch(3, cullSet, &cull, sizeof(cull), 2);
             submitRead();
-            const auto* outputCounts = static_cast<const uint32_t*>(gpu.buffers[10].mapped);
-            const auto* outputIndices = static_cast<const uint32_t*>(gpu.buffers[11].mapped);
-            const auto* outputFlags = static_cast<const uint32_t*>(gpu.buffers[8].mapped);
+            const auto* outputCounts = static_cast<const uint32_t*>(gpu.buffers[9].mapped);
+            const auto* outputIndices = static_cast<const uint32_t*>(gpu.buffers[10].mapped);
+            const auto* outputFlags = static_cast<const uint32_t*>(gpu.buffers[7].mapped);
             Expect(outputCounts[0] == 132 && outputCounts[1] == 132, "Sparse cull or split dispatch produced the wrong indirect instance count");
             for (uint32_t view = 0; view < 2; ++view)
             {
@@ -2930,16 +2947,15 @@ bool TestGrassWorksetGpuContract()
             const std::vector<GrassInstanceRange> relocated{ {0, 1, 128}, {256, 65, 128} };
             const auto relocatedGroups = BuildGrassWorkgroups(grownCapacity, relocated);
             const size_t grownBytes[] = {grownCapacity*boneCount*sizeof(GrassBone),
-                grownCapacity*boneCount*2u*sizeof(glm::mat4), grownCapacity*sizeof(float),
+                grownCapacity*boneCount*2u*sizeof(glm::mat4),
                 grownCapacity*sizeof(GrassInstance), relocatedGroups.size()*sizeof(GrassWorkgroupGPU),
                 grownCapacity*sizeof(uint32_t)};
-            for (uint32_t index=0; index<6; ++index) gpu.CreateBuffer(12u+index,grownBytes[index]);
+            for (uint32_t index=0; index<5; ++index) gpu.CreateBuffer(12u+index,grownBytes[index]);
             std::vector<GrassInstance> relocatedInstances(grownCapacity);
             std::vector<glm::mat4> sentinels(grownCapacity*boneCount*2u,glm::mat4(11.0f));
             std::memcpy(gpu.buffers[13].mapped,sentinels.data(),grownBytes[1]);
             const std::vector<glm::mat4> sourceMatrices(output,output+capacity*boneCount*2u);
             const std::vector<GrassBone> sourceBones(outputBones,outputBones+capacity*boneCount);
-            const auto* sourceLod=static_cast<const float*>(gpu.buffers[7].mapped);
             gpu.Begin();
             for (uint32_t page=0; page<ranges.size(); ++page)
             {
@@ -2947,12 +2963,10 @@ bool TestGrassWorksetGpuContract()
                     relocatedInstances[relocated[page].baseInstance+local]=instances[ranges[page].baseInstance+local];
                 for (const auto& region:BuildGrassStateCopyRegions(capacity,grownCapacity,boneCount,ranges[page],relocated[page]))
                 {
-                    const uint32_t sourceSlot=region.buffer==GrassStateBuffer::Bones?5u:
-                        region.buffer==GrassStateBuffer::Matrices?6u:7u;
-                    const uint32_t destinationSlot=region.buffer==GrassStateBuffer::Bones?12u:
-                        region.buffer==GrassStateBuffer::Matrices?13u:14u;
-                    const VkDeviceSize stride=region.buffer==GrassStateBuffer::Bones?sizeof(GrassBone):
-                        region.buffer==GrassStateBuffer::Matrices?sizeof(glm::mat4):sizeof(float);
+                    const bool boneState = region.buffer == GrassStateBuffer::Bones;
+                    const uint32_t sourceSlot = boneState ? 5u : 6u;
+                    const uint32_t destinationSlot = boneState ? 12u : 13u;
+                    const VkDeviceSize stride = boneState ? sizeof(GrassBone) : sizeof(glm::mat4);
                     const VkBufferCopy copy{region.sourceElement*stride,region.destinationElement*stride,region.elementCount*stride};
                     vkCmdCopyBuffer(gpu.command,gpu.buffers[sourceSlot].buffer,gpu.buffers[destinationSlot].buffer,1,&copy);
                 }
@@ -2975,8 +2989,6 @@ bool TestGrassWorksetGpuContract()
                 for (uint32_t local=0;local<from.instanceCount;++local)
                 {
                     const uint32_t oldInstance=from.baseInstance+local,newInstance=to.baseInstance+local;
-                    Expect(static_cast<const float*>(gpu.buffers[14].mapped)[newInstance]==sourceLod[oldInstance],
-                        "Grass pool replacement lost LOD state");
                     for (uint32_t history=0;history<2;++history)
                         for (uint32_t bone=0;bone<boneCount;++bone)
                             Expect(relocatedMatrices[(history*grownCapacity+newInstance)*boneCount+bone]==
@@ -2984,15 +2996,14 @@ bool TestGrassWorksetGpuContract()
                                 "Grass pool growth or relocation lost current/history matrices");
                 }
             }
-            std::memcpy(gpu.buffers[15].mapped,relocatedInstances.data(),grownBytes[3]);
-            std::memcpy(gpu.buffers[16].mapped,relocatedGroups.data(),grownBytes[4]);
-            std::fill_n(static_cast<uint32_t*>(gpu.buffers[17].mapped),grownCapacity,1u);
-            gpu.BindBuffer(simSet,VEG_SIM_BINDING_INSTANCE_DATA,15,storage);
+            std::memcpy(gpu.buffers[14].mapped,relocatedInstances.data(),grownBytes[2]);
+            std::memcpy(gpu.buffers[15].mapped,relocatedGroups.data(),grownBytes[3]);
+            std::fill_n(static_cast<uint32_t*>(gpu.buffers[16].mapped),grownCapacity,1u);
+            gpu.BindBuffer(simSet,VEG_SIM_BINDING_INSTANCE_DATA,14,storage);
             gpu.BindBuffer(simSet,VEG_SIM_BINDING_BONE_DATA,12,storage);
             gpu.BindBuffer(simSet,VEG_SIM_BINDING_BONE_MATRICES,13,storage);
-            gpu.BindBuffer(simSet,VEG_SIM_BINDING_LOD_FACTORS,14,storage);
-            gpu.BindBuffer(simSet,VEG_SIM_BINDING_VISIBILITY_FLAGS,17,storage);
-            gpu.BindBuffer(simSet,VEG_SIM_BINDING_WORKGROUPS,16,storage);
+            gpu.BindBuffer(simSet,VEG_SIM_BINDING_VISIBILITY_FLAGS,16,storage);
+            gpu.BindBuffer(simSet,VEG_SIM_BINDING_WORKGROUPS,15,storage);
             gpu.Begin();
             dispatch(2,simSet,&sim,sizeof(sim),static_cast<uint32_t>(relocatedGroups.size()));
             submitRead();
@@ -3009,7 +3020,7 @@ bool TestGrassWorksetGpuContract()
             // every untouched byte, including neighbouring bone planes and
             // both current/history matrix blocks, against the previous state.
             const auto pageUpload=BuildGrassPageUploadLayout(grownCapacity,boneCount,relocated[1]);
-            Expect(pageUpload.byteCount==65u*(sizeof(GrassInstance)+boneCount*(sizeof(GrassBone)+2u*sizeof(glm::mat4))+sizeof(float)),
+            Expect(pageUpload.byteCount==65u*(sizeof(GrassInstance)+boneCount*(sizeof(GrassBone)+2u*sizeof(glm::mat4))),
                 "Grass local staging included the whole pool or reserved page holes");
             std::vector<uint8_t> payload(static_cast<size_t>(pageUpload.byteCount),0);
             std::vector<GrassInstance> edited(65);
@@ -3027,11 +3038,10 @@ bool TestGrassWorksetGpuContract()
             std::memcpy(payload.data()+pageUpload.matrixOffset,resetMatrices.data(),resetMatrices.size()*sizeof(glm::mat4));
             std::memcpy(gpu.buffers[2].mapped,payload.data(),payload.size());
             const auto destinationSlot=[](GrassStateBuffer buffer) {
-                return buffer==GrassStateBuffer::Bones?12u:buffer==GrassStateBuffer::Matrices?13u:
-                    buffer==GrassStateBuffer::Lod?14u:15u;
+                return buffer==GrassStateBuffer::Bones?12u:buffer==GrassStateBuffer::Matrices?13u:14u;
             };
-            std::array<std::vector<uint8_t>,4> expected;
-            for (uint32_t slot=12;slot<16;++slot)
+            std::array<std::vector<uint8_t>,3> expected;
+            for (uint32_t slot=12;slot<15;++slot)
             {
                 const auto* begin=static_cast<const uint8_t*>(gpu.buffers[slot].mapped);
                 expected[slot-12].assign(begin,begin+gpu.buffers[slot].size);
@@ -3051,7 +3061,7 @@ bool TestGrassWorksetGpuContract()
             vkCmdPipelineBarrier(gpu.command,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,
                 0,1,&copyHost,0,nullptr,0,nullptr);
             gpu.Submit();
-            for (uint32_t slot=12;slot<16;++slot)
+            for (uint32_t slot=12;slot<15;++slot)
                 Expect(std::memcmp(gpu.buffers[slot].mapped,expected[slot-12].data(),expected[slot-12].size())==0,
                     "Grass local update corrupted an unchanged page, reserved bone plane or history block");
             gpu.Begin();

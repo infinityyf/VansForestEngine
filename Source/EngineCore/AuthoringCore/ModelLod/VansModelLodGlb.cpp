@@ -65,7 +65,10 @@ std::string EncodeGlb(const std::vector<Vertex>& vertices,const std::vector<uint
             weights.push_back(vertex.skin);
             if (skin.tangents) tangents.emplace_back(glm::vec3(vertex.tangent),-vertex.tangent.w);
         }
-        const auto weightView=appendView(weights.data(),weights.size()*sizeof(weights.front()));
+        std::vector<VansGraphics::VansSkinInfluenceRow> rows;
+        if (!VansGraphics::VansSkinInfluenceRow::Pack(weights,rows))
+            throw std::runtime_error("Invalid skeletal LOD influences.");
+        const auto weightView=appendView(rows.data(),rows.size()*sizeof(rows.front()));
         vertexIdsView=appendView(ids.data(),ids.size()*sizeof(ids.front()));
         if (skin.tangents) tangentView=appendView(tangents.data(),tangents.size()*sizeof(tangents.front()));
         Json sections=Json::array();
@@ -74,7 +77,7 @@ std::string EncodeGlb(const std::vector<Vertex>& vertices,const std::vector<uint
         root["extensionsUsed"]={"FOREST_skeletal_lod"};
         root["extensions"]["FOREST_skeletal_lod"]={{"paletteSignature",skin.paletteSignature},
             {"boneCount",skin.boneCount},{"vertexBufferView",weightView},{"vertexCount",weights.size()},
-            {"vertexStride",sizeof(weights.front())},{"sections",std::move(sections)}};
+            {"vertexStride",sizeof(rows.front())},{"sections",std::move(sections)}};
     }
     for(const auto& mesh:meshes) {
         const auto first=accessors.size();

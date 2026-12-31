@@ -1,3 +1,4 @@
+#include "MaterialTestSurface.h"
 #include "SceneDependencyContractTests.h"
 #include "../EngineCore/SceneCore/VansSceneAssetDependencyBuilder.h"
 #include "../EngineCore/SceneCore/VansSceneSchema.h"
@@ -88,7 +89,11 @@ struct Fixture
         const auto record = Add(database, OwnerGuid, VansAssetType::Material, root / "Assets/Owner.mat", false);
         VansMaterialAuthoringAsset material;
         material.guid = OwnerGuid;
-        material.customTextures = Value({{"sample", reference}});
+        const auto shader = Add(database, "47aaf61f-24b5-405c-a2d4-070e23667f3b",
+            VansAssetType::Shader, root / "Assets/Surface.vshader", false);
+        Publish(shader, *ForestTests::SurfaceDefinition("Lit"));
+        material.SetShader(shader.guid.ToString());
+        material.textures = Value({{"BaseMap", reference}});
         Publish(record, material);
     }
 
@@ -157,7 +162,7 @@ void CheckReferences()
             if (kind == "missing") Check(fixture.database.RemovePath(record.sourcePath), "Missing fixture setup failed");
         }
         Json scene = Scene();
-        const std::string chain = ui ? "UI.xaml" : std::string("Material '") + OwnerGuid + "'.customTextures['sample']";
+        const std::string chain = ui ? "UI.xaml" : std::string("Material '") + OwnerGuid + "'.textures['BaseMap']";
         if (ui)
         {
             const auto record = fixture.Add(fixture.database, OwnerGuid, VansAssetType::UIScreen,
@@ -180,6 +185,14 @@ void CheckReferences()
             Check(result.success && result.requiredAssets.count(TargetGuid) == 1, "Valid declared reference was lost");
         else
         {
+            if (!ui && kind == "malformed")
+            {
+                Check(!result.success && result.errors.size() == 1 &&
+                    result.errors.front().find(OwnerGuid) != std::string::npos &&
+                    result.errors.front().find("BaseMap expected one nonempty {guid} asset reference") != std::string::npos,
+                    "Malformed texture was not identified by owning material and field");
+                continue;
+            }
             const std::string expected = chain + (kind == "malformed"
                 ? " must contain exactly one valid guid"
                 : std::string(" resolves to a missing or wrong-type asset: ") + TargetGuid);
@@ -222,7 +235,10 @@ void CheckTextures()
         {
             for (const auto& entry : VansBuiltInAssetCatalog::Entries())
             {
-                const auto record = fixture.Add(fixture.builtIns, entry.guid, entry.type, fixture.root / entry.sourcePath);
+                const bool shader = entry.type == VansAssetType::Shader;
+                const auto record = fixture.Add(fixture.builtIns, entry.guid, entry.type, fixture.root / entry.sourcePath, !shader);
+                if (shader)
+                    fixture.Publish(record, *ForestTests::SurfaceDefinition(record.sourcePath.stem().string()));
                 if (!texture.guid.IsValid() && entry.type == VansAssetType::Texture)
                 {
                     texture = record;

@@ -1,4 +1,5 @@
 #version 450
+#extension GL_EXT_nonuniform_qualifier : require
 #extension GL_GOOGLE_include_directive : require
 layout(early_fragment_tests) in;
 #include "../../Common/TangentNormal.glsl"
@@ -9,9 +10,7 @@ layout(early_fragment_tests) in;
 #include "../../BRDF/SkinData.glsl"
 
 layout( location = 0 ) in vec2 frag_uv;
-layout( location = 1 ) in vec3 normal_ws;
-layout( location = 2 ) in vec3 tangent_ws;
-layout( location = 3 ) in vec3 bitangent_ws;
+#include "../../Common/DeferredSurfaceFrame.glsl"
 layout( location = 4 ) in vec3 position_world;
 layout( location = 5 ) in vec4 motion_current_clip;
 layout( location = 6 ) in vec4 motion_previous_clip;
@@ -32,6 +31,7 @@ layout (location = 3) out vec4 outGBuffer2;
 layout (location = 4) out vec2 outMotionVector;
 
 layout(location=5) out float outTreeLocalVisibility;
+// @ForestSurface
 void main() 
 {
     outTreeLocalVisibility=1.0; 
@@ -54,16 +54,20 @@ void main()
     // profile instead of affecting transmission only.
     float scatterMask  = textureScatterMask;
     float thinnessWeight = clamp(skinMaterial.profileLUT.y, 0.0, 1.0);
-    roughness = clamp(roughness * roughnessMap, 0.045, 1.0);
+    SurfaceData data = ForestSurface(drawData.materialIndex, frag_uv, position_world,
+        albedo, roughness * roughnessMap, 1.0, cavity);
+    roughness = data.roughness;
+    albedo = data.baseColor;
+    cavity = data.ao;
 
     normal_sample = VansDecodeTangentNormal(normal_sample);
     normal_sample.rg *= normalStrength;
-    mat3 TBN = mat3(normalize(tangent_ws), normalize(bitangent_ws), normalize(normal_ws));
-    vec3 normal = normalize(TBN * normal_sample);
+    mat3 TBN = VansDeferredFrame();
+    vec3 normal = VansDeferredNormal(TBN, normal_sample);
 
     // 预积分 Skin 扩散只需要宏观几何曲率。法线贴图包含毛孔等高频细节，
     // 若参与曲率会把微表面误判为薄组织并放大红色散射/透射。
-    vec3 geoNormal = normalize(normal_ws);
+    vec3 geoNormal = TBN[2];
     vec3 dNdx = dFdx(geoNormal);
     vec3 dNdy = dFdy(geoNormal);
     vec3 dPdx = dFdx(position_world);

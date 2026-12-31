@@ -1,3 +1,5 @@
+#include "MaterialTestSurface.h"
+#include "FixtureWorkspace.h"
 #include "../EngineCore/SceneRuntime/Transform/VansTransformStore.h"
 #include "../EngineCore/RenderCore/Decal/VansImpactDecalSystem.h"
 #include "../EngineCore/RenderCore/VansRenderNode.h"
@@ -25,7 +27,7 @@ bool TestImpactDecalRuntimeContract()
     struct Cleanup { ~Cleanup() { VansEngine::VansPhysicsSystem::GetInstance().Shutdown(); } } cleanup;
     VkDevice device = VK_NULL_HANDLE;
     VansRuntimeWorld world;
-    VansPBRMaterial material; material.m_MaterialType = VAN_PBR;
+    VansMaterial material; ForestTests::InitSurface(material, "Lit");
     VansCommonRenderNode target(device, OPAQUE_NODE), neighbor(device, OPAQUE_NODE);
     target.SetMaterial(&material);neighbor.SetMaterial(&material);
     target.SetTransformData({3,2,1},{15,40,25},{2,3,0.5f});
@@ -122,12 +124,12 @@ bool TestImpactDecalRuntimeContract()
     for (const auto& entry : system.CaptureDebug()) if (entry.active) return check(false,"Reused component slot retained stale attachment");
     if (!check(!system.Spawn("template",impact,error),"Removed collider GUID remained usable")) return false;
     // 真实 DemoHall 墙面三角形必须落入 2 cm 投影体，不能再使用包含装饰的外包盒表面。
-    auto workspace = std::filesystem::current_path();
-    for (int i=0; i<6 && !std::filesystem::exists(workspace/"DemoHallProject"); ++i) workspace=workspace.parent_path();
+    const auto workspace = VansTests::FixtureWorkspace("DemoHall2Project");
+    if (!check(!workspace.empty(), "DemoHall2Project not found")) return false;
     target.SetTransformData({0,0,0},{0,0,0},{1,1,1});
     for (const char* wall : {"Hall_Wall_3M_Hall_Wall_3M_4300000_sm0.obj", "Hall_Wall_6M_Hall_Wall_6M_4300000_sm0.obj"})
     {
-        std::ifstream file(workspace/"DemoHallProject/Assets/Models/DemoHall/Runtime"/wall);
+        std::ifstream file(workspace/"DemoHall2Project/Assets/Models/DemoHall/Runtime"/wall);
         if (!check(bool(file),"Production wall mesh unavailable")) return false;
         std::vector<glm::vec3> vertices;
         std::vector<VansGeometryTriangle> triangles;

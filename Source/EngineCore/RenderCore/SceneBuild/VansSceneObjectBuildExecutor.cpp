@@ -103,69 +103,6 @@ std::string FindRuntimeComponentGuid(
 	return found != componentGuids.end() ? found->second : std::string();
 }
 
-Vans::VansRuntimeScriptFieldType ToRuntimeScriptFieldType(VansScriptSerializedFieldType type)
-{
-	switch (type)
-	{
-	case VansScriptSerializedFieldType::Bool:
-		return Vans::VansRuntimeScriptFieldType::Bool;
-	case VansScriptSerializedFieldType::Int:
-		return Vans::VansRuntimeScriptFieldType::Int;
-	case VansScriptSerializedFieldType::Float:
-		return Vans::VansRuntimeScriptFieldType::Float;
-	case VansScriptSerializedFieldType::String:
-		return Vans::VansRuntimeScriptFieldType::String;
-	case VansScriptSerializedFieldType::ObjectReference:
-		return Vans::VansRuntimeScriptFieldType::ObjectReference;
-	case VansScriptSerializedFieldType::Null:
-	default:
-		return Vans::VansRuntimeScriptFieldType::Null;
-	}
-}
-
-Vans::VansRuntimeScriptState ToRuntimeScriptState(VansLuaScriptState state)
-{
-	switch (state)
-	{
-	case VansLuaScriptState::Loading:
-		return Vans::VansRuntimeScriptState::Loading;
-	case VansLuaScriptState::Active:
-		return Vans::VansRuntimeScriptState::Active;
-	case VansLuaScriptState::Disabled:
-		return Vans::VansRuntimeScriptState::Disabled;
-	case VansLuaScriptState::Faulted:
-		return Vans::VansRuntimeScriptState::Faulted;
-	case VansLuaScriptState::Destroyed:
-		return Vans::VansRuntimeScriptState::Destroyed;
-	case VansLuaScriptState::Unloaded:
-	default:
-		return Vans::VansRuntimeScriptState::Unloaded;
-	}
-}
-
-Vans::VansRuntimeScriptComponent BuildRuntimeScriptComponent(const VansLuaScriptComponent& component)
-{
-	Vans::VansRuntimeScriptComponent runtimeScript;
-	runtimeScript.scriptPath = component.m_ScriptPath;
-	runtimeScript.entryName = component.m_EntryName;
-	runtimeScript.enableRequested = component.m_EnableRequested;
-	runtimeScript.state = ToRuntimeScriptState(component.m_State);
-	runtimeScript.isValid = component.m_IsValid;
-	runtimeScript.hasStarted = component.m_HasStarted;
-	for (const auto& [name, field] : component.m_SerializedFields)
-	{
-		Vans::VansRuntimeScriptFieldValue runtimeField;
-		runtimeField.type = ToRuntimeScriptFieldType(field.type);
-		runtimeField.boolValue = field.boolValue;
-		runtimeField.intValue = field.intValue;
-		runtimeField.floatValue = field.floatValue;
-		runtimeField.stringValue = field.stringValue;
-		runtimeField.objectReference = field.objectReference;
-		runtimeScript.serializedFields.emplace(name, std::move(runtimeField));
-	}
-	return runtimeScript;
-}
-
 VansDeferredRuntimePublishResult PublishDeferredAnimationRuntimeComponents(
 	VansGraphics::VansScene& scene,
 	Vans::VansRuntimeWorld& runtimeWorld,
@@ -562,15 +499,7 @@ void QueueScriptRuntimeComponents(
 		if (!uiComponent)
 			continue;
 
-		Vans::VansRuntimeUIComponent runtimeUI;
-		runtimeUI.autoOpenScreenAssetGuids = uiComponent->m_AutoOpenScreenAssetGuids;
-		runtimeUI.preloadScreenAssetGuids = uiComponent->m_PreloadScreenAssetGuids;
-		runtimeUI.openScreens.assign(uiComponent->m_OpenScreens.begin(), uiComponent->m_OpenScreens.end());
-		runtimeWorld.Commands().AddUIComponent(
-			entity,
-			uiComponent->m_ComponentGuid,
-			std::move(runtimeUI),
-			uiComponent->IsEnabled());
+		runtimeWorld.Commands().AddUIComponent(entity, uiComponent->m_ComponentGuid, uiComponent->IsEnabled());
 		registrationChecks.push_back({ uiComponent, Vans::VansRuntimeComponentType_UI });
 	}
 
@@ -582,8 +511,7 @@ void QueueScriptRuntimeComponents(
 		runtimeWorld.Commands().AddScriptComponent(
 			entity,
 			scriptComponent->m_ComponentGuid,
-			BuildRuntimeScriptComponent(*scriptComponent),
-			scriptComponent->m_EnableRequested);
+			scriptComponent->m_InitialEnabled);
 		registrationChecks.push_back({ scriptComponent, Vans::VansRuntimeComponentType_Script });
 	}
 }
@@ -1007,6 +935,9 @@ VansGraphics::VansSceneAssembly::BuildObjectsInternal(
 	std::vector<VansSceneVehicleBuildRequest> vehicleBuildRequests;
 	std::unordered_set<uint32_t> vehicleDrivenTransformIds;
 
+	// 追加装配前提交上一个阶段尚未消费的请求，装配中的新挂载只在首次加载时读最终组件头。
+	if (m_RuntimeWorld && !m_SceneObjects.empty())
+		m_Scene.ApplyRuntimeActivity(m_RuntimeWorld->CommitCommands(Vans::VansRuntimeCommandCommitPoint::SceneAssembly));
 	vehicleBuildRequests.reserve(objectBuildPlan.objects.size());
 	std::string gameplayError;
 	if (!Vans::VansSceneGameplayComposition::InitializeActionRuntime(m_Scene, project, gameplayError))
@@ -1375,6 +1306,11 @@ VansGraphics::VansSceneAssembly::BuildObjectsInternal(
             }
             runtimeComponentBuildResults.postProcessVolume=std::move(volume);
         }
+		if (objectConfig.sparseVolume)
+		{
+			ensureObjectTransform();
+			obj->AddComponent(new VansScriptSparseVolumeComponent(*obj, *objectConfig.sparseVolume));
+		}
 		if (objectConfig.localVolumetricFog)
 		{
 			ensureObjectTransform();
@@ -1559,8 +1495,9 @@ VansGraphics::VansSceneAssembly::BuildObjectsInternal(
 
 	for (const VansPendingEntityParentLink& link : pendingEntityParentLinks)
 		m_RuntimeWorld->Commands().SetParent(link.childEntityHandle, link.parentEntityHandle);
+	Vans::VansRuntimeCommandCommitResult parentChanges;
 	if (!pendingEntityParentLinks.empty())
-		m_RuntimeWorld->CommitCommands(Vans::VansRuntimeCommandCommitPoint::SceneAssembly);
+		parentChanges = m_RuntimeWorld->CommitCommands(Vans::VansRuntimeCommandCommitPoint::SceneAssembly);
 
 	const auto rollbackRuntimeParents = [&]()
 	{
@@ -1827,6 +1764,7 @@ VansGraphics::VansSceneAssembly::BuildObjectsInternal(
 			return failure(VansSceneObjectBuildFailure::VehicleBuildFailed,
 				"Could not publish PhysX participation for Vehicle component '" + facade.m_ComponentGuid + "'");
 	}
+	m_Scene.ApplyRuntimeActivity(parentChanges);
     return VansSceneObjectBuildResult{true,VansSceneObjectBuildFailure::None,{}};
 }
 

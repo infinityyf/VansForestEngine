@@ -176,7 +176,7 @@ bool VansVKDevice::ValidateTransparencySceneBudget(const VansTransparencyConfig&
     {
         VansTransparencyCaptureWorkload workload;
         if (!QueryTransparencySceneInput(width,height,workload,error)) return false;
-        if (!workload.HasRasterCoverage() && !workload.QueryCapacity().rainKernelSources) return true;
+        if (!workload.HasRasterCoverage() && !workload.RainKernelSources()) return true;
         const auto available=CaptureBufferBudget(width,height,slots,std::uint64_t(config.captureBudgetMiB)*1024u*1024u,
             TemporalOutputsNeeded(config,workload,m_UpscalerManager.GetEffectiveConfig().backend),workload.ProducerMotionBytesPerSlot());
         const auto range = GetDeviceProperties().limits.maxStorageBufferRange;
@@ -221,7 +221,6 @@ void VansVKDevice::TransparencyResolveResources::Ensure(bool capture)
     rainInverseClear = shaders.FindComputeShader("TransparencyRainInverseClear");
     rainPrefix = shaders.FindComputeShader("TransparencyRainPrefix");
     composite = shaders.FindGraphicsShader("TransparencyComposite");
-    compositeAlpha = shaders.FindGraphicsShader("TransparencyCompositeAlpha");
 }
 
 void VansVKDevice::TransparencyResolveResources::Destroy()
@@ -273,6 +272,7 @@ void VansVKDevice::RecordSceneMediaBackground(VansRenderPassManager* passes,Vans
     if (!m_Scene || !passes) return;
     auto* atmosphere = m_Scene->GetAtmosphereSystem();
     if (!atmosphere || !atmosphere->IsViewMediaReady()) return;
+    VANS_GPU_SCOPE(command.GetVKCommandBuffer(), "Scene Media Background");
     auto* shader = m_TransparencyResolve.sceneMediaBackground;
     if (!shader || m_TransparencyResolve.backgroundSets.empty() || m_TransparencyResolve.backgroundImages[2] == VK_NULL_HANDLE)
         throw std::runtime_error("Scene media background resolve resources are unavailable");
@@ -286,9 +286,14 @@ void VansVKDevice::RecordSceneMediaBackground(VansRenderPassManager* passes,Vans
     barrier.image = color.GetImage(); barrier.subresourceRange = {VK_IMAGE_ASPECT_COLOR_BIT,0,1,0,1};
     command.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,{},{},{barrier});
     color.SetTrackedImageLayout(VK_IMAGE_LAYOUT_GENERAL);
-    command.EnsureComputeShader(*shader,{m_Scene->GetGlobalDescriptorSetLayout(),m_TransparencyResolve.backgroundLayout});
-    command.DispatchCompute(*shader,(m_RenderWidth+7u)/8u,(m_RenderHeight+7u)/8u,1u,
-        {m_Scene->GetGlobalDescriptorSet(),m_TransparencyResolve.backgroundSets.at(GetFrameResourceSlot())});
+    const auto slot = GetFrameResourceSlot();
+    const auto background = m_TransparencyResolve.backgroundSets.at(slot);
+    if (!m_Volumes.RecordScreen(command,*m_Scene,slot,m_TransparencyResolve.backgroundLayout,background))
+    {
+        command.EnsureComputeShader(*shader,{m_Scene->GetGlobalDescriptorSetLayout(),m_TransparencyResolve.backgroundLayout});
+        command.DispatchCompute(*shader,(m_RenderWidth+7u)/8u,(m_RenderHeight+7u)/8u,1u,
+            {m_Scene->GetGlobalDescriptorSet(),background});
+    }
     barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
     barrier.dstAccessMask = VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_COLOR_ATTACHMENT_READ_BIT;
     barrier.oldLayout = VK_IMAGE_LAYOUT_GENERAL; barrier.newLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
@@ -337,9 +342,8 @@ bool VansVKDevice::PrepareTransparencyFrameResources(VansRenderPassManager* pass
     VansTransparencyCaptureWorkload workload;
     try
     {
-        workload=m_TransparencyCaptureWorkload;
         if(!QueryTransparencySceneInput(m_RenderWidth,m_RenderHeight,workload,error))return false;
-        if(!workload.HasRasterCoverage() && !workload.QueryCapacity().rainKernelSources)
+        if(!workload.HasRasterCoverage() && !workload.RainKernelSources())
         {
             m_TransparencyCaptureWorkload = {};
             m_TransparencyCaptureRegion.reset();
@@ -358,7 +362,7 @@ bool VansVKDevice::PrepareTransparencyFrameResources(VansRenderPassManager* pass
         }
         else if(!temporal)retireTemporalTargets();
         if(!m_TransparencyCapture.ConfigureMeasurementAtIdle(*this,m_RenderWidth,m_RenderHeight,budget,error))return false;
-        return ConfigureBoundedTransparencyResources(passes, workload, error);
+        return ConfigureBoundedTransparencyResources(passes, std::move(workload), error);
     }
     catch(const std::exception& failure){error=failure.what();return false;}
 }
@@ -411,7 +415,7 @@ void VansVKDevice::BindTransparencyWorkspace()
     m_TransparencyBoundMeasurement[slot] = measurementStorage->GetNativeBuffer();
 }
 
-void VansVKDevice::BindTransparencyResolveInputs(VansRenderPassManager* passes, const VansTransparencyCaptureWorkload& workload)
+void VansVKDevice::BindTransparencyResolveInputs(VansRenderPassManager* passes)
 {
     m_TransparencyHairInput = VK_NULL_HANDLE;
     const auto slot = GetFrameResourceSlot();
@@ -436,7 +440,7 @@ void VansVKDevice::BindTransparencyResolveInputs(VansRenderPassManager* passes, 
 }
 
 bool VansVKDevice::ConfigureBoundedTransparencyResources(VansRenderPassManager* passes,
-    const VansTransparencyCaptureWorkload& workload, std::string& error)
+    VansTransparencyCaptureWorkload&& workload, std::string& error)
 {
     const auto slots = GetEffectiveFramesInFlight();
     const auto range = GetDeviceProperties().limits.maxStorageBufferRange;
@@ -452,13 +456,12 @@ bool VansVKDevice::ConfigureBoundedTransparencyResources(VansRenderPassManager* 
     }
     const auto workspaceBudget = budget - measurementBytes;
     auto request = m_TransparencyCapture.GetRequest();
-    const auto& required = workload.QueryCapacity();
     // A temporarily offscreen glass producer can reuse the existing query pool on return.
     if (!request || request->width != workload.Width() || request->height != workload.Height() ||
         request->frameSlotCount != slots || m_TransparencyCapture.GetLayout()->workspaceBytes > workspaceBudget ||
         (!request->residentQueries && workload.RequiresRadianceQueries()) ||
-        request->queries.viewMediaPrefixes != required.viewMediaPrefixes ||
-        request->queries.rainKernelSources != required.rainKernelSources)
+        request->queries.viewMediaPrefixes != workload.UsesViewMediaPrefixes() ||
+        request->queries.rainKernelSources != workload.RainKernelSources())
     {
         request = VansChooseBoundedTransparencyWorkspace(workload, slots, range, workspaceBudget, error);
         if (!request) return false;
@@ -477,7 +480,7 @@ bool VansVKDevice::ConfigureBoundedTransparencyResources(VansRenderPassManager* 
     std::vector<VansTransparencyCaptureWindow> rainWindows;
     const auto& layout = *m_TransparencyCapture.GetLayout();
     constexpr auto tile = VANS_TRANSPARENCY_TILE_SIZE;
-    if (required.rainKernelSources)
+    if (workload.RainKernelSources())
     {
         const auto pages = static_cast<std::uint32_t>(std::min<std::uint64_t>(layout.tileCount,
             layout.rainScratchWordCount / (3u * tile * tile)));
@@ -492,8 +495,8 @@ bool VansVKDevice::ConfigureBoundedTransparencyResources(VansRenderPassManager* 
         m_TransparencyCaptureRegion = workload.Coverage();
     }
     BindTransparencyWorkspace();
-    BindTransparencyResolveInputs(passes, workload);
-    m_TransparencyCaptureWorkload = workload;
+    BindTransparencyResolveInputs(passes);
+    m_TransparencyCaptureWorkload = std::move(workload);
     m_TransparencyRainBackgroundWindows = std::move(rainWindows);
     m_TransparencyFrameActive = true;
     return true;
@@ -558,11 +561,11 @@ void VansVKDevice::PrepareCloudPrefixQueryInputs(VansRenderPassManager* passes,V
 
 void VansVKDevice::RecordTransparencyRainSource(VansRenderPassManager* passes,VansVKCommandBuffer& command)
 {
-    if(!m_TransparencyFrameActive || !m_TransparencyCaptureWorkload.QueryCapacity().rainKernelSources) return;
+    if(!m_TransparencyFrameActive || !m_TransparencyCaptureWorkload.RainKernelSources()) return;
     if(m_TransparencyRainRecorded) throw std::runtime_error("Rain source was recorded twice in the same frame");
     // Rain 背景核也是该 Set 的消费者；所有 Cloud/Hair 绑定必须在首次使用之前冻结。
     // 不能在 Hair 或最终 Resolve 时更新已经写入同一命令缓冲的普通 descriptor Set。
-    if(m_TransparencyCaptureWorkload.QueryCapacity().viewMediaPrefixes)
+    if(m_TransparencyCaptureWorkload.UsesViewMediaPrefixes())
         PrepareCloudPrefixQueryInputs(passes,command);
     auto* rain=m_Scene->GetRainRenderSystem();
     if(!rain) throw std::runtime_error("Missing Rain source owner");
@@ -704,7 +707,8 @@ void VansVKDevice::RecordTransparencyRawCapture(VansRenderPassManager* passes,Va
 {
     MeasureTransparencyFrame(passes,command);
     if (!m_TransparencyCaptureRegion ||
-        (!m_TransparencyCaptureWorkload.RequiresRadianceQueries() && !m_TransparencyCaptureWorkload.RequiresHairMediaLighting())) return;
+        (!m_TransparencyCaptureWorkload.RequiresRadianceQueries() && !m_TransparencyCaptureWorkload.RequiresHairMediaLighting()
+            && !m_TransparencyCaptureWorkload.RainKernelSources())) return;
     const auto frame=m_TransparencyCapture.GetParameters(VANS_TRANSPARENCY_MODE_CAPTURE);
     if (!frame) throw std::runtime_error("Raw transparency capture parameters are unavailable");
     if(m_TransparencyRawCaptureRecorded) throw std::runtime_error("Raw surface capture recorded twice");
@@ -726,7 +730,7 @@ void VansVKDevice::RecordTransparencyScene(VansRenderPassManager* passes, VansVK
 {
     if (!m_TransparencyFrameActive) return;
     MeasureTransparencyFrame(passes,command);
-    if (m_TransparencyCaptureWorkload.QueryCapacity().rainKernelSources && !m_TransparencyRainRecorded)
+    if (m_TransparencyCaptureWorkload.RainKernelSources() && !m_TransparencyRainRecorded)
         throw std::runtime_error("Rain source must be captured before DOF and world-layer resolution");
     const auto slot = GetFrameResourceSlot();
     const bool temporal = UsesTemporalSurfaceOutputs();
@@ -799,27 +803,17 @@ void VansVKDevice::RecordTransparencyScene(VansRenderPassManager* passes, VansVK
         passes->BeginRenderPass(passes->m_VansTransparentPass,command,m_globalRenderStateData,static_cast<int>(GetCurrentGBufferTargetSlot()));
         m_globalRenderStateData.vertexInputBindingDescriptions=nullptr;
         m_globalRenderStateData.vertexInputAttributeDescriptions=nullptr;
-        for(const auto mode : {VANS_TRANSPARENCY_COMPOSITE_LINEAR,VANS_TRANSPARENCY_COMPOSITE_NATIVE_ALPHA})
         {
-            auto* shader = mode == VANS_TRANSPARENCY_COMPOSITE_NATIVE_ALPHA
-                ? m_TransparencyResolve.compositeAlpha : m_TransparencyResolve.composite;
+            auto* shader = m_TransparencyResolve.composite;
             if(!shader) { passes->EndRenderPass(command,m_globalRenderStateData);throw std::runtime_error("Missing shared transparency attachment program"); }
             auto* pipeline=command.EnsureGraphicsShader(*shader,m_globalRenderStateData,{m_Scene->GetGlobalDescriptorSetLayout()});
             if(!pipeline) { passes->EndRenderPass(command,m_globalRenderStateData);throw std::runtime_error("Shared transparency attachment pipeline unavailable"); }
             command.BindDescriptorSets(VK_PIPELINE_BIND_POINT_GRAPHICS,*shader,0u,{m_Scene->GetGlobalDescriptorSet()},{});
             command.BindGraphicsPipeline(*pipeline);
-            auto output=parameters;output.compositionMode=mode;
-            command.UpdatePushConstants(*pipeline,VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT,0u,sizeof(output),&output);
+            command.UpdatePushConstants(*pipeline,VK_SHADER_STAGE_VERTEX_BIT|VK_SHADER_STAGE_FRAGMENT_BIT,0u,sizeof(parameters),&parameters);
             command.SetScissor(0u,{{{static_cast<std::int32_t>(parameters.x),static_cast<std::int32_t>(parameters.y)},
                 {parameters.width,parameters.height}}});
             command.Draw(3u,1u,0u,0u);
-        }
-        if (m_TransparencyHairInput)
-            m_Hair.RecordComposite({*passes, *m_Scene, command, m_globalRenderStateData, slot}, true);
-        if (radianceQueries)
-        {
-            VANS_GPU_SCOPE(command.GetVKCommandBuffer(), "Transparency Glass Overflow");
-            m_Scene->DrawTransParentNodes();
         }
         passes->EndRenderPass(command,m_globalRenderStateData);
         attachment.srcAccessMask=VK_ACCESS_COLOR_ATTACHMENT_WRITE_BIT;
@@ -841,7 +835,7 @@ void VansVKDevice::RecordTransparencyScene(VansRenderPassManager* passes, VansVK
     {
         RecordTransparencyWindow(passes, command, false);
     }
-    const auto firstPhase = radianceQueries ? VANS_TRANSPARENCY_RESOLVE_BUILD_SUFFIX : VANS_TRANSPARENCY_RESOLVE_SURFACES;
+    const auto firstPhase = radianceQueries ? VANS_TRANSPARENCY_RESOLVE_QUERY_SUFFIX : VANS_TRANSPARENCY_RESOLVE_SURFACES;
     VansTransparencyResolveParamsGPU output{region.x, region.y, region.width, region.height, firstPhase, querySource, stateOffset, 0u};
     if (cloudPrefix)
     {
@@ -850,20 +844,49 @@ void VansVKDevice::RecordTransparencyScene(VansRenderPassManager* passes, VansVK
             {m_Scene->GetGlobalDescriptorSet(), m_TransparencyResolve.sets[slot]}, &output, sizeof(output));
         VansTransparencyCaptureResources::RecordStorageDependency(command);
     }
-    if (m_TransparencyCaptureWorkload.QueryCapacity().rainKernelSources)
+    if (m_TransparencyCaptureWorkload.RainKernelSources())
         RecordTransparencyRainPrefix(passes, command, region);
     recordResolve(output);
-    if (radianceQueries)
-    {
-        output.phase = VANS_TRANSPARENCY_RESOLVE_QUERY_SUFFIX;
-        recordResolve(output);
-    }
     compose(output);
     if (temporal)
     {
         m_TemporalSurface.RecordWindow(command, slot, m_Scene->GetGlobalDescriptorSetLayout(),
             m_Scene->GetGlobalDescriptorSet(), output);
         m_TemporalSurface.CompleteFrame(command, slot);
+    }
+
+    // Normal views reserve all overflow pixels in place. For smaller pools only the
+    // unassigned tiles are replayed, using the already frozen geometry and opaque depth.
+    const auto& layout = *m_TransparencyCapture.GetLayout();
+    constexpr auto tile = VANS_TRANSPARENCY_TILE_SIZE;
+    constexpr auto pageWords = tile * tile * VANS_TRANSPARENCY_COMPACT_WORDS;
+    const auto pages = ((region.width+tile-1u)/tile)*((region.height+tile-1u)/tile);
+    const auto recordPages = static_cast<std::uint32_t>(layout.recordBytes / (4u*pageWords));
+    const auto spare = recordPages + (layout.rainParametersOffsetWords-layout.protectedCountOffsetWords-2u)/pageWords;
+    if (!m_TransparencyCapture.GetRequest()->queries.measurementKeyCount || pages > spare)
+    {
+        VANS_GPU_SCOPE(command.GetVKCommandBuffer(),"Transparency Compact Replay");
+        std::string error;
+        const auto windows = VansBuildTransparencyCaptureWindows(region.width,region.height,
+            std::min(recordPages,pages),0u,1u,VansTransparencyMaximumCaptureWindows,error);
+        if (!windows) throw std::runtime_error(error);
+        for (auto window : *windows)
+        {
+            window.x += region.x;
+            window.y += region.y;
+            for (auto mode : {VANS_TRANSPARENCY_MODE_MEASURE_RECORDS,VANS_TRANSPARENCY_MODE_CAPTURE})
+            {
+                if (!m_TransparencyCapture.RecordCompactWindow(slot,window,mode,command))
+                    throw std::runtime_error("Cannot initialize compact transparency window");
+                passes->BeginRenderPass(passes->m_TransparencyCapturePass,command,m_globalRenderStateData,
+                    static_cast<int>(GetCurrentGBufferTargetSlot()));
+                command.SetScissor(0u,{{{int(window.x),int(window.y)},{window.width,window.height}}});
+                DrawCapture(*passes,command,m_globalRenderStateData,*m_TransparencyFrozenFrame,false,false);
+            }
+            output.x=window.x; output.y=window.y; output.width=window.width; output.height=window.height;
+            recordResolve(output);
+            compose(output);
+        }
     }
     ready.srcAccessMask = VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT;
     ready.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT;
@@ -917,7 +940,7 @@ void VansVKDevice::AppendTransparencyFrameResources(VansFrameSubmitNode& node)
             VK_IMAGE_LAYOUT_UNDEFINED, false, true, true, false,
             VansPhysicalResourceIdentity::ForBuffer(measurement->GetNativeBuffer())});
     }
-    if (m_TransparencyCaptureWorkload.QueryCapacity().viewMediaPrefixes)
+    if (m_TransparencyCaptureWorkload.UsesViewMediaPrefixes())
     {
         AppendNearMediaReads(node,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,VK_ACCESS_SHADER_READ_BIT);
         if (m_TransparencyCaptureWorkload.RequiresHairMediaLighting())

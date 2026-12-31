@@ -36,7 +36,6 @@
 #include "VulkanCore/VansDescriptorSetLayouts.h"
 #include "TerrainCore/VansTerrain.h"
 #include "VegetationCore/VansVegetationSystem.h"
-#include "WaterCore/VansWaterMaterial.h"
 #include "WaterCore/VansWaterSystem.h"
 #include "../AnimationCore/VansAnimationNode.h"
 #include "../AnimationCore/VansAnimationController.h"
@@ -282,8 +281,6 @@ bool VansGraphics::VansScene::LoadProjectAssets(Vans::VansProjectManager& projec
 		return false;
 	for (const auto& [alias, guid] : project.GetConfig().runtimeAssetBindings)
 	{
-		if (Vans::VansBuiltInAssetCatalog::IsReservedRuntimeAlias(alias))
-			continue;
 		if (VansAsset* asset = GetMeshAsset(guid))
 			SetProjectMeshAlias(alias, asset);
 		else
@@ -352,10 +349,21 @@ bool VansGraphics::VansScene::LoadPackagedProjectAssets(
 				packagePlan.contentMount,
 				project.GetPathResolver().GetEngineRoot(),
 				project.EnumerateAssetRecords());
-		if (!VansSceneResourceBatchExecutor::Execute(*this, packagePlan.resourcePlan, loadContext))
+		auto resources = packagePlan.resourcePlan;
+        for (auto& request : resources.shaders)
+        {
+            Vans::VansAssetGuid guid;
+            if (!Vans::VansAssetGuid::TryParse(request.assetGuid, guid) ||
+                !(request.definition = project.GetAssetObjectRepository().ResolveLatest<Vans::VansShaderAuthoringAsset>(guid)))
+            {
+                VANS_LOG_ERROR("[PackageResourcePlan] Missing shader layout for " << request.name);
+                return false;
+            }
+        }
+        if (!VansSceneResourceBatchExecutor::Execute(*this, resources, loadContext))
 			return false;
 		std::string passError;
-		if (!m_ProjectRenderPasses.Configure(packagePlan.resourcePlan, passError))
+		if (!m_ProjectRenderPasses.Configure(resources, passError))
 		{
 			VANS_LOG_ERROR("[ProjectRenderPass] " << passError);
 			return false;
@@ -371,8 +379,11 @@ bool VansGraphics::VansScene::LoadPackagedProjectAssets(
 			return false;
 		for (const auto& [alias, guid] : packagePlan.runtimeAssetBindings)
 		{
-			if (Vans::VansBuiltInAssetCatalog::IsReservedRuntimeAlias(alias))
-				continue;
+            if (Vans::VansBuiltInAssetCatalog::IsReservedRuntimeAlias(alias))
+            {
+                VANS_LOG_ERROR("[PackageResourcePlan] Cannot replace built-in asset '" << alias << "'");
+                return false;
+            }
 			if (VansAsset* asset = GetMeshAsset(guid))
 				SetProjectMeshAlias(alias, asset);
 			else
@@ -739,55 +750,59 @@ bool VansGraphics::VansScene::SetEntityParentReferenceInternal(
     if (!child)
         return false;
 
+    const auto id = child->m_TransformID;
+    Vans::VansLocalTransform local;
+    if (!m_TransformGraph.TryGetLocalTransform(id, local)) return false;
+    const auto* link = m_TransformGraph.GetLink(id);
+    const auto previous = link ? *link : Vans::VansTransformGraphLink{};
     if (!parentEntityGuid.empty())
     {
-        VansScriptObject* parent = FindObjectByGuid(parentEntityGuid);
-        if (!parent)
-            return false;
-		const bool transformParentApplied = parentReference->IsAnchor()
-			? SetTransformAnchorReference(child->m_TransformID, parent->m_TransformID,
-				*parentReference, mode, anchorLocalTransform)
-			: m_TransformGraph.SetParent(child->m_TransformID, parent->m_TransformID, mode);
-		if (!transformParentApplied)
-			return false;
+        auto* parent = FindObjectByGuid(parentEntityGuid);
+        if (!parent) return false;
+        const bool attached = parentReference->IsAnchor()
+            ? SetTransformAnchorReference(id, parent->m_TransformID, *parentReference, mode, anchorLocalTransform)
+            : m_TransformGraph.SetParent(id, parent->m_TransformID, mode);
+        if (!attached) return false;
     }
-    else if (m_TransformGraph.HasParent(child->m_TransformID))
+    else if (link && !m_TransformGraph.ClearParent(id, mode))
+        return false;
+
+    // 先验证变换，再发布层级开关，失败时 Lua 不应观察到试探性的停用或恢复。
+    Vans::VansTransformStore::MarkDirty(id);
+    Vans::VansRuntimeCommandCommitResult commit;
+    if (m_TransformGraph.Resolve())
     {
-		if (!m_TransformGraph.ClearParent(child->m_TransformID, mode))
-			return false;
-    }
-
-    if (m_RuntimeWorld)
-    {
-        Vans::VansEntityHandle childHandle =
-            m_RuntimeWorld->Entities().FindByGuid(childEntityGuid);
-        Vans::VansEntityHandle parentHandle;
-        if (!parentEntityGuid.empty())
-            parentHandle = m_RuntimeWorld->Entities().FindByGuid(parentEntityGuid);
-        if (!childHandle.IsValid() || (!parentEntityGuid.empty() && !parentHandle.IsValid()))
-            return false;
-
-        m_RuntimeWorld->Commands().SetParent(childHandle, parentHandle);
-        m_RuntimeWorld->CommitCommands(Vans::VansRuntimeCommandCommitPoint::SceneAssembly);
-
-        const Vans::VansEntityRecord* childRecord = m_RuntimeWorld->Entities().Get(childHandle);
-        const bool runtimeParentMatches =
-            childRecord &&
-            (parentEntityGuid.empty() ? !childRecord->parent.IsValid() : childRecord->parent == parentHandle);
-        if (!runtimeParentMatches)
-            return false;
-
-        for (const Vans::VansComponentHandle component :
-            m_RuntimeWorld->CollectComponentsInSubtree(childHandle))
+        if (!m_RuntimeWorld) return true;
+        const auto entity = m_RuntimeWorld->Entities().FindByGuid(childEntityGuid);
+        const auto parent = m_RuntimeWorld->Entities().FindByGuid(parentEntityGuid);
+        if (entity.IsValid() && (parentEntityGuid.empty() || parent.IsValid()))
         {
-            const bool effectiveEnabled =
-                m_RuntimeWorld->IsComponentEffectivelyEnabled(component);
-            ApplyRuntimeComponentEnabled(component, effectiveEnabled);
+            m_RuntimeWorld->Commands().SetParent(entity, parent);
+            commit = m_RuntimeWorld->CommitCommands(Vans::VansRuntimeCommandCommitPoint::SceneAssembly);
+            const auto* record = m_RuntimeWorld->Entities().Get(entity);
+            if (record && record->parent == parent)
+            {
+                ApplyRuntimeActivity(commit);
+                return true;
+            }
         }
     }
 
-	Vans::VansTransformStore::MarkDirty(child->m_TransformID);
-	return m_TransformGraph.Resolve();
+    if (previous.parentTransformId == UINT32_MAX)
+    {
+        if (m_TransformGraph.HasParent(id)) m_TransformGraph.ClearParent(id);
+        m_TransformGraph.SetWorldTransform(id, local.ToMatrix());
+    }
+    else if (previous.usesAnchor)
+        m_TransformGraph.SetAnchorWithLocalTransform(id, previous.parentTransformId, previous.anchor, local);
+    else
+    {
+        m_TransformGraph.SetParent(id, previous.parentTransformId, Vans::VansTransformReparentMode::KeepLocal);
+        m_TransformGraph.SetLocalTransform(id, local);
+    }
+    m_TransformGraph.Resolve();
+    ApplyRuntimeActivity(commit);
+    return false;
 }
 
 bool VansGraphics::VansScene::TryGetEntityLocalTransformByGuid(
@@ -939,27 +954,18 @@ bool VansGraphics::VansScene::SetEntityNameByGuid(
     if (!object)
         return false;
 
-    bool runtimeUpdated = true;
+    Vans::VansRuntimeCommandCommitResult commit;
     if (m_RuntimeWorld)
     {
-        const Vans::VansEntityHandle entity =
-            m_RuntimeWorld->Entities().FindByGuid(entityGuid);
-        if (!entity.IsValid())
-        {
-            runtimeUpdated = false;
-        }
-        else
-        {
-            m_RuntimeWorld->Commands().SetEntityName(entity, name);
-            m_RuntimeWorld->CommitCommands(Vans::VansRuntimeCommandCommitPoint::SceneAssembly);
-            const Vans::VansEntityRecord* record = m_RuntimeWorld->Entities().Get(entity);
-            runtimeUpdated = record && record->name == name;
-        }
+        const auto entity = m_RuntimeWorld->Entities().FindByGuid(entityGuid);
+        if (!entity.IsValid()) return false;
+        m_RuntimeWorld->Commands().SetEntityName(entity, name);
+        commit = m_RuntimeWorld->CommitCommands(Vans::VansRuntimeCommandCommitPoint::SceneAssembly);
+        const auto* record = m_RuntimeWorld->Entities().Get(entity);
+        if (!record || record->name != name) return false;
     }
-    if (!runtimeUpdated)
-        return false;
-
     object->m_ObjectName = name;
+    ApplyRuntimeActivity(commit);
     return true;
 }
 
@@ -973,42 +979,19 @@ bool VansGraphics::VansScene::SetEntityActiveByGuid(
     if (!object)
         return false;
 
-    bool runtimeUpdated = true;
-    if (m_RuntimeWorld)
-    {
-        const Vans::VansEntityHandle entity =
-            m_RuntimeWorld->Entities().FindByGuid(entityGuid);
-        if (!entity.IsValid())
-        {
-            runtimeUpdated = false;
-        }
-        else
-        {
-            m_RuntimeWorld->Commands().SetEntityActive(entity, active);
-            m_RuntimeWorld->CommitCommands(Vans::VansRuntimeCommandCommitPoint::SceneAssembly);
-            const Vans::VansEntityRecord* record = m_RuntimeWorld->Entities().Get(entity);
-            runtimeUpdated = record && record->selfActive == active;
-            if (runtimeUpdated)
-            {
-                object->SetActive(active, record->hierarchyActive);
-                for (const Vans::VansComponentHandle component :
-                    m_RuntimeWorld->CollectComponentsInSubtree(entity))
-                {
-                    const bool effectiveEnabled =
-                        m_RuntimeWorld->IsComponentEffectivelyEnabled(component);
-                    const bool applied = ApplyRuntimeComponentEnabled(component, effectiveEnabled);
-                    if (!applied && component.typeId == Vans::VansRuntimeComponentType_Vehicle)
-                        runtimeUpdated = false;
-                }
-            }
-        }
-    }
-    if (!runtimeUpdated)
-        return false;
-
     if (!m_RuntimeWorld)
+    {
         object->SetActive(active, active);
-    return true;
+        return true;
+    }
+    const auto entity = m_RuntimeWorld->Entities().FindByGuid(entityGuid);
+    if (!entity.IsValid()) return false;
+    m_RuntimeWorld->Commands().SetEntityActive(entity, active);
+    const auto commit = m_RuntimeWorld->CommitCommands(Vans::VansRuntimeCommandCommitPoint::SceneAssembly);
+    const auto* record = m_RuntimeWorld->Entities().Get(entity);
+    if (!record || record->selfActive != active) return false;
+    object->m_Active = active;
+    return ApplyRuntimeActivity(commit);
 }
 
 VansGraphics::VansRenderNode* VansGraphics::VansScene::FindPrimaryRenderNodeByEntityGuid(const std::string& guid) const

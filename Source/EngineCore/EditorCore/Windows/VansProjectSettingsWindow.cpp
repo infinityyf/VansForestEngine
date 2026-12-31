@@ -699,6 +699,8 @@ void VansProjectSettingsWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& ed
 			{
 				m_TransparencyEdit = liveTransparency;
 				m_TransparencyProjectRoot = transparencyProjectRoot;
+                m_VolumeEdit = renderAPI.GetVolumeQuality();
+                m_VolumeMessage.clear();
 				m_TransparencyEditInitialized = true;
 				m_TransparencyApplyMessage.clear();
 			}
@@ -725,6 +727,43 @@ void VansProjectSettingsWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& ed
 				ImGui::TextColored(m_TransparencyApplySucceeded
 					? VansGraphics::VansEditorTheme::Color(VansGraphics::VansEditorColor::Success)
 					: VansGraphics::VansEditorTheme::Color(VansGraphics::VansEditorColor::Error), "%s", m_TransparencyApplyMessage.c_str());
+
+            VansEditorWidgets::PanelHeader(u8"稀疏体积烟雾 / SVT", VansEditorIcon::Sphere);
+            ImGui::BeginDisabled(!liveTransparency.available);
+            using Tier = VansGraphics::VansVolumeResolution;
+            int tier = static_cast<int>(m_VolumeEdit.resolution);
+            VansEditorWidgets::CompactPropertyRow(u8"积分宽高", [&] {
+                return ImGui::Combo("##SVTResolution", &tier, "Ultra  100%\0High  75%\0Medium  50%\0Low  25%\0"); });
+            m_VolumeEdit.resolution = static_cast<Tier>(tier);
+            ImGui::BeginDisabled(m_VolumeEdit.resolution == Tier::Ultra);
+            VansEditorWidgets::CompactPropertyRow(u8"边缘补采阈值", [&] {
+                return ImGui::SliderFloat("##SVTEdge", &m_VolumeEdit.edgeThreshold, .001f, 1.f, "%.3f", ImGuiSliderFlags_AlwaysClamp); });
+            VansEditorWidgets::BooleanProperty("SVT Temporal", u8"时域重建（实验）", &m_VolumeEdit.temporalReconstruction, false);
+            ImGui::BeginDisabled(!m_VolumeEdit.AllowsAdaptiveSampling());
+            VansEditorWidgets::BooleanProperty("SVT Adaptive", u8"烟内自适应采样", &m_VolumeEdit.adaptiveSampling, false);
+            ImGui::EndDisabled();
+            DrawDisabledText(u8"High / Medium 关闭时域重建时可用。单个非发光烟体内，体素足够大时积分宽高减半，边缘仍逐像素补采。");
+            ImGui::BeginDisabled(!m_VolumeEdit.temporalReconstruction);
+            VansEditorWidgets::CompactPropertyRow(u8"历史权重", [&] {
+                return ImGui::SliderFloat("##SVTHistory", &m_VolumeEdit.historyWeight, 0.f, .5f, "%.2f", ImGuiSliderFlags_AlwaysClamp); });
+            ImGui::EndDisabled();
+            ImGui::EndDisabled();
+            bool inherit = m_VolumeEdit.shadowStepVoxels == 0.f;
+            if (VansEditorWidgets::BooleanProperty("SVT Shadow Inherit", u8"阴影沿用资产步长", &inherit, true))
+                m_VolumeEdit.shadowStepVoxels = inherit ? 0.f : .75f;
+            if (!inherit) VansEditorWidgets::CompactPropertyRow(u8"阴影步长（体素）", [&] {
+                return ImGui::SliderFloat("##SVTShadow", &m_VolumeEdit.shadowStepVoxels, .25f, 4.f, "%.2f", ImGuiSliderFlags_AlwaysClamp); });
+            DrawDisabledText(u8"降分辨率只影响直接积分的背景烟雾。阈值越低，逐像素补采越多。");
+            if (VansEditorWidgets::HistoryButton("Apply SVT", u8"应用烟雾设置"))
+                renderAPI.ApplyVolumeQuality(m_VolumeEdit,m_VolumeMessage);
+            VansEditorWidgets::SameLineIfFits(160.f);
+            if (VansEditorWidgets::HistoryButton("Reload SVT", u8"重新加载烟雾设置"))
+            {
+                m_VolumeEdit = renderAPI.GetVolumeQuality();
+                m_VolumeMessage.clear();
+            }
+            ImGui::EndDisabled();
+            if (!m_VolumeMessage.empty()) ImGui::TextWrapped("%s", m_VolumeMessage.c_str());
 			ImGui::EndTabItem();
 		}
 

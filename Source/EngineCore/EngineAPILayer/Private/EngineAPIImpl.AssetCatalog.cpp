@@ -32,6 +32,7 @@ namespace Vans::EditorAPI
 			case Vans::VansAssetType::Video: return AssetType::Video;
 			case Vans::VansAssetType::Scene: return AssetType::Scene;
 			case Vans::VansAssetType::Particle: return AssetType::Particle;
+			case Vans::VansAssetType::SparseVolume: return AssetType::SparseVolume;
             case Vans::VansAssetType::NavigationMesh: return AssetType::NavigationMesh;
             case Vans::VansAssetType::AIBehavior: return AssetType::AIBehavior;
 			case Vans::VansAssetType::AnimationClip: return AssetType::AnimationClip;
@@ -208,7 +209,7 @@ namespace Vans::EditorAPI
 					const auto type = VansAssetDatabase::Classify(entry.path);
 					entry.type = ToEditorAssetType(type);
 					entry.opensAuthoring = type == VansAssetType::AnimatorController || type == VansAssetType::BoneMask ||
-						type == VansAssetType::Timeline || type == VansAssetType::Prefab ||
+						type == VansAssetType::Timeline || type == VansAssetType::Prefab || type == VansAssetType::Particle ||
 						VansGameplayAssetSchemaRegistry::IsGameplayAssetType(type);
 				}
 				page->entries.push_back(std::move(entry));

@@ -515,7 +515,7 @@ void VansGraphics::VansRayTracing::InitializeSceneResources(VansVKDevice* device
     int blasMeshCount = geometry.vertexBindings.size();
     const auto& instanceData=geometry.instanceGeometry;
 	const auto& instanceMaterials=geometry.materials;
-	const auto instanceGIEmission=geometry.PackEmission();
+	const auto instanceGIEmission=geometry.lighting.PackEmission();
 
     m_State->hasHardwareGeometry = device->SupportsRayTracing() && blasMeshCount != 0 && !instanceData.empty();
     if (!device->SupportsRayTracing() || (!m_State->hasHardwareGeometry && !settings.world.enabled))
@@ -962,7 +962,7 @@ void VansGraphics::VansRayTracing::InitializeSceneResources(VansVKDevice* device
         if (instanceMaterials[i].clothMaterialIndex != 0xffffffffu)
             m_State->m_ClothInstanceUpdates.push_back({i, instanceMaterials[i]});
 
-	if (geometry.emission.size() != instanceData.size())
+	if (geometry.lighting.emission.size() != instanceData.size())
 	{
 		throw std::runtime_error("[CreateRayTracingResource] TLAS GI emissive payload does not match TLAS instance count.");
 	}
@@ -2462,10 +2462,20 @@ bool VansGraphics::VansRayTracing::PrepareClothMaterialUpdates(const VansRenderM
     return true;
 }
 
+bool VansGraphics::VansRayTracing::ApplyEmissionAtIdle(const VansRayTracingEmission& lighting)
+{
+    if (!m_State->m_RTResourcesReady || !m_State->hasHardwareGeometry) return true;
+    const auto packed = lighting.PackEmission();
+    auto& buffer = m_State->m_TLASInstanceGIEmissionBuffer;
+    const auto bytes = packed.size() * sizeof(glm::vec4);
+    return bytes == buffer.GetBufferSize() && buffer.SetBufferData(packed.data(), 0, bytes);
+}
+
 bool VansGraphics::VansRayTracing::ApplyInstanceMaterialsAtIdle(VansMaterialManager& manager,
     const VansRayTracingGeometry& current, VansRayTracingMaterialBindings& candidate)
 {
-    if (!m_State->hasHardwareGeometry)
+    // 无探针区域时场景仍可持有 PT 共用的 TLAS，但 GI 没有实例缓冲需要写入。
+    if (!m_State->m_RTResourcesReady || !m_State->hasHardwareGeometry)
         return true;
 
     auto& buffer = m_State->m_TLASInstanceMaterialBuffer;

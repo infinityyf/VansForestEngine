@@ -122,6 +122,11 @@ namespace VansGraphics
             };
             desc.reads.erase(std::remove_if(desc.reads.begin(), desc.reads.end(), disabled), desc.reads.end());
             desc.writes.erase(std::remove_if(desc.writes.begin(), desc.writes.end(), disabled), desc.writes.end());
+            if (features.usesRayTracingGI && features.usesParticleGI && !features.pathTracing &&
+                (std::strcmp(entry.name, VansRenderPassNames::TransparentPostProcess) == 0 ||
+                 std::strcmp(entry.name, VansRenderPassNames::TransparencyRawCapture) == 0 ||
+                 std::strcmp(entry.name, VansRenderPassNames::TransparencyCapture) == 0))
+                desc.reads.push_back({"RayTracingGI", VansRenderResourceUsage::SampledRead});
             if (!features.usesRayTracingGI)
                 desc.reads.erase(std::remove_if(desc.reads.begin(), desc.reads.end(), [](const auto& read) {
                     return read.name == "RayTracingGI";

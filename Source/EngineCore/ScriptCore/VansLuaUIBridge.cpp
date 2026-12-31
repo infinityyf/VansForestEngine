@@ -1,6 +1,7 @@
 #include "VansLuaUIBridge.h"
 
 #include "VansLuaValueConverter.h"
+#include "VansScriptContext.h"
 #include "../EventCore/VansEventBus.h"
 #include "../RuntimeUI/Public/VansUIComponent.h"
 #include "../RuntimeUI/Public/VansUIComponentRegistry.h"
@@ -20,7 +21,6 @@
 #include <type_traits>
 #include <unordered_map>
 #include <utility>
-#include <vector>
 
 extern "C"
 {
@@ -68,47 +68,93 @@ namespace VansRuntime
 
 		struct LuaUISubscription
 		{
-			lua_State* L = nullptr;
 			int ref = LUA_NOREF;
+			Vans::VansComponentHandle source;
+			VansUIHandleId resource = kInvalidUIHandle;
 			Vans::VansEventConnection connection;
-		};
-
-		struct LuaCommandCallback
-		{
-			lua_State* L = nullptr;
-			int ref = LUA_NOREF;
 		};
 
 		struct LuaUIBridgeSession
 		{
 			std::uint64_t generation = AllocateUIHandle();
 			std::unordered_map<LuaUISubscriptionId, LuaUISubscription> subscriptions;
-			std::unordered_map<std::uint64_t, LuaCommandCallback> commandCallbacks;
 			std::unordered_map<VansUIHandleId, std::shared_ptr<VansUIViewModel>> viewModels;
-			std::unordered_map<VansUIHandleId, std::vector<std::uint64_t>> viewModelCommandTokens;
-			std::unordered_map<VansUIHandleId, std::vector<LuaUISubscriptionId>> screenElementSubscriptions;
-			std::unordered_map<VansUIHandleId, std::vector<LuaUISubscriptionId>> componentElementSubscriptions;
-			LuaUISubscriptionId nextSubscriptionId = 1;
-			std::uint64_t nextCommandToken = 1;
+
+			LuaUISubscriptionId Subscribe(lua_State* L, int index, VansUIHandleId resource = kInvalidUIHandle)
+			{
+				Vans::VansComponentHandle source;
+				if (auto* script = VansLuaScriptComponent::Current(L))
+				{
+					if (!script->IsLoaded() && script->m_State != VansLuaScriptState::Loading) return 0;
+					source = VansScriptContext::GetInstance()->RuntimeHandle(script);
+					if (!source.IsValid()) return 0;
+				}
+				lua_pushvalue(L, index);
+				const auto id = AllocateUIHandle();
+				subscriptions.emplace(id, LuaUISubscription{luaL_ref(L, LUA_REGISTRYINDEX), source, resource});
+				return id;
+			}
+
+			template<class Match>
+			void ReleaseIf(lua_State* L, Match match)
+			{
+				for (auto it = subscriptions.begin(); it != subscriptions.end();)
+				{
+					if (!match(it->second)) { ++it; continue; }
+					luaL_unref(L, LUA_REGISTRYINDEX, it->second.ref);
+					it = subscriptions.erase(it);
+				}
+			}
 		};
 
 		std::unordered_map<lua_State*, LuaUIBridgeSession> g_Sessions;
 
-		LuaUIBridgeSession* FindSession(lua_State* state)
+		// 协程与主线程共享注册表。异步派发不能保存可能已被回收的协程指针。
+		lua_State* MainState(lua_State* L)
 		{
-			const auto found = g_Sessions.find(state);
-			return found != g_Sessions.end() ? &found->second : nullptr;
+			lua_rawgeti(L, LUA_REGISTRYINDEX, LUA_RIDX_MAINTHREAD);
+			auto* main = lua_tothread(L, -1);
+			lua_pop(L, 1);
+			return main;
 		}
 
-		LuaUIBridgeSession* FindSession(lua_State* state, std::uint64_t generation)
+		LuaUIBridgeSession* FindSession(lua_State* state)
 		{
-			LuaUIBridgeSession* session = FindSession(state);
-			return session && session->generation == generation ? session : nullptr;
+			const auto found = g_Sessions.find(MainState(state));
+			return found != g_Sessions.end() ? &found->second : nullptr;
 		}
 
 		LuaUIBridgeSession& RequireSession(lua_State* state)
 		{
-			return g_Sessions.try_emplace(state).first->second;
+			return g_Sessions.try_emplace(MainState(state)).first->second;
+		}
+
+		template<class Push>
+		void Invoke(lua_State* L, std::uint64_t generation, LuaUISubscriptionId id, const char* phase, Push push)
+		{
+			const auto session = g_Sessions.find(L);
+			if (session == g_Sessions.end() || session->second.generation != generation) return;
+			const auto& subscriptions = session->second.subscriptions;
+			const auto it = subscriptions.find(id);
+			if (it == subscriptions.end()) return;
+			VansLuaScriptComponent* script = nullptr;
+			if (it->second.source.IsValid())
+			{
+				auto* context = VansScriptContext::GetInstance();
+				script = context ? context->FindScript(it->second.source, true) : nullptr;
+				if (!script) return;
+			}
+			lua_rawgeti(L, LUA_REGISTRYINDEX, it->second.ref);
+			const int args = push();
+			if (args < 0) return;
+			if (script)
+				script->ProtectedCall(L, args, phase);
+			else if (lua_pcall(L, args, 0, 0) != LUA_OK)
+			{
+				const char* error = lua_tostring(L, -1);
+				VANS_LOG_ERROR("[LuaUI] " << phase << " callback failed: " << (error ? error : "unknown error"));
+				lua_pop(L, 1);
+			}
 		}
 
 		LuaUIScreenUserdata* CheckScreen(lua_State* L, int index)
@@ -278,175 +324,57 @@ namespace VansRuntime
 			}, value.value);
 		}
 
-		LuaUISubscriptionId SubscribeLuaAction(
-			lua_State* L,
-			std::string actionName,
-			int ref,
-			bool includeParams,
-			const char* callbackName)
+		LuaUISubscriptionId SubscribeLuaAction(lua_State* L, std::string name, int index,
+			VansUIHandleId resource = kInvalidUIHandle)
 		{
-			if (!L || actionName.empty() || ref == LUA_NOREF)
-				return kInvalidLuaUISubscription;
-
-			LuaUIBridgeSession& session = RequireSession(L);
-			const std::uint64_t sessionGeneration = session.generation;
-			const LuaUISubscriptionId id = session.nextSubscriptionId++;
-			Vans::VansEventConnection connection = Vans::VansEventBus::Get().Subscribe<VansUIActionEvent>(
-				[L, sessionGeneration, id, actionName = std::move(actionName), includeParams,
-					callbackName = std::string(callbackName ? callbackName : "UI action")](const VansUIActionEvent& action)
+			if (name.empty()) return kInvalidLuaUISubscription;
+			auto& session = RequireSession(L);
+			const auto id = session.Subscribe(L, index, resource);
+			if (!id) return id;
+			session.subscriptions.at(id).connection = Vans::VansEventBus::Get().Subscribe<VansUIActionEvent>(
+				[L = MainState(L), generation = session.generation, id, name = std::move(name), resource]
+				(const VansUIActionEvent& action)
 				{
-					if (action.name != actionName)
-						return;
-
-					LuaUIBridgeSession* activeSession = FindSession(L, sessionGeneration);
-					if (!activeSession)
-						return;
-					const auto it = activeSession->subscriptions.find(id);
-					if (it == activeSession->subscriptions.end() ||
-						it->second.ref == LUA_NOREF)
-						return;
-
-					lua_rawgeti(L, LUA_REGISTRYINDEX, it->second.ref);
-					lua_newtable(L);
-					lua_pushstring(L, action.name.c_str());
-					lua_setfield(L, -2, "name");
-					if (includeParams)
-					{
-						std::string codecError;
-						if (!VansLuaValueConverter::TryPushVariantMap(
-							L, action.params, codecError))
+					if (action.name != name) return;
+					Invoke(L, generation, id, resource ? "UI element" : "UI action", [&] {
+						lua_newtable(L);
+						lua_pushstring(L, action.name.c_str());
+						lua_setfield(L, -2, "name");
+						if (!resource)
 						{
-							lua_pop(L, 2);
-							VANS_LOG_ERROR("[LuaUI] Cannot encode action params: " << codecError);
-							return;
+							std::string error;
+							if (!VansLuaValueConverter::TryPushVariantMap(L, action.params, error))
+							{
+								lua_pop(L, 2);
+								VANS_LOG_ERROR("[LuaUI] Cannot encode action params: " << error);
+								return -1;
+							}
+							lua_setfield(L, -2, "params");
 						}
-						lua_setfield(L, -2, "params");
-					}
-					lua_pushinteger(L, static_cast<lua_Integer>(action.sourceScreen));
-					lua_setfield(L, -2, "source_screen");
-					lua_pushstring(L, action.sourceElement.c_str());
-					lua_setfield(L, -2, "source_element");
-
-					if (lua_pcall(L, 1, 0, 0) != LUA_OK)
-					{
-						const char* error = lua_tostring(L, -1);
-						VANS_LOG_ERROR("[LuaUI] " << callbackName << " callback failed: "
-							<< (error ? error : "unknown error"));
-						lua_pop(L, 1);
-					}
-				},
-				Vans::VansEventLane::MainThread);
-			session.subscriptions.emplace(id,
-				LuaUISubscription{ L, ref, std::move(connection) });
+						lua_pushinteger(L, static_cast<lua_Integer>(action.sourceScreen));
+						lua_setfield(L, -2, "source_screen");
+						lua_pushstring(L, action.sourceElement.c_str());
+						lua_setfield(L, -2, "source_element");
+						return 1;
+					});
+				}, Vans::VansEventLane::MainThread);
 			return id;
 		}
 
 		void UnsubscribeLuaAction(lua_State* L, LuaUISubscriptionId id)
 		{
-			if (id == kInvalidLuaUISubscription)
-				return;
-
-			LuaUIBridgeSession* session = FindSession(L);
-			if (!session)
-				return;
-			if (const auto it = session->subscriptions.find(id);
-				it != session->subscriptions.end())
-			{
-				if (it->second.L == L && it->second.ref != LUA_NOREF)
-					luaL_unref(L, LUA_REGISTRYINDEX, it->second.ref);
-				session->subscriptions.erase(it);
-			}
+			auto* session = FindSession(L);
+			if (!session || !id) return;
+			const auto it = session->subscriptions.find(id);
+			if (it == session->subscriptions.end()) return;
+			luaL_unref(L, LUA_REGISTRYINDEX, it->second.ref);
+			session->subscriptions.erase(it);
 		}
 
-		void ReleaseScreenLuaSubscriptions(lua_State* L, VansUIHandleId screenId)
+		void ReleaseResource(lua_State* L, VansUIHandleId resource)
 		{
-			LuaUIBridgeSession* session = FindSession(L);
-			if (!session)
-				return;
-			const auto it = session->screenElementSubscriptions.find(screenId);
-			if (it == session->screenElementSubscriptions.end())
-				return;
-
-			for (LuaUISubscriptionId id : it->second)
-				UnsubscribeLuaAction(L, id);
-			session->screenElementSubscriptions.erase(it);
-		}
-
-		void ReleaseAllScreenLuaSubscriptions(lua_State* L)
-		{
-			std::vector<VansUIHandleId> screenIds;
-			LuaUIBridgeSession* session = FindSession(L);
-			if (!session)
-				return;
-			screenIds.reserve(session->screenElementSubscriptions.size());
-			for (const auto& [screenId, tokens] : session->screenElementSubscriptions)
-			{
-				(void)tokens;
-				screenIds.push_back(screenId);
-			}
-			for (VansUIHandleId screenId : screenIds)
-				ReleaseScreenLuaSubscriptions(L, screenId);
-		}
-
-		void ReleaseComponentLuaSubscriptions(lua_State* L, VansUIHandleId componentId)
-		{
-			LuaUIBridgeSession* session = FindSession(L);
-			if (!session)
-				return;
-			const auto it = session->componentElementSubscriptions.find(componentId);
-			if (it == session->componentElementSubscriptions.end())
-				return;
-
-			for (LuaUISubscriptionId id : it->second)
-				UnsubscribeLuaAction(L, id);
-			session->componentElementSubscriptions.erase(it);
-		}
-
-		void ReleaseAllComponentLuaSubscriptions(lua_State* L)
-		{
-			std::vector<VansUIHandleId> componentIds;
-			LuaUIBridgeSession* session = FindSession(L);
-			if (!session)
-				return;
-			componentIds.reserve(session->componentElementSubscriptions.size());
-			for (const auto& [componentId, tokens] : session->componentElementSubscriptions)
-			{
-				(void)tokens;
-				componentIds.push_back(componentId);
-			}
-			for (VansUIHandleId componentId : componentIds)
-				ReleaseComponentLuaSubscriptions(L, componentId);
-		}
-
-		void ReleaseCommandCallback(lua_State* L, std::uint64_t token)
-		{
-			if (token == 0)
-				return;
-
-			LuaUIBridgeSession* session = FindSession(L);
-			if (!session)
-				return;
-			const auto it = session->commandCallbacks.find(token);
-			if (it == session->commandCallbacks.end())
-				return;
-
-			if (it->second.L == L && it->second.ref != LUA_NOREF)
-				luaL_unref(L, LUA_REGISTRYINDEX, it->second.ref);
-			session->commandCallbacks.erase(it);
-		}
-
-		void ReleaseViewModelCommands(lua_State* L, VansUIHandleId viewModelId)
-		{
-			LuaUIBridgeSession* session = FindSession(L);
-			if (!session)
-				return;
-			const auto it = session->viewModelCommandTokens.find(viewModelId);
-			if (it == session->viewModelCommandTokens.end())
-				return;
-
-			for (std::uint64_t token : it->second)
-				ReleaseCommandCallback(L, token);
-			session->viewModelCommandTokens.erase(it);
+			if (auto* session = FindSession(L); session && resource)
+				session->ReleaseIf(L, [resource](const auto& sub) { return sub.resource == resource; });
 		}
 
 		VansUIElementHandle ResolveElement(lua_State* L, LuaUIElementUserdata* userdata)
@@ -674,8 +602,10 @@ namespace VansRuntime
 		{
 			if (VansUISystem::Get().IsInitialized())
 			{
-				ReleaseAllScreenLuaSubscriptions(L);
-				ReleaseAllComponentLuaSubscriptions(L);
+				if (auto* session = FindSession(L))
+					session->ReleaseIf(L, [session](const auto& sub) {
+						return sub.resource && !session->viewModels.count(sub.resource);
+					});
 				VansUIComponentRegistry::Get().CloseAll();
 				VansUISystem::Get().GetScreenManager().CloseAll();
 			}
@@ -687,7 +617,7 @@ namespace VansRuntime
 			if (luaL_testudata(L, 1, kScreenMeta))
 			{
 				auto* screen = CheckScreen(L, 1);
-				ReleaseScreenLuaSubscriptions(L, screen->screenId);
+				ReleaseResource(L, screen->screenId);
 				VansUISystem::Get().CloseScreen(screen->screenId);
 				screen->screenId = kInvalidUIHandle;
 			}
@@ -697,7 +627,7 @@ namespace VansRuntime
 				if (VansUISystem::Get().IsInitialized())
 				{
 					if (auto screen = VansUISystem::Get().GetScreenManager().GetScreenByName(name ? name : ""))
-						ReleaseScreenLuaSubscriptions(L, screen->GetHandleId());
+						ReleaseResource(L, screen->GetHandleId());
 				}
 				VansUISystem::Get().CloseScreenByName(name ? name : "");
 			}
@@ -710,7 +640,7 @@ namespace VansRuntime
 			if (VansUISystem::Get().IsInitialized())
 			{
 				if (auto screen = VansUISystem::Get().GetScreenManager().GetScreenByName(name ? name : ""))
-					ReleaseScreenLuaSubscriptions(L, screen->GetHandleId());
+					ReleaseResource(L, screen->GetHandleId());
 			}
 			VansUISystem::Get().CloseScreenByName(name ? name : "");
 			return 0;
@@ -734,31 +664,20 @@ namespace VansRuntime
 		int UIOnPrepare(lua_State* L)
 		{
 			luaL_checktype(L, 1, LUA_TFUNCTION);
-			lua_pushvalue(L, 1);
-			const int ref = luaL_ref(L, LUA_REGISTRYINDEX);
-			LuaUIBridgeSession& session = RequireSession(L);
-			const std::uint64_t generation = session.generation;
-			const LuaUISubscriptionId id = session.nextSubscriptionId++;
-			auto connection = Vans::VansEventBus::Get().Subscribe<VansUIPrepareEvent>(
-				[L, generation, id](const VansUIPrepareEvent& event)
+			auto& session = RequireSession(L);
+			const auto id = session.Subscribe(L, 1);
+			if (!id) { lua_pushnil(L); return 1; }
+			session.subscriptions.at(id).connection = Vans::VansEventBus::Get().Subscribe<VansUIPrepareEvent>(
+				[L = MainState(L), generation = session.generation, id](const VansUIPrepareEvent& event)
 				{
-					LuaUIBridgeSession* active = FindSession(L, generation);
-					if (!active) return;
-					const auto found = active->subscriptions.find(id);
-					if (found == active->subscriptions.end() || found->second.ref == LUA_NOREF) return;
-					lua_rawgeti(L, LUA_REGISTRYINDEX, found->second.ref);
-					lua_createtable(L, 0, 3);
-					lua_pushnumber(L, event.deltaSeconds); lua_setfield(L, -2, "delta_seconds");
-					lua_pushnumber(L, event.viewWidth); lua_setfield(L, -2, "view_width");
-					lua_pushnumber(L, event.viewHeight); lua_setfield(L, -2, "view_height");
-					if (lua_pcall(L, 1, 0, 0) != LUA_OK)
-					{
-						VANS_LOG_ERROR("[LuaUI] prepare callback failed: " << lua_tostring(L, -1));
-						lua_pop(L, 1);
-					}
+					Invoke(L, generation, id, "UI prepare", [&] {
+						lua_createtable(L, 0, 3);
+						lua_pushnumber(L, event.deltaSeconds); lua_setfield(L, -2, "delta_seconds");
+						lua_pushnumber(L, event.viewWidth); lua_setfield(L, -2, "view_width");
+						lua_pushnumber(L, event.viewHeight); lua_setfield(L, -2, "view_height");
+						return 1;
+					});
 				}, Vans::VansEventLane::MainThread);
-			session.subscriptions.emplace(id,
-				LuaUISubscription{ L, ref, std::move(connection) });
 			PushSubscription(L, id);
 			return 1;
 		}
@@ -767,19 +686,8 @@ namespace VansRuntime
 		{
 			const char* actionName = luaL_checkstring(L, 1);
 			luaL_checktype(L, 2, LUA_TFUNCTION);
-			lua_pushvalue(L, 2);
-			const int ref = luaL_ref(L, LUA_REGISTRYINDEX);
-
-			const LuaUISubscriptionId id = SubscribeLuaAction(
-				L, actionName ? actionName : "", ref, true, "UI action");
-			if (id == kInvalidLuaUISubscription)
-			{
-				luaL_unref(L, LUA_REGISTRYINDEX, ref);
-				lua_pushnil(L);
-				return 1;
-			}
-
-			PushSubscription(L, id);
+			const auto id = SubscribeLuaAction(L, actionName, 2);
+			if (id) PushSubscription(L, id); else lua_pushnil(L);
 			return 1;
 		}
 
@@ -874,7 +782,7 @@ namespace VansRuntime
 			VANS_PROFILE_SCOPE("UI::ScreenClose", Vans::ProfileCategory::Script);
 			{
 				VANS_PROFILE_SCOPE("UI::ScreenClose.ReleaseSubscriptions", Vans::ProfileCategory::Script);
-				ReleaseScreenLuaSubscriptions(L, screen->screenId);
+				ReleaseResource(L, screen->screenId);
 			}
 			{
 				VANS_PROFILE_SCOPE("UI::ScreenClose.CloseScreen", Vans::ProfileCategory::Script);
@@ -1005,26 +913,11 @@ namespace VansRuntime
 				return 1;
 			}
 
-			lua_pushvalue(L, 3);
-			const int ref = luaL_ref(L, LUA_REGISTRYINDEX);
-			const std::string actionName = "__lua.element." +
-				std::to_string(AllocateUIHandle());
-			const LuaUISubscriptionId id = SubscribeLuaAction(
-				L, actionName, ref, false, "UI element");
-			if (id == kInvalidLuaUISubscription)
-			{
-				luaL_unref(L, LUA_REGISTRYINDEX, ref);
-				lua_pushnil(L);
-				return 1;
-			}
-
-			const VansUIHandleId screenId = element->screenId;
-			const VansUIHandleId componentId = element->componentId;
+			const std::string actionName = "__lua.element." + std::to_string(AllocateUIHandle());
+			const auto screenId = element->screenId;
+			const auto id = SubscribeLuaAction(L, actionName, 3, element->componentId ? element->componentId : screenId);
+			if (!id) { lua_pushnil(L); return 1; }
 			const std::string elementName = element->elementName;
-			if (componentId != kInvalidUIHandle)
-				RequireSession(L).componentElementSubscriptions[componentId].push_back(id);
-			else
-				RequireSession(L).screenElementSubscriptions[screenId].push_back(id);
 			resolvedElement.BindClick([actionName, screenId, elementName]()
 			{
 				Vans::VansEventBus::Get().PublishNow(
@@ -1078,51 +971,19 @@ namespace VansRuntime
 			if (!resolvedVm || !commandName || commandName[0] == '\0')
 				return 0;
 
-			lua_pushvalue(L, 3);
-			const int ref = luaL_ref(L, LUA_REGISTRYINDEX);
-			LuaUIBridgeSession& session = RequireSession(L);
-			const std::uint64_t sessionGeneration = session.generation;
-			const std::uint64_t token = session.nextCommandToken++;
-			session.commandCallbacks[token] = LuaCommandCallback{ L, ref };
-			session.viewModelCommandTokens[vm->viewModelId].push_back(token);
-
-			resolvedVm->BindCommand(commandName, [L, sessionGeneration, token]()
+			auto& session = RequireSession(L);
+			const auto id = session.Subscribe(L, 3, vm->viewModelId);
+			if (!id) return 0;
+			const auto run = [L = MainState(L), generation = session.generation, id](const std::string* parameter)
 			{
-				LuaUIBridgeSession* activeSession = FindSession(L, sessionGeneration);
-				if (!activeSession)
-					return;
-				const auto it = activeSession->commandCallbacks.find(token);
-				if (it == activeSession->commandCallbacks.end() || it->second.ref == LUA_NOREF)
-					return;
-
-				lua_rawgeti(L, LUA_REGISTRYINDEX, it->second.ref);
-				if (lua_pcall(L, 0, 0, 0) != LUA_OK)
-				{
-					const char* error = lua_tostring(L, -1);
-					VANS_LOG_ERROR("[LuaUI] ViewModel command failed: " << (error ? error : "unknown error"));
-					lua_pop(L, 1);
-				}
-			});
-
-			resolvedVm->BindCommandWithParam(commandName,
-				[L, sessionGeneration, token](const std::string& parameter)
-			{
-				LuaUIBridgeSession* activeSession = FindSession(L, sessionGeneration);
-				if (!activeSession)
-					return;
-				const auto it = activeSession->commandCallbacks.find(token);
-				if (it == activeSession->commandCallbacks.end() || it->second.ref == LUA_NOREF)
-					return;
-
-				lua_rawgeti(L, LUA_REGISTRYINDEX, it->second.ref);
-				lua_pushstring(L, parameter.c_str());
-				if (lua_pcall(L, 1, 0, 0) != LUA_OK)
-				{
-					const char* error = lua_tostring(L, -1);
-					VANS_LOG_ERROR("[LuaUI] ViewModel parameterized command failed: " << (error ? error : "unknown error"));
-					lua_pop(L, 1);
-				}
-			});
+				Invoke(L, generation, id, "ViewModel command", [&] {
+					if (!parameter) return 0;
+					lua_pushstring(L, parameter->c_str());
+					return 1;
+				});
+			};
+			resolvedVm->BindCommand(commandName, [run] { run(nullptr); });
+			resolvedVm->BindCommandWithParam(commandName, [run](const std::string& value) { run(&value); });
 			return 0;
 		}
 
@@ -1176,7 +1037,7 @@ namespace VansRuntime
 		int ComponentClose(lua_State* L)
 		{
 			auto* component = CheckComponent(L, 1);
-			ReleaseComponentLuaSubscriptions(L, component->componentId);
+			ReleaseResource(L, component->componentId);
 			VansUIComponentRegistry::Get().CloseComponent(component->componentId);
 			component->componentId = kInvalidUIHandle;
 			return 0;
@@ -1258,7 +1119,7 @@ namespace VansRuntime
 		int ComponentGC(lua_State* L)
 		{
 			auto* component = static_cast<LuaUIComponentUserdata*>(luaL_checkudata(L, 1, kComponentMeta));
-			ReleaseComponentLuaSubscriptions(L, component->componentId);
+			ReleaseResource(L, component->componentId);
 			VansUIComponentRegistry::Get().CloseComponent(component->componentId);
 			component->componentId = kInvalidUIHandle;
 			return 0;
@@ -1294,7 +1155,7 @@ namespace VansRuntime
 		int ViewModelGC(lua_State* L)
 		{
 			auto* vm = static_cast<LuaUIViewModelUserdata*>(luaL_checkudata(L, 1, kViewModelMeta));
-			ReleaseViewModelCommands(L, vm->viewModelId);
+			ReleaseResource(L, vm->viewModelId);
 			if (LuaUIBridgeSession* session = FindSession(L))
 				session->viewModels.erase(vm->viewModelId);
 			vm->viewModelId = kInvalidUIHandle;
@@ -1436,25 +1297,21 @@ namespace VansRuntime
 		lua_setfield(L, -2, "ui");
 	}
 
-	void VansLuaUIBridge::Shutdown(lua_State* L)
+	void VansLuaUIBridge::Shutdown(lua_State* L, VansLuaScriptComponent* source)
 	{
-		const auto found = g_Sessions.find(L);
-		if (found == g_Sessions.end())
+		const auto found = g_Sessions.find(MainState(L));
+		if (found == g_Sessions.end()) return;
+		auto& session = found->second;
+		if (source)
+		{
+			if (session.subscriptions.empty()) return;
+			const auto handle = VansScriptContext::GetInstance()->RuntimeHandle(source);
+			if (handle.IsValid())
+				session.ReleaseIf(L, [handle](const auto& sub) { return sub.source == handle; });
 			return;
-		LuaUIBridgeSession& session = found->second;
-        VansUISystem::Get().RemoveCanvas(session.generation);
-		for (const auto& [id, subscription] : session.subscriptions)
-		{
-			(void)id;
-			if (subscription.L == L && subscription.ref != LUA_NOREF)
-				luaL_unref(L, LUA_REGISTRYINDEX, subscription.ref);
 		}
-		for (const auto& [token, callback] : session.commandCallbacks)
-		{
-			(void)token;
-			if (callback.L == L && callback.ref != LUA_NOREF)
-				luaL_unref(L, LUA_REGISTRYINDEX, callback.ref);
-		}
+		VansUISystem::Get().RemoveCanvas(session.generation);
+		session.ReleaseIf(L, [](const auto&) { return true; });
 		g_Sessions.erase(found);
 	}
 }

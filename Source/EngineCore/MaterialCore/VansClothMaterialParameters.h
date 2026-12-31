@@ -38,7 +38,6 @@ VansSerializedValue WriteClothMaterialParameters(const VansClothMaterialParamete
 bool ApplyClothMaterialParameter(VansClothMaterialParameters& value, const std::string& name,
     const VansSerializedValue& input, std::string& error);
 bool IsClothTextureSlot(const std::string& slot);
-struct VansAssetMeta;
 struct VansClothTextureImportSettings
 {
     bool linear = true;
@@ -49,8 +48,6 @@ struct VansClothTextureImportSettings
 // Pixel content (normal handedness / doubled fiber angle) is an authoring contract.
 bool ValidateClothTextureImport(const std::string& slot,
     const VansClothTextureImportSettings& settings, std::string& error);
-bool ValidateClothTextureImport(const std::string& slot, const VansAssetMeta& meta,
-    std::string& error);
 bool GetClothMaterialScalarRange(const std::string& name, float& minimum, float& maximum);
 
 struct VansClothMaterialPreset

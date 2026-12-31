@@ -37,6 +37,7 @@ public:
     void Link(const std::vector<VansMaterialTextureBinding>& bindings, const VansVKBindlessTextureTable& source);
     void RefreshDirectBindings(const std::vector<VansMaterialTextureBinding>& bindings);
     void UpdateLinkedSlot(std::uint32_t source, VansTexture* texture);
+    void Append(VansTexture* texture);
     void ReplaceAlias(std::uint32_t index, VansTexture* texture);
     // A level-zero sample can change visibility or radiance after a same-file mip swap.
     void TrackMipSignal(std::uint32_t index)

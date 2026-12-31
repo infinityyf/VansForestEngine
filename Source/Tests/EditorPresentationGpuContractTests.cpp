@@ -1,7 +1,10 @@
 #define VK_NO_PROTOTYPES
+#include "MaterialTestSurface.h"
 #include "EditorPresentationGpuContractTests.h"
 #include <limits>
 #include "EditorScenePreviewFixture.h"
+#include "../EngineCore/RenderCore/Animation/VansAnimationRenderBinding.h"
+#include "../EngineCore/AnimationCore/VansAnimationController.h"
 #include "AnimationScenePreviewContractTests.h"
 #include "../EditorBackend/Vulkan/VansGUIVulkanBackEnd.h"
 #include "../EditorBackend/Vulkan/VansGUIVulkanSurface.h"
@@ -735,17 +738,17 @@ bool RunEditorTimelineAssetsGpuContractTests()
             const auto stateBefore = particle->GetState();
             start(isolated(TimelineNames::Particle), "particle", 6000); flushParticles(); particle=particles.Resolve(particleHandle);
             std::cout<<"EDITOR_TIMELINE_PARTICLE_OBSERVED seed="<<particle->GetRandomSeed()<<" time="<<particle->GetPlayTime()
-                <<" instances="<<particle->GetRenderBuffer().size()<<" pending="<<particles.PendingResimulations()
+                <<" instances="<<particle->GetFrameData().instances.size()<<" pending="<<particles.PendingResimulations()
                 <<" effective="<<particle->IsEffectivelyEnabled()<<'\n';
-            Check(particle->GetRandomSeed()==137 && sameFloat(particle->GetPlayTime(),.1f) && !particle->GetRenderBuffer().empty(),
+            Check(particle->GetRandomSeed()==137 && sameFloat(particle->GetPlayTime(),.1f) && !particle->GetFrameData().instances.empty(),
                 "Particle commands did not produce actual simulated instances");
-            const auto instances = particle->GetRenderBuffer().size();
+            const auto instances = particle->GetFrameData().instances.size();
             frame("particle"); update(); flushParticles();
             Check(sameFloat(particles.Resolve(particleHandle)->GetPlayTime(),.1f), "Stationary particle simulation drifted");
             stop("particle"); flushParticles(); particle=particles.Resolve(particleHandle);
             Check(particle->GetRandomSeed()==seedBefore && sameFloat(particle->GetSimulationRate(),rateBefore) &&
                 sameFloat(particle->GetPlayTime(),timeBefore) && particle->IsPlaying()==playingBefore &&
-                particle->GetState()==stateBefore && particle->GetRenderBuffer().empty(), "Particle Stop failed to restore state");
+                particle->GetState()==stateBefore && particle->GetFrameData().instances.empty(), "Particle Stop failed to restore state");
             std::cout << "EDITOR_TIMELINE_PARTICLE simulated_instances=" << instances << " restored=1\n";
             auto* video = fixture.scene.GetVideoManager()->GetByAssetGuid("14dd465e-9e61-41d3-80c2-6c7b36c5c261");
             Check(video && video->IsReady() && video->GetWidth()==64, "Actual AVI decoder is not ready");
@@ -796,6 +799,291 @@ bool RunEditorTimelineAssetsGpuContractTests()
     catch(const std::exception& error) { std::cerr << "EDITOR_TIMELINE_ASSETS_GPU_FAIL " << error.what() << '\n'; return false; }
 }
 
+namespace
+{
+class ReadHalfField final : public IVansRenderThreadTransaction
+{
+public:
+    ReadHalfField(VansVKImage& image,int layers,std::vector<glm::vec4>& data)
+        :image(image),layers(layers),data(data){}
+    bool Execute(VansGraphicsDevice& backend) override
+    {
+        auto& device=static_cast<VansVKDevice&>(backend);auto logic=device.GetLogicDevice();
+        VansVKBuffer buffer;VansVKCommandBuffer command;VkFence fence=VK_NULL_HANDLE;
+        struct Cleanup {VkDevice& d;VansVKBuffer& b;VansVKCommandBuffer& c;VkFence& f;
+            ~Cleanup(){vkDeviceWaitIdle(d);if(f)vkDestroyFence(d,f,nullptr);c.DestroyVulkanCommandBuffer(d);b.DestroyVulkanBuffer(d);}}
+            cleanup{logic,buffer,command,fence};
+        const auto& source=image.GetImageCreateInfo();
+        const bool motion=source.format==VK_FORMAT_R16G16_SFLOAT;
+        Check(motion || source.format==VK_FORMAT_R16G16B16A16_SFLOAT,"Unexpected readback format");
+        const int channels=motion?2:4;
+        const size_t pixels=size_t(source.extent.width)*source.extent.height*layers;
+        const VkDeviceSize bytes=pixels*channels*2;
+        Check(buffer.CreatVulkanBuffer(logic,bytes,VK_FORMAT_UNDEFINED,VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)&&buffer.PersistentMap(),"FP16 readback buffer");
+        CommandBufferCreateParams create{VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,VK_COMMAND_BUFFER_LEVEL_PRIMARY,1};
+        Check(command.CreateVulkanCommandBuffer(device,device.GetGraphicsQueueFamilyIndex(),create)&&
+            command.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT),"FP16 readback command");
+        const auto layout=image.GetImageLayout();
+        image.SetImageMemoryBarrier(command,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,
+            {image.GetImage(),VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT,VK_ACCESS_TRANSFER_READ_BIT,
+            layout,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_QUEUE_FAMILY_IGNORED,VK_QUEUE_FAMILY_IGNORED,VK_IMAGE_ASPECT_COLOR_BIT});
+        VkBufferImageCopy copy{};copy.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,uint32_t(layers)};copy.imageExtent=source.extent;
+        vkCmdCopyImageToBuffer(command.GetVKCommandBuffer(),image.GetImage(),VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,buffer.GetNativeBuffer(),1,&copy);
+        image.SetImageMemoryBarrier(command,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
+            {image.GetImage(),VK_ACCESS_TRANSFER_READ_BIT,VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT,
+            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,layout,VK_QUEUE_FAMILY_IGNORED,VK_QUEUE_FAMILY_IGNORED,VK_IMAGE_ASPECT_COLOR_BIT});
+        VkMemoryBarrier host{VK_STRUCTURE_TYPE_MEMORY_BARRIER};host.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;host.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
+        command.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,{host});
+        VkFenceCreateInfo info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
+        Check(vkCreateFence(logic,&info,nullptr,&fence)==VK_SUCCESS&&command.EndCommandBufferRecord()&&
+            VansVKCommandBuffer::SubmitCommands(device.GetGraphicsQueue(),logic,{command.GetVKCommandBuffer()},{},{},fence,true),"FP16 readback submit");
+        buffer.InvalidateMappedRange(0,bytes);const auto* raw=static_cast<const glm::uint16*>(buffer.GetMappedPtr());
+        data.assign(pixels,glm::vec4(0));
+        for(size_t i=0;i<data.size();++i)for(int c=0;c<channels;++c)data[i][c]=glm::unpackHalf1x16(raw[i*channels+c]);
+        return true;
+    }
+private:
+    VansVKImage& image;int layers;std::vector<glm::vec4>& data;
+};
+}
+
+void TestSharedMaterialTimeline(VansGraphics::VansVKDevice& device, const char* project)
+{
+    using namespace Vans;
+    using namespace Vans::EditorAPI;
+    using VansTests::Check;
+    VansTests::ScenePreviewFixture fixture(device);
+    const auto root = fixture.Load(project, {}, true);
+    VANS_SET_FRAME_PHASE(VansFramePhase::GameLogic);
+    auto& world = *fixture.scene.GetRuntimeWorld();
+    const auto node = [&](const char* name) {
+        for (const auto& entity : root.at("entities"))
+        {
+            if (entity.at("name") != name) continue;
+            const auto object = world.Entities().FindByGuid(entity.at("id").get<std::string>());
+            const auto handle = world.FindComponentOwnedBy(object, VansRuntimeComponentType_Render);
+            const auto* render = world.FindStorage<VansRuntimeRenderComponent>(VansRuntimeComponentType_Render)->Get(handle);
+            Check(render != nullptr, "Material test renderer missing");
+            return render->renderNode ? render->renderNode : render->renderNodes.at(0);
+        }
+        throw std::runtime_error("Missing shared material fixture entity");
+    };
+    auto* first = node("Green");
+    auto* second = node("Green Reverse");
+    auto* rigid = node("Green Rigid");
+    auto* third = node("Red");
+    auto* shared = first->m_Material;
+    auto* other = third->m_Material;
+    Check(shared && shared->m_Lit && second->m_Material == shared && rigid->m_Material == shared && other && other->m_Lit && other != shared,
+        "Three shared uses and an independent reference required");
+    const auto original = shared->m_Lit->m_BasePBRParam.m_roughness;
+    const auto independent = other->m_Lit->m_BasePBRParam.m_roughness;
+    // 在同一个实景测试中用已发布网格和材质检查帧边界。独立队列不修改场景待绘制数据。
+    VansFrameDraws draws;
+    VansDrawRequest request;
+    request.mesh = "dcc01151-b1e4-4c7b-82f7-f1db880431e5";
+    request.material = shared->m_AssetName;
+    request.instances.emplace_back();
+    auto& scene = fixture.scene;
+    request.sceneEpoch = scene.GetRenderSceneEpoch();
+    std::string reason;
+    draws.Begin();
+    Check(!draws.SubmitDraw(scene, request, reason) && reason.find("world") != std::string::npos,
+        "Cross-world draw was accepted");
+    request.world = &scene;
+    ++request.sceneEpoch;
+    Check(!draws.SubmitDraw(scene, request, reason), "Stale scene epoch was accepted");
+    --request.sceneEpoch;
+    Check(draws.SubmitDraw(scene, request, reason), reason);
+    request.instances.front().transform[0][0] = -1;
+    request.instances.front().previous = glm::mat4(1.f);
+    Check(draws.SubmitDraw(scene, request, reason), reason);
+    request.material = other->m_AssetName;
+    Check(draws.SubmitDraw(scene, request, reason), reason);
+    request.mode = VansDrawMode::Instanced;
+    request.instances.resize(VansFrameDraws::Capacity);
+    Check(!draws.SubmitDraw(scene, request, reason) && reason.find("capacity") != std::string::npos,
+        "Split requests bypassed aggregate transform capacity");
+    request.instances.resize(2);
+    Check(draws.SubmitDraw(scene, request, reason), reason);
+    VansFrameDrawSnapshot snapshot;
+    VansProjectRenderPassFrameInput passes;
+    draws.Seal(snapshot, passes);
+    const auto& meshes = snapshot.meshes;
+    Check(snapshot.stats.accepted == 4 && snapshot.stats.rejected == 3 && snapshot.stats.draws == 3 &&
+        meshes.size() == 5 && !meshes[0].history && meshes[1].history && meshes[1].transform[0][0] == -1 &&
+        meshes[1].previous[0][0] == 1 && meshes[0].orderGroup == meshes[1].orderGroup &&
+        meshes[1].orderGroup != meshes[2].orderGroup && meshes[2].orderGroup != meshes[3].orderGroup &&
+        meshes[3].orderGroup == meshes[4].orderGroup && meshes[0].materialIndex == shared->GetGlobalMaterialIndex() &&
+        meshes[2].materialIndex == other->GetGlobalMaterialIndex() && meshes[2].materialIndex != meshes[0].materialIndex,
+        "Rejected requests polluted the snapshot or distinct materials batched incorrectly");
+    Check(!draws.SubmitDraw(scene, request, reason) && reason.find("closed") != std::string::npos,
+        "Late draw was accepted after sealing");
+    draws.Begin();
+    draws.Seal(snapshot, passes);
+    Check(snapshot.meshes.empty() && snapshot.stats.accepted == 0, "Transient draws leaked into the next frame");
+    std::cout << "DRAW_LIFETIME_PASS accepted=4 groups=3 instances=5 stale=1 crossWorld=1 capacity=1 late=1 replay=0\n";
+    const auto source = std::filesystem::path(project) / "Shared.vtimeline";
+    const auto material = std::filesystem::path(project) / "Assets/Materials/Green.mat";
+    VansFileFingerprint before, after;
+    std::string error;
+    Check(ComputeFileFingerprint(material, before, &error), error);
+    VansTimelineSerialization::Json timeline;
+    std::ifstream(source) >> timeline;
+    const auto update = [&] {
+        fixture.scene.BeginCameraControlFrame();
+        fixture.scene.CaptureCameraControlBase();
+        fixture.scene.UpdateTimelinePreviewsPostScript(0.);
+        fixture.scene.UpdateTimelinePreviewsCamera(0.);
+        fixture.scene.ResolveCameraControlFrame();
+    };
+    const auto verify = [&](float value) {
+        Check(first->m_Material == shared && second->m_Material == shared && rigid->m_Material == shared && third->m_Material == other &&
+            std::abs(shared->m_Lit->m_BasePBRParam.m_roughness - value) < .00001f &&
+            other->m_Lit->m_BasePBRParam.m_roughness == independent, "Shared material playback or isolation failed");
+        VansTimer::Update();
+        Check(fixture.renderer.BeginFrame(fixture.camera) && bool(fixture.renderer.SubmitFrame()) &&
+            fixture.renderer.WaitForIdle(), "Shared timeline frame was not submitted");
+        Check(ComputeFileFingerprint(material, after, &error) && after.contentHash == before.contentHash,
+            "Runtime material playback wrote the asset");
+    };
+    const auto play = [&](const std::string& id, float value, int priority, const char* mode) {
+        auto candidate = timeline;
+        auto& track = candidate.at("tracks").at(0);
+        auto& section = track.at("sections").at(0);
+        track["priority"] = priority;
+        candidate["defaultCompletionMode"] = mode;
+        track["completionMode"] = mode;
+        section["completionMode"] = mode;
+        section["channels"][0]["keys"][0]["value"] = value;
+        VansTimelineAsset checked;
+        if (!VansTimelineSerialization::Decode(candidate, checked, error)) throw std::runtime_error(error);
+        TimelinePreviewStartRequest request;
+        request.previewId = id;
+        request.canonicalJson = VansTimelineSerialization::Encode(checked).dump();
+        request.sourceAssetPath = source.string();
+        const auto result = fixture.api.StartTimelinePreview(request);
+        Check(result.success, "Shared material preview: " + result.message);
+        const auto seek = fixture.api.SeekTimelinePreview(id, 30000, false);
+        Check(seek.success, "Material seek: " + seek.message);
+        update();
+        const auto status = fixture.api.GetTimelinePreview(id);
+        Check(status.state != TimelinePreviewState::Error, status.message);
+        verify(value);
+    };
+    const auto stop = [&](const std::string& id, float value) {
+        Check(fixture.api.StopTimelinePreview(id).success, "Shared material stop failed");
+        update();
+        verify(value);
+    };
+    verify(original);
+    play("first", .15f, 10, "RestoreState");
+    play("second", .7f, 20, "RestoreState");
+    stop("second", .15f);
+    stop("first", original);
+    play("keep", .15f, 10, "KeepState");
+    stop("keep", .15f);
+    std::cout << "SHARED_TIMELINE_PASS references=3 independent=1 priority=20>10 restore=" << original
+        << " kept=0.15 frames=7 sourceUnchanged=1\n";
+    const auto bindHand = [&](VansRenderNode& target, const std::string& name) {
+        auto actor = std::make_unique<VansAnimationNode>(name);
+        Skeleton skeleton;
+        skeleton.bones.resize(2);
+        for (int i=0;i<2;++i)
+        {
+            auto& bone=skeleton.bones[i];
+            bone.id=i;
+            bone.name=i?"hand":"root";
+            bone.canonicalPath=i?"/root/hand":"/root";
+            bone.parentIndex=i-1;
+            skeleton.boneNameToIndex.emplace(bone.name,i);
+        }
+        skeleton.bones[0].children={1};
+        skeleton.BuildTopologicalOrder();
+        actor->SetSkeleton(skeleton);
+        Check(actor->SetController(std::make_unique<VansAnimationController>()), "Cannot bind hand skeleton");
+        VertexBoneData weight;
+        weight.AddBoneInfluence(1,1.f);
+        auto binding=std::make_unique<VansAnimationRenderBinding>();
+        Check(binding->Initialize(device.GetLogicDevice(),VansCommandRecordingConfig::MaximumFramesInFlight,
+            actor->GetBoneSSBO(), name) && binding->UploadSkinWeights(
+            {std::vector<VertexBoneData>(target.m_Mesh->GetMeshVertexCount(),weight)},name), "Hand GPU resources");
+        binding->SetRenderNodes({&target}, *actor);
+        target.SetSkeletonBoneEnabled(true);
+        target.SetAnimationEnabled(true);
+        target.SetVertexDeformationState({VANS_VERTEX_FEATURE_SKELETAL_SKINNING,actor.get(),binding.get(),0,
+            &binding->GetBoneIdBuffer(0), &binding->GetBoneWeightBuffer(0)});
+        target.MarkAnimationDescriptorDirty();
+        Check(scene.RegisterAnimationRuntime(actor.get(),std::move(binding)), "Register hand pose");
+        auto* registered=actor.release();
+        Check(scene.BeginExternalAnimationEvaluation(registered), "External hand pose control");
+        return registered;
+    };
+    // 同一网格、同一材质、静止根节点，局部手骨相反运动。左侧刚体仍共用该材质。
+    auto* top=bindHand(*first,"TopHand");
+    auto* bottom=bindHand(*second,"BottomHand");
+    auto view=fixture.camera.CaptureView();
+    view.pose.position={0,0,-4};
+    view.pose.rotationDegrees=Vans::VansCameraLookRotation({0,0,1},{0,1,0});
+    view.lens.fieldOfView=60.f;
+    fixture.camera.ApplyView(view);
+    fixture.camera.NotifyCameraCut();
+    const auto frame=[&](float displacement) {
+        const auto pose=[](VansAnimationNode& actor,float y) {
+            Check(actor.GetController()->SubmitExternalModelPose(
+                {glm::mat4(1.f),glm::translate(glm::mat4(1.f),glm::vec3(0,y,0))},actor.GetSkeleton(),.016f,
+                VansExternalPoseEvaluationMode::DirectFinalPose), "Hand pose evaluation failed");
+        };
+        pose(*top,displacement);
+        pose(*bottom,-displacement);
+        scene.BeginDrawFrame();
+        request.material=shared->m_AssetName;
+        request.instances.resize(2);
+        for (int i=0;i<2;++i)
+        {
+            auto& item=request.instances[i];
+            item.transform=glm::scale(glm::translate(glm::mat4(1.f),glm::vec3(i?2.3f:-2.3f,0,0)),glm::vec3(.28f));
+            item.previous.reset();
+        }
+        Check(scene.SubmitDraw(request,reason),reason);
+        verify(.15f);
+    };
+    const auto readMotion=[&](int direction) {
+        auto& image=VansRenderPassManager::GetInstance()->GetMotionVector(device.GetCurrentGBufferTargetSlot());
+        std::vector<glm::vec4> motion;
+        Check(fixture.renderer.ExecuteRenderThreadTransaction(std::make_unique<ReadHalfField>(image,1,motion)),
+            "Deferred motion readback");
+        const auto extent=image.GetImageCreateInfo().extent;
+        unsigned upper=0,lower=0,reversed=0,lateral=0;
+        for (size_t i=0;i<motion.size();++i)
+        {
+            const auto v=glm::vec2(motion[i])*glm::vec2(extent.width,extent.height);
+            Check(std::isfinite(v.x)&&std::isfinite(v.y),"Invalid motion vector");
+            if (std::abs(v.x)>.05f) ++lateral;
+            if (std::abs(v.y)<.05f) continue;
+            const bool high=i/extent.width<extent.height/2;
+            ++(high?upper:lower);
+            if ((high?-1:1)*direction*v.y<0) ++reversed;
+        }
+        std::cout<<"[SharedMotion] direction="<<direction<<" upper="<<upper<<" lower="<<lower
+            <<" reversed="<<reversed<<" lateral="<<lateral<<'\n';
+        Check(!lateral&&!reversed && (direction ? upper>256 && lower>256 : !upper && !lower),
+            "Two local poses, rigid or transient instances shared motion history");
+    };
+    frame(0);
+    frame(0);
+    readMotion(0);
+    frame(.15f);
+    readMotion(1);
+    frame(0);
+    readMotion(-1);
+    frame(0);
+    readMotion(0);
+    std::cout<<"SHARED_MOTION_PASS independentPoses=2 rigid=1 submittedInstances=2\n";
+
+}
+
 bool RunEditorTimelineDomainsGpuContractTests()
 {
     try
@@ -843,13 +1131,13 @@ bool RunEditorTimelineDomainsGpuContractTests()
             const auto* render = world.FindStorage<VansRuntimeRenderComponent>(VansRuntimeComponentType_Render)->Get(renderHandle);
             Check(transform && render, "Actual runtime Transform/Render components are required");
             auto* node = render->renderNode ? render->renderNode : render->renderNodes.at(0);
-            auto* originalMaterial = dynamic_cast<VansPBRMaterial*>(node->m_Material);
+            auto* originalMaterial = node->m_Material;
             Check(originalMaterial, "Owned fixture requires an actual PBR material");
             const auto originalTransform = VansTransformStore::Read(transform->transformStoreId);
             auto& light = fixture.scene.GetLightManager()->GetDirectionLights().front();
             const auto originalLight = light;
             const auto originalProfile = fixture.scene.GetPostProcessProfile();
-            const auto materialRoughness = originalMaterial->m_BasePBRParam.m_roughness;
+            const auto materialRoughness = originalMaterial->m_Lit->m_BasePBRParam.m_roughness;
             const auto sourcePath = std::filesystem::path(project) / "Assets/DomainAcceptance.vtimeline";
             VansFileFingerprint before, after;
             std::string error;
@@ -964,10 +1252,9 @@ bool RunEditorTimelineDomainsGpuContractTests()
                 if (type == TimelineNames::Property) Check(current.m_Scale == glm::vec3(1.25f, 1.5f, 1.75f), "Property output did not reach actual Scene store");
                 if (type == TimelineNames::Light) Check(same(light.m_Intensity, 7.0f) && light.m_Color == glm::vec3(.1f, .7f, 1.0f), "Light output or stationary hold is incorrect");
                 if (type == TimelineNames::MaterialParameter) {
-                    const auto* instance = dynamic_cast<VansPBRMaterial*>(node->m_Material);
-                    Check(instance && instance != originalMaterial && same(instance->m_BasePBRParam.m_roughness, .15f) &&
-                        same(originalMaterial->m_BasePBRParam.m_roughness, materialRoughness), "Per-entity material parameter changed source material or failed to apply");
-                }
+                    Check(node->m_Material == originalMaterial && same(originalMaterial->m_Lit->m_BasePBRParam.m_roughness, .15f),
+                    "Timeline parameter did not update the bound shared material");
+            }
                 if (type == TimelineNames::MaterialSwitch) Check(node->m_Material != originalMaterial &&
                     node->m_Material == fixture.scene.FindMaterialAsset(value.tracks.front().sections.front().assetGuid), "Material Switch did not reach actual render node");
                 if (type == TimelineNames::FadePostProcess) Check(same(fixture.scene.GetPostProcessProfile().m_TimelineFadeOpacity, .7f), "Fade output did not reach actual post-process profile");
@@ -981,7 +1268,7 @@ bool RunEditorTimelineDomainsGpuContractTests()
                     "Domain Stop failed to restore actual Transform");
                 Check(same(light.m_Intensity, originalLight.m_Intensity) && light.m_Color == originalLight.m_Color,
                     "Domain Stop failed to restore actual Light");
-                Check(node->m_Material == originalMaterial && same(originalMaterial->m_BasePBRParam.m_roughness, materialRoughness),
+                Check(node->m_Material == originalMaterial && same(originalMaterial->m_Lit->m_BasePBRParam.m_roughness, materialRoughness),
                     "Domain Stop failed to restore actual Material");
                 Check(same(fixture.scene.GetPostProcessProfile().m_TimelineFadeOpacity, originalProfile.m_TimelineFadeOpacity) &&
                     world.Entities().Get(cube)->selfActive, "Domain Stop failed to restore Fade/Activation");
@@ -1640,7 +1927,7 @@ bool RunRenderProxyLifecycleGpuContractTests(const char* projectPath)
 
         const auto transmissionNodes=scene.GetTransparentRenderNodes();
         const auto transmissionCount=std::count_if(transmissionNodes.begin(),transmissionNodes.end(),[](const auto* value)
-        {return value && value->m_Material && value->m_Material->m_MaterialType==VansMaterialType::VAN_PBR_TRANSMISSION;});
+        {return value && value->m_Material && value->m_Material->m_Glass;});
         Check(transmissionCount>0,"Descriptor rebuild contract requires a loaded Transmission material node");
         auto recording=fixture.project.GetProjectSettings().GetRenderRuntimeConfig();
         recording.commandRecording.framesInFlight=2;
@@ -1649,7 +1936,7 @@ bool RunRenderProxyLifecycleGpuContractTests(const char* projectPath)
         PrintPublishedFixtureImageMap(scene,*device,"afterSettings");
         // 完整项目设置会重建分辨率相关 pass；在第一帧选择同一 slot 前就必须完成借用关系重发。
         for(const auto* value:transmissionNodes)
-            if(value && value->m_Material && value->m_Material->m_MaterialType==VansMaterialType::VAN_PBR_TRANSMISSION)
+            if(value && value->m_Material && value->m_Material->m_Glass)
             {
                 std::vector<VkDescriptorSetLayout> layouts;std::vector<VkDescriptorSet> sets;
                 const auto binding = device->GetTransmissionGlassBinding(device->GetFrameResourceSlot());
@@ -1790,7 +2077,7 @@ bool RunRenderProxyLifecycleGpuContractTests(const char* projectPath)
         {
             // 资源准备端改变 pass 资格；后续帧消费新绑定，旧帧继续持有原 canonical record。
             auto alternateMaterial=std::make_unique<VansMaterial>();
-            alternateMaterial->m_MaterialType=node->m_Material->m_MaterialType;
+            ForestTests::InitSurface(*alternateMaterial, "Lit");
             alternateMaterial->SetGlobalMaterialIndex(node->m_Material->GetGlobalMaterialIndex());
             struct RestoreMaterial
             {
@@ -2034,50 +2321,6 @@ bool RunEditorPresentationGpuContractTests()
 }
 
 
-namespace
-{
-class ReadWaterField final : public IVansRenderThreadTransaction
-{
-public:
-    ReadWaterField(VansVKImage& image,int layers,std::vector<glm::vec4>& data)
-        :image(image),layers(layers),data(data){}
-    bool Execute(VansGraphicsDevice& backend) override
-    {
-        auto& device=static_cast<VansVKDevice&>(backend);auto logic=device.GetLogicDevice();
-        VansVKBuffer buffer;VansVKCommandBuffer command;VkFence fence=VK_NULL_HANDLE;
-        struct Cleanup {VkDevice& d;VansVKBuffer& b;VansVKCommandBuffer& c;VkFence& f;
-            ~Cleanup(){vkDeviceWaitIdle(d);if(f)vkDestroyFence(d,f,nullptr);c.DestroyVulkanCommandBuffer(d);b.DestroyVulkanBuffer(d);}}
-            cleanup{logic,buffer,command,fence};
-        const VkDeviceSize bytes=VkDeviceSize(256)*256*layers*8;
-        Check(buffer.CreatVulkanBuffer(logic,bytes,VK_FORMAT_UNDEFINED,VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT|VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)&&buffer.PersistentMap(),"Water readback buffer");
-        CommandBufferCreateParams create{VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT,VK_COMMAND_BUFFER_LEVEL_PRIMARY,1};
-        Check(command.CreateVulkanCommandBuffer(device,device.GetGraphicsQueueFamilyIndex(),create)&&
-            command.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT),"Water readback command");
-        const auto layout=image.GetImageLayout();
-        image.SetImageMemoryBarrier(command,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,VK_PIPELINE_STAGE_TRANSFER_BIT,
-            {image.GetImage(),VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT,VK_ACCESS_TRANSFER_READ_BIT,
-            layout,VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,VK_QUEUE_FAMILY_IGNORED,VK_QUEUE_FAMILY_IGNORED,VK_IMAGE_ASPECT_COLOR_BIT});
-        VkBufferImageCopy copy{};copy.imageSubresource={VK_IMAGE_ASPECT_COLOR_BIT,0,0,uint32_t(layers)};copy.imageExtent={256,256,1};
-        vkCmdCopyImageToBuffer(command.GetVKCommandBuffer(),image.GetImage(),VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,buffer.GetNativeBuffer(),1,&copy);
-        image.SetImageMemoryBarrier(command,VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
-            {image.GetImage(),VK_ACCESS_TRANSFER_READ_BIT,VK_ACCESS_MEMORY_READ_BIT|VK_ACCESS_MEMORY_WRITE_BIT,
-            VK_IMAGE_LAYOUT_TRANSFER_SRC_OPTIMAL,layout,VK_QUEUE_FAMILY_IGNORED,VK_QUEUE_FAMILY_IGNORED,VK_IMAGE_ASPECT_COLOR_BIT});
-        VkMemoryBarrier host{VK_STRUCTURE_TYPE_MEMORY_BARRIER};host.srcAccessMask=VK_ACCESS_TRANSFER_WRITE_BIT;host.dstAccessMask=VK_ACCESS_HOST_READ_BIT;
-        command.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT,VK_PIPELINE_STAGE_HOST_BIT,{host});
-        VkFenceCreateInfo info{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
-        Check(vkCreateFence(logic,&info,nullptr,&fence)==VK_SUCCESS&&command.EndCommandBufferRecord()&&
-            VansVKCommandBuffer::SubmitCommands(device.GetGraphicsQueue(),logic,{command.GetVKCommandBuffer()},{},{},fence,true),"Water readback submit");
-        buffer.InvalidateMappedRange(0,bytes);const auto* raw=static_cast<const glm::uint16*>(buffer.GetMappedPtr());
-        data.resize(256*256*layers);
-        for(size_t i=0;i<data.size();++i)for(int c=0;c<4;++c)data[i][c]=glm::unpackHalf1x16(raw[i*4+c]);
-        return true;
-    }
-private:
-    VansVKImage& image;int layers;std::vector<glm::vec4>& data;
-};
-}
-
 bool RunWaterSimulationGpuContractTests(const char* projectPath,const char* outputPath)
 {
     using namespace Vans;
@@ -2115,8 +2358,8 @@ bool RunWaterSimulationGpuContractTests(const char* projectPath,const char* outp
                 settings.flowMap.enabled=item==3;settings.flowMap.strength=item==3?1.f:0.f;
                 fixture.api.ApplyWaterSettings(settings);for(int i=0;i<4;++i)frame();
                 std::vector<glm::vec4> d,derivative;auto* water=fixture.scene.GetWaterSystem();
-                Check(water&&fixture.renderer.ExecuteRenderThreadTransaction(std::make_unique<ReadWaterField>(water->GetDisplacementImage(),4,d)),"Displacement readback");
-                Check(fixture.renderer.ExecuteRenderThreadTransaction(std::make_unique<ReadWaterField>(water->GetDerivativeImage(),8,derivative)),"Derivative readback");
+                Check(water&&fixture.renderer.ExecuteRenderThreadTransaction(std::make_unique<ReadHalfField>(water->GetDisplacementImage(),4,d)),"Displacement readback");
+                Check(fixture.renderer.ExecuteRenderThreadTransaction(std::make_unique<ReadHalfField>(water->GetDerivativeImage(),8,derivative)),"Derivative readback");
                 for(const auto& p:d)for(int c=0;c<4;++c)Check(std::isfinite(p[c]),"Non-finite displacement");
                 for(const auto& p:derivative)for(int c=0;c<4;++c)Check(std::isfinite(p[c]),"Non-finite derivative");
                 for(int c=0;c<4;++c)

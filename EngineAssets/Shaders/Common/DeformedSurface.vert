@@ -18,12 +18,15 @@ layout( location = 3 ) out vec3 bitangent_ws;
 layout( location = 4 ) out vec3 position_world;
 layout( location = 5 ) out vec4 motion_current_clip;
 layout( location = 6 ) out vec4 motion_previous_clip;
+layout(location = 13) flat out float modelOrientation;
+layout(location = 14) flat out float decalReceiverGroup;
 
-void main() 
+void main()
 {
     VansDrawData drawData = VansGetDrawData();
     int objectIndex = drawData.transformIndex;
-    mat4 ModelMatrix = ModelBuffer.transforms[objectIndex].ModelMatrix;
+    decalReceiverGroup = ModelBuffer.transforms[objectIndex].Position.w;
+    mat4 ModelMatrix  = ModelBuffer.transforms[objectIndex].ModelMatrix;
     mat4 PreviousModelMatrix = ModelBuffer.transforms[objectIndex].PrevModelMatrix;
     mat4 NormalMatrix = ModelBuffer.transforms[objectIndex].NormalMatrix;
 
@@ -37,12 +40,17 @@ void main()
     vec4 worldPosition = ModelMatrix * surface.position;
     gl_Position = VPMatrix * worldPosition;
     motion_current_clip = UnjitteredVPMatrix * worldPosition;
-    motion_previous_clip = LastUnjitteredVPMatrix * VansGetPreviousWorldPosition(position, drawData.vertexFeatureMask, PreviousModelMatrix);
-    mat3 normalMatrix = mat3(NormalMatrix);
-    normal_ws    = normalize(normalMatrix * surface.normal);
-    tangent_ws   = normalize(normalMatrix * surface.tangent);
-    bitangent_ws = normalize(normalMatrix * surface.bitangent);
+    motion_previous_clip = (drawData.vertexFeatureMask & 0x80000000u) != 0u ? motion_current_clip :
+        LastUnjitteredVPMatrix * VansGetPreviousWorldPosition(position, drawData.vertexFeatureMask, PreviousModelMatrix);
+    // 镜像会翻转图元绕序。逆转置只用于法线，UV 轴跟随模型的线性变换。
+    mat3 linear = mat3(ModelMatrix);
+    modelOrientation = determinant(linear) < 0.0 ? -1.0 : 1.0;
+    vec3 n = mat3(NormalMatrix) * surface.normal;
+    float len2 = dot(n, n);
+    normal_ws = len2 > 1e-16 ? n * inversesqrt(len2) : vec3(0.0, 0.0, 1.0);
+    tangent_ws = linear * surface.tangent;
+    bitangent_ws = linear * surface.bitangent;
 
-    frag_uv = uv;
+    frag_uv        = uv;
     position_world = worldPosition.xyz;
 }

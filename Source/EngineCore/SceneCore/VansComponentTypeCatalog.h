@@ -61,7 +61,8 @@ struct VansComponentTypeDescriptor
 class VansComponentTypeCatalog final
 {
 public:
-	static const std::array<VansComponentTypeDescriptor, 34>& All();
+	using Registry = std::array<VansComponentTypeDescriptor, 35>;
+	static const Registry& All();
 
 	static const VansComponentTypeDescriptor* Find(std::string_view name)
 	{

@@ -1,0 +1,15 @@
+{
+  "guid": "ed2adc83-dd40-47a5-b300-a0e6505cf3c7",
+  "shader": {
+    "guid": "174db234-e121-565f-9639-c976e9427e87"
+  },
+  "parameters": {
+    "doubleSided": true,
+    "albedo": [
+      0.1,
+      0.8,
+      1
+    ]
+  },
+  "schemaVersion": 2
+}

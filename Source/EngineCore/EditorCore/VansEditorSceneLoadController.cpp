@@ -50,7 +50,11 @@ VansGraphics::VansEditorSceneLoadController::Execute(
 	if (context.pendingScenePath.empty())
 		return VansEditorSceneLoadOutcome::NoRequest;
 
-	if (context.hasPrefabSession)
+	if (context.playTransition && (context.mode != Vans::EditorAPI::RuntimeSceneLoadMode::Runtime ||
+        context.canReuseCurrentDocument))
+        return VansEditorSceneLoadOutcome::InvalidOperations;
+
+    if (context.hasPrefabSession)
 	{
 		if (!operations.logWarning || !operations.clearPendingRequest)
 			return VansEditorSceneLoadOutcome::InvalidOperations;
@@ -59,7 +63,7 @@ VansGraphics::VansEditorSceneLoadController::Execute(
 		return VansEditorSceneLoadOutcome::RejectedPrefabSession;
 	}
 
-	if (context.sceneDirty &&
+	if (!context.playTransition && context.sceneDirty &&
 		IsDifferentScene(context.currentScenePath, context.pendingScenePath))
 	{
 		if (!operations.logWarning || !operations.clearPendingRequest)
@@ -113,9 +117,12 @@ VansGraphics::VansEditorSceneLoadController::Execute(
 		return VansEditorSceneLoadOutcome::RuntimeLoadFailed;
 	}
 
-	operations.markLoaded(context.pendingScenePath);
-	if (!context.canReuseCurrentDocument)
-		operations.commitPreparedDocument();
+	if (!context.playTransition)
+    {
+        operations.markLoaded(context.pendingScenePath);
+        if (!context.canReuseCurrentDocument)
+            operations.commitPreparedDocument();
+    }
 
 	if (context.mode == Vans::EditorAPI::RuntimeSceneLoadMode::Editor)
 	{
@@ -135,7 +142,7 @@ VansGraphics::VansEditorSceneLoadController::Execute(
 		operations.logInfo("[Editor] Scene started playing (Runtime mode)");
 	}
 
-	operations.setCurrentProjectScenePath(context.pendingScenePath);
+	if (!context.playTransition) operations.setCurrentProjectScenePath(context.pendingScenePath);
 	operations.clearPendingRequest();
 	return context.mode == Vans::EditorAPI::RuntimeSceneLoadMode::Editor
 		? VansEditorSceneLoadOutcome::LoadedEditor

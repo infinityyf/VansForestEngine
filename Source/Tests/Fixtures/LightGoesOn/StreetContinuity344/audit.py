@@ -37,8 +37,8 @@ materials+=list((M/'Assets/Slice/StreetSurface344').rglob('*.mat'))
 materials+=list((M/'Assets/Slice/StreetPaint344').rglob('*.mat'))
 for p in materials:
  d=read(p)
- for k in ['textures','shaderPasses']:
-  for a in d.get(k,{}).values():
+ for field in d.get('textures',{}).values():
+  for a in (field if isinstance(field,list)else [field]):
    if isinstance(a,dict) and a.get('guid'):ref(a['guid'],str(p.relative_to(M)))
 assert not issues,issues
 for key in ['globalIllumination','postProcess','weather','terrain']:assert s['settings'][key]==before['settings'][key],key

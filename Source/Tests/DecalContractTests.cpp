@@ -1,3 +1,4 @@
+#include "MaterialTestSurface.h"
 #include "../EngineCore/RenderCore/VansMaterial.h"
 #include "../EngineCore/RenderCore/VulkanCore/VansRenderPassCatalog.h"
 #include "../EngineCore/RuntimeCore/VansThreadContract.h"
@@ -58,14 +59,17 @@ bool TestDecalRenderingContract()
     if (!Check(aggregate == glm::vec4(0.25f,0.5f,0,0.75f), "Overlap accumulation lost a layer")) return false;
 
     VansMaterialManager manager;
-    VansDecalMaterial decal;
+    VansGraphicsShader modifier;
+    VansMaterial decal;
+    ForestTests::InitSurface(decal, "Decal");
+    decal.SetPassShader(VansPass::DECAL_MODIFIER, &modifier);
     decal.m_MaterialIndex = 0;
     manager.m_GlobalCustomMaterialParamData.emplace_back();
     manager.m_GlobalCustomMaterialParamData[0].textureIndices = {11,12,13,14};
     if (!Check(manager.ApplyMaterialParameter(decal, "opacity", 0.4f) &&
         manager.ApplyMaterialParameter(decal, "colorWeight", 0.0f) &&
         manager.ApplyMaterialParameter(decal, "roughnessWeight", 0.0f) &&
-        manager.ApplyMaterialParameter(decal, "sortPriority", -4.0f), "Decal live parameters rejected")) return false;
+        manager.ApplyMaterialParameter(decal, "sortPriority", -4), "Decal live parameters rejected")) return false;
     if (!Check(!manager.ApplyMaterialParameter(decal, "metallic", 0.4f) &&
         !manager.ApplyMaterialParameter(decal, "ao", 0.4f), "Obsolete PBR payload path remains")) return false;
     auto frame = manager.CaptureRenderMaterialFrameData({&decal});
@@ -81,14 +85,17 @@ bool TestDecalRenderingContract()
     if (!Check(captured.values[0].a == 0.4f && captured.values[1].y == 0 && captured.values[1].w == 0 &&
         captured.values[2].x == -4 && captured.textureIndices == glm::ivec4(11,12,13,14),
         "Frame capture lost independent weights, priority or texture indices")) return false;
-    manager.InitializeRuntimeMaterialPools(0, 1, nullptr);
-    auto* instance = manager.AcquireRuntimeMaterialInstance("decal-contract", decal);
-    if (!Check(instance && instance->m_MaterialIndex == 1 &&
-        manager.ApplyMaterialParameter(*instance, "opacity", 0.9f) &&
-        manager.m_GlobalCustomMaterialParamData[0].values[0].a == 0.4f &&
-        manager.m_GlobalCustomMaterialParamData[1].values[0].a == 0.9f,
-        "Runtime decal instance must use the custom pool without altering its source")) return false;
-    manager.ClearRuntimeMaterialInstances();
+    VansMaterial independent;
+    ForestTests::InitSurface(independent, "Decal");
+    independent.SetPassShader(VansPass::DECAL_MODIFIER, &modifier);
+    independent.SetGlobalMaterialIndex(1);
+    manager.m_GlobalCustomMaterialParamData.emplace_back();
+    auto& shared = decal;
+    if (!Check(manager.ApplyMaterialParameter(shared, "opacity", 0.9f) &&
+        manager.ApplyMaterialParameter(independent, "opacity", 0.35f) &&
+        manager.m_GlobalCustomMaterialParamData[0].values[0].a == 0.9f &&
+        manager.m_GlobalCustomMaterialParamData[1].values[0].a == 0.35f &&
+        captured.values[0].a == 0.4f, "Decal sharing, independent identity or frame isolation failed")) return false;
 
     VansRenderFeatureFrameFlags flags;
     for (bool enabled : {false,true})

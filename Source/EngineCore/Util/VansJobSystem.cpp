@@ -145,6 +145,42 @@ namespace Vans
         }
     }
 
+    void VansJobSystem::QueueBorrowedJobGroup(const std::vector<Job>& jobs, const std::shared_ptr<VansJobGroup>& group)
+    {
+        if (!group || !group->IsComplete() || jobs.size() > UINT32_MAX)
+            throw std::logic_error("Invalid or in-flight borrowed job group");
+        {
+            std::lock_guard<std::mutex> lock(group->m_Mutex);
+            group->m_HasError = false;
+            group->m_Error.clear();
+#if VANS_PROFILER_ENABLED
+            group->m_ProfileFlowId = VansProfiler::Get().IsCaptureEnabled() ? VansCpuProfiler::AllocateIdentity() : 0;
+#endif
+        }
+        {
+            std::lock_guard<std::mutex> lock(m_WorkerQueueMutex);
+            if (!m_Running) throw std::logic_error("Worker queue stopped during publication");
+            const auto previousSize = m_WorkerQueue.size();
+            try
+            {
+                for (const auto& job : jobs)
+                {
+                    m_WorkerQueue.push_back({[item = &job, group] { ExecuteGroupedJob(*item, *group); },
+                        CaptureProfileTask(group->GetProfileFlowId())});
+                }
+            }
+            catch (...)
+            {
+                while (m_WorkerQueue.size() > previousSize) m_WorkerQueue.pop_back();
+                throw;
+            }
+            // No worker can take a job until the entire batch has been published.
+            group->m_Remaining.store(static_cast<uint32_t>(jobs.size()), std::memory_order_release);
+        }
+        if (jobs.size() == 1) m_WorkerCondition.notify_one();
+        else if (!jobs.empty()) m_WorkerCondition.notify_all();
+    }
+
     std::shared_ptr<VansJobGroup> VansJobSystem::QueueJobGroup(const std::vector<Job>& jobs)
     {
         auto group = std::make_shared<VansJobGroup>(static_cast<uint32_t>(jobs.size()));

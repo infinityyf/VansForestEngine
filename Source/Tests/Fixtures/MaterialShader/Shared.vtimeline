@@ -1,0 +1,82 @@
+{
+  "assetKind": "Timeline",
+  "timebase": {
+    "ticksPerSecond": 60000,
+    "displayRateNumerator": 60,
+    "displayRateDenominator": 1
+  },
+  "defaultCompletionMode": "RestoreState",
+  "defaultEvaluationMode": "WithSubTimelines",
+  "durationTicks": 60000,
+  "playbackRange": {
+    "startTick": 0,
+    "endTick": 60000
+  },
+  "workRange": {
+    "startTick": 0,
+    "endTick": 60000
+  },
+  "parameters": [],
+  "groups": [],
+  "bindings": [
+    {
+      "id": "shared",
+      "displayName": "Shared surface",
+      "kind": "Asset",
+      "assetGuid": "981b618f-5378-44ea-b351-b75fd32d1162",
+      "required": true
+    }
+  ],
+  "tracks": [
+    {
+      "id": "roughness",
+      "type": "Timeline.MaterialParameter",
+      "name": "Shared roughness",
+      "bindingId": "shared",
+      "groupId": "",
+      "enabled": true,
+      "locked": false,
+      "order": 0,
+      "priority": 10,
+      "blendMode": "Override",
+      "completionMode": "RestoreState",
+      "extensionData": {
+        "parameterName": "roughness"
+      },
+      "sections": [
+        {
+          "id": "hold",
+          "name": "Hold",
+          "startTick": 0,
+          "durationTicks": 60000,
+          "sourceInTick": 0,
+          "sourceOutTick": 60000,
+          "playRate": 1,
+          "reverse": false,
+          "loopMode": "None",
+          "loopCount": 1,
+          "completionMode": "RestoreState",
+          "active": true,
+          "locked": false,
+          "channels": [
+            {
+              "id": "roughness-channel",
+              "name": "value",
+              "type": "Float",
+              "preExtrapolation": "Hold",
+              "postExtrapolation": "Hold",
+              "keys": [
+                {
+                  "id": "point",
+                  "tick": 0,
+                  "value": 0.15,
+                  "interpolation": "Constant"
+                }
+              ]
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

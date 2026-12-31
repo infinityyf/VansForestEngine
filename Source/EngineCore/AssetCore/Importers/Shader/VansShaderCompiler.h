@@ -26,6 +26,8 @@ namespace Vans
 		std::filesystem::path artifactRoot;
 		std::uint64_t sourceRevision = 0;
 		std::vector<std::string> featureDefines;
+        std::filesystem::path definitionPath;
+        std::string publishedLayout;
 	};
 
 	struct VansCompiledShaderStage

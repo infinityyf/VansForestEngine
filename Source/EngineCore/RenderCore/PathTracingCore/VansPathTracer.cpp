@@ -775,7 +775,7 @@ struct VansPathTracer::State
                     if (part.visibilityGroupIndex || part.purpose == TreeDrawPurpose::ShadowOnly ||
                         part.partType == TreePartType::Billboard) continue;
                     const bool leaf = part.partType == TreePartType::Leaves;
-                    Require(part.mesh && part.material && part.material->m_MaterialType == VAN_PBR,
+                    Require(part.mesh && part.material && part.material->m_Lit,
                         "Path tracing requires an authored PBR tree part");
                     hasLeaves |= leaf;
                     for (const auto& tree : system.GetTreeInstances())
@@ -795,7 +795,7 @@ struct VansPathTracer::State
             for (const auto& part : system.GetRenderConfigsGPU())
             {
                 if (part.lod) continue;
-                Require(part.mesh && part.material && part.material->m_MaterialType == VAN_GRASS,
+                Require(part.mesh && part.material && part.material->m_Grass,
                     "Path tracing requires an authored grass part");
                 const auto limit = device->GetDeviceProperties().limits.maxStorageBufferRange;
                 Require(blades && system.GetSubBladeCount() <= 32 && part.mesh->GetMeshVertexCount() && part.mesh->GetIndexCount() &&
@@ -944,9 +944,9 @@ struct VansPathTracer::State
             instance.mask = 0xff;
             const auto* material = surface.material;
             const bool cutout = (surface.flags & PT_TREE) ? (surface.flags & PT_LEAF) != 0u :
-                material && material->m_MaterialType == VAN_PBR && static_cast<const VansPBRMaterial*>(material)->m_AlphaTestEnabled;
-            if (cutout || surface.grass || (material && (material->m_MaterialType == VAN_PBR_TRANSMISSION ||
-                material->m_MaterialType == VAN_TRANSPARENT || material->m_MaterialType == VAN_CLOTH || material->m_MaterialType == VAN_HAIR)))
+                material && material->m_Lit && material->m_Lit->m_AlphaTestEnabled;
+            if (cutout || surface.grass || (material && (material->m_Glass ||
+                material->IsSimpleColor() || material->m_Cloth || material->m_Hair)))
                 instance.flags = VK_GEOMETRY_INSTANCE_FORCE_NO_OPAQUE_BIT_KHR;
             instances.push_back(instance);
         }
@@ -1159,7 +1159,7 @@ bool VansPathTracer::ConfigureAtIdle(std::unique_ptr<VansPathTracer>& active, Va
             instance.geometry.z = surface.flags | (range->second << PT_TEXTURE_SHIFT);
             if (surface.grass)
             {
-                const auto* grass = static_cast<const VansGrassMaterial*>(material);
+                const auto* grass = material->m_Grass.get();
                 if (inserted)
                     for (auto* texture : {grass->m_AlbedoTexture, grass->m_NormalTexture, grass->m_RoughnessTexture,
                         grass->m_TranslucencyTexture, grass->m_AOTexture}) textures.emplace_back(texture);
@@ -1178,72 +1178,67 @@ bool VansPathTracer::ConfigureAtIdle(std::unique_ptr<VansPathTracer>& active, Va
                 const auto* node = surface.node ? surface.node : scene.GetRayTracingGeometry().instanceNodes.at(i);
                 state.transformInstances[static_cast<std::uint32_t>(node->m_TransfromIndex)].push_back(i);
             }
-            if (material && material->m_MaterialType == VAN_TRANSPARENT)
+            if (material && (!material->m_Config.definition || !material->m_Config.definition->fixedSurface))
+                throw std::runtime_error("PT cannot represent surface expressions of material " + material->m_AssetName +
+                    ", Shader " + material->m_Config.shaderGuid.ToString() + ", instance " + std::to_string(i));
+            if (material && material->IsSimpleColor())
             {
                 Require(layout.offsets.z != ~0u && layout.offsets.w != ~0u, "SimpleColor requires UVs and normals");
-                const auto& simple = *static_cast<const VansTransparentMaterial*>(material);
+                const auto& diffuse = material->m_FieldTextures.at("Diffuse");
                 if (inserted)
                 {
-                    auto* shader = simple.GetPassShader(VansPass::FORWARD_TRANSPARENT);
-                    auto* standard = VansShaderManager::Get().FindGraphicsShader("TransparentSimpleColor");
-                    Require(shader && standard && (shader == standard || (shader->GetShaderBinaryHash() &&
-                        shader->GetShaderBinaryHash() == standard->GetShaderBinaryHash())) &&
-                        !simple.m_TransparentTextures.empty() && simple.m_TransparentTextures.front(),
+                    Require(material->HasPass(VansPass::FORWARD_TRANSPARENT) &&
+                        !diffuse.empty() && diffuse.front(),
                         "Path tracing needs a textured SimpleColor surface for ordinary transparency");
-                    textures.emplace_back(simple.m_TransparentTextures.front());
+                    textures.emplace_back(diffuse.front());
                 }
                 instance.geometry.z |= PT_SIMPLE_COLOR | PT_UNLIT;
                 continue;
             }
             Require(material, "Missing PT material");
-            const VansTransmissionMaterial* glass = nullptr;
-            const VansClothMaterial* cloth = nullptr;
-            const VansSkinMaterial* skin = nullptr;
-            const VansHairMaterial* hair = nullptr;
+            const auto* glass = material->m_Glass.get();
+            const auto* cloth = material->m_Cloth.get();
+            const auto* skin = material->m_Skin.get();
+            const auto* hair = material->m_Hair.get();
+            const auto* emissive = material->m_Emission.get();
             const VansTexture* normal = nullptr;
-            const bool emissive = material->m_MaterialType == VAN_EMISSIVE || material->m_MaterialType == VAN_PBR_EMISSIVE;
-            switch (material->m_MaterialType)
+            if (const auto* pbr = material->m_Lit.get())
             {
-            case VAN_PBR:
-            {
-                const auto& pbr = *static_cast<const VansPBRMaterial*>(material);
-                // GBuffer supplies the view-space refraction mask to DisplayPostProcess in both modes.
-                if (!(surface.flags & PT_TREE) && pbr.m_AlphaTestEnabled) instance.geometry.z |= PT_ALPHA;
-                normal = pbr.m_NormalTexture;
-                break;
+                if (!(surface.flags & PT_TREE) && pbr->m_AlphaTestEnabled) instance.geometry.z |= PT_ALPHA;
+                normal = pbr->m_NormalTexture;
             }
-            case VAN_EMISSIVE: instance.geometry.z |= PT_UNLIT; break;
-            case VAN_PBR_EMISSIVE: normal = static_cast<const VansEmissiveMaterial*>(material)->m_NormalTexture; break;
-            case VAN_PBR_TRANSMISSION:
-                glass = static_cast<const VansTransmissionMaterial*>(material);
-                normal = glass->m_NormalTexture;
-                break;
-            case VAN_CLOTH:
+            else if (emissive)
+            {
+                if (emissive->lit) normal = emissive->m_NormalTexture;
+                else instance.geometry.z |= PT_UNLIT;
+            }
+            else if (glass) normal = glass->m_NormalTexture;
+            else if (cloth)
+            {
                 Require(scene.LightingFeatures().cloth, "Cloth profile unavailable");
-                cloth = static_cast<const VansClothMaterial*>(material);
                 normal = cloth->m_NormalTexture;
                 instance.geometry.z |= PT_CLOTH;
-                break;
-            case VAN_SKIN:
+            }
+            else if (skin)
+            {
                 Require(scene.LightingFeatures().skin, "Skin profile unavailable");
-                skin = static_cast<const VansSkinMaterial*>(material);
                 normal = skin->m_NormalTexture;
                 instance.geometry.z |= PT_SKIN;
                 state.hasSkin = true;
-                break;
-            case VAN_SUBSURFACE:
+            }
+            else if (material->m_Subsurface)
+            {
                 Require(scene.LightingFeatures().subsurface, "Subsurface profile unavailable");
-                normal = static_cast<const VansSubsurfaceMaterial*>(material)->m_NormalTexture;
+                normal = material->m_Subsurface->m_NormalTexture;
                 instance.geometry.z |= PT_SUBSURFACE;
-                break;
-            case VAN_HAIR:
-                hair = static_cast<const VansHairMaterial*>(material);
+            }
+            else if (hair)
+            {
                 normal = hair->m_NormalTexture;
                 instance.geometry.z |= PT_HAIR;
                 state.hasHair = true;
-                break;
-            default: throw std::runtime_error("Path tracing encountered an unsupported material class");
             }
+            else throw std::runtime_error("Path tracing requires a supported scattering record: " + material->m_AssetName);
             const bool normalMapped = normal && normal != scene.GetTextureAsset("defaultNormal");
             Require(!(normalMapped || cloth || hair) || (layout.formats.z && layout.offsets.z != ~0u && layout.offsets.w != ~0u),
                 "Path tracing normal map needs a UV, normal and tangent frame");
@@ -1255,7 +1250,7 @@ bool VansPathTracer::ConfigureAtIdle(std::unique_ptr<VansPathTracer>& active, Va
                 {
                     for (int slot : {0, 1, 2, 3, 4, 7})
                     {
-                        const int binding = scene.GetMaterialManager()->FindCustomTextureBindingIndex(*glass, slot);
+                        const int binding = scene.GetMaterialManager()->FindCustomTextureBindingIndex(*material, slot);
                         if (binding < 0) textures.emplace_back(static_cast<VansTexture*>(scene.GetTextureAsset("defaultAlbedo")));
                         else textures.emplace_back(static_cast<std::uint32_t>(binding));
                     }
@@ -1288,14 +1283,14 @@ bool VansPathTracer::ConfigureAtIdle(std::unique_ptr<VansPathTracer>& active, Va
             if (normalMapped) instance.geometry.z |= PT_NORMAL;
             if (glass)
             {
-                const auto& payload = glass->m_CustomMaterialPayload.values;
+                const auto& payload = material->m_CustomMaterialPayload.values;
                 Require(payload[7].x == 0.f, "Path tracing does not support unlit transmission");
                 Require(payload[4].w == 0.f || payload[3].w >= .5f, "Participating glass requires a solid dielectric");
                 state.hasGlass = true;
                 instance.geometry.z |= PT_GLASS;
             }
             const auto triangleCount = surface.mesh->GetIndexCount() / 3u;
-            if (emissive || (glass && glass->m_CustomMaterialPayload.values[6].w > 0.f))
+            if (emissive || (glass && material->m_CustomMaterialPayload.values[6].w > 0.f))
             {
                 Require((emitterData.size() + triangleCount) * sizeof(std::uint32_t) <= budget,
                     "Path tracing emissive triangle table exceeds the memory budget");
@@ -1307,7 +1302,7 @@ bool VansPathTracer::ConfigureAtIdle(std::unique_ptr<VansPathTracer>& active, Va
         for (const auto* node : scene.GetDecalRenderNodes())
         {
             Require(node && !node->m_UsesSplineDecalPass && !node->m_UsesRoadDecalPass &&
-                node->m_Material && node->m_Material->m_MaterialType == VAN_DECAL,
+                node->m_Material && node->m_Material->HasPass(VansPass::DECAL_MODIFIER),
                 "Path tracing supports projected box decals only");
             const auto* material = node->m_Material;
             const auto [range, inserted] = ranges.try_emplace(material, static_cast<std::uint32_t>(textures.size()));
@@ -1414,13 +1409,13 @@ bool VansPathTracer::ConfigureAtIdle(std::unique_ptr<VansPathTracer>& active, Va
             if (mode==G::Reuse)
             {
                 auto& manager = VansShaderManager::Get();
-                path.standard = manager.FindGraphicsShader("Unlit");
                 path.shader = manager.LoadBuiltInGraphicsInstance(MakePathGBufferEntry(),device.GetLogicDevice());
                 Require(path.shader!=nullptr,"PT GBuffer shader unavailable");
                 for (std::size_t i=0;i<surfaces.size() && i<(1u<<21);++i)
                 {
                     const auto& surface = surfaces[i];
-                    if (surface.placement || surface.grass || !surface.material || surface.material->m_MaterialType!=VAN_PBR ||
+                    if (surface.placement || surface.grass || !surface.material || !surface.material->m_Lit ||
+                        !surface.material->m_Config.definition->fixedSurface ||
                         surface.mesh->GetIndexCount()/3u >= (1u<<22) ||
                         (state.instanceData[i].geometry.z & (((1u<<PT_TEXTURE_SHIFT)-1u) & ~PT_NORMAL))) continue;
                     const auto* node = surface.node ? surface.node : scene.GetRayTracingGeometry().instanceNodes.at(i);
@@ -1831,7 +1826,7 @@ bool VansPathTracer::Record(VansVKCommandBuffer& command, std::uint32_t slot,
         bool grassChanged = false;
         for (const auto& grass : state.grassBatches)
         {
-            const auto& params = static_cast<const VansGrassMaterial*>(grass.part.material)->m_GrassParams;
+            const auto& params = grass.part.material->m_Grass->m_GrassParams;
             auto& geometry = state.instanceData[grass.instance].geometry;
             const auto normal = glm::packHalf2x16({params.normalStrength, params.transmissionStrength});
             const auto diffuse = glm::packHalf2x16({params.aoStrength, params.indirectDiffuseStrength});
@@ -2435,7 +2430,10 @@ void VansPathTracer::RecordParticles(VansVKCommandBuffer& command)
     std::stable_sort(sorted.begin(),sorted.end(),[](const auto& a,const auto& b){return a.first<b.first;});
     for (const auto& [depth,item] : sorted)
     {
-        Require(item->material->Draw(command,drawState,particles.UploadBuffer(),*item,surface(item->material->ForwardProgram())),
+        auto* program=item->material->UsesProjectMaterial() ? item->material->ProjectPathTracingShader(*surface("Particle")) :
+            surface(item->material->ForwardProgram());
+        Require(program!=nullptr,"Particle project material lacks an independent PT shader");
+        Require(item->material->Draw(command,drawState,particles.UploadBuffer(),*item,program),
             "Path tracing particle draw failed");
     }
 }

@@ -91,6 +91,43 @@ void CheckErrors(Vans::VansJobSystem& system)
         "An empty first error was treated as no error");
 }
 
+void CheckBorrowedJobs()
+{
+    Vans::VansJobSystem system;
+    auto group=std::make_shared<Vans::VansJobGroup>(0);
+    auto counts=std::make_shared<CallableCounts>();
+    std::vector<Job> jobs{StatefulJob(counts),{},[]{throw std::runtime_error("batch failed");}};
+    counts->rejectCopy=true;
+    system.Initialize(3);
+    system.QueueBorrowedJobGroup(jobs,group);
+    group->Wait();
+    Require(group->HasErrors() && group->GetError()=="batch failed" && counts->calls==1,
+        "Borrowed callable was copied, lost or did not forward its exception");
+    jobs.clear();
+    system.QueueBorrowedJobGroup(jobs,group);
+    group->Wait();
+    Require(!group->HasErrors() && group->GetError().empty(),"A previous batch error survived reuse");
+    std::atomic<unsigned> completed{0};
+    for(unsigned pass=0;pass<120;++pass)
+    {
+        jobs.assign(45,[&]{++completed;});
+        system.QueueBorrowedJobGroup(jobs,group);
+        group->Wait();
+        jobs.clear();
+        Require(completed==45*(pass+1) && !group->HasErrors(),"Borrowed group lost a completion");
+    }
+    std::promise<void> release;
+    const auto gate=release.get_future().share();
+    jobs.emplace_back([gate]{gate.wait();});
+    system.QueueBorrowedJobGroup(jobs,group);
+    bool rejected=false;
+    try {system.QueueBorrowedJobGroup(jobs,group);}
+    catch (const std::logic_error&){rejected=true;}
+    release.set_value();
+    system.Shutdown();
+    Require(rejected && group->IsComplete(),"An active group was reset or shutdown did not drain the batch");
+}
+
 void CheckParallelWaiters()
 {
     Vans::VansJobSystem system;
@@ -167,6 +204,7 @@ bool RunJobGroupContractTests()
         Require(pending->IsComplete() && finished == 128, "Shutdown lost work or replayed an old completion");
         system.Shutdown();
         CheckParallelWaiters();
+        CheckBorrowedJobs();
         CheckFailedPublication();
         std::cout << "JOB_GROUP_CONTRACT_PASS: callable ownership, empty jobs, first error, Done and waiters\n";
         return true;

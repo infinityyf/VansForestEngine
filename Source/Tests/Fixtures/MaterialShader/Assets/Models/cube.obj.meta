@@ -1,0 +1,22 @@
+{
+    "guid": "d5515f04-9b17-4efe-a3a3-719efe3de4e0",
+    "importer": "ModelImporter",
+    "version": 1,
+    "settings": {
+        "scaleFactor": 1,
+        "sourceUpAxis": "auto",
+        "sourceUnit": "auto",
+        "generateNormals": "ifMissing",
+        "generateTangents": true,
+        "flipUV": true,
+        "importMaterials": false,
+        "importAnimations": true,
+        "keepCpuMeshData": false,
+        "buildRayTracingData": true,
+        "collision": "none"
+    },
+    "subAssets": {
+        "material:DefaultMaterial:0": "98eeddf7-c1e9-4b21-9cca-2cf760d050db",
+        "material:Default:0": "98eeddf7-c1e9-4b21-9cca-2cf760d050db"
+    }
+}

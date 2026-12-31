@@ -5,6 +5,7 @@
 #endif
 
 #include "vulkan/vulkan.h"
+#include "../../AssetCore/VansShaderProgramKind.h"
 
 #include <cstdint>
 #include <map>
@@ -13,12 +14,6 @@
 
 namespace VansGraphics
 {
-	enum class VansPipelineProgramKind
-	{
-		Graphics,
-		Compute,
-		RayTracing
-	};
 
 	struct VansShaderStageFileDesc
 	{
@@ -69,7 +64,7 @@ namespace VansGraphics
 	{
 		std::string name;
 		std::string shaderPath;
-		VansPipelineProgramKind kind = VansPipelineProgramKind::Graphics;
+		Vans::VansShaderProgramKind kind = Vans::VansShaderProgramKind::Graphics;
 		std::vector<VansShaderStageFileDesc> stages;
 		VansGraphicsPipelineStateDesc graphicsState;
 		int pushConstantSize = 0;
@@ -82,7 +77,7 @@ namespace VansGraphics
 		{
 			name.clear();
 			shaderPath.clear();
-			kind = VansPipelineProgramKind::Graphics;
+			kind = Vans::VansShaderProgramKind::Graphics;
 			stages.clear();
 			graphicsState = {};
 			pushConstantSize = 0;
@@ -131,7 +126,7 @@ namespace VansGraphics
 	public:
 		static std::vector<VansShaderStageFileDesc> BuildStageFiles(
 			const std::string& shaderPath,
-			VansPipelineProgramKind kind,
+			Vans::VansShaderProgramKind kind,
 			const std::map<VkShaderStageFlagBits, std::string>& explicitStageFiles);
 
 		static VansPipelineDescriptorKey BuildPipelineKey(
@@ -182,6 +177,6 @@ namespace VansGraphics
 		static std::vector<uint64_t> BuildDescriptorSetLayoutKeys(
 			const std::vector<VkDescriptorSetLayout>& descriptorSetLayouts);
 
-		static const char* ToString(VansPipelineProgramKind kind);
+		static const char* ToString(Vans::VansShaderProgramKind kind);
 	};
 }

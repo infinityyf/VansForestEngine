@@ -1,4 +1,5 @@
 #pragma once
+#include "../../RenderCore/VolumeCore/VansVolumeQuality.h"
 
 #include "VansBaseWindowComponent.h"
 #include "../../EngineAPILayer/Public/EngineDTOs.h"
@@ -58,6 +59,8 @@ namespace VansGraphics
 		bool m_UpscalerApplySucceeded = false;
 		std::string m_CommandRecordingApplyMessage;
 		bool m_CommandRecordingApplySucceeded = false;
+        VansGraphics::VansSparseVolumeQuality m_VolumeEdit;
+        std::string m_VolumeMessage;
 		Vans::EditorAPI::TransparencySettingsSnapshot m_TransparencyEdit;
 		std::string m_TransparencyProjectRoot, m_TransparencyApplyMessage;
 		bool m_TransparencyEditInitialized = false, m_TransparencyApplySucceeded = false;

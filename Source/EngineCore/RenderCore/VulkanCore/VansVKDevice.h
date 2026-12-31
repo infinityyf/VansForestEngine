@@ -14,6 +14,8 @@
 #include "../../SceneCore/VansSceneRenderSettingsConfig.h"
 #include "../TransparencyCore/VansTransparencyCaptureResources.h"
 #include "../ShadowCore/VansPunctualShadowFrameState.h"
+#include "../ShadowCore/VansSmokeShadowSystem.h"
+#include "../VolumeCore/VansVolumeRenderer.h"
 #include "vulkan/vulkan.h"
 #include "VansVKSurface.h"
 #include "VansVKCascadeShadowReuse.h"
@@ -66,7 +68,7 @@
 #include <memory>
 #include <string>
 #include "VansVKGraphicsCheckpoints.h"
-namespace Vans { class VansAsyncIO; struct VansCompiledShaderStage; struct VansReadFileMetadata; }
+namespace Vans { class VansAsyncIO; struct VansReadFileMetadata; }
 namespace VansGraphics
 {
 	class VansReflectionProbePageUpload;
@@ -211,6 +213,8 @@ namespace VansGraphics
 		std::uint64_t m_IndexedTransformSceneEpoch=0;
         VansShadowCasterStore m_ShadowCasterStore;
 		VansPunctualShadowFrameState m_PunctualShadowFrameState;
+        VansSmokeShadowSystem m_SmokeShadows;
+        VansVolumeRenderer m_Volumes;
 		VansMainCameraVisibilityState m_MainCameraVisibilityState;
         VansVKMainOpaqueDraw m_MainOpaqueGpuDraw;
         bool m_MainOpaqueGpuPrepared=false;
@@ -244,6 +248,7 @@ namespace VansGraphics
 		void ResetFrameStageUploadAllocator();
 		// Resource management entry points. Texture consumers use the published texture binding.
 		void SetTextureStreamingIO(std::shared_ptr<Vans::VansAsyncIO> io);
+        VansVolumeDiagnostics GetVolumeDiagnostics() const { return m_Volumes.Diagnostics(); }
 		static std::uint64_t GetTextureStreamHandle(const VansTexture& texture);
 		static bool MatchesTextureStreamSampler(const VansTexture& texture, VkSamplerAddressMode addressMode);
 		bool RegisterTextureStream(VansTexture& texture, VansTextureStreamSource source,
@@ -487,8 +492,8 @@ namespace VansGraphics
 		const VansVKDrawInstanceArena& GetDrawInstanceArena() const { return m_DrawInstanceArena; }
 		VansProjectRenderPassRuntime& ProjectRenderPassRuntime() { return m_ProjectRenderPassRuntime; }
 		const VansProjectRenderPassRuntime& ProjectRenderPassRuntime() const { return m_ProjectRenderPassRuntime; }
-		static bool SubmitShaderCandidate(IVansRenderThreadTransactionExecutor& executor,
-			std::string programId, std::vector<Vans::VansCompiledShaderStage> stages, std::string& error);
+		static bool SubmitShaderUpdate(IVansRenderThreadTransactionExecutor& executor,
+            VansShaderUpdate update, std::string& error);
 		bool ShouldDrawProjectPassProxy(VansRenderProxyHandle proxy) { return m_MainCameraVisibilityState.ShouldDraw(proxy); }
         VansRuntimeRenderTextureCatalog::BrowserSnapshot QueryRuntimeRenderTextures(std::uint32_t diagnosticGroups = 0)
         {
@@ -648,7 +653,16 @@ namespace VansGraphics
 		}
 
 		//获取graphics queue
-		VkQueue& GetGraphicsQueue() { return m_VansVKGraphicsQueue; };
+		void BindResourceSubmission(VansFrameSubmitOrchestrator& graph)
+        {
+            graph.Bind(m_VansVKLogicDevice, m_VansVKGraphicsQueue, m_VansVKComputeQueue);
+            if (m_FrameQueueTimelines.IsReady())
+            {
+                graph.SetQueueTimelines(&m_FrameQueueTimelines);
+                graph.SetCrossFrameResourceLedger(&m_CrossFrameResourceLedger);
+            }
+        }
+        VkQueue& GetGraphicsQueue() { return m_VansVKGraphicsQueue; };
         VansVKGraphicsCheckpoints& GraphicsCheckpoints() { return m_GraphicsCheckpoints; }
         void ReportGraphicsProgress(VkResult result, const char* operation);
         void MarkGraphics(VkCommandBuffer cmd, const char* boundary)
@@ -769,8 +783,6 @@ namespace VansGraphics
             const std::shared_ptr<const VansGIVoxelMaterialInputs>& materials);
 
 	private:
-		bool ApplyShaderCandidateAtIdle(const std::string& programId,
-			std::vector<Vans::VansCompiledShaderStage>& stages, std::string& error);
 
         VansVKSceneColorSnapshots m_SceneColorSnapshots;
 
@@ -792,9 +804,9 @@ namespace VansGraphics
 		bool BindFrameOpaqueDepthReaders(VansRenderPassManager* renderPassManager,
 			std::uint32_t frameSlot, std::uint32_t gbufferTargetSlot);
 		bool PrepareTransparencyFrameResources(VansRenderPassManager* renderPassManager, std::string& error);
-        bool ConfigureBoundedTransparencyResources(VansRenderPassManager* passes,const VansTransparencyCaptureWorkload& workload,std::string& error);
+        bool ConfigureBoundedTransparencyResources(VansRenderPassManager* passes,VansTransparencyCaptureWorkload&& workload,std::string& error);
         void BindTransparencyWorkspace();
-        void BindTransparencyResolveInputs(VansRenderPassManager* passes, const VansTransparencyCaptureWorkload& workload);
+        void BindTransparencyResolveInputs(VansRenderPassManager* passes);
         void MeasureTransparencyFrame(VansRenderPassManager* passes,VansVKCommandBuffer& command);
         void RecordTransparencyWindow(VansRenderPassManager* passes, VansVKCommandBuffer& command, bool raw);
         void PrepareSceneMediaBackgroundResources(VansRenderPassManager* renderPassManager);
@@ -1057,7 +1069,6 @@ namespace VansGraphics
             VansComputeShader* rainInverseClear = nullptr;
             VansComputeShader* rainPrefix = nullptr;
             VansGraphicsShader* composite = nullptr;
-            VansGraphicsShader* compositeAlpha = nullptr;
         };
         TransparencyResolveResources m_TransparencyResolve;
         VansVKTemporalSurface m_TemporalSurface;

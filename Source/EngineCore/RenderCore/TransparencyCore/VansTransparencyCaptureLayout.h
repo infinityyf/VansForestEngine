@@ -33,8 +33,9 @@ namespace VansGraphics
         std::uint64_t maximumSuffixRecords = 0u;
         // 尚无逐片元测量时为 GPU 地址域上限；测量后收紧为实际 Query 记录总数。
         std::uint64_t maximumQueryRecords = UINT32_MAX;
+        std::uint32_t measurementKeyCount = 0u;
         bool operator==(const VansTransparencyQueryCapacity& other) const
-        { return suffixTileCapacity == other.suffixTileCapacity && maximumQueryPrimitives == other.maximumQueryPrimitives &&
+        { return measurementKeyCount == other.measurementKeyCount && suffixTileCapacity == other.suffixTileCapacity && maximumQueryPrimitives == other.maximumQueryPrimitives &&
             viewMediaPrefixes == other.viewMediaPrefixes && rainKernelSources == other.rainKernelSources &&
             maximumSuffixRecords == other.maximumSuffixRecords && maximumQueryRecords == other.maximumQueryRecords; }
     };
@@ -151,7 +152,6 @@ namespace VansGraphics
         std::uint32_t width,std::uint32_t height,std::uint64_t maximumStorageBufferRange,
         std::uint64_t budgetBytes,std::string& error);
 
-    class VansTransparencyCoverageIndex;
     class VansTransparencyMeasuredCoverage;
 
     // Immutable, checked geometry workload. Unknown bounds are represented by a
@@ -163,7 +163,6 @@ namespace VansGraphics
         static std::optional<VansTransparencyCaptureWorkload> Build(std::uint32_t width, std::uint32_t height,
             std::vector<VansTransparencyCaptureFootprint> footprints, std::string& error, bool viewMediaPrefixes = false,
             bool hairMediaLighting = false, std::uint32_t rainKernelSources = 0u,
-            const VansTransparencyCaptureWorkload* previous = nullptr,
             std::uint64_t producerMotionBytesPerSlot = 0u);
         std::uint64_t ProducerMotionBytesPerSlot() const { return m_ProducerMotionBytesPerSlot; }
         std::optional<VansTransparencyCaptureWorkload> WithMeasurement(VansTransparencyCaptureMeasurement measurement,
@@ -176,12 +175,15 @@ namespace VansGraphics
         std::uint32_t Height() const { return m_Height; }
         std::uint32_t PrimitiveCount() const { return m_PrimitiveCount; }
         bool HasRasterCoverage() const { return !m_Footprints.empty(); }
-        std::uint32_t MaximumPixelPrimitiveCount() const { return m_MaximumPixelPrimitiveCount; }
-        std::uint64_t RecordCountUpperBound() const { return m_RecordCountUpperBound; }
-        std::uint64_t ProtectedRecordCountUpperBound() const { return m_ProtectedRecordCountUpperBound; }
-        bool RequiresRadianceQueries() const { return m_QueryCapacity.suffixTileCapacity != 0; }
+        std::uint32_t MaximumPixelPrimitiveCount() const;
+        std::uint64_t RecordCountUpperBound() const;
+        std::uint64_t ProtectedRecordCountUpperBound() const;
+        bool RequiresRadianceQueries() const { return m_RadianceQueries; }
         bool RequiresHairMediaLighting() const { return m_HairMediaLighting; }
-        const VansTransparencyQueryCapacity& QueryCapacity() const { return m_QueryCapacity; }
+        bool UsesViewMediaPrefixes() const { return m_QueryCapacity.viewMediaPrefixes; }
+        std::uint32_t RainKernelSources() const { return m_QueryCapacity.rainKernelSources; }
+        // Reference bounds for diagnostics. Runtime sizing uses the measured GPU counters.
+        VansTransparencyQueryCapacity QueryCapacity() const;
         std::vector<std::uint32_t> SuffixPages() const;
         const std::vector<VansTransparencyCaptureFootprint>& Footprints() const { return m_Footprints; }
         VansTransparencyCaptureWindow Coverage() const;
@@ -190,16 +192,13 @@ namespace VansGraphics
             std::uint32_t firstPrimitive, std::uint32_t primitiveCount) const;
         bool operator==(const VansTransparencyCaptureWorkload& other) const;
     private:
-        std::shared_ptr<const VansTransparencyCoverageIndex> m_CoverageIndex;
         std::shared_ptr<const VansTransparencyMeasuredCoverage> m_MeasuredCoverage;
-        std::uint32_t m_Width = 0, m_Height = 0, m_PrimitiveCount = 0, m_MaximumPixelPrimitiveCount = 0;
-        std::uint64_t m_RecordCountUpperBound = 0, m_ProtectedRecordCountUpperBound = 0;
+        std::uint32_t m_Width = 0, m_Height = 0, m_PrimitiveCount = 0;
         std::vector<VansTransparencyCaptureFootprint> m_Footprints;
         std::vector<std::uint32_t> m_FootprintFirstPrimitives;
         VansTransparencyQueryCapacity m_QueryCapacity;
-        bool m_HairMediaLighting = false;
+        bool m_HairMediaLighting = false, m_RadianceQueries = false;
         std::uint64_t m_ProducerMotionBytesPerSlot=0u;
-        std::vector<std::uint32_t> m_SuffixPages;
     };
 
     // Partition independent screen work, such as Rain background evaluation,

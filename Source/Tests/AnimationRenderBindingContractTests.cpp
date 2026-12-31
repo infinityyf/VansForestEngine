@@ -19,7 +19,6 @@
 #include "../EngineCore/RenderCore/SceneBuild/VansSceneAssembly.h"
 #include "../EngineCore/RenderCore/SceneBuild/VansScenePhysicsComponentBuilder.h"
 #include "../EngineCore/PhysicsCore/VansPhysicsNativeAccess.h"
-#include "../EngineCore/PhysicsCore/VansClothSystem.h"
 #include "../EngineCore/PhysicsCore/Cloth/VansClothWorld.h"
 #include "../EngineCore/Util/VansJobSystem.h"
 #include "../EngineCore/AnimationCore/VansClothBindingResolver.h"
@@ -529,18 +528,15 @@ void TestAnimationClothBindingGpu(VansGraphics::VansVKDevice& device, const std:
     const auto opened = project.OpenProject(request);
     Require(opened.m_Opened, opened.m_Message.c_str());
     auto& physics = VansPhysicsSystem::GetInstance();
-    auto& clothSystem = VansClothSystem::GetInstance();
     struct Services
     {
         bool physicsOwned = !VansPhysicsNativeAccess::Physics(VansPhysicsSystem::GetInstance());
-        bool clothOwned = !VansClothSystem::GetInstance().IsInitialized();
         VansGraphicsDevice* previousDevice = m_GraphicsDevice;
 #ifdef _DEBUG
         VansFramePhase previousPhase = g_CurrentFramePhase;
 #endif
         ~Services()
         {
-            if (clothOwned) VansClothSystem::GetInstance().Shutdown();
             if (physicsOwned) VansPhysicsSystem::GetInstance().Shutdown();
             m_GraphicsDevice = previousDevice;
 #ifdef _DEBUG
@@ -549,7 +545,6 @@ void TestAnimationClothBindingGpu(VansGraphics::VansVKDevice& device, const std:
         }
     } services;
     Require(!services.physicsOwned || physics.Initialize(), "Cloth fixture PhysX initialization failed");
-    Require(clothSystem.IsInitialized() || clothSystem.Initialize(), "Cloth fixture NvCloth initialization failed");
     m_GraphicsDevice = &device;
     VANS_SET_FRAME_PHASE(VansFramePhase::GameLogic);
     VansMesh mesh(true, false);
@@ -808,8 +803,10 @@ void TestAnimationClothBindingGpu(VansGraphics::VansVKDevice& device, const std:
                 "Rejected Cloth frame start discarded the last valid presentation");
         }
         if(frameIndex==0) Require(world.Diagnostics(instance)->substeps==1 &&
-            world.Diagnostics(instance)->nativeIterations>=16,
-            "An unforced authored tick repeated external sampling or lost internal constraint iterations");
+            world.Diagnostics(instance)->microsteps>=1 &&
+            world.Diagnostics(instance)->materialSweeps>=world.Diagnostics(instance)->microsteps &&
+            world.Diagnostics(instance)->maximumStrain<1.e-4f && world.MeasureStretchRatio(instance).value_or(2.f)<1.0001f,
+            "Unforced cloth changed the external sampling cadence or failed to converge to the rest shape");
         if(frameIndex==1) Require(world.Diagnostics(instance)->resetReason==VansClothResetReason::Teleported,
             "A discontinuous pin pose did not use the component teleport policy");
         const auto* result=world.PresentationPositions(instance);
@@ -1135,10 +1132,30 @@ void TestAnimationRenderBindingGpu(VansGraphics::VansVKDevice& device)
     const auto* ids = static_cast<const VertexBoneID*>(binding.GetBoneIdBuffer(0).GetMappedPtr());
     const auto* values = static_cast<const VertexBoneWeight*>(binding.GetBoneWeightBuffer(0).GetMappedPtr());
     for (std::size_t vertex = 0; vertex < weights[0].size(); ++vertex)
-        for (std::uint32_t influence = 0; influence < MAX_BONE_INFLUENCE; ++influence)
+        for (std::uint32_t influence = 0; influence < 4; ++influence)
             Require(ids[vertex].boneIDs[influence] == std::max(0,weights[0][vertex].boneIDs[influence]) &&
                 values[vertex].weights[influence] == weights[0][vertex].weights[influence],
                 "Skin buffer packing changed");
+    Require(binding.GetBoneIdBuffer(0).GetBufferSize() == weights[0].size()*16 &&
+        binding.GetBoneWeightBuffer(0).GetBufferSize() == weights[0].size()*16, "Narrow skin streams grew");
+    {
+        VansAnimationRenderBinding wide;
+        auto expanded = weights;
+        auto& vertex = expanded[0].emplace_back();
+        for (int i=0; i<8; ++i) vertex.AddBoneInfluence(255-i, float(i+1));
+        vertex.AddBoneInfluence(231,0.25f);
+        vertex.Normalize();
+        Require(wide.Initialize(device.GetLogicDevice(),1,initial,"Skin8") &&
+            wide.UploadSkinWeights(expanded,"Skin8"),"Wide skin buffer upload failed");
+        const auto* joints = static_cast<const VertexBoneID*>(wide.GetBoneIdBuffer(0).GetMappedPtr());
+        const auto* amounts = static_cast<const VertexBoneWeight*>(wide.GetBoneWeightBuffer(0).GetMappedPtr());
+        Require(wide.GetSkinVertexCount(0)==3 && wide.GetBoneIdBuffer(0).GetBufferSize()==64 &&
+            wide.GetBoneWeightBuffer(0).GetBufferSize()==64 && joints[2].boneIDs[0]==511,
+            "Sparse skin extension changed the vertex count or palette");
+        for (int i=0; i<8; ++i)
+            Require((joints[2+i/4].boneIDs[i%4]&255)==255-i &&
+                std::abs(amounts[2+i/4].weights[i%4]-float(i+1)/36.f)<1.e-6f, "Skin8 weight mismatch");
+    }
     Require(binding.GetBoneIdBuffer(1).GetBufferSize() == 64 &&
         binding.GetBoneWeightBuffer(1).GetBufferSize() == 64, "Empty submesh allocation changed");
     Require(binding.CaptureRasterSkinningBounds(0,0,2).has_value() && !binding.CaptureRasterSkinningBounds(0,0,3) &&

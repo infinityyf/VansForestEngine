@@ -61,6 +61,10 @@ public:
 	VansResolvedSceneResourcePath ResolveShader(const VansSceneShaderResourceRequest& request) const;
 	VansResolvedSceneResourcePath ResolveAudio(const VansSceneAudioResourceRequest& request) const;
 	VansResolvedSceneResourcePath ResolveVideo(const VansSceneVideoResourceRequest& request) const;
+	std::optional<VansContentLocator> LocateSparseVolume(const std::string& guid) const
+	{
+		return m_AssetResolver.LocateSparseVolume(guid);
+	}
 
 private:
 	VansSceneResourceLoadContext(

@@ -61,6 +61,7 @@ namespace VansGraphics
 
 		VansPunctualShadowManager m_Manager;
 		std::vector<std::uint32_t> m_CasterCandidates;
+        std::vector<VansRenderAABB> m_SubmittedDrawBounds, m_PendingDrawBounds;
         void InvalidateResidentMaterialContents(std::uint64_t materialIdentity);
         // Per-face candidate lists are immutable until the GPU submission is accepted.
         using Materials = std::vector<std::uint64_t>;

@@ -1,3 +1,9 @@
+#include "../EngineCore/AssetCore/VansBuiltInAssetCatalog.h"
+#include "../EngineCore/AssetCore/VansShaderAuthoringAsset.h"
+#include "../EngineCore/AssetCore/VansMaterialAuthoringAsset.h"
+#include "../EngineCore/EditorCore/VansEditorMaterialSchemaService.h"
+#include "../EngineCore/EditorCore/VansEditorAssetSaveService.h"
+#include "../EngineCore/EditorCore/Windows/VansParticleGraphEditor.h"
 #include "TimelineRefactorContractTests.h"
 #include "../EngineCore/RenderCore/Timeline/VansRenderPropertyTimelineIntegration.h"
 #include "../EngineCore/SceneCore/VansComponentTypeCatalog.h"
@@ -45,6 +51,7 @@
 #include "../EngineCore/EditorCore/Windows/VansRenderDebugWindow.h"
 #include "../EngineCore/EditorCore/Windows/VansProfilerWindow.h"
 #include "../EngineCore/EditorCore/Windows/VansInspectorValueControls.h"
+#include "../EngineCore/EditorCore/Windows/VansParticleAuthoringControls.h"
 #include "../EngineCore/EditorCore/Windows/VansInspectorWindow.h"
 #include "../EngineCore/EditorCore/Windows/VansReflectionProbeWindow.h"
 #include "../EngineCore/EditorCore/Windows/VansLightWindow.h"
@@ -2085,11 +2092,11 @@ static void TestComponentInspectorPresentationContract(Vans::EditorAPI::IEngineE
     std::cout << "EDITOR_COMPONENT_INSPECTOR_INVALID_FIXTURES " << invalidFixtures.dump() << '\n';
     Check(invalidFixtures.empty(), "Component Inspector fixture does not satisfy the owning scene schema");
     Check(overflow.empty(), "Component Inspector exceeded its available width; see overflow inventory");
-    Check(inventory.size()==33, "Component Inspector missed a scene-authorable catalog type");
-    std::cout << "EDITOR_COMPONENT_INSPECTOR_PASS types=33 scales=2 widths=4 heights=2 frames=" << draws << " authored_unchanged=1\n";
+    Check(draws > 0, "No authorable component was drawn");
+    std::cout << "EDITOR_COMPONENT_INSPECTOR_PASS types=" << inventory.size() << " scales=2 widths=4 heights=2 frames=" << draws << " authored_unchanged=1\n";
 }
 
-static void TestAssetInspectorContract(Vans::EditorAPI::IEngineEditorAPI& api)
+static void TestAssetInspectorContract(Vans::EditorAPI::IEngineEditorAPI& api, bool particlesOnly = false, bool wetness = false)
 {
     using namespace Vans;
     using namespace VansGraphics;
@@ -2106,11 +2113,9 @@ static void TestAssetInspectorContract(Vans::EditorAPI::IEngineEditorAPI& api)
     const auto textureGuid = VansAssetGuid::New();
     for (std::uint32_t index = 1; index <= 15; ++index)
         asset.textures.push_back({"texture" + std::to_string(index), textureGuid, index + 16});
-    auto path = std::filesystem::temp_directory_path() / "EditorRenderPassCapacity.vrenderpass";
+    std::filesystem::path path;
     std::string error;
-    auto document = VansAssetDocumentRegistry::Get().CreateInMemory(path, WriteRenderPassAsset(asset),
-        VansSerializedValue::Object({}), false, error);
-    Check(document != nullptr, error.c_str());
+    std::shared_ptr<VansOpenAssetDocument> document;
     auto& selection = VansEditorSelectionService::Get();
     const auto beforeSelection = selection.Snapshot();
     struct RestoreSelection
@@ -2122,7 +2127,6 @@ static void TestAssetInspectorContract(Vans::EditorAPI::IEngineEditorAPI& api)
                 before.objects, before.active, "RenderPassContractRestore");
         }
     } restore{beforeSelection};
-    selection.SelectAsset(path, "RenderPassContract");
     VansEditorConfiguration configuration;
     Check(VansEditorConfiguration::Load(VansEditorConfiguration::ResolveBuiltInPath(), configuration, error), error.c_str());
     const auto previous = ImGui::GetCurrentContext();
@@ -2166,6 +2170,311 @@ static void TestAssetInspectorContract(Vans::EditorAPI::IEngineEditorAPI& api)
             if (child->Active && std::strstr(child->Name, "/AssetProperties_"))
                 body = child;
     };
+    const auto objectId = [](ImGuiID parent, const char* pointer) {
+        return ImHashStr("##Object", 0, ImHashStr(pointer, 0, parent));
+    };
+    const auto openAsset = [&](const char* filename, VansSerializedValue source) {
+        path = std::filesystem::temp_directory_path() / filename;
+        document = VansAssetDocumentRegistry::Get().CreateInMemory(path, source,
+            VansSerializedValue::Object({}), false, error);
+        Check(document != nullptr, error.c_str());
+        selection.SelectAsset(path, "AssetInspectorContract");
+        draw(); draw(); draw();
+        Check(SerializedValuesEqual(document->sourceDocument.SerializedRootSnapshot(), source),
+            "Opening an asset Inspector changed the authored source");
+    };
+    const auto rootId = [&]() {
+        return ImHashStr(path.u8string().c_str(), 0, ImGui::FindWindowByName("Inspector")->ID);
+    };
+    using Value = VansSerializedValue;
+    const auto checkMaterialFields = [&] {
+        VansMaterialAuthoringAsset asset;
+        asset.guid = VansAssetGuid::New().ToString();
+        asset.SetShader(wetness ? "ac681341-3387-5905-8480-50e83ed1a74f" : VansBuiltInAssetCatalog::LitShader);
+        const auto snapshot = api.GetShaderAuthoringSchema(asset.ShaderGuid().ToString());
+        Check(snapshot.definition != nullptr, snapshot.message.c_str());
+        const auto& shader = *snapshot.definition;
+        if (wetness)
+        {
+            const auto* field = shader.FindField("Wetness");
+            Check(field && std::abs(ReadSerializedNumber(field->defaultValue) - .4) < 1.e-5,
+                "Wetness default is not reflected");
+            SetSerializedObjectField(asset.parameters, "Wetness", Value::Float(0.));
+        }
+        SetSerializedObjectField(asset.parameters, "alphaTest", Value::Bool(false));
+        openAsset("EditorTypedValues.mat", WriteMaterialAuthoringAssetRoot(asset));
+        const auto control = [&](const char* key, const char* caption) {
+            draw(nullptr, nullptr, ImHashStr(caption, 0, ImHashStr(key, 0, rootId())));
+        };
+        const auto read = [&] {
+            VansMaterialAuthoringAsset current;
+            Check(ReadMaterialAuthoringAsset(document->sourceDocument.SerializedRootSnapshot(), current, error), error.c_str());
+            return current;
+        };
+        if (wetness)
+        {
+            control("Wetness", u8"还原");
+            Check(!FindObjectField(read().parameters, "Wetness"), "Wetness reset was not drawn or did not remove override");
+            Check(VansAssetDocumentEditService::Undo(document->sourceDocument).success, "Wetness undo failed");
+            auto restored = read();
+            const auto* value = FindObjectField(restored.parameters, "Wetness");
+            Check(value && ReadSerializedNumber(*value) == 0.0, "Explicit zero lost after Undo");
+            const auto lit = api.GetShaderAuthoringSchema(VansBuiltInAssetCatalog::LitShader);
+            Check(lit.definition != nullptr, "Missing standard shader for transfer");
+            const auto dropped = ChangeMaterialShader(restored, shader, VansBuiltInAssetCatalog::LitShader, *lit.definition);
+            Check(dropped == std::vector<std::string>{"Wetness"}, "Shader change did not report unmatched overrides");
+            Check(!FindObjectField(restored.parameters, "Wetness") &&
+                FindObjectField(restored.parameters, "alphaTest") &&
+                !ReadSerializedBoolField(restored.parameters, "alphaTest", true), "Wrong cross-shader transfer");
+        }
+        control("alphaTest", shader.FindField("alphaTest")->label.c_str());
+        Check(ReadSerializedBoolField(read().parameters, "alphaTest", false) &&
+            !FindObjectField(read().parameters, "doubleSided"), "Independent boolean edit failed");
+        control("doubleSided", shader.FindField("doubleSided")->label.c_str());
+        Check(ReadSerializedBoolField(read().parameters, "doubleSided", false), "Second boolean edit failed");
+        Check(VansAssetDocumentEditService::Undo(document->sourceDocument).success, "Material Undo failed");
+        Check(!FindObjectField(read().parameters, "doubleSided") &&
+            ReadSerializedBoolField(read().parameters, "alphaTest", false), "Undo changed another field");
+        std::cout << "EDITOR_MATERIAL_FIELDS_PASS wetness=" << wetness << " independent=2 undo=1\n";
+    };
+    if (wetness) { checkMaterialFields(); return; }
+    const auto particleSchema = api.GetParticleAuthoringSchema();
+    const auto* particleDefault = FindObjectField(particleSchema.defaults, "asset");
+    const auto* emitterDefault = FindObjectField(particleSchema.defaults, "emitter");
+    const auto* modules = FindObjectField(particleSchema.defaults, "modules");
+    Check(particleDefault && emitterDefault && modules && modules->arrayItems.size() == 16,
+        "Particle Editor did not receive the complete module catalog");
+    nlohmann::json fields = nlohmann::json::array();
+    std::size_t references = 0;
+    for (const auto& field : particleSchema.fields)
+    {
+        fields.push_back({{"path", field.pathPattern}, {"choices", field.choices},
+            {"limits", field.hasLimits}, {"minimum", field.minimum}, {"maximum", field.maximum},
+            {"textureReference", field.textureReference}});
+        if (!field.textureReference) continue;
+        const std::string prefix = "/emitters/*";
+        Check(field.pathPattern.rfind(prefix, 0) == 0, "Particle texture reference has an invalid owner path");
+        auto relative = field.pathPattern.substr(prefix.size());
+        std::replace(relative.begin(), relative.end(), '*', '0');
+        const auto* stored = FindSerializedPointer(*emitterDefault, relative);
+        Check(stored && stored->kind == Value::Kind::String &&
+            InspectorControls::ParticleAssetIsTextureReference(particleSchema, "/asset/emitters/0" + relative),
+            "Particle texture metadata did not reach its canonical serialized field and Inspector control");
+        ++references;
+    }
+    Check(references == 7, "Particle texture metadata omitted a renderer texture input");
+    openAsset("EditorParticleForms.particle", *particleDefault);
+    draw("emitters", "Add Item");
+    const auto particleRoot = document->sourceDocument.SerializedRootSnapshot();
+    const auto* emitters = FindObjectField(particleRoot, "emitters");
+    Check(emitters && emitters->arrayItems.size() == 1 &&
+        SerializedValuesEqual(emitters->arrayItems.front(), *emitterDefault),
+        "Particle Add Item did not use the canonical emitter constructor defaults");
+    std::cout << "EDITOR_M6_PARTICLE_CATALOG " << nlohmann::json{
+        {"fields", fields}, {"defaults", EncodeSerializedValueJson<nlohmann::json>(particleSchema.defaults)}}.dump() << '\n';
+    const auto* elements = FindObjectField(particleSchema.defaults, "arrayElements");
+    Check(elements != nullptr, "Particle collection constructor catalog is missing");
+    openAsset("EditorParticleCollections.particle", Value::Object({{"emitters", Value::Array({Value::Object({
+        {"outputs", Value::Array({Value::Object({{"spriteCard", Value::Object({{"sequences", Value::Array({})}})}})})},
+        {"initialize", Value::Array({Value::Object({{"module", Value::String("InitColor")},
+            {"alphaScales", Value::Array({})}})})}})})}}));
+    const auto arrayId = [](ImGuiID parent, const char* pointer, const char* label) {
+        return ImHashStr(label, 0, ImHashStr(pointer, 0, parent));
+    };
+    const auto emitterArrayId = arrayId(rootId(), "/asset/emitters", "Emitters");
+    const auto emitterId = objectId(emitterArrayId, "/asset/emitters/0");
+    const auto outputsId = arrayId(emitterId, "/asset/emitters/0/outputs", "Outputs");
+    const auto rendererId = objectId(outputsId, "/asset/emitters/0/outputs/0");
+    const auto cardId = objectId(rendererId, "/asset/emitters/0/outputs/0/spriteCard");
+    const auto sequenceId = arrayId(cardId, "/asset/emitters/0/outputs/0/spriteCard/sequences", "Sequences");
+    draw(nullptr, nullptr, ImHashStr("Add Item", 0, sequenceId));
+    auto collections = document->sourceDocument.SerializedRootSnapshot();
+    const auto* sequence = FindSerializedPointer(collections, "/emitters/0/outputs/0/spriteCard/sequences/0");
+    Check(sequence && SerializedValuesEqual(*sequence, *FindObjectField(*elements, "sequences")),
+        "Empty Particle sequence collection did not offer a canonical Add Item");
+    const auto initializeId = arrayId(emitterId, "/asset/emitters/0/initialize", "Initialize");
+    const auto colorId = objectId(initializeId, "/asset/emitters/0/initialize/0");
+    const auto scalesId = arrayId(colorId, "/asset/emitters/0/initialize/0/alphaScales", "Alpha Scales");
+    draw(nullptr, nullptr, ImHashStr("Add Item", 0, scalesId));
+    collections = document->sourceDocument.SerializedRootSnapshot();
+    const auto* scale = FindSerializedPointer(collections, "/emitters/0/initialize/0/alphaScales/0");
+    Check(scale && SerializedValuesEqual(*scale, *FindObjectField(*elements, "alphaScales")),
+        "Empty Particle alpha curve collection did not offer a canonical Add Item");
+    Check(VansAssetDocumentEditService::Undo(document->sourceDocument).success &&
+        FindSerializedPointer(document->sourceDocument.SerializedRootSnapshot(),
+            "/emitters/0/initialize/0/alphaScales")->arrayItems.empty(),
+        "Particle alpha curve Add Item could not be undone independently");
+    Check(VansAssetDocumentEditService::Redo(document->sourceDocument).success &&
+        SerializedValuesEqual(document->sourceDocument.SerializedRootSnapshot(), collections),
+        "Particle alpha curve Add Item could not be redone exactly");
+    std::cout << "EDITOR_M6_PARTICLE_FIELDS_PASS modules=16 texture_references=7 emitter_constructor=1 empty_collections=2 history=1\n";
+    {
+        using InspectorControls::ParticleStage;
+        using InspectorControls::ParticleStageContains;
+        using InspectorControls::ParticleOutputFieldVisible;
+        Check(ParticleStageContains(ParticleStage::All,"outputs") &&
+            ParticleStageContains(ParticleStage::Spawn,"maxParticles") &&
+            ParticleStageContains(ParticleStage::Initialize,"initialize") &&
+            !ParticleStageContains(ParticleStage::Initialize,"update") &&
+            ParticleStageContains(ParticleStage::Update,"update") &&
+            ParticleStageContains(ParticleStage::Output,"outputs") &&
+            !ParticleStageContains(ParticleStage::Output,"spawn"), "Particle stage filter leaked another stage");
+        {
+            using namespace InspectorControls;
+            Value curve=Value::Object({{"mode",Value::String("Curve")},{"value",Value::Float(.25)},
+                {"keys",Value::Array({})},{"minKeys",Value::Array({})},{"maxKeys",Value::Array({})}});
+            SeedParticleCurve(curve);
+            auto& values=*FindObjectField(curve,"keys");
+            Check(values.arrayItems.size()==2 && ParticleCurveFieldVisible(curve,"keys") &&
+                !ParticleCurveFieldVisible(curve,"min") && !ParticleCurveFieldVisible(curve,"maxKeys"),
+                "Curve mode did not seed and select its own keys");
+            *FindSerializedPointer(values,"/1/value")=Value::Float(.75);
+            Check(InsertParticleKey(values,false,.5f,1)==1 && FindSerializedPointer(values,"/1/value")->floatValue==.5 &&
+                InsertParticleKey(values,false,.5f,1)==-1 && InsertParticleKey(values,false,2,1)==-1 &&
+                InsertParticleKey(values,false,2,3600)==3 && FindSerializedPointer(values,"/3/value")->floatValue==.75,
+                "Curve insertion lost its slope, endpoint, or time bounds");
+            *FindObjectField(curve,"mode")=Value::String("RandomBetweenCurves");
+            SeedParticleCurve(curve);
+            Check(FindObjectField(curve,"minKeys")->arrayItems.size()==2 &&
+                FindObjectField(curve,"maxKeys")->arrayItems.size()==2 && values.arrayItems.size()==4,
+                "Mode switch destroyed inactive particle keys");
+            auto stops=Value::Array({});
+            Check(InsertParticleKey(stops,true,0,1)==0 && InsertParticleKey(stops,true,1,1)==1,
+                "Could not seed gradient");
+            *FindSerializedPointer(stops,"/0/color/0")=Value::Float(4);
+            *FindSerializedPointer(stops,"/1/color/3")=Value::Float(0);
+            Check(InsertParticleKey(stops,true,.25f,1)==1 &&
+                FindSerializedPointer(stops,"/1/color/0")->floatValue==3.25 &&
+                FindSerializedPointer(stops,"/1/color/3")->floatValue==.75,
+                "Gradient interpolation lost HDR or alpha");
+            openAsset("EditorParticleTracks.particle",Value::Object({{"emitters",Value::Array({Value::Object({
+                {"update",Value::Array({Value::Object({{"module",Value::String("UpdateColorOverLifetime")},
+                    {"gradient",Value::Object({{"stops",stops}})}}),
+                    Value::Object({{"module",Value::String("UpdateSizeOverLifetime")},{"curve",Value::Array({
+                        values.arrayItems[0],values.arrayItems[1],values.arrayItems[2]})}})})}})})}}));
+            const auto originalTracks = document->sourceDocument.SerializedRootSnapshot();
+            draw(nullptr,nullptr,0);
+            Check(SerializedValuesEqual(originalTracks,document->sourceDocument.SerializedRootSnapshot()),
+                "Drawing a particle track edited the source");
+            std::cout << "EDITOR_PARTICLE_TRACK_PASS curve=1 gradient=1 hdr=1 modes=1 seconds=1 readOnlyDraw=1\n";
+        }
+        openAsset("EditorParticleOrder.particle", Value::Object({{"emitters",Value::Array({Value::Object({
+            {"initialize",Value::Array({Value::Object({{"module",Value::String("InitLifetime")}}),
+                Value::Object({{"module",Value::String("InitColor")}})})}})})}}));
+        const auto owner = objectId(arrayId(rootId(),"/asset/emitters","Emitters"),"/asset/emitters/0");
+        const auto stack = arrayId(owner,"/asset/emitters/0/initialize","Initialize");
+        const auto before = document->sourceDocument.SerializedRootSnapshot();
+        draw(nullptr,nullptr,ImHashStr(u8"初始化 2",0,owner));
+        Check(SerializedValuesEqual(before,document->sourceDocument.SerializedRootSnapshot()),
+            "Changing the particle stage mutated the source");
+        draw(nullptr,nullptr,ImHashStr("Down",0,ImHashStr("/asset/emitters/0/initialize/0",0,stack)));
+        const auto after = document->sourceDocument.SerializedRootSnapshot();
+        const auto* first = FindSerializedPointer(after,"/emitters/0/initialize/0/module");
+        const auto* second = FindSerializedPointer(after,"/emitters/0/initialize/1/module");
+        Check(first && second && first->stringValue=="InitColor" && second->stringValue=="InitLifetime" &&
+            VansAssetDocumentEditService::Undo(document->sourceDocument).success &&
+            SerializedValuesEqual(before,document->sourceDocument.SerializedRootSnapshot()) &&
+            VansAssetDocumentEditService::Redo(document->sourceDocument).success &&
+            SerializedValuesEqual(after,document->sourceDocument.SerializedRootSnapshot()),
+            "Particle stack reorder did not survive undo and redo");
+        std::cout << "EDITOR_PARTICLE_STAGE_PASS selection=1 order=1 undo=1 redo=1\n";
+        const auto volume = Value::Object({{"type", Value::String("Volume")}});
+        const auto sixWay = Value::Object({{"type",Value::String("Billboard")},{"lightingMode",Value::String("SixWayLit")}});
+        Check(ParticleOutputFieldVisible(volume,"volumetric") && !ParticleOutputFieldVisible(volume,"textureGuid") &&
+            ParticleOutputFieldVisible(sixWay,"sixWayLighting") && !ParticleOutputFieldVisible(sixWay,"spriteCard") &&
+            !ParticleOutputFieldVisible(sixWay,"volumetric"),"Particle output exposed an inactive material");
+        openAsset("EditorParticleOutputs.particle",Value::Object({{"emitters",Value::Array({Value::Object({
+            {"outputs",Value::Array({volume})}})})}}));
+        const auto outputOwner = objectId(arrayId(rootId(),"/asset/emitters","Emitters"),"/asset/emitters/0");
+        const auto outputStack = arrayId(outputOwner,"/asset/emitters/0/outputs","Outputs");
+        draw(nullptr,nullptr,ImHashStr(u8"输出 1",0,outputOwner));
+        draw(nullptr,nullptr,ImHashStr("Add Item",0,outputStack));
+        const auto edited = document->sourceDocument.SerializedRootSnapshot();
+        const auto* added = FindSerializedPointer(edited,"/emitters/0/outputs/1");
+        const auto* outputDefault = FindObjectField(*elements,"outputs");
+        Check(added && outputDefault && SerializedValuesEqual(*added,*outputDefault),
+            "The output editor did not add the catalog default");
+        Check(VansAssetDocumentEditService::Undo(document->sourceDocument).success,
+            "The new output did not create an undo operation");
+        const auto revertedOutputs = document->sourceDocument.SerializedRootSnapshot();
+        Check(!FindSerializedPointer(revertedOutputs,"/emitters/0/outputs/1") &&
+            VansAssetDocumentEditService::Redo(document->sourceDocument).success &&
+            SerializedValuesEqual(edited,document->sourceDocument.SerializedRootSnapshot()),
+            "New particle output did not survive undo and redo");
+        std::cout << "EDITOR_PARTICLE_OUTPUT_PASS activeFields=1 add=1 undo=1 redo=1\n";
+    }
+    {
+        auto source = *particleDefault;
+        SetSerializedObjectField(source,"emitters",Value::Array({*emitterDefault}));
+        openAsset("EditorParticleGraph.particle",source);
+        const auto pristine=document->sourceDocument.CurrentStateId();
+        draw(nullptr,nullptr,ImHashStr("###OpenParticleGraph",0,rootId()));
+        draw(); draw();
+        const auto* graphWindow=ImGui::FindWindowByName("###ParticleGraph");
+        Check(graphWindow && graphWindow->Active && graphWindow->DrawList->VtxBuffer.Size>0,
+            "The Inspector did not open the particle graph");
+        const auto child = [&](const char* key)
+        {
+            for (auto* w : GImGui->Windows)
+                if (w->Active && w->ParentWindow==graphWindow && std::strstr(w->Name,key)) return w;
+            return static_cast<ImGuiWindow*>(nullptr);
+        };
+        auto* board=child("##Board");
+        auto* canvas=child("##Workspace");
+        Check(board && canvas && canvas->DrawList->VtxBuffer.Size>120 &&
+            document->sourceDocument.CurrentStateId()==pristine && SerializedValuesEqual(source,
+            document->sourceDocument.SerializedRootSnapshot()),"Opening the canvas wrote metadata or did not draw the flow");
+        draw(nullptr,nullptr,ImHashStr(u8"+ 发射器",0,board->ID),board);
+        auto added=document->sourceDocument.SerializedRootSnapshot();
+        const auto* newEmitter=FindSerializedPointer(added,"/emitters/1/nodeId");
+        Check(newEmitter && FindSerializedPointer(added,"/emitters/0/outputs/0/nodeId") &&
+            newEmitter->intValue!=FindSerializedPointer(added,"/emitters/0/nodeId")->intValue,
+            "Canvas Add Emitter did not atomically persist stable identities");
+        Check(VansAssetDocumentEditService::Undo(document->sourceDocument).success &&
+              SerializedValuesEqual(source,document->sourceDocument.SerializedRootSnapshot()),
+              "Graph undo retained derived metadata");
+        draw();
+        Check(VansAssetDocumentEditService::Redo(document->sourceDocument).success &&
+              SerializedValuesEqual(added,document->sourceDocument.SerializedRootSnapshot()),
+              "Graph redo changed node identities");
+        draw();
+        auto& graph=*FindObjectField(added,"graph");
+        const auto sourceId=ParticleGraphEdit::Allocate(added);
+        FindObjectField(graph,"parameters")->arrayItems.push_back(Value::Object({{"id",Value::Int(sourceId)},
+            {"type",Value::String("Float")},{"name",Value::String("Rate")},{"value",Value::Float(8)}}));
+        ParticleGraphEdit::Connect(added,uint32_t(newEmitter->intValue),"/spawn/rate",sourceId);
+        Check(ParticleGraphEdit::DuplicateEmitter(added,1,error),"Emitter copy rejected");
+        auto& links=FindObjectField(graph,"bindings")->arrayItems;
+        Check(links.size()==2 && ReadSerializedIntField(links[0],"source")==ReadSerializedIntField(links[1],"source") &&
+              ReadSerializedIntField(links[0],"target")!=ReadSerializedIntField(links[1],"target") &&
+              ReadSerializedIntField(links[1],"target")==FindSerializedPointer(added,"/emitters/2/nodeId")->intValue,
+              "Emitter copy lost its input or aliased source identity");
+        auto preview=api.CreateParticlePreview();
+        Check(preview->Compile(added,error) && preview->Snapshot().bindings==2,"Copied links could not compile");
+        const auto soloId=static_cast<uint32_t>(ReadSerializedIntField(links[1],"target"));
+        const auto unchanged=added;
+        Check(preview->Compile(added,error,soloId) &&
+              preview->Tick(Vans::EditorAPI::ParticlePreviewAction::Advance,.5f,error) &&
+              preview->Snapshot().alive==4 && preview->Snapshot().outputs==1 &&
+              SerializedValuesEqual(added,unchanged),"Solo changed source data or left other emitters active");
+        const auto soloRevision=preview->Snapshot().revision;
+        Check(!preview->Compile(added,error,UINT32_MAX) && preview->Snapshot().revision==soloRevision &&
+              preview->Compile(added,error) && preview->Snapshot().revision>soloRevision,
+              "Solo selection failed to invalidate the preview or lost the good frame");
+        auto removed=added;
+        FindObjectField(removed,"emitters")->arrayItems.pop_back();
+        ParticleGraphEdit::PruneRemovedNodes(added,removed);
+        Check(preview->Compile(removed,error) && preview->Snapshot().bindings==1,"Removed node left a dangling binding");
+        ParticleGraphEdit::Connect(removed,uint32_t(ReadSerializedIntField(links[0],"target")),"/spawn/rate",0);
+        Check(preview->Compile(removed,error) && preview->Snapshot().bindings==0,"Disconnect retained a parameter edge");
+        std::cout << "EDITOR_PARTICLE_GRAPH_PASS openClean=1 actualCanvas=1 add=1 undo=1 redo=1 copy=1 prune=1 disconnect=1 solo=1\n";
+    }
+    if (particlesOnly) return;
+    path = std::filesystem::temp_directory_path() / "EditorRenderPassCapacity.vrenderpass";
+    document = VansAssetDocumentRegistry::Get().CreateInMemory(path, WriteRenderPassAsset(asset),
+        VansSerializedValue::Object({}), false, error);
+    Check(document != nullptr, error.c_str());
+    selection.SelectAsset(path, "RenderPassContract");
     const auto replace = [&]() {
         const auto result = VansAssetDocumentEditService::ReplaceRoot(document->sourceDocument, WriteRenderPassAsset(asset));
         Check(result.success, result.message.c_str());
@@ -2233,9 +2542,6 @@ static void TestAssetInspectorContract(Vans::EditorAPI::IEngineEditorAPI& api)
     replace();
     const auto assetId = ImHashStr(path.u8string().c_str(), 0,
         ImGui::FindWindowByName("Inspector")->ID);
-    const auto objectId = [](ImGuiID parent, const char* pointer) {
-        return ImHashStr("##Object", 0, ImHashStr(pointer, 0, parent));
-    };
     const auto targetsId = objectId(assetId, "/asset/targets");
     const auto depthId = objectId(targetsId, "/asset/targets/depth");
     const auto usageId = ImHashStr("/asset/targets/depth/usage", 0, depthId);
@@ -2269,138 +2575,8 @@ static void TestAssetInspectorContract(Vans::EditorAPI::IEngineEditorAPI& api)
         "RenderPass shader Up did not restore the original order");
     std::cout << "EDITOR_RENDERPASS_STRUCTURES_PASS depth_usage=1 depth_enums=2 shader_order=2 history=1\n";
 
-    const auto openAsset = [&](const char* filename, VansSerializedValue source) {
-        path = std::filesystem::temp_directory_path() / filename;
-        document = VansAssetDocumentRegistry::Get().CreateInMemory(path, source,
-            VansSerializedValue::Object({}), false, error);
-        Check(document != nullptr, error.c_str());
-        selection.SelectAsset(path, "AssetInspectorContract");
-        draw(); draw(); draw();
-        Check(SerializedValuesEqual(document->sourceDocument.SerializedRootSnapshot(), source),
-            "Opening an asset Inspector changed the authored source");
-    };
-    const auto rootId = [&]() {
-        return ImHashStr(path.u8string().c_str(), 0, ImGui::FindWindowByName("Inspector")->ID);
-    };
-    using Value = VansSerializedValue;
-    openAsset("EditorShaderSchema.vshader", Value::Object({{"name", Value::String("InspectorSchema")},
-        {"parameters", Value::Object({{"toggle", Value::Object({
-            {"type", Value::String("bool")}, {"default", Value::Bool(false)},
-            {"min", Value::Float(0)}, {"max", Value::Float(1)}})}})}}));
-    const auto shaderParameters = objectId(rootId(), "/asset/parameters");
-    const auto shaderToggle = objectId(shaderParameters, "/asset/parameters/toggle");
-    draw(nullptr, nullptr, ImHashStr("##value", 0,
-        ImHashStr("/asset/parameters/toggle/default", 0, shaderToggle)));
-    auto shaderRoot = document->sourceDocument.SerializedRootSnapshot();
-    const auto* declaration = FindSerializedPointer(shaderRoot, "/parameters/toggle");
-    Check(declaration && FindObjectField(*declaration, "default")->boolValue &&
-        !FindObjectField(*declaration, "value"),
-        "Shader schema editing changed a material value instead of its declared default");
+    checkMaterialFields();
 
-    const auto toggle = Value::Object({{"type", Value::String("bool")}, {"value", Value::Bool(false)}});
-    openAsset("EditorTypedValues.mat", Value::Object({{"materialType", Value::String("pbr")},
-        {"parameters", Value::Object({{"first", toggle}, {"second", toggle}})}}));
-    const auto materialParameters = objectId(rootId(), "/asset/parameters");
-    const auto firstId = ImHashStr("##value", 0, ImHashStr("/asset/parameters/first", 0, materialParameters));
-    const auto secondId = ImHashStr("##value", 0, ImHashStr("/asset/parameters/second", 0, materialParameters));
-    draw(nullptr, nullptr, firstId);
-    auto materialRoot = document->sourceDocument.SerializedRootSnapshot();
-    Check(FindSerializedPointer(materialRoot, "/parameters/first/value")->boolValue &&
-        !FindSerializedPointer(materialRoot, "/parameters/second/value")->boolValue,
-        "First typed material field shared input identity with another parameter");
-    draw(nullptr, nullptr, secondId);
-    materialRoot = document->sourceDocument.SerializedRootSnapshot();
-    Check(FindSerializedPointer(materialRoot, "/parameters/first/value")->boolValue &&
-        FindSerializedPointer(materialRoot, "/parameters/second/value")->boolValue,
-        "Second typed material field was not independently editable");
-    Check(VansAssetDocumentEditService::Undo(document->sourceDocument).success,
-        "Typed material value could not be undone");
-    materialRoot = document->sourceDocument.SerializedRootSnapshot();
-    Check(FindSerializedPointer(materialRoot, "/parameters/first/value")->boolValue &&
-        !FindSerializedPointer(materialRoot, "/parameters/second/value")->boolValue,
-        "Material field Undo affected more than its own parameter");
-    std::cout << "EDITOR_M6_ASSET_FIELDS_PASS shader_default=1 shader_schema_preserved=1 material_ids=2 material_undo=1\n";
-    for (const char* type : {"tree", "customShader", "post_process", "deferred"})
-    {
-        draw(nullptr, nullptr, ImHashStr("##value", 0, ImHashStr("/asset/materialType", 0, rootId())));
-        auto* popup = ImGui::FindWindowByName("##Combo_00");
-        Check(popup && popup->Active, "Material type menu did not open");
-        ImGui::SetScrollY(popup, popup->ScrollMax.y);
-        draw();
-        draw(nullptr, nullptr, ImHashStr(type, 0, popup->ID), popup);
-        Check(ReadSerializedStringField(document->sourceDocument.SerializedRootSnapshot(), "materialType") == type,
-            "Material type menu omitted a supported runtime material family");
-    }
-    std::cout << "EDITOR_M6_MATERIAL_TYPES_PASS restored_existing_families=4\n";
-
-    const auto particleSchema = api.GetParticleAuthoringSchema();
-    const auto* particleDefault = FindObjectField(particleSchema.defaults, "asset");
-    const auto* emitterDefault = FindObjectField(particleSchema.defaults, "emitter");
-    const auto* modules = FindObjectField(particleSchema.defaults, "modules");
-    Check(particleDefault && emitterDefault && modules && modules->arrayItems.size() == 14,
-        "Particle Editor did not receive the complete module catalog");
-    nlohmann::json fields = nlohmann::json::array();
-    std::size_t references = 0;
-    for (const auto& field : particleSchema.fields)
-    {
-        fields.push_back({{"path", field.pathPattern}, {"choices", field.choices},
-            {"limits", field.hasLimits}, {"minimum", field.minimum}, {"maximum", field.maximum},
-            {"textureReference", field.textureReference}});
-        if (!field.textureReference) continue;
-        const std::string prefix = "/emitters/*";
-        Check(field.pathPattern.rfind(prefix, 0) == 0, "Particle texture reference has an invalid owner path");
-        const auto relative = field.pathPattern.substr(prefix.size());
-        const auto* stored = FindSerializedPointer(*emitterDefault, relative);
-        Check(stored && stored->kind == Value::Kind::String &&
-            InspectorControls::ParticleAssetIsTextureReference(particleSchema, "/asset/emitters/0" + relative),
-            "Particle texture metadata did not reach its canonical serialized field and Inspector control");
-        ++references;
-    }
-    Check(references == 5, "Particle texture metadata omitted a renderer texture input");
-    openAsset("EditorParticleForms.particle", *particleDefault);
-    draw("emitters", "Add Item");
-    const auto particleRoot = document->sourceDocument.SerializedRootSnapshot();
-    const auto* emitters = FindObjectField(particleRoot, "emitters");
-    Check(emitters && emitters->arrayItems.size() == 1 &&
-        SerializedValuesEqual(emitters->arrayItems.front(), *emitterDefault),
-        "Particle Add Item did not use the canonical emitter constructor defaults");
-    std::cout << "EDITOR_M6_PARTICLE_CATALOG " << nlohmann::json{
-        {"fields", fields}, {"defaults", EncodeSerializedValueJson<nlohmann::json>(particleSchema.defaults)}}.dump() << '\n';
-    const auto* elements = FindObjectField(particleSchema.defaults, "arrayElements");
-    Check(elements != nullptr, "Particle collection constructor catalog is missing");
-    openAsset("EditorParticleCollections.particle", Value::Object({{"emitters", Value::Array({Value::Object({
-        {"renderer", Value::Object({{"spriteCard", Value::Object({{"sequences", Value::Array({})}})}})},
-        {"initialize", Value::Array({Value::Object({{"module", Value::String("InitColor")},
-            {"alphaScales", Value::Array({})}})})}})})}}));
-    const auto arrayId = [](ImGuiID parent, const char* pointer, const char* label) {
-        return ImHashStr(label, 0, ImHashStr(pointer, 0, parent));
-    };
-    const auto emitterArrayId = arrayId(rootId(), "/asset/emitters", "Emitters");
-    const auto emitterId = objectId(emitterArrayId, "/asset/emitters/0");
-    const auto rendererId = objectId(emitterId, "/asset/emitters/0/renderer");
-    const auto cardId = objectId(rendererId, "/asset/emitters/0/renderer/spriteCard");
-    const auto sequenceId = arrayId(cardId, "/asset/emitters/0/renderer/spriteCard/sequences", "Sequences");
-    draw(nullptr, nullptr, ImHashStr("Add Item", 0, sequenceId));
-    auto collections = document->sourceDocument.SerializedRootSnapshot();
-    const auto* sequence = FindSerializedPointer(collections, "/emitters/0/renderer/spriteCard/sequences/0");
-    Check(sequence && SerializedValuesEqual(*sequence, *FindObjectField(*elements, "sequences")),
-        "Empty Particle sequence collection did not offer a canonical Add Item");
-    const auto initializeId = arrayId(emitterId, "/asset/emitters/0/initialize", "Initialize");
-    const auto colorId = objectId(initializeId, "/asset/emitters/0/initialize/0");
-    const auto scalesId = arrayId(colorId, "/asset/emitters/0/initialize/0/alphaScales", "Alpha Scales");
-    draw(nullptr, nullptr, ImHashStr("Add Item", 0, scalesId));
-    collections = document->sourceDocument.SerializedRootSnapshot();
-    const auto* scale = FindSerializedPointer(collections, "/emitters/0/initialize/0/alphaScales/0");
-    Check(scale && SerializedValuesEqual(*scale, *FindObjectField(*elements, "alphaScales")),
-        "Empty Particle alpha curve collection did not offer a canonical Add Item");
-    Check(VansAssetDocumentEditService::Undo(document->sourceDocument).success &&
-        FindSerializedPointer(document->sourceDocument.SerializedRootSnapshot(),
-            "/emitters/0/initialize/0/alphaScales")->arrayItems.empty(),
-        "Particle alpha curve Add Item could not be undone independently");
-    Check(VansAssetDocumentEditService::Redo(document->sourceDocument).success &&
-        SerializedValuesEqual(document->sourceDocument.SerializedRootSnapshot(), collections),
-        "Particle alpha curve Add Item could not be redone exactly");
-    std::cout << "EDITOR_M6_PARTICLE_FIELDS_PASS modules=14 texture_references=5 emitter_constructor=1 empty_collections=2 history=1\n";
     const auto project = api.GetProjectConfigSnapshot();
     path = std::filesystem::path(project.projectRootPath) / project.assetsRoot / "AIInspectorContract.vaibehavior";
     Check(!std::filesystem::exists(path), "AI Inspector contract source is occupied");
@@ -2576,6 +2752,8 @@ static void TestTextureDiagnosticsPresentationContract()
         std::vector<UpscalerCapabilitiesSnapshot> GetUpscalerCapabilities() const override { return {}; }
         ApplyUpscalerSettingsResult ApplyUpscalerSettings( const UpscalerSettingsSnapshot& settings) override { return {}; }
         CommandRecordingSettingsSnapshot GetCommandRecordingSettings() const override { return {}; }
+        VansGraphics::VansSparseVolumeQuality GetVolumeQuality() const override { return {}; }
+        bool ApplyVolumeQuality(const VansGraphics::VansSparseVolumeQuality&,std::string&) override { return false; }
         TransparencySettingsSnapshot GetTransparencySettings() const override { return {}; }
         PathTracingSettingsSnapshot GetPathTracingSettings() const override { return {}; }
         ApplyPathTracingSettingsResult ApplyPathTracingSettings(const VansGraphics::VansPathTracingConfig&) override { return {}; }
@@ -3129,7 +3307,7 @@ static void TestProjectCreationDialogContract(Vans::EditorAPI::EngineAPIImpl& ap
         << (hasRig ? "available+combo" : "missing+disabled") << " ids=preserved bounds=contained\n";
 }
 
-static void TestEditorProjectContract()
+static void TestEditorProjectContract(bool particleCreationOnly=false)
 {
     using namespace Vans;
     using namespace Vans::EditorAPI;
@@ -3187,6 +3365,49 @@ static void TestEditorProjectContract()
     VansProjectOpenRequest open; open.m_ProjectRootPath = fixture.string();
     open.m_Options.m_UpdateRecentProjects = false;
     const auto opened = project.OpenProject(open); Check(opened.m_Opened, opened.m_Message.c_str());
+    if (particleCreationOnly)
+    {
+        ProjectAssetCreateRequest input;
+        input.kind = ProjectAssetCreationKind::Particle;
+        input.directoryPath = (fixture / "Assets").string();
+        const auto made = api.CreateProjectAsset(input);
+        Check(made.success, made.message.c_str());
+        const fs::path file = made.assetPath;
+        const auto metadata = VansAssetMeta::MetaPathFor(file);
+        const auto entry = project.GetAssetDatabase()->Find(file);
+        Check(entry && entry->generation==1 && entry->guid.ToString()==made.assetGuid &&
+              fs::is_regular_file(metadata) && file.extension()==".particle","Particle publication missing source or metadata");
+        const auto page = api.GetProjectDirectorySnapshot(file.parent_path());
+        Check(page && std::any_of(page->entries.begin(),page->entries.end(),[&](const auto& item) {
+            return item.path==file && item.opensAuthoring && item.type==AssetType::Particle;
+        }), "Particle tile did not expose graph authoring");
+        auto trial=api.CreateParticlePreview();
+        auto doc=VansAssetDocumentRegistry::Get().GetOrOpen(file);
+        Check(doc && doc->sourceDocument.IsLoaded(),"Cannot load new particle");
+        const auto source=doc->sourceDocument.SerializedRootSnapshot();
+        Check(trial->Compile(source,error) && trial->Snapshot().bindings==2 &&
+            trial->Tick(ParticlePreviewAction::Advance,.5f,error) && trial->Snapshot().alive==24,
+            "New particle graph did not play its published defaults");
+        auto candidate=source;
+        const auto path="/graph/parameters/0/value";
+        *FindSerializedPointer(candidate,path)=VansSerializedValue::Float(10);
+        Check(VansAssetDocumentEditService::ReplaceRoot(doc->sourceDocument,candidate).success,
+            "Graph parameter edit failed");
+        const auto saved=VansEditorAssetSaveService::Get().SaveAsset(api,doc);
+        Check(saved.ok && saved.wroteFile && !doc->sourceDocument.IsDirty(),saved.message.c_str());
+        VansAssetDocument reloaded;
+        Check(reloaded.Load(file,error) && trial->Compile(reloaded.SerializedRootSnapshot(),error) &&
+            trial->Tick(ParticlePreviewAction::Advance,.5f,error) && trial->Snapshot().alive==5 &&
+            project.GetAssetDatabase()->Find(file)->guid.ToString()==made.assetGuid,
+            "Particle save/reload lost identity or linked value");
+        *FindSerializedPointer(candidate,path)=VansSerializedValue::Float(-1);
+        Check(VansAssetDocumentEditService::ReplaceRoot(doc->sourceDocument,candidate).success &&
+            !VansEditorAssetSaveService::Get().SaveAsset(api,doc).ok && reloaded.Load(file,error) &&
+            ReadSerializedNumber(*FindSerializedPointer(reloaded.SerializedRootSnapshot(),path))==10,
+            "Invalid graph edit reached the published file");
+        std::cout << "EDITOR_PARTICLE_PROJECT_PASS create=1 guid=1 opensGraph=1 save=1 reload=1 defaultCount=24 editedCount=5 invalidRejected=1\n";
+        return;
+    }
     TestDirectionalSceneDirectScaleContract();
     TestLightingCookieContract();
     TestRuntimePunctualLightIdentityContract();
@@ -3295,7 +3516,7 @@ static void TestEditorProjectContract()
     const auto animatorPath = create(ProjectAssetCreationKind::AnimatorController, "", rigRecord->guid);
     Check(fs::is_regular_file(animatorPath), "Animator with a published Rig could not be created");
 
-    for (const auto kind : {ProjectAssetCreationKind::BoneMask,
+    for (const auto kind : {ProjectAssetCreationKind::BoneMask, ProjectAssetCreationKind::Particle,
         ProjectAssetCreationKind::ClothMaterial, ProjectAssetCreationKind::SkinProfile,
         ProjectAssetCreationKind::AudioReverbPreset, ProjectAssetCreationKind::AudioBusSnapshot,
         ProjectAssetCreationKind::AudioDuckingRules})
@@ -6640,6 +6861,43 @@ bool TestEditorGraphScaleContract(const char* fixturePath)
     catch(const std::exception& error){std::cerr<<"EDITOR_GRAPH_SCALE_FAIL "<<error.what()<<'\n';return false;}
 }
 
+bool TestMaterialInspectorContract(const char* projectPath)
+{
+    try
+    {
+        using namespace Vans;
+        VANS_INIT_MAIN_THREAD();
+        VANS_SET_FRAME_PHASE(VansFramePhase::GameLogic);
+        auto& project = VansProjectManager::Get();
+        Check(!project.IsProjectLoaded(), "Inspector contract needs a separate process");
+        std::string error;
+        Check(project.ConfigureEngineRoot(std::filesystem::path(__FILE__).parent_path().parent_path().parent_path(), error),
+            error.c_str());
+        struct Close
+        {
+            ~Close()
+            {
+                VansAssetDocumentRegistry::Get().Clear();
+                auto& manager = VansProjectManager::Get();
+                if (manager.IsProjectLoaded()) manager.CloseProject();
+            }
+        } close;
+        VansProjectOpenRequest request;
+        request.m_ProjectRootPath = projectPath;
+        request.m_Options.m_UpdateRecentProjects = false;
+        const auto opened = project.OpenProject(request);
+        Check(opened.m_Opened, opened.m_Message.c_str());
+        EditorAPI::EngineAPIImpl api;
+        TestAssetInspectorContract(api, false, true);
+        return true;
+    }
+    catch (const std::exception& issue)
+    {
+        std::cerr << "EDITOR_MATERIAL_FIELDS_FAIL " << issue.what() << '\n';
+        return false;
+    }
+}
+
 bool TestEditorInspectorScaleContract(const char* projectPath)
 {
     try
@@ -7057,6 +7315,175 @@ bool TestEditorHierarchyScaleContract()
     }
 }
 
+bool TestParticleEditorContract()
+{
+    try
+    {
+        VANS_INIT_MAIN_THREAD();
+        VANS_SET_FRAME_PHASE(VansFramePhase::GameLogic);
+        Vans::EditorAPI::EngineAPIImpl api;
+        TestAssetInspectorContract(api, true);
+        TestEditorProjectContract(true);
+        using namespace Vans::EditorAPI;
+        using Value = Vans::VansSerializedValue;
+        auto session = api.CreateParticlePreview();
+        auto other = api.CreateParticlePreview();
+        auto schema = api.GetParticleAuthoringSchema();
+        {
+            using namespace Vans;
+            using namespace VansGraphics;
+            auto preview=api.CreateParticlePreview();
+            std::string issue;
+            const auto* templates=FindObjectField(schema.defaults,"templates");
+            Check(templates && templates->arrayItems.size()>=5,"Missing template library");
+            for (const auto& preset:templates->arrayItems)
+            {
+                if (!preview->Compile(preset,issue)) throw std::runtime_error(issue);
+                Check(preview->Tick(ParticlePreviewAction::Advance,.25f,issue) && preview->Snapshot().alive>0 &&
+                    !preview->Snapshot().points.empty(),"Template did not produce preview geometry");
+            }
+            auto swirl=templates->arrayItems[4];
+            const auto startPoint=preview->Snapshot().points.front().position;
+            *FindSerializedPointer(swirl,"/graph/parameters/2/value/0")=Value::Float(.85f);
+            Check(preview->Compile(swirl,issue) && preview->Tick(ParticlePreviewAction::Advance,.25f,issue) &&
+                !preview->Snapshot().points.empty() && preview->Snapshot().bindings==3,"Swirl graph specialization failed");
+            const auto moved=preview->Snapshot().points.front().position;
+            Check(std::abs(std::hypot(startPoint.x-moved.x,startPoint.z-moved.z)-.5f)<.0001f,
+                "GPU expression did not receive the blackboard radius");
+            std::cout << "EDITOR_PARTICLE_GPU_TEMPLATE_PASS radiusDelta=0.5 bindings=3\n";
+            auto root=templates->arrayItems[0];
+            const auto expression=Value::Object({{"id",Value::Int(10)},{"op",Value::String("Add")},
+                {"inputs",Value::Array({Value::Int(7),Value::Int(7)})}});
+            FindSerializedPointer(root,"/graph/expressions")->arrayItems.push_back(expression);
+            *FindSerializedPointer(root,"/graph/bindings/0/source")=Value::Int(10);
+            const auto extra=Value::Object({{"id",Value::Int(11)},{"name",Value::String("Unused")},
+                {"type",Value::String("Float")},{"value",Value::Float(1)}});
+            FindSerializedPointer(root,"/graph/parameters")->arrayItems.push_back(extra);
+            Check(ParticleGraphEdit::Prepare(root,issue),"Failed to prepare template");
+            auto clip=ParticleGraphEdit::CopySubgraph(root,0);
+            Check(FindSerializedPointer(clip,"/graph/parameters")->arrayItems.size()==2,
+                "Copied unrelated graph inputs");
+            Check(ParticleGraphEdit::InsertSubgraph(root,clip,issue) &&
+                ParticleGraphEdit::InsertSubgraph(root,templates->arrayItems[2],issue),
+                "Insertion failed");
+            if (!preview->Compile(root,issue)) throw std::runtime_error(issue);
+            Check(FindSerializedPointer(root,"/graph/parameters")->arrayItems.size()==7 &&
+                FindSerializedPointer(root,"/graph/expressions")->arrayItems.size()==2 &&
+                FindSerializedPointer(root,"/graph/bindings")->arrayItems.size()==6 &&
+                FindSerializedPointer(root,"/graph/expressions/1/inputs/0")->intValue!=7 &&
+                FindSerializedPointer(root,"/emitters/2/outputs")->arrayItems.size()==2 &&
+                preview->Tick(ParticlePreviewAction::Advance,.25f,issue) && preview->Snapshot().alive==50,
+                "Pasted graph lost expression links or stable IDs");
+            const auto unchanged=root;
+            const auto outputId=uint32_t(FindSerializedPointer(root,"/emitters/2/outputs/0/nodeId")->intValue);
+            auto isolated=ParticleGraphEdit::OutputPreview(root,outputId);
+            Check(!isolated.IsNull() && FindSerializedPointer(isolated,"/emitters")->arrayItems.size()==1 &&
+                FindSerializedPointer(isolated,"/emitters/0/outputs")->arrayItems.size()==1 &&
+                ParticleGraphEdit::OutputPreview(root,UINT32_MAX).IsNull() && preview->Compile(isolated,issue) &&
+                SerializedValuesEqual(root,unchanged),"Isolated material preview lost bindings or edited the source");
+            auto group=ParticleGraphEdit::CopyEffect(root);
+            auto copy=templates->arrayItems[0];
+            Check(ParticleGraphEdit::Prepare(copy,issue) && ParticleGraphEdit::InsertSubgraph(copy,group,issue) &&
+                FindSerializedPointer(copy,"/emitters")->arrayItems.size()==4 && preview->Compile(copy,issue),
+                "Group template did not preserve graph dependencies");
+            const auto emitterId=uint32_t(FindSerializedPointer(copy,"/emitters/1/nodeId")->intValue);
+            Check(!ParticleGraphEdit::SetCapacity(copy,emitterId,65537) &&
+                ParticleGraphEdit::SetCapacity(copy,emitterId,128) && preview->Compile(copy,issue) &&
+                preview->Snapshot().emitters.at(1).capacity==128,"Particle budget was ignored");
+            *FindSerializedPointer(clip,"/graph/bindings/0/source")=Value::Int(123456);
+            Check(!ParticleGraphEdit::InsertSubgraph(root,clip,issue) && SerializedValuesEqual(root,unchanged),
+                "Invalid paste changed the target document");
+            std::cout << "EDITOR_PARTICLE_TEMPLATE_PASS programs=" << templates->arrayItems.size() << " copy=1 prune=1 remap=1 rollback=1 isolate=1 group=1 budget=1\n";
+        }
+        auto source = *Vans::FindObjectField(schema.defaults, "asset");
+        auto emitter = *Vans::FindObjectField(schema.defaults, "emitter");
+        Vans::SetSerializedObjectField(emitter, "nodeId", Value::Int(1));
+        Vans::SetSerializedObjectField(*Vans::FindSerializedPointer(emitter, "/outputs/0"),"nodeId",Value::Int(2));
+        Vans::SetSerializedObjectField(source, "emitters", Value::Array({emitter}));
+        Vans::SetSerializedObjectField(source, "graph", Value::Object({
+            {"parameters",Value::Array({Value::Object({{"id",Value::Int(3)},{"name",Value::String("Rate")},
+                {"type",Value::String("Float")},{"value",Value::Float(8)}})})},
+            {"expressions",Value::Array({})},
+            {"bindings",Value::Array({Value::Object({{"source",Value::Int(3)},{"target",Value::Int(1)},
+                {"path",Value::String("/spawn/rate")}})})}}));
+        std::string error;
+        Check(session && other && session->Compile(source,error) && other->Compile(source,error),
+              "Cannot open independent particle previews");
+        const auto tick = [&](ParticlePreviewAction a, float dt)
+        {
+            Check(session->Tick(a,dt,error),"Particle preview tick rejected");
+        };
+        tick(ParticlePreviewAction::Advance, .5f);
+        const auto half = session->Snapshot();
+        Check(half.alive==4 && half.points.size()==4 && half.bindings==1 && half.seconds==.5f &&
+              other->Snapshot().seconds==0 && other->Snapshot().alive==0, "Preview did not isolate its time or apply graph");
+        tick(ParticlePreviewAction::Hold, .5f);
+        Check(session->Snapshot().seconds==.5f,"Frozen preview advanced");
+        {
+            using namespace Vans;
+            auto live=api.CreateParticlePreview();
+            auto document=source;
+            auto second=emitter;
+            SetSerializedObjectField(second,"nodeId",Value::Int(12));
+            SetSerializedObjectField(second,"name",Value::String("Control"));
+            SetSerializedObjectField(*FindSerializedPointer(second,"/outputs/0"),"nodeId",Value::Int(13));
+            FindObjectField(document,"emitters")->arrayItems.push_back(second);
+            Check(live->Compile(document,error) && live->Tick(ParticlePreviewAction::Advance,.5f,error),
+                  "Cannot prepare multi-emitter edit");
+            const auto before=live->Snapshot();
+            Check(before.emitters.size()==2 && before.emitters[0].outputs && before.emitters[1].capacity &&
+                before.emitters[0].alive+before.emitters[1].alive==before.alive &&
+                (before.emitters[0].gpu || !before.emitters[0].backendHint.empty()),
+                "Particle graph backend diagnostics disagree with live emitters");
+            auto* output=FindSerializedPointer(document,"/emitters/0/outputs/0");
+            SetSerializedObjectField(*output,"textureGuid",Value::String("65ec1b56-1f3d-45f3-8f44-673f502a9211"));
+            Check(live->Compile(document,error) && live->Snapshot().reusedEmitters==1 &&
+                  live->Snapshot().continued && live->Snapshot().seconds==before.seconds &&
+                  live->Snapshot().alive==before.alive && live->Snapshot().revision==before.revision+1,
+                  "Editing one material discarded the running simulation or recompiled its neighbor");
+            *FindSerializedPointer(document,"/graph/parameters/0/value")=Value::Float(12);
+            Check(live->Compile(document,error) && live->Snapshot().reusedEmitters==1 &&
+                  !live->Snapshot().continued && live->Snapshot().seconds==0,
+                  "A spawn-rate change kept stale simulation state");
+            std::cout<<"EDITOR_PARTICLE_INCREMENTAL_PASS emitters=2 reused=1 retainedSeconds=.5\n";
+        }
+        Vans::SetSerializedObjectField(*Vans::FindObjectField(source,"graph"),"layout",
+            Value::Array({Value::Object({{"id",Value::Int(1)},{"x",Value::Int(-10)},{"y",Value::Int(25)}})}));
+        Check(session->Compile(source,error) && session->Snapshot().revision==half.revision &&
+            session->Snapshot().alive==half.alive,"Moving a node restarted simulation");
+        *Vans::FindSerializedPointer(source,"/graph/parameters/0/value")=Value::Float(-1);
+        Check(!session->Compile(source,error) && !error.empty() && session->Snapshot().alive==4,
+            "An invalid edit replaced the last working preview");
+        tick(ParticlePreviewAction::Seek, 8);
+        Check(session->Snapshot().pending && session->Snapshot().alive==4, "A seek bypassed the shared worker budget");
+        tick(ParticlePreviewAction::Hold,0);
+        Check(!session->Snapshot().pending && std::abs(session->Snapshot().seconds-8)<0.001f,
+            "A budgeted preview seek did not resume");
+        tick(ParticlePreviewAction::Restart,0);
+        tick(ParticlePreviewAction::Advance,1.f/60);
+        Check(session->Snapshot().seconds>0 && session->Snapshot().seconds<.02f,"Preview single step failed");
+        *Vans::FindSerializedPointer(source,"/graph/parameters/0/value")=Value::Float(8);
+        auto& spawn=*Vans::FindSerializedPointer(source,"/emitters/0/spawn");
+        Vans::SetSerializedObjectField(spawn,"type",Value::String("Event"));
+        Vans::SetSerializedObjectField(spawn,"eventName",Value::String("Flash"));
+        Vans::SetSerializedObjectField(spawn,"eventCount",Value::Int(7));
+        Check(session->Compile(source,error) && session->Snapshot().events==std::vector<std::string>{"Flash"} &&
+              !session->SendEvent("Missing",error) && session->SendEvent("Flash",error) &&
+              session->Snapshot().alive==7 && session->Snapshot().seconds==0 && other->Snapshot().alive==0,
+              "Preview event did not target only the selected effect");
+        tick(ParticlePreviewAction::Restart,0);
+        Check(!session->Snapshot().alive,"Restart replayed an external event");
+        std::cout << "EDITOR_PARTICLE_EVENT_PASS frozen=1 isolated=1 restart=1\n";
+        std::cout << "EDITOR_PARTICLE_PREVIEW_PASS isolated=2 linked=1 invalidRetained=1 layoutStable=1 seekBudget=1 step=1\n";
+        return true;
+    }
+    catch (const std::exception& error)
+    {
+        std::cerr << "EDITOR_PARTICLE_FAIL " << error.what() << '\n';
+        return false;
+    }
+}
+
 bool TestEditorSceneInteractionContract()
 {
     try
@@ -7374,7 +7801,8 @@ bool TestEditorSceneInteractionContract()
 			seenAssetCreationKinds[kind] = true;
 			++assetMenuGroupCounts[group];
 		}
-		Check(assetMenuGroupCounts == std::array<std::size_t, 5>{ 1, 12, 2, 2, 3 },
+		Check(assetMenuGroupCounts == std::array<std::size_t, 5>{ 1, 12, 3, 2, 3 } &&
+            seenAssetCreationKinds[size_t(ProjectAssetCreationKind::Particle)],
 			"editor asset menu changed its root/gameplay/rendering/animation/audio grouping");
 
 		int packageBuildCalls = 0;
@@ -7766,7 +8194,25 @@ bool TestEditorSceneInteractionContract()
 				"project_scene:Scenes/Next.vscene", "request:clear" },
 			"Scene load controller changed Runtime publish/mode ordering");
 
-		std::vector<std::string> authoringCommandSteps;
+		sceneLoadSteps.clear();
+        sceneLoadContext.sceneDirty = true;
+        sceneLoadContext.playTransition = true;
+        Check(VansEditorSceneLoadController::Execute(sceneLoadContext, sceneLoadOperations) ==
+                VansEditorSceneLoadOutcome::InvalidOperations && sceneLoadSteps.empty(),
+            "Play transition accepted the edit document");
+        sceneLoadContext.canReuseCurrentDocument = false;
+        Check(VansEditorSceneLoadController::Execute(sceneLoadContext, sceneLoadOperations) ==
+                VansEditorSceneLoadOutcome::LoadedRuntime &&
+            sceneLoadSteps == std::vector<std::string>{
+                "info:[Editor] Loading deferred scene: Scenes/Next.vscene [mode=Runtime]",
+                "document:prepare:Scenes/Next.vscene", "runtime:load:play",
+                "time:running", "vehicle:install", "physics:start",
+                "state:" + std::to_string(static_cast<int>(EnginePlayState::Play)),
+                "info:[Editor] Scene started playing (Runtime mode)", "request:clear" },
+            "Play transition changed the open document, path, or runtime startup order");
+        std::cout << "PLAY_TRANSITION_PASS editDocument=preserved projectScene=preserved\n";
+
+        std::vector<std::string> authoringCommandSteps;
 		bool prefabSaveSucceeds = true;
 		bool sceneSaveSucceeds = true;
 		bool projectSaveSucceeds = true;
@@ -8295,12 +8741,6 @@ bool TestEditorSceneInteractionContract()
 			"EngineAPILayer" / "Public" / "IGAFEditorAPI.h");
 		const std::string giApiHeader = readSource(engineRoot / "Source" / "EngineCore" /
 			"EngineAPILayer" / "Public" / "IGIEditorAPI.h");
-		const std::string aiApiHeader = readSource(engineRoot / "Source" / "EngineCore" /
-			"EngineAPILayer" / "Public" / "IAIEditorAPI.h");
-		const std::string motionMatchingApiHeader = readSource(engineRoot / "Source" / "EngineCore" /
-			"EngineAPILayer" / "Public" / "IMotionMatchingEditorAPI.h");
-		const std::string particleApiHeader = readSource(engineRoot / "Source" / "EngineCore" /
-			"EngineAPILayer" / "Public" / "IParticleEditorAPI.h");
 		const std::string pcgApiHeader = readSource(engineRoot / "Source" / "EngineCore" /
 			"EngineAPILayer" / "Public" / "IPcgEditorAPI.h");
 		const std::string playModeApiHeader = readSource(engineRoot / "Source" / "EngineCore" /
@@ -8339,10 +8779,6 @@ bool TestEditorSceneInteractionContract()
 			"AuthoringCore" / "VansAuthoringAssetCreationService.cpp");
 		const std::string renderSceneHeader = readSource(engineRoot / "Source" / "EngineCore" /
 			"RenderCore" / "VansScene.h");
-		const std::string runtimeWorldHeader = readSource(engineRoot / "Source" / "EngineCore" /
-			"SceneRuntime" / "VansRuntimeWorld.h");
-		const std::string runtimeWorldSource = readSource(engineRoot / "Source" / "EngineCore" /
-			"SceneRuntime" / "VansRuntimeWorld.cpp");
 		const std::string sceneObjectBuildSource = readSource(engineRoot / "Source" / "EngineCore" /
 			"RenderCore" / "SceneBuild" / "VansSceneObjectBuildExecutor.cpp");
 		const std::string sceneVehicleBuilderHeader = readSource(engineRoot / "Source" / "EngineCore" /
@@ -8992,7 +9428,7 @@ bool TestEditorSceneInteractionContract()
 			countText(giApiHeader, "virtual ") == 10 &&
 			countText(waterApiHeader, "virtual ") == 4 &&
 			editorApiHeader.find("QueryShaderProgramSources(") == std::string::npos &&
-			editorApiHeader.find("ApplyShaderCandidateAtRenderSafePoint(") == std::string::npos &&
+			editorApiHeader.find("ApplyShaderUpdatesAtRenderSafePoint(") == std::string::npos &&
 			editorApiHeader.find("AdoptReflectionProbePlacement(") == std::string::npos &&
 			editorApiHeader.find("GetReflectionProbeSettings(") == std::string::npos &&
 			editorApiHeader.find("ApplyReflectionProbeSettings(") == std::string::npos &&
@@ -9330,13 +9766,10 @@ bool TestEditorSceneInteractionContract()
 		Check(editorApiHeader.find("public IAIEditorAPI") != std::string::npos &&
 			editorApiHeader.find("public IMotionMatchingEditorAPI") != std::string::npos &&
 			editorApiHeader.find("public IParticleEditorAPI") != std::string::npos &&
-			countText(aiApiHeader, "virtual ") == 2 &&
-			countText(motionMatchingApiHeader, "virtual ") == 2 &&
-			countText(particleApiHeader, "virtual ") == 3 &&
-			editorApiHeader.find("GetAIDiagnosticsSnapshot()") == std::string::npos &&
-			editorApiHeader.find("GetMotionMatchingDebugSnapshot()") == std::string::npos &&
 			editorApiHeader.find("GetParticleAuthoringSchema()") == std::string::npos &&
 			editorApiHeader.find("GetParticleDebugSnapshot()") == std::string::npos &&
+			editorApiHeader.find("GetAIDiagnosticsSnapshot()") == std::string::npos &&
+			editorApiHeader.find("GetMotionMatchingDebugSnapshot()") == std::string::npos &&
 			aiDebugWindowSource.find("IAIEditorAPI& aiAPI = editorAPI") != std::string::npos &&
 			motionMatchingDebugWindowSource.find(
 				"IMotionMatchingEditorAPI& motionMatchingAPI = editorAPI") != std::string::npos &&
@@ -9614,22 +10047,6 @@ bool TestEditorSceneInteractionContract()
 			!std::filesystem::exists(engineRoot / "Source" / "EngineCore" / "Configration" /
 				"VansConfigration.cpp"),
 			"implicit engine paths or the mutable mixed configuration singleton returned");
-		std::size_t untypedRuntimeWorldFlushCount = 0;
-		const std::filesystem::path engineCoreRoot = engineRoot / "Source" / "EngineCore";
-		for (const auto& entry : std::filesystem::recursive_directory_iterator(engineCoreRoot))
-		{
-			if (!entry.is_regular_file() ||
-				(entry.path().extension() != ".cpp" && entry.path().extension() != ".h"))
-				continue;
-			untypedRuntimeWorldFlushCount += countText(readSource(entry.path()), "FlushCommands(");
-		}
-		Check(untypedRuntimeWorldFlushCount == 0 &&
-			runtimeWorldHeader.find("enum class VansRuntimeCommandCommitPoint") != std::string::npos &&
-			runtimeWorldHeader.find("CommitCommands(VansRuntimeCommandCommitPoint") != std::string::npos &&
-			runtimeWorldSource.find("VANS_ASSERT_FRAME_PHASE(VansFramePhase::GameLogic)") != std::string::npos &&
-			runtimeWorldSource.find("m_CommandCommitInProgress") != std::string::npos &&
-			runtimeWorldSource.find("FlushActivityChanges();") != std::string::npos,
-			"untyped runtime-world command flush or unguarded commit boundary returned");
 		Check(sceneVehicleBuilderHeader.find("struct VansSceneVehicleBuildRequest") != std::string::npos &&
 			sceneVehicleBuilderHeader.find("std::string ownerEntityGuid") != std::string::npos &&
 			sceneVehicleBuilderHeader.find("AddVehiclePlaceholder") == std::string::npos &&

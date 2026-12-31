@@ -14,7 +14,9 @@ inline constexpr std::uint32_t VansProjectRenderTextureSlotCount = 16;
 inline constexpr std::uint32_t VansProjectRenderPassSampledTextureLimit = 16;
 inline constexpr std::uint32_t VansProjectRenderPassBufferLimit = 16;
 inline constexpr std::uint32_t VansProjectRenderPassDescriptorBindingLimit = 31;
-enum class VansRenderPassSource { Scene, ProjectInstances };
+enum class VansRenderPassSource { Scene, Submitted };
+inline constexpr std::array<const char*, 6> VansStampTextureSemantics{
+    "footAlbedo", "footNormal", "footHeight", "tireAlbedo", "tireNormal", "tireHeight"};
 enum class VansRenderTargetLifetime { FrameLocal, Persistent };
 enum class VansRenderTargetLoad { Clear, Load, CopyPrevious };
 enum class VansRenderTargetFormat { R8, RGBA8, RGBA16F, RGBA32F, D32 };
@@ -75,8 +77,8 @@ struct VansRenderPassAsset
     std::int32_t order = 0;
     bool enabled = true;
     VansRenderPassSource source = VansRenderPassSource::Scene;
-    std::string instanceStream;
-    VansAssetGuid instanceMesh;
+    std::string usage;
+    std::uint32_t maxElements = 0;
     std::vector<VansAssetGuid> shaders;
     std::vector<std::string> layers;
     bool cameraVisibleOnly = false;

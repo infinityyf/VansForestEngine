@@ -17,7 +17,7 @@ namespace VansGraphics
 class VansVKDevice;
 class VansRenderNode;
 class VansMaterial;
-class VansPBRMaterial;
+struct VansLitInputs;
 class VansMesh;
 
 // BLAS 对应的实际顶点/索引 ABI，由几何 owner 发布，所有射线消费者共用。
@@ -32,14 +32,13 @@ VansRayTracingMeshLayout DescribeRayTracingMesh(const VansMesh& mesh);
 inline constexpr std::uint32_t MaxClothRayTextureBindings = 2048;
 using VansRayTracingMaterialOverrides = std::unordered_map<const VansRenderNode*, VansMaterial*>;
 using VansRayTracingTextureRange = std::array<VansMaterialTextureBinding, 5>;
-VansRayTracingTextureRange ResolvePbrRayTextureBindings(const VansPBRMaterial& material);
+VansRayTracingTextureRange ResolvePbrRayTextureBindings(const VansLitInputs& material);
 
 struct VansRayTracingMaterialBindings
 {
     std::vector<GIInstanceMaterialGPU> instances;
     std::vector<VansMaterialTextureBinding> textures;
     bool requiresTopLevelRebuild = false;
-    bool coverageChanged = false;
 };
 
 struct VansRayTracingGeometryEdits
@@ -66,6 +65,18 @@ private:
     VansVKDevice* m_Device = nullptr;
 };
 
+// 材质倍率和投影灯可以独立于加速结构更新。
+struct VansRayTracingEmission
+{
+    std::vector<glm::vec4> emission;
+    // Instance scales remain indexed by TLAS instance. Compact projected areas follow them on upload.
+    std::vector<glm::vec4> emitterTable;
+    std::array<float, GI_EMITTER_LIMIT> emitterPowers{};
+    std::array<uint32_t, GI_EMITTER_LIMIT> emitterInstances{};
+    void CollectEmitter(const VansMesh& mesh, const glm::mat4& transform, uint32_t instance);
+    std::vector<glm::vec4> PackEmission() const;
+};
+
 // One owned AS topology and its borrowed asset views. A replacement is built
 // independently and published together with the GI descriptors that consume it.
 class VansRayTracingGeometry final
@@ -80,13 +91,8 @@ public:
     std::vector<std::uint32_t> instanceGeometry;
     std::vector<const VansRenderNode*> instanceNodes;
     std::vector<GIInstanceMaterialGPU> materials;
-    std::vector<glm::vec4> emission;
-    // Instance scales remain indexed by TLAS instance. Compact projected areas follow them on upload.
-    std::vector<glm::vec4> emitterTable;
-    std::array<float, GI_EMITTER_LIMIT> emitterPowers{};
-    std::array<uint32_t, GI_EMITTER_LIMIT> emitterInstances{};
-    void CollectEmitter(const VansMesh& mesh, const glm::mat4& transform, uint32_t instance);
-    std::vector<glm::vec4> PackEmission() const;
+    std::vector<uint32_t> emissiveInstances;
+    VansRayTracingEmission lighting;
     std::vector<VansMaterialTextureBinding> textureBindings;
     VansRayTracingMaterialBindings ProjectMaterialOverrides(const VansRayTracingMaterialOverrides& overrides) const;
 

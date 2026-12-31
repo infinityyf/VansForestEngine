@@ -6,6 +6,21 @@
 
 namespace VansGraphics
 {
+    struct VansParticleBirthTime
+    {
+        float stepDelta;
+        float collectionAge;
+    };
+
+    // Borrowed by the initialization pass only. A burst shares one time, a rate batch
+    // supplies a separate time for each slot relative to startIndex.
+    struct VansParticleBirthContext
+    {
+        const glm::mat4& localToWorld;
+        VansParticleBirthTime common{};
+        const VansParticleBirthTime* times = nullptr;
+        const VansParticleBirthTime& At(uint32_t offset) const { return times ? times[offset] : common; }
+    };
     // ============================================================
     // VansParticleModule — 粒子模块基类
     // 所有 Initialize / Update 模块均继承此类。
@@ -15,6 +30,7 @@ namespace VansGraphics
     class VansParticleModule
     {
     public:
+        uint32_t m_NodeId = 0;
         // 模块是否启用
         bool m_Enabled = true;
 
@@ -29,13 +45,7 @@ namespace VansGraphics
 
         // 仅对新生成的粒子执行（Initialize 阶段）：
         // startIndex 到 endIndex（不含）之间的粒子刚被复活
-        virtual void ExecuteInit(VansParticlePool& pool, uint32_t startIndex,
-                                 uint32_t endIndex,
-                                 const glm::mat4& localToWorld) const
-        {
-            // 默认不做任何事；Update 模块重写 Execute 即可
-            (void)pool; (void)startIndex; (void)endIndex; (void)localToWorld;
-        }
+        virtual void ExecuteInit(VansParticlePool&, uint32_t, uint32_t, const VansParticleBirthContext&) const {}
 
     };
 

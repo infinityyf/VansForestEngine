@@ -1,4 +1,6 @@
 #include "VansScene.h"
+#include "Particles/VansParticleLights.h"
+#include "Particles/VansParticleScenePreview.h"
 #include "VansRenderDiagnostics.h"
 #include "SceneBuild/VansSceneCrowdRuntime.h"
 #include "VansSceneHairPhysics.h"
@@ -59,13 +61,13 @@ namespace
     std::int32_t SurfaceEffectCode(const VansGraphics::VansRenderNode& node)
     {
         if (node.m_GroundWeatherEffects || !node.m_Material ||
-            node.m_Material->m_MaterialType != VansGraphics::VAN_PBR)
+            !node.m_Material->m_Lit)
             return static_cast<std::int32_t>(node.m_GroundWeatherEffects);
         // 运行时在实例上叠加，关闭后仍继承原材质。共享材质的其他物体不受影响。
         // -4..-258 为角色实例的故障强度，0 强度还原原有表面设置。
         if (const auto strength = node.InstanceGlitchStrength()) return -3 - strength;
         if (node.HasInstanceRefractionGlitch()) return -3; // FEATHERED_GLITCH_TAG
-        const auto* pbr = dynamic_cast<const VansGraphics::VansPBRMaterial*>(node.m_Material);
+        const auto* pbr = (node.m_Material ? node.m_Material->m_Lit.get() : nullptr);
         if (!pbr || !pbr->m_EdgeRefraction) return 0;
         // 与 Common/RefractionMask.glsl 对应。天气位保持原有非负编码。
         return pbr->m_RefractionGlitch ? -2 : -1;
@@ -324,7 +326,7 @@ VansGraphics::VansScene::PrepareMainThreadRenderFrame(
 		std::fmod(rainState.visualTimeSeconds, 4096.0));
 	const Vans::VansRainSettings& rainSettings = m_RainRuntime.Settings();
 	snapshot.wind = GetWindProvider().SampleWind();
-    if (m_StartupResources.features.vegetation) snapshot.treeWind=m_TreeWindRuntime.Update(snapshot.wind,weatherDeltaTime);
+    if (m_StartupResources.features.vegetation) snapshot.vegetationWind=m_VegetationWindRuntime.Update(snapshot.wind,weatherDeltaTime);
 	snapshot.surfaceWeather.windDirection = glm::vec2(snapshot.wind.direction[0], snapshot.wind.direction[2]);
 	snapshot.surfaceWeather.windSpeedMetersPerSecond = snapshot.wind.speedMetersPerSecond;
 	snapshot.surfaceWeather.fallSpeedMetersPerSecond = rainSettings.fallSpeedMetersPerSecond;
@@ -841,6 +843,7 @@ VansGraphics::VansScene::PrepareMainThreadRenderFrame(
         snapshot.mainCameraCull = m_PublishedMainCameraCull;
     }
 	ExtractProjectRenderPassFrame(snapshot, view.position);
+    m_FrameDraws.Seal(snapshot.frameDraws, snapshot.projectPasses);
 	snapshot.terrainInteraction = m_TerrainInteraction;
 	std::array<std::int64_t, 2> interactionOrigin;
 	if (!Vans::ResolveWorldTextureWindow(m_TerrainInteraction.window, view.position,
@@ -1096,7 +1099,8 @@ VansGraphics::VansScene::PrepareMainThreadRenderFrame(
             const bool rigid=mesh && !mesh->m_HasAnimation && !mesh->m_HasNodeTransformAnimation &&
                 !node->m_ClothRenderBinding && instance.vertexFeatureMask==0;
             const auto& caster=std::as_const(m_PublishedShadowCasters)[source.shadowCasterIndex];
-            const bool builtin=binding && binding->builtinStaticShadow;
+            const bool builtin=binding && binding->builtinStaticShadow &&
+                (!material || !material->m_Lit || !material->m_Lit->m_AlphaTestEnabled);
             draw.worldStaticEligible=rigid && builtin && !caster.dynamic && caster.hasBounds;
             draw.cascadeStaticEligible=rigid && builtin;
             if (source.shadowDrawIndex == UINT32_MAX)
@@ -1154,6 +1158,24 @@ VansGraphics::VansScene::PrepareMainThreadRenderFrame(
 		HasForwardOpaquePreAtmosphereNodes();
 	snapshot.features.hasRainPrecipitation = m_StartupResources.features.weather && rainState.enabled &&
 		rainState.normalizedIntensity > 1.0e-4f;
+	for (auto* volume : m_VolumeComponents.Refresh(m_SceneObjects,
+		m_SceneObjectCollectionGeneration,m_SceneComponentMembershipRevision))
+	{
+		const auto& settings=volume->m_Settings;
+		const auto id=volume->m_Owner.m_TransformID;
+		if (!volume->IsEffectivelyEnabled() || !volume->m_Owner.IsActive() ||
+			!Vans::VansTransformStore::IsAllocated(id)) continue;
+		const auto source=m_VolumeSources.find(settings.source);
+		if (source==m_VolumeSources.end()) continue;
+		const auto model=Vans::VansTransformStore::Read(id).GetModelMatrix();
+		if (!(std::abs(glm::determinant(model))>1.e-9f)) continue;
+		const uint64_t instance=(uint64_t(Vans::VansTransformStore::GetGeneration(id))<<32)|id;
+		snapshot.volumes.push_back({source->second,settings,model,
+			settings.timeSeconds+volume->m_PlayedSeconds,instance});
+		if (settings.playing)
+			volume->m_PlayedSeconds+=settings.playbackRate*(m_LoadMode==VansSceneLoadMode::Editor ?
+				context.timing.renderDeltaSeconds : context.timing.deltaSeconds);
+	}
 	if (hasParticleInstances)
 	{
 		// The worker overlaps transform and shadow capture. Publish only after the same-frame swap.
@@ -1166,11 +1188,26 @@ VansGraphics::VansScene::PrepareMainThreadRenderFrame(
 			VansRenderParticleFrameData frame;
 			frame.instance = handle;
 			frame.asset = PrepareParticleRenderAsset(runtime.GetAsset());
-			frame.data = runtime.GetFrameData();
+			frame.data = runtime.ShareFrame();
 			frame.volumetricInjectionEnabled = runtime.HasVolumetricInjectionEnabled();
 			snapshot.particles.push_back(std::move(frame));
 		});
 	}
+    if (m_LoadMode == VansSceneLoadMode::Editor)
+    {
+        if (auto preview=m_ParticlePreview.lock(); preview && preview->asset && preview->data)
+        {
+            if (preview->solo) snapshot.particles.clear();
+            VansRenderParticleFrameData frame;
+            // Outside the range of the bounded runtime pool. Distinguish seek/restart histories.
+            frame.instance={UINT32_MAX-1,preview->generation};
+            frame.asset=PrepareParticleRenderAsset(preview->asset);
+            frame.data=preview->data;
+            frame.volumetricInjectionEnabled=preview->volume;
+            snapshot.particles.push_back(std::move(frame));
+        }
+    }
+    if (!snapshot.particles.empty()) VansAppendParticleLights(snapshot);
 	Vans::VansTransformStore::ClearDirty();
     return output;
 }
@@ -1387,7 +1424,7 @@ void VansGraphics::VansScene::PrepareRenderObjectFrameData(
     }
 }
 
-void VansGraphics::VansScene::RefreshClothLightingTextures(const VansClothMaterial& material)
+void VansGraphics::VansScene::RefreshClothLightingTextures(const VansClothInputs& material)
 {
     VANS_ASSERT_RENDER_THREAD();
     const std::array<VansTexture*, 5> textures{material.m_BaseColorTexture, material.m_NormalTexture,
@@ -1395,7 +1432,7 @@ void VansGraphics::VansScene::RefreshClothLightingTextures(const VansClothMateri
         material.m_RoughnessTexture, material.m_AoTexture};
     for (const auto& instance : m_RayTracingGeometry->materials)
     {
-        if (instance.clothMaterialIndex != static_cast<uint32_t>(material.GetGlobalMaterialIndex())) continue;
+        if (instance.clothMaterialIndex != static_cast<uint32_t>(material.owner.GetGlobalMaterialIndex())) continue;
         const size_t base = instance.packedTextureIndex & GIInstanceMaterialGPU::TextureIndexMask;
         if (base + textures.size() > m_RayTracingGeometry->textureBindings.size()) continue;
         for (size_t slot = 0; slot < textures.size(); ++slot)
@@ -1504,7 +1541,7 @@ void VansGraphics::VansScene::PrepareRenderBackendData(
             vkDevice->NeedsPathTracingScene()))
 			VANS_LOG_ERROR("[PCG] Vegetation residency update failed: " << error);
         m_VegetationCollection->ForEach([&](VansVegetationSystem& system) {
-            system.PrepareWindFrame(sceneSnapshot.treeWind);
+            system.PrepareWindFrame(sceneSnapshot.vegetationWind);
         });
 	}
 
@@ -1518,18 +1555,18 @@ void VansGraphics::VansScene::PrepareRenderBackendData(
 	for (const VansRenderParticleFrameData& particle : sceneSnapshot.particles)
 	{
 		volumetricParticleFeatureRequested |= particle.volumetricInjectionEnabled;
-		volumetricParticles.insert(
-			volumetricParticles.end(),
-			particle.data.medium.begin(),
-			particle.data.medium.end());
+		if (particle.data && !particle.data->medium.empty())
+			volumetricParticles.insert(volumetricParticles.end(),
+				particle.data->medium.begin(), particle.data->medium.end());
 	}
     if (vkDevice)
     {
         VANS_PROFILE_SCOPE("Particle::PrepareSurfaceDraws", Vans::ProfileCategory::Particles);
-        m_ParticleRenderSystem.Prepare(*vkDevice,*this,view,sceneSnapshot);
+        m_ParticleRenderSystem.Prepare(*vkDevice,GetGlobalDescriptorSetLayout(),GetGlobalDescriptorSet(),
+            view,sceneSnapshot.particles);
     }
 	if (m_NearMediaSystem)
-		m_NearMediaSystem->PrepareVolumetricParticles(
+		m_NearMediaSystem->Prepare(
 			view, volumetricParticleFeatureRequested, volumetricParticles);
 
     {
@@ -1543,6 +1580,7 @@ void VansGraphics::VansScene::PrepareRenderBackendData(
 		UpdateRenderNodesDataBeforeRecord(view, sceneSnapshot);
         PreparePublishedShadowFrame(sceneSnapshot,shadowState,punctualState,worldState);
         PreparePublishedOpaqueFrame(sceneSnapshot,opaqueState);
+        PrepareFrameDraws(sceneSnapshot,opaqueState,shadowState,punctualState);
     }
 }
 
@@ -1552,6 +1590,7 @@ void VansGraphics::VansScene::RecordFrameUploads(
     VansGILightingContentChanges& lightingChanges)
 {
     VANS_PROFILE_SCOPE("Frame::Upload.RecordCommands", Vans::ProfileCategory::RenderPrepare);
+    m_ParticleRenderSystem.RecordGpuBatches(cmd,frameSlot);
 	if (m_SplineFieldResources && !m_SplineFieldResources->RecordUploads(cmd))
 		throw std::runtime_error("PCG spline field upload failed.");
 	if (m_TerrainRenderNode && !sceneSnapshot.terrainUploads.empty())

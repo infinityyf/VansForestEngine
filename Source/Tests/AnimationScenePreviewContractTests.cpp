@@ -952,7 +952,7 @@ void TestGameFiberSceneGpu(VansGraphics::VansVKDevice& device, const std::string
         auto* script=object->GetComponent<VansLuaScriptComponent>();
         auto* animation=object->GetComponent<VansScriptAnimationComponent>();
         Check(script && animation && animation->m_AnimNode,"Game fiber component missing");
-        if(!script->m_IsValid)Check(script->Instantiate(),"Game fiber Lua instantiate failed");
+        if(!script->IsLoaded())Check(script->Instantiate(),"Game fiber Lua instantiate failed");
         script->Enable();
         scripts.push_back(script);nodes.push_back(animation->m_AnimNode);
         renders.push_back(object->GetComponent<VansScriptRenderComponent>());

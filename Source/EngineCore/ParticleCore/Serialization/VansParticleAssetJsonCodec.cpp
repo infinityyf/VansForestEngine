@@ -1,3 +1,5 @@
+#include "../Authoring/VansParticleGraphProgram.h"
+#include "../../AssetCore/Serialization/VansSerializedValueAccess.h"
 #include "VansParticleAssetJsonCodec.h"
 #include "VansParticleEmitterJsonCodec.h"
 #include "../Authoring/VansParticleAuthoringSchema.h"
@@ -43,14 +45,22 @@ Vans::VansSerializedValue VansParticleAssetJsonCodec::Encode(const VansParticleA
                 VansParticleEmitterJsonCodec::EncodeEmitter(*emitter)));
     }
     root["emitters"] = std::move(emitters);
-    return Vans::DecodeSerializedValueJson(root);
+    auto result = Vans::DecodeSerializedValueJson(root);
+    if (asset.m_Graph) asset.m_Graph->RestoreSource(result);
+    return result;
 }
 
 bool VansParticleAssetJsonCodec::Decode(
     const Vans::VansSerializedValue& serializedRoot,
     const std::filesystem::path& filePath,
     VansParticleAsset& asset,
-    std::string& error)
+    std::string& error, Cache* cache)
+{
+    return DecodeDefinition(serializedRoot,filePath,asset,error,cache,false);
+}
+
+bool VansParticleAssetJsonCodec::DecodeDefinition(const Vans::VansSerializedValue& serializedRoot,
+    const std::filesystem::path& filePath,VansParticleAsset& asset,std::string& error,Cache* cache,bool specialized)
 {
     try
     {
@@ -90,15 +100,32 @@ bool VansParticleAssetJsonCodec::Decode(
         if (root.contains("emitters") && root["emitters"].is_array())
         {
             if (root["emitters"].size() > 16) throw std::invalid_argument("Particle assets support at most 16 emitters");
+            auto* pass=cache ? (specialized ? &cache->specialized : &cache->authored) : nullptr;
+            if (pass) pass->resize(root["emitters"].size());
             for (const auto& emitterJson : root["emitters"])
             {
-                auto emitter = std::make_unique<VansParticleEmitter>();
-                VansParticleEmitterJsonCodec::DecodeEmitter(
-                    Vans::DecodeSerializedValueJson(emitterJson), *emitter);
+                auto input=Vans::DecodeSerializedValueJson(emitterJson);
+                auto* row=pass ? &(*pass)[decoded.m_Emitters.size()] : nullptr;
+                if (row && row->emitter && Vans::SerializedValuesEqual(row->input,input))
+                {
+                    decoded.m_Emitters.push_back(row->emitter);
+                    continue;
+                }
+                auto emitter=std::make_shared<VansParticleEmitter>();
+                VansParticleEmitterJsonCodec::DecodeEmitter(input,*emitter);
+                if (row) *row={std::move(input),emitter};
                 decoded.m_Emitters.push_back(std::move(emitter));
             }
         }
 
+        if (const auto* graph = Vans::FindObjectField(serializedRoot, "graph"))
+        {
+            // 首次解码补齐稀疏输入的类型和默认值。专门化后仍经过同一套标量与跨字段检查。
+            auto canonical = Encode(decoded);
+            auto program = VansParticleGraphProgram::Compile(*graph, canonical);
+            if (program->BindingCount() && !DecodeDefinition(canonical,filePath,decoded,error,cache,true)) return false;
+            decoded.m_Graph = std::move(program);
+        }
         asset = std::move(decoded);
         return true;
     }

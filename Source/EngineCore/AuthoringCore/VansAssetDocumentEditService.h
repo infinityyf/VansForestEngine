@@ -36,7 +36,7 @@ public:
 	static AssetDocumentEditResult ReplaceRoot(
 		VansAssetDocument& document,
 		VansSerializedValue value,
-		std::optional<VansAssetDocumentStateId> expectedState = {});
+		std::optional<VansAssetDocumentStateId> expectedState = {}, const VansPrepareAssetDocumentEdit& prepare = {});
 	// Records a sidecar/binary edit that has already been applied. Undo and redo
 	// callbacks restore the external payload while the document state id keeps
 	// save/discard semantics unified with ordinary JSON property edits.

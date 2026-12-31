@@ -1,6 +1,7 @@
 #pragma once
 
 #include <string_view>
+#include "VansShaderAuthoringAsset.h"
 
 namespace Vans
 {
@@ -54,17 +55,22 @@ inline const VansTextureUsage* FindTextureUsage(std::string_view name)
     return nullptr;
 }
 
-inline bool TextureUsageMatchesSlot(std::string_view name, std::string_view slot, std::string_view material)
+inline bool TextureUsageMatchesField(std::string_view name, const VansShaderField& field, bool linear = true)
 {
-    if (name.empty() || name == "custom") return true;
+    if (name.empty() || name == "custom")
+        return field.sampling == "color" || linear;
     const auto* usage = FindTextureUsage(name);
     if (!usage) return false;
-    if (slot == "alpha") slot = "opacity";
-    if (slot == "metal") slot = "metallic";
+    if (field.sampling == "normalCoverage") return name == "normalCoverage";
+    if (field.sampling == "normalTS") return name == "normal" || name == "normalXYZ";
+    if (field.sampling == "normalOS") return name == "normalXYZ";
+    const std::string_view slot = field.semantic;
     if (name == "packedMask")
         return slot == "ao" || slot == "roughness" || slot == "metallic" ||
             slot == "reflection" || slot == "opacity" || slot == "coverage";
-    if (slot == "normal" && material == "decal") return name == "normalCoverage";
-    return !slot.empty() && slot == usage->slot;
+    if (field.sampling == "color")
+        return std::string_view(usage->slot) == "basecolor" || std::string_view(usage->slot) == "emissive";
+    return usage->linear && (slot.empty() || slot == usage->slot ||
+        (slot == "alpha" && name == "opacity"));
 }
 }

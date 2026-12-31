@@ -195,13 +195,24 @@ bool AudioReverbZoneScalarLimits(const std::string& label, const std::string& co
     return false;
 }
 
-bool LocalVolumetricFogScalarLimits(const std::string& label,
+bool VolumeScalarLimits(const std::string& label,
 	const std::string& componentType, float& minValue, float& maxValue, float& speed)
 {
-	if (Lower(componentType) != "localvolumetricfog")
-		return false;
-
+	const auto type = Lower(componentType);
+	if (type != "localvolumetricfog" && type != "sparsevolume") return false;
 	const std::string field = Lower(label);
+	if (type == "sparsevolume")
+	{
+		speed = .01f;
+		if (field == "timeseconds") { minValue = -1.e6f; maxValue = 1.e6f; speed = .005f; }
+		else if (field == "playbackrate") { minValue = -64.f; maxValue = 64.f; }
+		else if (field == "stepvoxels") { minValue = .25f; maxValue = 4.f; }
+		else if (field == "extinctionpermeter") { minValue = 0.f; maxValue = 1000.f; }
+		else if (field == "emissionpower") { minValue = .1f; maxValue = 8.f; }
+		else if (field == "anisotropy") { minValue = -.95f; maxValue = .95f; }
+		else return false;
+		return true;
+	}
 	if (field == "visibilitydistancemeters")
 	{
 		minValue = 0.1f; maxValue = 100000.0f; speed = 0.1f; return true;
@@ -219,7 +230,15 @@ bool LocalVolumetricFogScalarLimits(const std::string& label,
 	{
 		minValue = 0.0f; maxValue = 1000.0f; speed = 0.01f; return true;
 	}
-	if (field == "influence" || field == "phaseoffset01")
+	if (field == "noisescalemeters")
+	{
+		minValue = 0.01f; maxValue = 1000.f; speed = .01f; return true;
+	}
+	if (field == "rollspeed")
+	{
+		minValue = -20.f; maxValue = 20.f; speed = .01f; return true;
+	}
+	if (field == "influence" || field == "phaseoffset01" || field == "noisestrength")
 	{
 		minValue = 0.0f; maxValue = 1.0f; speed = 0.01f; return true;
 	}
@@ -443,6 +462,7 @@ const char* AssetTypeName(Vans::EditorAPI::AssetType type)
     case Vans::EditorAPI::AssetType::Video: return "Video";
     case Vans::EditorAPI::AssetType::Scene: return "Scene";
     case Vans::EditorAPI::AssetType::Particle: return "Particle";
+    case Vans::EditorAPI::AssetType::SparseVolume: return "SparseVolume";
     case Vans::EditorAPI::AssetType::NavigationMesh: return "Navigation Mesh";
     case Vans::EditorAPI::AssetType::AIBehavior: return "AI Behavior";
     case Vans::EditorAPI::AssetType::AnimationClip: return "Animation Clip";

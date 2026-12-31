@@ -22,9 +22,16 @@ bool TestProjectileSmokeContract()
     using namespace VansEngine;
     namespace fs = std::filesystem;
     auto workspace = fs::current_path();
-    while (!workspace.empty() && !fs::exists(workspace / "DemoHallProject"))
-    { if (workspace == workspace.root_path()) return false; workspace = workspace.parent_path(); }
-    const auto project = workspace / "DemoHallProject";
+    while (!fs::exists(workspace / "DemoHall2Project/ForestProject.json"))
+    {
+        if (workspace == workspace.root_path())
+        {
+            std::cerr << "[ProjectileSmoke] DemoHall2Project not found\n";
+            return false;
+        }
+        workspace = workspace.parent_path();
+    }
+    const auto project = workspace / "DemoHall2Project";
     auto read = [](const fs::path& path) { std::ifstream file(path); return nlohmann::ordered_json::parse(file); };
     auto check = [](bool ok, const char* error) { if (!ok) std::cerr << "[ProjectileSmoke] " << error << '\n'; return ok; };
     std::string error;
@@ -64,10 +71,10 @@ bool TestProjectileSmokeContract()
     if (!check(particles.AliveInstanceCount() == 0 && particles.GetPlayTime() == 0,
         "Smoke emitted before two seconds or pause/resume restarted the clock")) return false;
     particles.Update(0.21f); particles.SwapBuffers();
-    if (!check(particles.AliveInstanceCount() >= 5 && !particles.GetVolumetricRenderBuffer().empty(),
+    if (!check(particles.AliveInstanceCount() >= 5 && !particles.GetFrameData().medium.empty(),
         "Smoke did not inject particles after crossing the delay")) return false;
     const auto firstCount = particles.AliveInstanceCount();
-    const auto samplePosition=glm::vec3(particles.GetVolumetricRenderBuffer().front().m_WorldPositionRadius);
+    const auto samplePosition=glm::vec3(particles.GetFrameData().medium.front().m_WorldPositionRadius);
     if (!check(particles.SampleVolumetricExtinction(samplePosition)>0
         && particles.SampleVolumetricExtinction(samplePosition+glm::vec3(100))==0,
         "Published smoke medium sampling did not match occupied and empty volume")) return false;
@@ -97,16 +104,16 @@ bool TestProjectileSmokeContract()
     VansParticleRuntime heParticles; heParticles.SetAsset(heAsset); heParticles.SetOwnerWorldTransform(glm::translate(glm::mat4(1),heOrigin)); heParticles.Play();
     heParticles.Update(1.f/60); heParticles.SwapBuffers();
     std::cout << "[HEParticles] emitters=" << heAsset->m_Emitters.size() << " alive=" << heParticles.AliveInstanceCount()
-        << " rendered=" << heParticles.GetRenderBuffer().size() << '\n';
-    if (!check(heAsset->m_Emitters.size()==6 && heParticles.AliveInstanceCount()>0 && !heParticles.GetRenderBuffer().empty(),
+        << " rendered=" << heParticles.GetFrameData().instances.size() << '\n';
+    if (!check(heAsset->m_Emitters.size()==6 && heParticles.AliveInstanceCount()>0 && !heParticles.GetFrameData().instances.empty(),
         "HE particle asset did not produce billboard render instances")) return false;
-    for (const auto& point : heParticles.GetRenderBuffer())
+    for (const auto& point : heParticles.GetFrameData().instances)
         if (!check(glm::length(point.m_WorldPosition-heOrigin)<1 && point.m_Size>0 && point.m_Color.a>0,
             "HE particle lost world position, size or opacity")) return false;
     heParticles.Restart(); heParticles.EmitInitialFrame(); heParticles.DeferFirstUpdate();
     heParticles.Update(.5f); heParticles.SwapBuffers();
-    if (!check(heParticles.GetPlayTime()==0 && !heParticles.GetFrameData().emitters.empty()
-        && heParticles.GetFrameData().emitters.front().surfaceCount==1,
+    if (!check(heParticles.GetPlayTime()==0 && !heParticles.GetFrameData().outputs.empty()
+        && heParticles.GetFrameData().outputs.front().surfaceCount==1,
         "A short world explosion flash was lost before its birth frame")) return false;
     for (int i=0;i<480;++i) heParticles.Update(1.f/60);
     if (!check(heParticles.IsFinished() && heParticles.AliveInstanceCount()==0,"HE particles did not finish and drain")) return false;
@@ -155,7 +162,7 @@ bool TestProjectileSmokeContract()
     if (!check(projectiles.Release(infinite.resource, error) && !world.IsAlive(infiniteEntity), "Explicit persistent projectile cleanup failed")) return false;
     projectiles.Release(finite.resource, error);
     std::cout << "[ProjectileSmoke] noExpiryAfter86400Seconds=1 finiteExpiry=1 explicitCleanup=1\n";
-    const auto scene = read(project / "Scenes/DemoHall.json");
+    const auto scene = read(project / read(project / "ForestProject.json").at("defaultScene").get<std::string>());
     for (const auto& entity : scene["entities"])
         if (!check(entity["id"] != "05c4cab0-ed7e-4f59-8786-4b1e41d41f6f", "Standalone scene smoke was not removed")) return false;
 

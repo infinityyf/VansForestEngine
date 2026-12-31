@@ -33,6 +33,7 @@ namespace VansGraphics
 {
     class VansRayTracingGeometry;
     struct VansRayTracingMaterialBindings;
+    struct VansRayTracingEmission;
     class VansGIOffscreenBake;
 	inline constexpr uint32_t GIRTPreviewModeCount = 12u;
 
@@ -106,6 +107,7 @@ namespace VansGraphics
         void AppendFrameResources(VansFrameSubmitNode& node, VkPipelineStageFlags stages,
             VansGIFrameAccess access) const;
 		bool PrepareClothMaterialUpdates(const VansRenderMaterialFrameData& frame);
+		bool ApplyEmissionAtIdle(const VansRayTracingEmission& lighting);
 		bool ApplyInstanceMaterialsAtIdle(VansMaterialManager& manager, const VansRayTracingGeometry& current,
 			VansRayTracingMaterialBindings& candidate);
 		void InvalidateClothTextureDescriptors(VansScene& scene,

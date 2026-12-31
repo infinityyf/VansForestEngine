@@ -1,0 +1,31 @@
+{
+  "revision": "4e21b585c33c83d723ca9a1e11bbb1090d145793",
+  "repository": "https://github.com/NVIDIA-RTX/SHARC",
+  "files": [
+    {
+      "path": "License.md",
+      "sha": "8f401315d640603ddab3d71ac243a07d0aff05c5"
+    },
+    {
+      "path": "include/HashGridCommon.h",
+      "sha": "2caf2d591820b2c1552d81a22cd04cb7cb10539e"
+    },
+    {
+      "path": "include/HashGridTypes.h",
+      "sha": "f70c12491b111cd90461e8be4f4795db1937e665"
+    },
+    {
+      "path": "include/SharcCommon.h",
+      "sha": "556681385792c40dc5012b2b9e6d9b39c0455d26"
+    },
+    {
+      "path": "include/SharcGlslHelpers.h",
+      "sha": "3024fe48274e36e2e1eac6f29add5ca6de7654ad"
+    },
+    {
+      "path": "include/SharcTypes.h",
+      "sha": "ba659a44dc29efbe584bc8a893bdc3a1f0834344"
+    }
+  ],
+  "version": "1.8.3"
+}

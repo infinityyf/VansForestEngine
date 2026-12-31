@@ -59,11 +59,11 @@ void VansScene::CollectProjectRenderPassDraws(VansProjectRenderPassFrameInput& i
             if (selected == shaders.size()) { ++frame.filter.unmatchedShader; continue; }
             if (!pass.definition.layers.empty() && std::find(pass.definition.layers.begin(),pass.definition.layers.end(),node->m_RenderLayer) == pass.definition.layers.end())
             { ++frame.filter.excludedLayer; continue; }
-            const auto* emissive = dynamic_cast<const VansEmissiveMaterial*>(node->m_Material);
+            const auto* emissive = (node->m_Material ? node->m_Material->m_Emission.get() : nullptr);
             const auto proxy = FindMainRenderProxyHandle(node);
             if (!proxy.IsValid()) { ++frame.filter.missingProxy; continue; }
             if (node->m_HasSkeletonBone || node->m_AnimationEnabled ||
-                node->m_Material->m_MaterialType == VAN_CLOTH || node->m_Material->m_MaterialType == VAN_HAIR ||
+                node->m_Material->m_Cloth || node->m_Material->m_Hair ||
                 (emissive && !emissive->m_VideoName.empty())) { ++frame.filter.unsupportedDynamic; continue; }
             if (frame.sceneDraws.size() == pass.definition.maxDraws) { ++frame.filter.capacityExceeded; continue; }
             frame.sceneDraws.push_back({proxy,bucket,static_cast<std::uint32_t>(ni),static_cast<std::uint32_t>(selected)});

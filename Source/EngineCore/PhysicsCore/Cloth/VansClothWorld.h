@@ -47,7 +47,10 @@ struct VansClothDiagnostics
     VansClothResetReason resetReason = VansClothResetReason::None;
     std::uint32_t steps = 0;
     std::uint32_t substeps = 0;
-    std::uint32_t nativeIterations = 0;
+    std::uint32_t microsteps=0,materialSweeps=0,contactIterations=0,retries=0;
+    std::uint64_t candidatePairs=0,continuousTests=0,scratchBytes=0;
+    float maximumStrain=0,minimumGap=0;
+    double unconsumedSeconds=0;
     double droppedSeconds = 0;
     std::uint32_t contacts = 0;
     std::uint32_t presentationCorrections = 0;
@@ -62,6 +65,17 @@ struct VansClothWorldDiagnostics
     std::uint32_t chunks = 0;
     double accumulatorSeconds = 0;
     double droppedSeconds = 0;
+};
+
+namespace Cloth { struct Points; }
+
+// 只在显式诊断回放时接收已通过碰撞复查的微步。不同实例可能并发，参数只在回调内有效。
+// 记录器的生命周期覆盖本次 BeginAdvance 到 CompleteAdvance，帧输入中不保存调试资源。
+struct VansClothStepObserver
+{
+    virtual ~VansClothStepObserver()=default;
+    virtual void Accepted(VansClothInstanceHandle handle,double begin,double end,glm::dvec3 origin,
+        const glm::mat4& from,const glm::mat4& to,const Cloth::Points& previous,const Cloth::Points& next)=0;
 };
 
 class VansClothWorld final
@@ -81,7 +95,7 @@ public:
     // Start independent instance jobs, then complete before consuming results.
     // Ownership/settings edits are rejected while that frame is in flight.
     bool BeginAdvance(double deltaSeconds, double fixedTimeStep, std::uint32_t maximumSteps,
-        const std::vector<VansClothFrameInput>& inputs, std::string& error);
+        const std::vector<VansClothFrameInput>& inputs, std::string& error,VansClothStepObserver* observer=nullptr);
     bool CompleteAdvance(std::string& error);
     bool HasPendingAdvance() const;
     const std::vector<glm::vec3>* PresentationPositions(VansClothInstanceHandle instance) const;

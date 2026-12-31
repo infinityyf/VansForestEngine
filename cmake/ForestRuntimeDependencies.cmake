@@ -25,7 +25,6 @@ set(FOREST_RUNTIME_DEPENDENCIES
     "dll|${FOREST_EXTERNAL_DIR}/ffmpeg/bin/avutil-59.dll"
     "dll|${FOREST_EXTERNAL_DIR}/ffmpeg/bin/swresample-5.dll"
     "dll|${FOREST_EXTERNAL_DIR}/openal/bin/OpenAL32.dll"
-    "dll|${FOREST_EXTERNAL_DIR}/NvCloth/bin/$<IF:$<CONFIG:Debug>,NvClothDEBUG_x64.dll,NvCloth_x64.dll>"
     "dll|${FOREST_EXTERNAL_DIR}/FidelityFX/PrebuiltSignedDLL/$<IF:$<CONFIG:Debug>,amd_fidelityfx_vkd.dll,amd_fidelityfx_vk.dll>"
     "dll|${FOREST_EXTERNAL_DIR}/assimp/build/bin/Release/assimp-vc143-mt.dll"
 )

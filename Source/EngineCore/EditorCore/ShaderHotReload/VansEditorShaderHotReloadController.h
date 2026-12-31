@@ -48,7 +48,7 @@ namespace Vans
 		void RebuildDependencyIndex();
 		void AddDependencyWatches(const ProgramState& program);
 		void HandleFileChangedEvent(const VansAssetFileChangedEvent& event);
-		void BuildProgram(const std::string& programId, EditorAPI::IShaderEditorAPI& engineAPI);
+		void BuildPrograms(const std::vector<std::string>& programs, EditorAPI::IShaderEditorAPI& engineAPI);
 
 		VansAssetsFileWatcher m_FileWatcher;
 		VansScopedEventConnections m_EventConnections;

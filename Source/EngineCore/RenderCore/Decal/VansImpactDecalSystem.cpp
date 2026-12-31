@@ -19,7 +19,8 @@ template<class T> Vans::VansComponentStorage<T>* Storage(Vans::VansRuntimeWorld&
 bool Supported(const VansRenderNode* node)
 {
     return node && node->IsEnabled() && node->GetNodeType() == OPAQUE_NODE && node->m_Material &&
-        node->m_Material->m_MaterialType == VAN_PBR && !node->m_HasSkeletonBone && !node->m_AnimationEnabled;
+        node->m_Material->m_Lit && node->m_Material->m_Config.definition &&
+        node->m_Material->m_Config.definition->standardCoverage && !node->m_HasSkeletonBone && !node->m_AnimationEnabled;
 }
 std::vector<VansRenderNode*> Nodes(const Vans::VansRuntimeRenderComponent& c)
 {

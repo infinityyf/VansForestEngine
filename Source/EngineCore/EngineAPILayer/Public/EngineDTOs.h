@@ -215,9 +215,8 @@ namespace Vans::EditorAPI
 		bool active = true;
 	};
 
-	// Local Fog 的实时预览直接携带当前场景 schema 中的完整组件值。
-	// 后续同一组件增加 VDB/SVT 等形态字段时无需再维护一份平行 DTO schema。
-	struct RuntimeLocalVolumetricFogEdit
+	// Reuse the scene readers for both local fog and animated sparse volumes.
+	struct RuntimeVolumeComponentEdit
 	{
 		std::string entityGuid;
 		std::string componentGuid;
@@ -245,7 +244,7 @@ namespace Vans::EditorAPI
 		std::vector<RuntimeEntityParentEdit> parentEdits;
 		std::vector<RuntimeLightEdit> lights;
 		std::vector<RuntimeComponentEnabledEdit> componentEnabled;
-		std::vector<RuntimeLocalVolumetricFogEdit> localVolumetricFogEdits;
+		std::vector<RuntimeVolumeComponentEdit> localVolumetricFogEdits, sparseVolumeEdits;
 		std::vector<RuntimeNavigationComponentEdit> navigationEdits;
         std::vector<RuntimeClothComponentEdit> clothComponentEdits;
 
@@ -257,7 +256,8 @@ namespace Vans::EditorAPI
 				parentEdits.empty() &&
 				lights.empty() &&
 				componentEnabled.empty() &&
-				localVolumetricFogEdits.empty() && navigationEdits.empty() && clothComponentEdits.empty();
+				localVolumetricFogEdits.empty() && sparseVolumeEdits.empty() &&
+				navigationEdits.empty() && clothComponentEdits.empty();
 		}
 	};
 
@@ -345,27 +345,6 @@ namespace Vans::EditorAPI
 		PropertyValue value;
 		bool isReadOnly = false;
 		std::vector<std::string> enumOptions;
-	};
-
-	struct RuntimeMaterialParameterEdit
-	{
-		std::string parameterPath;
-		PropertyValue value;
-	};
-
-	struct RuntimeMaterialTextureEdit
-	{
-		std::string slot;
-		std::string textureGuid;
-	};
-
-	struct RuntimeMaterialPreviewChange
-	{
-		std::string assetPath;
-		std::vector<RuntimeMaterialParameterEdit> parameters;
-		std::vector<RuntimeMaterialTextureEdit> textures;
-
-		bool Empty() const { return assetPath.empty() || (parameters.empty() && textures.empty()); }
 	};
 
     struct EditorViewportCameraState

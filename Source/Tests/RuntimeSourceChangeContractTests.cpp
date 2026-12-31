@@ -1,3 +1,4 @@
+#include "MaterialTestSurface.h"
 #include "../EngineCore/SceneRuntime/VansRuntimeWorld.h"
 #include "../EngineCore/PhysicsCore/VansPhysicsNode.h"
 #include "../EngineCore/SceneRuntime/Transform/VansTransformStore.h"
@@ -329,7 +330,9 @@ void CheckPunctualCasterDelta()
 void CheckSharedShadowPublication()
 {
     using namespace VansGraphics;
-    VansGraphicsShader shader;shader.SetName("Shadow");VansMesh mesh;
+    VansGraphicsShader shader;
+    shader.SetName(ForestTests::RegisterLitProgram(VansPass::SHADOW));
+    VansMesh mesh;
     const auto* pass=&shader.PublishMaterialPassBinding();
     const auto* resource=&shader.PublishDrawBinding(mesh,{reinterpret_cast<VkDescriptorSetLayout>(std::uintptr_t(501))});
     auto scene=std::make_unique<VansRenderSceneFrameSnapshot>();

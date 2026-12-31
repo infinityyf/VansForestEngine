@@ -1,0 +1,280 @@
+{
+  "repository": "https://github.com/NVIDIA-RTX/RTXDI-Library",
+  "revision": "b67f61cd0bfa6792acbf5429bb29a68ee5cdd808",
+  "sdkVersion": "3.2.0",
+  "upstreamSdkRevision": "fdbd9b36dc55827b67a03f926e78cfad9b1c1c57",
+  "files": [
+    {
+      "path": "CMakeLists.txt",
+      "gitBlob": "fefca5e627c62dd25d916f0b77476e4fa3910362"
+    },
+    {
+      "path": "Include/Rtxdi/DI/BoilingFilter.hlsli",
+      "gitBlob": "43929b947f1948d6114c211ee9f1a6abeb6bc85b"
+    },
+    {
+      "path": "Include/Rtxdi/DI/InitialSampling.hlsli",
+      "gitBlob": "8c4b72b662dee46ece9d0b9c53da8fa844ed6f9b"
+    },
+    {
+      "path": "Include/Rtxdi/DI/PairwiseStreaming.hlsli",
+      "gitBlob": "6e83cfa1ad85380a9f7112691dddd9927eee2462"
+    },
+    {
+      "path": "Include/Rtxdi/DI/ReSTIRDI.h",
+      "gitBlob": "88ee7861442713c854ae5b0e06502f55dcf81163"
+    },
+    {
+      "path": "Include/Rtxdi/DI/ReSTIRDIParameters.h",
+      "gitBlob": "891a2e64ee50992b4d1931951582557601670ed8"
+    },
+    {
+      "path": "Include/Rtxdi/DI/Reservoir.hlsli",
+      "gitBlob": "e3cb179fded262b8d7079dd260dd44af3d72d683"
+    },
+    {
+      "path": "Include/Rtxdi/DI/ReservoirStorage.hlsli",
+      "gitBlob": "54824ccd26fd6995df030f2d24711b3981e82fea"
+    },
+    {
+      "path": "Include/Rtxdi/DI/SpatialResampling.hlsli",
+      "gitBlob": "ff605732f583bb69870a89b34bed272958e17710"
+    },
+    {
+      "path": "Include/Rtxdi/DI/TemporalResampling.hlsli",
+      "gitBlob": "100c29b1bcb61f8aa4ade8e9a5e0197af0dfa070"
+    },
+    {
+      "path": "Include/Rtxdi/GI/BoilingFilter.hlsli",
+      "gitBlob": "699b204969e0a4bb57cb86228c00e831e8aef0a4"
+    },
+    {
+      "path": "Include/Rtxdi/GI/ReSTIRGI.h",
+      "gitBlob": "c2665f3c15f7c714973e074d1408b97936cf4f6e"
+    },
+    {
+      "path": "Include/Rtxdi/GI/ReSTIRGIParameters.h",
+      "gitBlob": "28dc3ef6d1efa7dad17db7474664b2b16049937f"
+    },
+    {
+      "path": "Include/Rtxdi/GI/Reservoir.hlsli",
+      "gitBlob": "c2098f0ae7333ca0915326a41e5d9a428c5983ec"
+    },
+    {
+      "path": "Include/Rtxdi/GI/SpatialResampling.hlsli",
+      "gitBlob": "9aa1d66633c9cb5495a216a4bf37b6473e4811d7"
+    },
+    {
+      "path": "Include/Rtxdi/GI/SpatioTemporalResampling.hlsli",
+      "gitBlob": "b629a3cd0138df532079fee5f5fb2a2506323e8a"
+    },
+    {
+      "path": "Include/Rtxdi/GI/TemporalResampling.hlsli",
+      "gitBlob": "6ba8d3813732d4b2712aa1e39ecd94e01d87cb04"
+    },
+    {
+      "path": "Include/Rtxdi/ImportanceSamplingContext.h",
+      "gitBlob": "d2ee67694d1cc3b9a9f2797fea828dea0a055763"
+    },
+    {
+      "path": "Include/Rtxdi/LightSampling/LocalLightSelection.hlsli",
+      "gitBlob": "237d73a3f4fce2b0ba0a5007edd6135deffcf4ba"
+    },
+    {
+      "path": "Include/Rtxdi/LightSampling/PresamplingFunctions.hlsli",
+      "gitBlob": "63a2fa7f7c0a0191c64154f543fcaf65dc5709d4"
+    },
+    {
+      "path": "Include/Rtxdi/LightSampling/RISBuffer.hlsli",
+      "gitBlob": "cad61a503a156f65c0cabf553d79099e4dbeec14"
+    },
+    {
+      "path": "Include/Rtxdi/LightSampling/RISBufferSegmentAllocator.h",
+      "gitBlob": "935189fb04fc372a0a644dbefeadd36d9ff576fc"
+    },
+    {
+      "path": "Include/Rtxdi/LightSampling/RISBufferSegmentParameters.h",
+      "gitBlob": "2e664ddf87dbf3cc17f9575881a3e3493d209220"
+    },
+    {
+      "path": "Include/Rtxdi/LightSampling/UniformSampling.hlsli",
+      "gitBlob": "31861ad16a1cc7a807bcd957ba9b7ae5f2a05d75"
+    },
+    {
+      "path": "Include/Rtxdi/PT/BoilingFilter.hlsli",
+      "gitBlob": "7d833d2aa0c1b2cb75071ca8363bda8f433f5c76"
+    },
+    {
+      "path": "Include/Rtxdi/PT/Decorrelation.hlsli",
+      "gitBlob": "52c380ffb6090737a8b4a3a71404e83c868b1fd3"
+    },
+    {
+      "path": "Include/Rtxdi/PT/DuplicationMap.hlsli",
+      "gitBlob": "b83812986d05301a06bea9e05f0260bbc8bcc06b"
+    },
+    {
+      "path": "Include/Rtxdi/PT/HybridShift.hlsli",
+      "gitBlob": "c93a8079cb0205ed8c4946d5f5d6ae62e74e088d"
+    },
+    {
+      "path": "Include/Rtxdi/PT/HybridShiftPathTracerContext.hlsli",
+      "gitBlob": "ad631555b809bafb1fade196a9f5aa0dfb2bb5a5"
+    },
+    {
+      "path": "Include/Rtxdi/PT/InitialSampling.hlsli",
+      "gitBlob": "8a4ead0243f87bf15e323e7b2ecf6a293d63bc4e"
+    },
+    {
+      "path": "Include/Rtxdi/PT/InitialSamplingPathTracerContext.hlsli",
+      "gitBlob": "07efbc0716fdb78fd43ea42ca6cc26fdb7892bc8"
+    },
+    {
+      "path": "Include/Rtxdi/PT/PathReconnectibility.hlsli",
+      "gitBlob": "e66fac36d55dcd45f1a6a09be65ed6f9f8803739"
+    },
+    {
+      "path": "Include/Rtxdi/PT/PathTracerContext.hlsli",
+      "gitBlob": "251123b85444556760094501a79f04541932a870"
+    },
+    {
+      "path": "Include/Rtxdi/PT/PathTracerContextParameters.hlsli",
+      "gitBlob": "98a55f59fb40e186f71c59780598781e4e0eec4c"
+    },
+    {
+      "path": "Include/Rtxdi/PT/PathTracerRandomContext.hlsli",
+      "gitBlob": "60086287356a0ef2cee11d603f0be441e63bb28a"
+    },
+    {
+      "path": "Include/Rtxdi/PT/PathTracerState.hlsli",
+      "gitBlob": "44ec3f5c8f94c7b187012f3d7cd2ca2c3760c1db"
+    },
+    {
+      "path": "Include/Rtxdi/PT/ReSTIRPT.h",
+      "gitBlob": "f06e44a0093a82f49d510cc7ef0537ab550fc8d2"
+    },
+    {
+      "path": "Include/Rtxdi/PT/ReSTIRPTParameters.h",
+      "gitBlob": "0251667e675b4dc4a821986fcd7c726bc0f2e8f6"
+    },
+    {
+      "path": "Include/Rtxdi/PT/Reservoir.hlsli",
+      "gitBlob": "e084312f77e436063f92205cef5a4778ed26f065"
+    },
+    {
+      "path": "Include/Rtxdi/PT/SpatialNeighborSelection.hlsli",
+      "gitBlob": "3a6e37897129589eb1f22eb071086db2bc1d0804"
+    },
+    {
+      "path": "Include/Rtxdi/PT/SpatialResampling.hlsli",
+      "gitBlob": "d2cf6e03164904f4f4a64b970d0dcbdaab747700"
+    },
+    {
+      "path": "Include/Rtxdi/PT/TemporalResampling.hlsli",
+      "gitBlob": "601fb29232b2236d9fa599eafb123d7f20893aa0"
+    },
+    {
+      "path": "Include/Rtxdi/ReGIR/ReGIR.h",
+      "gitBlob": "ff7d41a663a4841e41d339195af6f5a5dac89184"
+    },
+    {
+      "path": "Include/Rtxdi/ReGIR/ReGIRParameters.h",
+      "gitBlob": "465d6fc4942caa6aa66e324dc06573476fe5f6e9"
+    },
+    {
+      "path": "Include/Rtxdi/ReGIR/ReGIRSampling.hlsli",
+      "gitBlob": "edf31bbed2da5e593f917f4f79f4e91433c109f6"
+    },
+    {
+      "path": "Include/Rtxdi/RtxdiParameters.h",
+      "gitBlob": "41d42726676404e128c7819c9dbcbe9431b06356"
+    },
+    {
+      "path": "Include/Rtxdi/RtxdiTypes.h",
+      "gitBlob": "7ba131e1b4c7674511a8eeccf90643058c1f6e98"
+    },
+    {
+      "path": "Include/Rtxdi/RtxdiUtils.h",
+      "gitBlob": "5b45c4f9e6f4401d6b6bc421b0a59fd92e1c5160"
+    },
+    {
+      "path": "Include/Rtxdi/Utils/BoilingFilter.hlsli",
+      "gitBlob": "94eec5e0f1b6233812aae8caf333f201438dce75"
+    },
+    {
+      "path": "Include/Rtxdi/Utils/BrdfRaySample.hlsli",
+      "gitBlob": "dd621b9bef69ddb062bb0029ede2ca284aec80ab"
+    },
+    {
+      "path": "Include/Rtxdi/Utils/Checkerboard.hlsli",
+      "gitBlob": "b7f0428072fa57983f9bb859dfb8836b9018e331"
+    },
+    {
+      "path": "Include/Rtxdi/Utils/Color.hlsli",
+      "gitBlob": "c909255ddefd8dbacff9c71f35fb9dd8622fc80d"
+    },
+    {
+      "path": "Include/Rtxdi/Utils/Math.hlsli",
+      "gitBlob": "f9fe8de50293ca4396258a466e1708ec64e87303"
+    },
+    {
+      "path": "Include/Rtxdi/Utils/RandomSamplerPerPassSeeds.hlsli",
+      "gitBlob": "1ac9aeea04c3a88ad92a8002e3047f20b7d90d20"
+    },
+    {
+      "path": "Include/Rtxdi/Utils/RandomSamplerState.hlsli",
+      "gitBlob": "9339c7061653d8fe88fff4448cf0a59cb27ed90d"
+    },
+    {
+      "path": "Include/Rtxdi/Utils/ReservoirAddressing.hlsli",
+      "gitBlob": "26617d1c2610cfe9bdcff5efb0efc28545156625"
+    },
+    {
+      "path": "Include/Rtxdi/Utils/SampledLightData.hlsli",
+      "gitBlob": "a0cca11ce20f14dcb43d3480c316411fbbc9ffb9"
+    },
+    {
+      "path": "Include/Rtxdi/Utils/SpatialNeighborSampling.hlsli",
+      "gitBlob": "c9f046614b3739b5885204f923317654dd5029b4"
+    },
+    {
+      "path": "Include/Rtxdi/Utils/TypePacking.hlsli",
+      "gitBlob": "8dcb6a38bfeeb5ca7d14267b885e0c4e8a6a241d"
+    },
+    {
+      "path": "LICENSE.txt",
+      "gitBlob": "78657c4b86b7e36ddb144fa9df5dab327c803c2b"
+    },
+    {
+      "path": "README.md",
+      "gitBlob": "073c1dcc82a60388a771c7c6c97b46d077720a1f"
+    },
+    {
+      "path": "Source/ImportanceSamplingContext.cpp",
+      "gitBlob": "7a12a598f72770e5d0486c2caca3be4c6f8a1bcd"
+    },
+    {
+      "path": "Source/RISBufferSegmentAllocator.cpp",
+      "gitBlob": "e0bbfbd8fab6f01d1b76ec61aee1cca2883c28ea"
+    },
+    {
+      "path": "Source/ReGIR.cpp",
+      "gitBlob": "eb9483b2c6f68ad8d1612287a66959aa32fc34e1"
+    },
+    {
+      "path": "Source/ReSTIRDI.cpp",
+      "gitBlob": "db0487030149dc28fe318b628a2b96af3a754d82"
+    },
+    {
+      "path": "Source/ReSTIRGI.cpp",
+      "gitBlob": "5357811a5249e88038a90b41fbd7dbfbfea00d24"
+    },
+    {
+      "path": "Source/ReSTIRPT.cpp",
+      "gitBlob": "386e39360197836f4b0bc9f9ed1e754c4b78a637"
+    },
+    {
+      "path": "Source/RtxdiUtils.cpp",
+      "gitBlob": "690ea94c9c406e8b0f25fb181bcb8ae6a5d9fc37"
+    }
+  ]
+}

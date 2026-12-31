@@ -12,6 +12,7 @@ namespace VansGraphics
     // VansScriptParticleComponent 引用（运行时每个 Component 有
     // 独立的 VansParticleRuntime 拷贝，不共享状态）。
     // ============================================================
+    class VansParticleGraphProgram;
     enum class VansParticleEmissionFrame { Source, World };
     class VansParticleAsset
     {
@@ -30,8 +31,12 @@ namespace VansGraphics
         float m_DrainFade = 0.0f; // 0 表示仅由点寿命决定结束；正值为停止后的淡出时长。
 
         // ── Emitter 列表 ─────────────────────────────────────────
-        std::vector<std::unique_ptr<const VansParticleEmitter>> m_Emitters;
+        std::vector<std::shared_ptr<const VansParticleEmitter>> m_Emitters;
+        std::shared_ptr<const VansParticleGraphProgram> m_Graph;
         std::vector<Vans::VansAssetGuid> TextureDependencies() const;
+        std::vector<Vans::VansAssetGuid> MeshDependencies() const;
+        std::vector<Vans::VansAssetGuid> ShaderDependencies() const;
+        std::vector<Vans::VansAssetGuid> Dependencies() const;
 
     };
 

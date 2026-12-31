@@ -179,8 +179,10 @@ bool Vans::VansMeshCacheWriter::Append(const VansMeshCacheSection& section, std:
     if (chunk.flags)
     {
         const auto& skin = *section.lodSkin;
-        if (!WritePod(m_Output, skin.paletteSignature) || !WritePod(m_Output, skin.boneCount) ||
-            !WritePod(m_Output, skin.sourceSection) || !WriteVector(m_Output, skin.vertices))
+        std::vector<VansGraphics::VansSkinInfluenceRow> rows;
+        if (!VansGraphics::VansSkinInfluenceRow::Pack(skin.vertices,rows) ||
+            !WritePod(m_Output, skin.paletteSignature) || !WritePod(m_Output, skin.boneCount) ||
+            !WritePod(m_Output, skin.sourceSection) || !WriteVector(m_Output, rows))
             return Report(error, "Could not write mesh cache skin weights");
     }
     if (m_MultiMesh)

@@ -1,5 +1,10 @@
 #define VK_NO_PROTOTYPES
 #include "CascadeShadowGpuContractTests.h"
+#include "EditorScenePreviewFixture.h"
+#include "../EngineCore/RenderCore/SceneBuild/VansSceneMaterialBuilder.h"
+#include "../EngineCore/RenderCore/VulkanCore/VansRenderPass.h"
+#include "../EngineCore/AssetCore/Importers/Shader/VansShaderArtifactCache.h"
+#include "../EngineCore/VansTimer.h"
 #include "../Graphics/Vulkan/VansVKFunctions.h"
 #include "../EngineCore/RenderCore/VulkanCore/VansVKDevice.h"
 #include "../EngineCore/RenderCore/VulkanCore/VansVKDescriptorManager.h"
@@ -8,6 +13,7 @@
 #include "../EngineCore/RuntimeCore/VansThreadContract.h"
 #include <glm/gtc/matrix_transform.hpp>
 #include <array>
+#include <bitset>
 #include <cmath>
 #include <filesystem>
 #include <iostream>
@@ -542,4 +548,200 @@ void VerifyCascadeShadowReceiverGpu(VansGraphics::VansVKDevice& device)
     Check(device.GetImmediateGraphicsCommandBuffer().ResetCommandBuffer(false),"Contact test reset");
     std::cout<<"CONTACT_RAY_GPU_PASS cases="<<contactInputs.size()<<" valid="<<validRays<<" projectionMaxError="<<maximumProjectionError<<" planeMaxError="<<maximumPlaneError<<'\n';
 
+}
+
+namespace
+{
+struct DepthView
+{
+    std::string name;
+    VkDescriptorImageInfo image;
+    glm::uvec4 rect;
+    uint32_t covered = 0;
+    std::vector<uint32_t> mask;
+    uint32_t Words() const { return (rect.z * rect.w + 31u) / 32u; }
+    VkDeviceSize offset = 0;
+};
+
+// 只通过已有的只读视图采样。局部光只统计已发布的面，图集的空白页没有有效深度。
+class ReadDepthCoverage final : public IVansRenderThreadTransaction
+{
+public:
+    explicit ReadDepthCoverage(std::vector<DepthView>& result) : views(result) {}
+    bool Execute(VansGraphicsDevice& backend) override
+    {
+        auto& device = static_cast<VansVKDevice&>(backend);
+        auto& passes = *VansRenderPassManager::GetInstance();
+        auto sampler = passes.GetCascadeShadowSampler();
+        const auto add = [&](const std::string& name, VkImageView view, VkExtent3D size) {
+            views.push_back({name, {sampler, view, VK_IMAGE_LAYOUT_DEPTH_STENCIL_READ_ONLY_OPTIMAL},
+                {0, 0, size.width, size.height}});
+        };
+        auto& depth = passes.GetDepth(device.GetCurrentGBufferTargetSlot());
+        add("main", depth.GetImageView(), depth.GetImageDimension());
+        views.back().image.imageLayout = depth.GetImageLayout();
+        const auto& cascades = passes.GetShadowMap().GetImageCreateInfo();
+        for (unsigned layer = 0; layer < cascades.arrayLayers; ++layer)
+            add("cascade" + std::to_string(layer), passes.GetCascadeShadowLayerView(layer), cascades.extent);
+        const auto atlas = passes.GetPunctualShadowRawDescriptorInfos(sampler);
+        const auto snapshot = device.RequestPunctualShadowDebugSnapshot();
+        Check(snapshot && snapshot->statistics.residentViews, "Missing resident point-light shadow views");
+        for (const auto& light : snapshot->lights)
+            for (unsigned face = 0; face < light.activeBlocks.size(); ++face)
+            {
+                const auto& block = light.activeBlocks[face];
+                // 调试信息在提交前发布，重绘的面当时仍标为失效。这里已等待提交完成，检查真实分配区。
+                if (!block.IsValid()) continue;
+                Check(block.resolution && block.x + block.resolution <= snapshot->atlasSize &&
+                    block.y + block.resolution <= snapshot->atlasSize, "Punctual view outside atlas");
+                views.push_back({"light" + std::to_string(light.stableLightId) + "." + std::to_string(face),
+                    atlas.at(block.atlasIndex), {block.x, block.y, block.resolution, block.resolution}});
+            }
+
+        Resources resources{device};
+        auto logic = device.GetLogicDevice();
+        auto& buffer = resources.output;
+        VkDeviceSize bytes = 0;
+        for (auto& v : views)
+        {
+            v.offset = bytes;
+            bytes += ((v.Words() + 5u) * sizeof(uint32_t) + 255u) & ~VkDeviceSize(255);
+        }
+        Check(buffer.CreatVulkanBuffer(logic, bytes, VK_FORMAT_UNDEFINED, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+            VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) && buffer.PersistentMap(),
+            "Coverage counter storage");
+        auto* descriptors = VansVKDescriptorManager::GetInstance();
+        const std::vector<VkDescriptorSetLayoutBinding> bindings{
+            {0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+            {1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr}};
+        Check(descriptors->CreateDesciptorSetLayout(bindings, resources.layout) &&
+            descriptors->AllocateDescriptorSet(std::vector<VkDescriptorSetLayout>(views.size(), resources.layout), resources.sets),
+            "Coverage descriptor allocation");
+        descriptors->BeginDescriptorUpdate();
+        for (size_t i = 0; i < views.size(); ++i)
+        {
+            const glm::uvec4 data[] = {views[i].rect, glm::uvec4(0)};
+            Check(buffer.SetBufferData(data, views[i].offset, sizeof(data)), "Coverage counter initialization");
+            descriptors->WriteImageDescriptor(resources.sets[i], 0, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, {views[i].image});
+            descriptors->WriteBufferDescriptor(resources.sets[i], 1, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
+                {{buffer.GetNativeBuffer(), views[i].offset, (views[i].Words() + 5u) * sizeof(uint32_t)}});
+        }
+        descriptors->CommitDescriptorUpdates();
+        resources.shader.SetArtifactRoot(std::filesystem::current_path() / "Library/Artifacts/Shaders");
+        Check(resources.shader.InitShader(logic, "Source/Tests/Shaders",
+            {{VK_SHADER_STAGE_COMPUTE_BIT, "MaterialDepthCoverage.comp"}}), "Depth coverage shader");
+        auto& cmd = device.GetImmediateGraphicsCommandBuffer();
+        Check(cmd.ResetCommandBuffer(false) && cmd.BeginCommandBufferRecord(VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT),
+            "Coverage command begin");
+        cmd.EnsureComputeShader(resources.shader, {resources.layout});
+        for (size_t i = 0; i < views.size(); ++i)
+            cmd.DispatchCompute(resources.shader, (views[i].Words() + 63) / 64, 1, 1, {resources.sets[i]});
+        VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+        barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+        barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
+        cmd.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_HOST_BIT, {barrier});
+        Check(cmd.EndCommandBufferRecord() && VansVKCommandBuffer::SubmitCommands(device.GetGraphicsQueue(), logic,
+            {cmd.GetVKCommandBuffer()}, {}, {}, cmd.m_CommandBufferFinishSubmitFence, true), "Coverage command submission");
+        buffer.InvalidateMappedRange(0, buffer.GetBufferSize());
+        for (size_t i = 0; i < views.size(); ++i)
+        {
+            auto& v = views[i];
+            const auto* row = static_cast<const uint32_t*>(buffer.GetMappedPtr()) + v.offset / sizeof(uint32_t);
+            Check(!row[4], "Non-finite or out-of-range depth");
+            v.mask.assign(row + 5, row + 5 + v.Words());
+            for (auto bits : v.mask) v.covered += static_cast<uint32_t>(std::bitset<32>(bits).count());
+        }
+        return true;
+    }
+private:
+    std::vector<DepthView>& views;
+};
+}
+
+void VerifyMaterialCoverageGpu(VansGraphics::VansVKDevice& device, const char* project)
+{
+    using namespace VansGraphics;
+    using Value = Vans::VansSerializedValue;
+    VansTests::ScenePreviewFixture fixture(device);
+    fixture.Load(project, {}, true);
+    VANS_SET_FRAME_PHASE(VansFramePhase::GameLogic);
+    auto& scene = fixture.scene;
+    auto view = fixture.camera.CaptureView();
+    view.pose.position = {0,0,-4};
+    view.pose.rotationDegrees = Vans::VansCameraLookRotation({0,0,1},{0,1,0});
+    view.lens.fieldOfView = 60.f;
+    fixture.camera.ApplyView(view);
+    fixture.camera.NotifyCameraCut();
+    VansDrawRequest draw;
+    draw.world = &scene;
+    draw.sceneEpoch = scene.GetRenderSceneEpoch();
+    draw.mesh = "dcc01151-b1e4-4c7b-82f7-f1db880431e5";
+    draw.material = "981b618f-5378-44ea-b351-b75fd32d1162";
+    draw.mode = VansDrawMode::Instanced;
+    draw.castShadows = true;
+    for (float x : {-1.7f, 1.7f})
+        draw.instances.emplace_back().transform = glm::scale(glm::translate(glm::mat4(1.f), glm::vec3(x,0,0)), glm::vec3(.36f));
+    auto* material = static_cast<VansMaterial*>(scene.FindMaterialAsset(draw.material));
+    Check(material && material->m_Lit && !material->m_Lit->m_AlphaTestEnabled, "Expected shared, unclipped Lit");
+    const auto programs = [&] {
+        return std::array<VansGraphicsShader*, 3>{material->GetPassShader(VansPass::GBUFFER),
+            material->GetPassShader(VansPass::SHADOW), material->GetPassShader(VansPass::PUNCTUAL_SHADOW)};
+    };
+    const auto original = programs();
+    Check(original[0] && original[1] && original[2], "Missing depth usage");
+    const auto frame = [&](bool submit, const Value& edit) {
+        VANS_SET_FRAME_PHASE(VansFramePhase::GameLogic);
+        VansTimer::Update();
+        scene.BeginDrawFrame();
+        std::string error;
+        if (submit) VansTests::Check(scene.SubmitDraw(draw, error), error);
+        // 截止前编辑，已提交的实例必须同时读取新值。
+        if (!edit.IsNull()) VansTests::Check(VansSceneMaterialBuilder::EditSession(scene, *material, edit, {}, error), error);
+        device.RequestPunctualShadowDebugSnapshot();
+        Check(fixture.renderer.BeginFrame(fixture.camera) && bool(fixture.renderer.SubmitFrame()) &&
+            fixture.renderer.WaitForIdle(), "Coverage frame submission");
+        Check(original == programs(), "Alpha change replaced graphics programs");
+    };
+    const auto read = [&](const char* label) {
+        std::vector<DepthView> result;
+        Check(fixture.renderer.ExecuteRenderThreadTransaction(std::make_unique<ReadDepthCoverage>(result)),
+            "Coverage readback transaction");
+        std::cout << "DEPTH_COVERAGE " << label;
+        for (const auto& v : result) std::cout << ' ' << v.name << '=' << v.covered;
+        std::cout << std::endl;
+        return result;
+    };
+    for (int n = 0; n < 5; ++n) frame(false, Value::Null());
+    const auto baseline = read("baseline");
+    frame(true, Value::Null());
+    const auto solid = read("solid");
+    const auto compiles = Vans::VansShaderArtifactCache::Get().GetStats().compiles;
+    frame(true, Value::Object({{"alphaTest",Value::Bool(true)}, {"alphaCutoff",Value::Float(.5f)}}));
+    const auto clipped = read("clipped");
+    frame(true, Value::Object({{"alphaTest",Value::Null()}, {"alphaCutoff",Value::Null()}}));
+    const auto restored = read("restored");
+    frame(false, Value::Null());
+    const auto persistent = read("persistent");
+    Check(compiles == Vans::VansShaderArtifactCache::Get().GetStats().compiles, "Depth changes caused a compile");
+    Check(solid.size() == baseline.size() && solid.size() == clipped.size() && solid.size() == restored.size() && solid.size() == persistent.size(),
+        "Depth view count changed");
+    unsigned cascades = 0, faces = 0, submittedFaces = 0;
+    for (size_t i = 0; i < solid.size(); ++i)
+    {
+        const auto& v = solid[i];
+        Check(v.name == baseline[i].name && v.name == clipped[i].name && v.name == restored[i].name && v.name == persistent[i].name, "Depth view changed");
+        VansTests::Check(v.mask == restored[i].mask, v.name + ": restored coverage mismatch");
+        VansTests::Check(baseline[i].mask == persistent[i].mask, v.name + ": transient caster retained");
+        Check(v.mask.size() == clipped[i].mask.size() && v.mask.size() == persistent[i].mask.size(), "Depth size changed");
+        for (size_t j = 0; j < v.mask.size(); ++j)
+            Check(((clipped[i].mask[j] | persistent[i].mask[j]) & ~v.mask[j]) == 0, "Unexpected new depth writes");
+        const bool cut = v.covered > clipped[i].covered;
+        const bool gone = v.covered > persistent[i].covered;
+        if (v.name == "main") Check(cut && gone && clipped[i].covered, "Main depth did not follow alpha and submission");
+        else if (v.name.front() == 'c') cascades += cut;
+        else { faces += cut; submittedFaces += gone; }
+    }
+    Check(cascades == 3 && faces >= 2 && submittedFaces >= 2, "Missing changes on cascade or point-light depth");
+    std::cout << "MATERIAL_DEPTH_COVERAGE_PASS cascades=" << cascades << " faces=" << faces
+        << " transientFaces=" << submittedFaces << " newCompiles=0 restored=1\n";
 }

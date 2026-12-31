@@ -20,11 +20,9 @@ struct VansClothSettings
     float bendStiffness = 0.5f;
     float damping = 0.1f;
     float gravityScale = 1.0f;
-    float convergenceFrequencyHz = 1920.0f; // 约束收敛质量，不改变共享固定时钟及碰撞采样下限。
     float thickness = 0.003f;
     float friction = 0.3f;
     float selfCollisionDistance = 0.0f;
-    float selfCollisionStiffness = 0.8f;
     float dragCoefficient = 0.4f;
     float liftCoefficient = 0.1f;
     float teleportDistance = 1.0f;
@@ -41,7 +39,7 @@ struct VansClothScalarField
     bool minimumExclusive;
 };
 
-const std::array<VansClothScalarField, 15>& VansClothScalarFields();
+const std::array<VansClothScalarField, 13>& VansClothScalarFields();
 bool operator==(const VansClothSettings& a,const VansClothSettings& b);
 bool operator!=(const VansClothSettings& a,const VansClothSettings& b);
 bool VansValidateClothSettings(const VansClothSettings& settings, std::string& error);

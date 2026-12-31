@@ -92,6 +92,14 @@ void VansVKBindlessTextureTable::ReuseReplicas(const VansVKBindlessTextureTable&
             MarkAliases(&index, 1);
 }
 
+void VansVKBindlessTextureTable::Append(VansTexture* texture)
+{
+    const auto index = static_cast<std::uint32_t>(m_Textures.size());
+    m_Textures.push_back(nullptr);
+    if (!m_MipSignals.empty()) m_MipSignals.push_back(false);
+    ReplaceAlias(index, texture);
+}
+
 void VansVKBindlessTextureTable::ReplaceAlias(std::uint32_t index, VansTexture* texture)
 {
     auto*& current = m_Textures[index];

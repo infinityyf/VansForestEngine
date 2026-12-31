@@ -1,0 +1,15 @@
+{
+  "guid": "fa076214-7d27-46c5-93e7-99642830545d",
+  "shader": {
+    "guid": "8615ca80-1022-5077-8a75-ad4ba6963036"
+  },
+  "parameters": {
+    "emissive_color": [
+      0.3,
+      1,
+      0.04
+    ],
+    "emissive_intensity": 1
+  },
+  "schemaVersion": 2
+}

@@ -119,14 +119,8 @@ namespace VansGraphics
         return std::isfinite(value) ? static_cast<int>(std::round(std::clamp(value,-32768.0f,32767.0f))) : 0;
     }
 
-    VansProjectedSplineDecalPrograms VansProjectedSplineDecalPrograms::ResolveBuiltIns()
-    {
-        const auto& shaders = VansShaderManager::Get();
-        return {shaders.FindGraphicsShader("RoadDecal"), shaders.FindGraphicsShader("SplineDecal")};
-    }
-
     VansTerrainRvtDecals::VansTerrainRvtDecals(VansVKDevice& device)
-        : m_Device(device), m_ProjectedPrograms(VansProjectedSplineDecalPrograms::ResolveBuiltIns()),
+        : m_Device(device),
           m_Resolve(VansShaderManager::Get().FindGraphicsShader("TerrainRvtDecalResolve")),
           m_FrameSlots(device.GetConfiguredFramesInFlight())
     {

@@ -1,4 +1,5 @@
 #define VK_NO_PROTOTYPES
+#include "MaterialTestSurface.h"
 #include "../Graphics/Vulkan/VansVKFunctions.h"
 #include "../EngineCore/RenderCore/VegetationCore/VansVegetationCollection.h"
 #include "../EngineCore/RenderCore/VegetationCore/VansVegetationSystem.h"
@@ -106,13 +107,16 @@ void VerifySimulation(VansVKDevice& device, VansVegetationSystem& system, const 
         ready.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
         command.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, {ready});
         SimPushCapture capture;
-        const Vans::VansWindSample wind{{-.6f,0.f,.8f},2.75f};
-        system.UpdateGrassSimulation(command, 1.f / 60.f, float(tick) + 3.25f, wind, useMask, sameQueue, slot);
+        const Vans::VansWindSample wind{{-.6f,0.f,.8f},2.75f,0.,.25f,4.67f,{1.,0.,double(tick)}};
+        VansVegetationWindRuntime runtime;
+        system.PrepareWindFrame(runtime.Update(wind, 1.f / 60.f));
+        system.UpdateGrassSimulation(command, 1.f / 60.f, useMask, sameQueue, slot);
         const auto& grass = plant.grass;
-        const GrassSimPushConstants expected{1.f / 60.f, float(tick) + 3.25f,
-            wind.speedMetersPerSecond, wind.direction[0], wind.direction[2], grass.stiffness, grass.damping, grass.softness,
-            grass.simulationFullDistance, grass.simulationFadeDistance, int(grass.subBladeCount), grass.bladeHeight,
-            useMask ? 1u : 0u, grass.boneCount, 0u};
+        const auto velocity = wind.VelocityMetersPerSecond();
+        const GrassSimPushConstants expected{1.f / 60.f, velocity[0], velocity[2],
+            grass.stiffness, grass.damping, grass.softness,
+            grass.simulationFullDistance, grass.simulationFadeDistance, grass.bladeHeight,
+            useMask ? 1u : 0u, grass.boneCount, 0u, wind.HorizontalHarmonics(1.f / 60.f)};
         Require(capture.valid && capture.calls == 1 && std::memcmp(&capture.value, &expected, sizeof(expected)) == 0,
             "Plant simulation configuration did not reach the actual GPU command intact");
         Require(command.EndCommandBufferRecord(), "Simulation end failed");
@@ -163,19 +167,23 @@ bool RunGrassPoolGpuContractTests()
             Require(create(messenger.instance, &info, nullptr, &messenger.handle) == VK_SUCCESS,
                 "Validation messenger creation failed");
         auto& shaders = VansShaderManager::Get();
-        shaders.RegisterComputeShader("GrassBoneSim", "EngineAssets/Shaders/GrassBoneSim", sizeof(GrassSimPushConstants));
-        shaders.RegisterComputeShader("GrassCull", "EngineAssets/Shaders/GrassCull", sizeof(GrassCullPushConstants));
-        shaders.RegisterComputeShaderFile("GrassCullNoHiZ", "EngineAssets/Shaders/GrassCull", "GrassCull.comp", sizeof(GrassCullNoHiZPushConstants));
+        VisitBuiltInShaderPrograms(VansWindowsShaderTarget, VansBuiltInShaderSet::Startup, [&](VansShaderEntry&& entry) {
+            if (entry.name.rfind("Grass", 0) == 0)
+                shaders.RegisterShader(std::move(entry));
+        });
         VansShaderEntry grassShader;
+        grassShader.definition = ForestTests::SurfaceDefinition("Grass");
+        grassShader.definitionPath = ForestTests::SurfaceSource("Grass");
+        grassShader.usage = VansPass::GBUFFER;
         grassShader.relativePath = "EngineAssets/Shaders/Grass/Deferred";
         grassShader.pushConstantSize = sizeof(GrassDrawPushConstants);
         shaders.RegisterGraphicsShader("GrassPoolContractDraw", grassShader);
         Require(shaders.LoadAll(std::filesystem::current_path().generic_string() + "/",
             std::filesystem::current_path()/"Library/Artifacts/Shaders", native), "Grass shaders failed to load");
         {
-            VansGrassMaterial material;
+            VansMaterial material;
             VansScene scene;
-            material.m_MaterialType = VansMaterialType::VAN_GRASS;
+            ForestTests::InitSurface(material, "Grass");
             material.SetName("789f5988-d5f0-4a02-b9d6-215a60d92b31");
             material.SetPassShader(VansPass::GBUFFER, shaders.FindGraphicsShader("GrassPoolContractDraw"));
             scene.AddMaterialAsset(&material);

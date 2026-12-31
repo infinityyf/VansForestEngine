@@ -1,0 +1,23 @@
+#version 450
+layout(local_size_x=64) in;
+layout(set=0,binding=0) uniform sampler2D depthMap;
+layout(set=0,binding=1,std430) buffer Result {
+    uvec4 rect;
+    uint invalid;
+    uint words[];
+};
+
+void main()
+{
+    uint first = gl_GlobalInvocationID.x * 32u;
+    uint pixels = rect.z * rect.w;
+    if (first >= pixels) return;
+    uint bits = 0;
+    for (uint i = 0; i < 32u && first + i < pixels; ++i) {
+        uvec2 p = rect.xy + uvec2((first + i) % rect.z, (first + i) / rect.z);
+        float d = texelFetch(depthMap, ivec2(p), 0).r;
+        if (!(d >= 0.0 && d <= 1.0)) atomicAdd(invalid, 1u);
+        else if (d < 1.0) bits |= 1u << i;
+    }
+    words[gl_GlobalInvocationID.x] = bits;
+}

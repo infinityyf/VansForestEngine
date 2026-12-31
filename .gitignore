@@ -17,6 +17,7 @@ x64
 /LOG/
 /Captures/
 /Library/Artifacts/
+/Library/PipelineCache/
 /Tools/**/__pycache__/
 /Tools/**/*.py[co]
 /Tools/Rendering/TransparencyCapture/*.spv
@@ -43,7 +44,6 @@ x64
 /External/assimp/build/*/Release/*
 !/External/assimp/build/bin/Release/assimp-vc143-mt.dll
 !/External/assimp/build/lib/Release/assimp-vc143-mt.lib
-/External/NvCloth/lib/*.exp
 
 # Test interpreter output and workstation-only rehearsal data.
 /Source/Tests/**/__pycache__/

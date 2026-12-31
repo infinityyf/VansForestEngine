@@ -1,0 +1,12 @@
+{
+  "guid": "389a7c77-7849-4863-9f09-390a8b32a6bd",
+  "shader": {
+    "guid": "ac681341-3387-5905-8480-50e83ed1a74f"
+  },
+  "parameters": {
+    "doubleSided": true,
+    "alphaTest": false,
+    "Wetness": 0
+  },
+  "schemaVersion": 2
+}

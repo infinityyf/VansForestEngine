@@ -14,7 +14,7 @@ namespace VansGraphics
     void VansInitLifetimeModule::ExecuteInit(VansParticlePool& pool,
                                              uint32_t startIndex,
                                              uint32_t endIndex,
-                                             const glm::mat4&) const
+                                             const VansParticleBirthContext& birth) const
     {
         for (uint32_t i = startIndex; i < endIndex; ++i)
         {
@@ -23,7 +23,7 @@ namespace VansGraphics
             float lifetime  = m_Lifetime.Evaluate(0.f, r);
             if (m_CollectionAgeOperation != VansParticleLifetimeAgeOperation::None)
             {
-                float time = pool.m_InitializationCollectionAge;
+                float time = birth.At(i-startIndex).collectionAge;
                 if (m_CollectionAgeLoopPeriod > 0) time = std::fmod(time, m_CollectionAgeLoopPeriod);
                 const bool random = m_CollectionAgeCurve.m_Mode == FloatCurveMode::RandomBetween
                     || m_CollectionAgeCurve.m_Mode == FloatCurveMode::RandomBetweenCurves;
@@ -45,11 +45,11 @@ namespace VansGraphics
     void VansInitVelocityModule::ExecuteInit(VansParticlePool& pool,
                                              uint32_t startIndex,
                                              uint32_t endIndex,
-                                             const glm::mat4& localToWorld) const
+                                             const VansParticleBirthContext& birth) const
     {
         // 提取发射器的局部方向（默认向上 +Y 轴）
         glm::vec3 worldUp = glm::normalize(
-            glm::vec3(localToWorld * glm::vec4(0.f, 1.f, 0.f, 0.f)));
+            glm::vec3(birth.localToWorld * glm::vec4(0.f, 1.f, 0.f, 0.f)));
 
         for (uint32_t i = startIndex; i < endIndex; ++i)
         {
@@ -87,7 +87,7 @@ namespace VansGraphics
             {
                 glm::vec3 random;
                 for (int axis=0;axis<3;++axis) random[axis]=RandFloat(seed);
-                velocity=glm::vec3(localToWorld*glm::vec4(glm::mix(m_MinVelocity,m_MaxVelocity,random),0));
+                velocity=glm::vec3(birth.localToWorld*glm::vec4(glm::mix(m_MinVelocity,m_MaxVelocity,random),0));
             }
             else // Random 全向
             {
@@ -100,10 +100,6 @@ namespace VansGraphics
             }
 
             pool.m_Velocity[i] = velocity;
-
-            // 若扩展数组已分配，同步写入初始速度（StretchedBillboard 需要）
-            if (!pool.m_InitialVelocity.empty())
-                pool.m_InitialVelocity[i] = velocity;
         }
     }
 
@@ -114,7 +110,7 @@ namespace VansGraphics
     void VansInitSizeModule::ExecuteInit(VansParticlePool& pool,
                                          uint32_t startIndex,
                                          uint32_t endIndex,
-                                         const glm::mat4&) const
+                                         const VansParticleBirthContext& birth) const
     {
         for (uint32_t i = startIndex; i < endIndex; ++i)
         {
@@ -123,7 +119,7 @@ namespace VansGraphics
             const bool random = m_CollectionAgeScale.m_Mode == FloatCurveMode::RandomBetween
                 || m_CollectionAgeScale.m_Mode == FloatCurveMode::RandomBetweenCurves;
             pool.m_Size[i] = m_Size.Evaluate(0.f, r) * m_CollectionAgeScale.Evaluate(
-                pool.m_InitializationCollectionAge, random ? RandFloat(seed) : 0.f);
+                birth.At(i-startIndex).collectionAge, random ? RandFloat(seed) : 0.f);
         }
     }
 
@@ -134,7 +130,7 @@ namespace VansGraphics
     void VansInitColorModule::ExecuteInit(VansParticlePool& pool,
                                           uint32_t startIndex,
                                           uint32_t endIndex,
-                                          const glm::mat4&) const
+                                          const VansParticleBirthContext&) const
     {
         for (uint32_t i = startIndex; i < endIndex; ++i)
         {
@@ -156,7 +152,7 @@ namespace VansGraphics
     void VansInitRotationModule::ExecuteInit(VansParticlePool& pool,
                                               uint32_t startIndex,
                                               uint32_t endIndex,
-                                              const glm::mat4&) const
+                                              const VansParticleBirthContext&) const
     {
         for (uint32_t i = startIndex; i < endIndex; ++i)
         {
@@ -173,9 +169,8 @@ namespace VansGraphics
     void VansInitPositionModule::ExecuteInit(VansParticlePool& pool,
                                               uint32_t startIndex,
                                               uint32_t endIndex,
-                                              const glm::mat4& localToWorld) const
+                                              const VansParticleBirthContext& birth) const
     {
-        glm::vec3 origin = glm::vec3(localToWorld[3]);
 
         for (uint32_t i = startIndex; i < endIndex; ++i)
         {
@@ -224,19 +219,19 @@ namespace VansGraphics
             }
 
             // 将局部位置变换到世界空间
-            pool.m_Position[i] = glm::vec3(localToWorld * glm::vec4(localPos, 1.f));
+            pool.m_Position[i] = glm::vec3(birth.localToWorld * glm::vec4(localPos, 1.f));
         }
     }
 
     void VansInitPositionOffsetModule::ExecuteInit(VansParticlePool& pool,
-        uint32_t startIndex,uint32_t endIndex,const glm::mat4& localToWorld) const
+        uint32_t startIndex,uint32_t endIndex,const VansParticleBirthContext& birth) const
     {
         for (uint32_t i=startIndex;i<endIndex;++i) {
             auto& seed=pool.m_SeedRandom[i];
             glm::vec3 sample;
             for (int axis=0;axis<3;++axis) sample[axis]=RandFloat(seed);
             const auto offset=glm::mix(m_MinOffset,m_MaxOffset,sample);
-            pool.m_Position[i]+=m_LocalCoordinates ? glm::vec3(localToWorld*glm::vec4(offset,0)) : offset;
+            pool.m_Position[i]+=m_LocalCoordinates ? glm::vec3(birth.localToWorld*glm::vec4(offset,0)) : offset;
         }
     }
 

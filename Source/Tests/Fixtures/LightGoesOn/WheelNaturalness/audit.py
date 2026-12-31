@@ -10,7 +10,7 @@ def main():
  assert sha(P/'Scenes/LightGoesOn.json')==b['sceneSha256']==pub['sceneSha256'];assert set(now)==set(b['files']);changed=[k for k,v in b['files'].items()if now[k]!=v];assert set(changed)==set(pub['changedFiles'])and len(changed)==41
  assert all(now[k]==v for k,v in pub['runtimeFiles'].items());maps=[]
  for r in pub['wheelTraces']:
-  mp=P/r['material'];mat=read(mp);assert mat['materialType']=='decal';assert mat['parameters']['roughness']==1
+  mp=P/r['material'];mat=read(mp);assert mat['shader']['guid']=='740e0715-dc98-5662-be39-08e7d51a8c65';assert mat['parameters']['roughness']==1
   for key,suffix in [('basecolor','Color'),('coverage','Coverage'),('normal','Normal'),('roughness','Roughness')]:
    p=mp.with_name(mp.stem+'_'+suffix+'.png');meta=read(Path(str(p)+'.meta'));assert mat['textures'][key]['guid']==meta['guid'];settings=meta['settings'];assert settings['colorSpace']==('srgb'if key=='basecolor'else'linear');assert settings['normalMap']==(key=='normal');assert settings['textureStreaming']=='Resident'
    ar=np.asarray(Image.open(p));assert ar.shape[2]==4 and np.all(ar[:,:,3]==255)

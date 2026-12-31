@@ -164,7 +164,7 @@ bool RunTreeWindGpuContractTests(const std::string& sourcePath,const std::string
             std::vector<glm::vec4> output(leaves.size(),glm::vec4(0));
             const std::array<glm::uvec2,2> work{{{0,0},{1,1}}};
             const std::array<TreeLodStateGPU,2> lods{};
-            const std::array<glm::uvec4,2> owners{};
+            const std::array<TreeWindOwnerGPU,2> owners{};
             const std::array<const void*,9> bytes{instances.data(),data.bones.data(),states.data(),poses.data(),leaves.data(),output.data(),work.data(),lods.data(),owners.data()};
             const std::array<size_t,9> sizes{sizeof(instances),data.bones.size()*sizeof(data.bones[0]),states.size()*sizeof(State),
                 poses.size()*sizeof(Pose),leaves.size()*sizeof(Leaf),output.size()*sizeof(glm::vec4),sizeof(work),sizeof(lods),sizeof(owners)};
@@ -206,7 +206,63 @@ bool RunTreeWindGpuContractTests(const std::string& sourcePath,const std::string
                 Check(vkQueueSubmit(device->GetGraphicsQueue(),1,&submit,VK_NULL_HANDLE)==VK_SUCCESS&&vkQueueWaitIdle(device->GetGraphicsQueue())==VK_SUCCESS,"Wind submit failed");
             };
             Vans::VansWindSample wind;wind.direction={1,0,0};
-            VansTreeWindRuntime response;
+            // Two small trees ten metres apart, sampled at the same height.
+            auto separated=instances;
+            separated[1].modelMatrix[3]=glm::vec4(6.f,0.f,8.f,1.f);
+            Check(r.buffers[0].SetBufferData(separated.data(),0,int(sizes[0])),"Wind probe upload failed");
+            float gustError=0.f;
+            glm::vec2 lastFlow[2]{};
+            bool firstSample=true;
+            for (float intensity : {0.f, .25f, 1.f})
+            {
+                Vans::VansWindSample sample{{.6f,0.f,.8f},5.55f,0.,intensity,4.67f,
+                    {287712.,0.,383616.}};
+                glm::vec2 upstream{};
+                for(unsigned tick=0;tick<2;++tick)
+                {
+                    const auto field=VansVegetationWindRuntime{}.Update(sample,1.f/60);
+                    TreeWindPushConstants pc;
+                    pc.gust=field.gust;pc.directionSpeed=field.directionSpeed;pc.phase=field.phase;
+                    pc.phaseDelta=field.phaseDelta;pc.deltaTime=1.f/60;
+                    pc.boneCount=uint32_t(data.bones.size());pc.instanceCount=2;
+                    dispatch(0,&pc,sizeof(pc),tick==1);
+                    const auto* result=static_cast<const TreeWindOwnerGPU*>(r.buffers[8].GetMappedPtr());
+                    for(unsigned tree=0;tree<2;++tree)
+                    {
+                        const auto p=separated[tree].modelMatrix[3];
+                        const auto expected=sample.VelocityAt({p.x,p.y,p.z},sample.timeSeconds);
+                        const auto v=result[tree].velocity;
+                        const float difference=glm::length(glm::vec2(v)-glm::vec2(expected[0],expected[2]));
+                        Check(difference<.0001f,"Tree wind diverged from weather at the same root");
+                        Check(glm::vec2(v.z,v.w)==(firstSample?glm::vec2(v):lastFlow[tree]),
+                            "Leaf history did not follow its tree slot");
+                        gustError=std::max(gustError,difference);
+                        lastFlow[tree]=glm::vec2(v);
+                    }
+                    firstSample=false;
+                    if(!tick)upstream=lastFlow[0];
+                    else Check(glm::length(lastFlow[1]-upstream)<.0001f,"Gust failed to travel with the wind");
+                    sample.advectionMeters[0]+=6.;sample.advectionMeters[2]+=8.;
+                }
+            }
+            Check(r.buffers[0].SetBufferData(instances.data(),0,int(sizes[0])),"Wind probe restore failed");
+            const auto resetOwners=[&] {
+                Check(r.buffers[8].SetBufferData(owners.data(),0,int(sizes[8])),"Wind history reset failed");
+            };
+            resetOwners();
+            std::cout<<"TREE_WIND_GUST_PASS distance=10 history=1 maxVelocityError="<<gustError<<'\n';
+            Vans::VansWindSample edit{{1.f,0.f,0.f},5.55f,0.,.25f,4.67f};
+            VansVegetationWindRuntime editResponse;
+            const auto oldLength=editResponse.Update(edit,1.f/60).gust.inverseLength;
+            edit.turbulenceLengthMeters=20.f;
+            Check(editResponse.Update(edit,1.f/60).gust.inverseLength==oldLength,"Live wind edit popped");
+            for(unsigned tick=0; tick<20; ++tick)editResponse.Update(edit,1.f/60);
+            Check(editResponse.Update(edit,1.f/60).gust.inverseLength==.05f,"Wind scale edit never settled");
+            edit.turbulenceLengthMeters=.02f;
+            edit.speedMetersPerSecond=100.f;
+            const auto unresolved=edit.HorizontalHarmonics(1.f/60);
+            for(float gain:unresolved.gain)Check(gain==0.f,"Unresolvable turbulence was not filtered");
+            VansVegetationWindRuntime response;
             // 长时间运行后变速只改变相位导数，不允许用新频率乘历史时间。
             wind.speedMetersPerSecond=2.f;const auto oldPhase=response.Update(wind,1000.f).phase;
             wind.speedMetersPerSecond=32.f;const auto changed=response.Update(wind,1.f/60);
@@ -215,8 +271,8 @@ bool RunTreeWindGpuContractTests(const std::string& sourcePath,const std::string
             Check(paused.phase==changed.phase&&paused.phaseDelta==glm::vec4(0),"Paused tree clock advanced");
             for(unsigned c=0;c<4;++c)Check(changed.phase[c]>=oldPhase[c],"Tree phase moved backwards");
             for(float speed:{0.f,2.5f,8.f,16.f,32.f,100.f}) {
-                VansTreeWindRuntime a,b;wind.speedMetersPerSecond=speed;
-                VansTreeWindFrame af,bf;
+                VansVegetationWindRuntime a,b;wind.speedMetersPerSecond=speed;
+                VansVegetationWindFrame af,bf;
                 for(unsigned i=0;i<120;++i)af=a.Update(wind,1.f/60);
                 for(unsigned i=0;i<60;++i)bf=b.Update(wind,1.f/30);
                 Check(glm::length(af.phase-bf.phase)<1.e-5f,"Constant-wind phase depends on frame rate");
@@ -227,10 +283,12 @@ bool RunTreeWindGpuContractTests(const std::string& sourcePath,const std::string
             for(unsigned frame=0;frame<900;++frame) {
                 wind.speedMetersPerSecond=frame<360?8.f:0.f;
                 const auto field=response.Update(wind,1.f/60);
-                TreeWindPushConstants pc;pc.directionSpeed=field.directionSpeed;pc.phase=field.phase;pc.phaseDelta=field.phaseDelta;
+                TreeWindPushConstants pc;pc.gust=field.gust;pc.directionSpeed=field.directionSpeed;pc.phase=field.phase;pc.phaseDelta=field.phaseDelta;
                 pc.deltaTime=1.f/60;pc.boneCount=uint32_t(data.bones.size());pc.instanceCount=2;
                 std::vector<State> beforeStates;std::vector<Pose> beforePoses;
+                std::array<TreeWindOwnerGPU,2> beforeOwners{};
                 if(frame==300) {
+                    std::memcpy(beforeOwners.data(),r.buffers[8].GetMappedPtr(),sizeof(beforeOwners));
                     const auto* s=static_cast<const State*>(r.buffers[2].GetMappedPtr());beforeStates.assign(s,s+states.size());
                     const auto* p=static_cast<const Pose*>(r.buffers[3].GetMappedPtr());beforePoses.assign(p,p+poses.size());
                 }
@@ -239,6 +297,8 @@ bool RunTreeWindGpuContractTests(const std::string& sourcePath,const std::string
                     const auto* gpuStates=static_cast<const State*>(r.buffers[2].GetMappedPtr());const std::vector<State> cooperativeStates(gpuStates,gpuStates+states.size());
                     const auto* gpuPoses=static_cast<const Pose*>(r.buffers[3].GetMappedPtr());const std::vector<Pose> cooperativePoses(gpuPoses,gpuPoses+poses.size());
                     Check(r.buffers[2].SetBufferData(beforeStates.data(),0,int(sizes[2]))&&r.buffers[3].SetBufferData(beforePoses.data(),0,int(sizes[3])),"Execution equivalence reset failed");
+                    Check(r.buffers[8].SetBufferData(beforeOwners.data(),0,int(sizes[8])),"Owner replay reset failed");
+                    --dispatchSerial; // Replay the same logical frame on the serial path.
                     dispatch(0,&pc,sizeof(pc),true);
                     gpuStates=static_cast<const State*>(r.buffers[2].GetMappedPtr());gpuPoses=static_cast<const Pose*>(r.buffers[3].GetMappedPtr());
                     for(size_t i=0;i<states.size();++i) {
@@ -289,12 +349,12 @@ bool RunTreeWindGpuContractTests(const std::string& sourcePath,const std::string
             float slowFrameError=0;
             for(unsigned fps:{60u,5u})
             {
-                response={};wind.speedMetersPerSecond=16.f;
+                response={};resetOwners();wind.speedMetersPerSecond=16.f;
                 Check(r.buffers[2].SetBufferData(states.data(),0,int(sizes[2]))&&r.buffers[3].SetBufferData(poses.data(),0,int(sizes[3])),"Slow-frame reset failed");
                 for(unsigned frame=0;frame<12*fps;++frame)
                 {
                     const float dt=1.f/fps;const auto field=response.Update(wind,dt);
-                    TreeWindPushConstants pc;pc.directionSpeed=field.directionSpeed;pc.phase=field.phase;pc.phaseDelta=field.phaseDelta;
+                    TreeWindPushConstants pc;pc.gust=field.gust;pc.directionSpeed=field.directionSpeed;pc.phase=field.phase;pc.phaseDelta=field.phaseDelta;
                     pc.deltaTime=dt;pc.boneCount=uint32_t(data.bones.size());pc.instanceCount=2;
                     dispatch(0,&pc,sizeof(pc));
                     if(fps==60&&(frame+1)%12!=0)continue;
@@ -315,7 +375,7 @@ bool RunTreeWindGpuContractTests(const std::string& sourcePath,const std::string
                 Check(!std::filesystem::exists(artifacts),"Use a fresh wind response artifact directory");
                 std::filesystem::create_directories(artifacts);
                 std::ofstream tracks(artifacts/"tracks.csv"),metrics(artifacts/"metrics.csv");
-                tracks<<std::setprecision(9)<<"speed,frame,time,phase_shared,phase_branch,phase_rock,phase_ripple,trunk_x,trunk_y,trunk_z,branch_x,branch_y,branch_z,leaf_x,leaf_y,leaf_z\n";
+                tracks<<std::setprecision(9)<<"speed,frame,time,phase_trunk,phase_branch,phase_rock,phase_ripple,trunk_x,trunk_y,trunk_z,branch_x,branch_y,branch_z,leaf_x,leaf_y,leaf_z\n";
                 metrics<<std::setprecision(9)<<"speed,trunk_rms_rad,branch_rms_rad,leaf_rms_m,maximum_joint_error_m,maximum_radius_error_m\n";
                 std::array<size_t,2> representative{};std::array<float,2> largest{};
                 for(size_t i=0;i<data.bones.size();++i) {
@@ -326,14 +386,14 @@ bool RunTreeWindGpuContractTests(const std::string& sourcePath,const std::string
                 double previousTrunk=0,previousBranch=0,previousLeaf=0;
                 for(float speed:{0.f,2.5f,4.f,8.f,16.f,32.f})
                 {
-                    response={};wind.speedMetersPerSecond=speed;
+                    response={};resetOwners();wind.speedMetersPerSecond=speed;
                     Check(r.buffers[2].SetBufferData(states.data(),0,int(sizes[2]))&&r.buffers[3].SetBufferData(poses.data(),0,int(sizes[3])),"Wind sweep reset failed");
                     std::vector<glm::dvec3> sum(data.bones.size()+tipCount),square(sum);
                     unsigned samples=0;float joint=0,radius=0;
                     for(unsigned frame=0;frame<2700;++frame)
                     {
                         const auto field=response.Update(wind,1.f/60);
-                        TreeWindPushConstants pc;pc.directionSpeed=field.directionSpeed;pc.phase=field.phase;pc.phaseDelta=field.phaseDelta;
+                        TreeWindPushConstants pc;pc.gust=field.gust;pc.directionSpeed=field.directionSpeed;pc.phase=field.phase;pc.phaseDelta=field.phaseDelta;
                         pc.deltaTime=1.f/60;pc.boneCount=uint32_t(data.bones.size());pc.instanceCount=2;
                         dispatch(0,&pc,sizeof(pc));
                         LeafPC lp;lp.wind=field.directionSpeed;lp.clock=field.phase;lp.count=uint32_t(leaves.size());dispatch(1,&lp,sizeof(lp));
@@ -392,7 +452,7 @@ bool RunTreeWindGpuContractTests(const std::string& sourcePath,const std::string
                 std::vector<glm::uvec2> manyWork(count);
                 for(uint32_t i=0;i<count;++i)manyWork[i]={i,i};
                 std::vector<TreeLodStateGPU> manyLods(count);
-                std::vector<glm::uvec4> manyOwners(count,glm::uvec4(0));
+                std::vector<TreeWindOwnerGPU> manyOwners(count);
                 const std::array<unsigned,6> indices{0,2,3,6,7,8};
                 const std::array<const void*,6> input{many.data(),manyStates.data(),manyPoses.data(),manyWork.data(),manyLods.data(),manyOwners.data()};
                 const std::array<size_t,6> bytes{many.size()*sizeof(many[0]),manyStates.size()*sizeof(manyStates[0]),manyPoses.size()*sizeof(manyPoses[0]),manyWork.size()*sizeof(manyWork[0]),manyLods.size()*sizeof(manyLods[0]),manyOwners.size()*sizeof(manyOwners[0])};
@@ -416,6 +476,7 @@ bool RunTreeWindGpuContractTests(const std::string& sourcePath,const std::string
                 std::ofstream benchmark(artifacts/"benchmark.csv");benchmark<<std::setprecision(9)<<"sample,instances,bones_per_instance,delta_seconds,repeats,gpu_microseconds_per_dispatch,cooperative\n";
                 std::ofstream(artifacts/"benchmark_device.txt")<<properties.deviceName<<"\ndriver="<<properties.driverVersion<<"\ntimestampPeriodNs="<<properties.limits.timestampPeriod<<"\ntimestampValidBits="<<validBits<<'\n';
                 response={};wind.speedMetersPerSecond=16;
+                wind.turbulenceIntensity=.25f;wind.turbulenceLengthMeters=4.67f;
                 auto* shader=shaders.FindComputeShader("TreeWindContract");
                 for(unsigned activeCount:{1u,16u,64u,256u,1024u,4096u})
                 {
@@ -429,8 +490,9 @@ bool RunTreeWindGpuContractTests(const std::string& sourcePath,const std::string
                         VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};barrier.srcAccessMask=VK_ACCESS_SHADER_WRITE_BIT|VK_ACCESS_HOST_WRITE_BIT;
                         barrier.dstAccessMask=VK_ACCESS_SHADER_READ_BIT|VK_ACCESS_SHADER_WRITE_BIT;
                         command.PipelineBarrier(VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT|VK_PIPELINE_STAGE_HOST_BIT,VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,{barrier});
+                        wind.advectionMeters[0]+=wind.speedMetersPerSecond/60.;
                         const auto field=response.Update(wind,1.f/60);TreeWindPushConstants pc;
-                        pc.directionSpeed=field.directionSpeed;pc.phase=field.phase;pc.phaseDelta=field.phaseDelta;
+                        pc.gust=field.gust;pc.directionSpeed=field.directionSpeed;pc.phase=field.phase;pc.phaseDelta=field.phaseDelta;
                         pc.deltaTime=1.f/60;pc.boneCount=uint32_t(data.bones.size());pc.instanceCount=activeCount;
                         pc.cooperative=mode;
                         pc.frameSerial=++dispatchSerial;

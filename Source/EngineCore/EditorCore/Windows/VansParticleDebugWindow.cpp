@@ -64,6 +64,7 @@ void VansParticleDebugWindow::ShowWindow(IEngineEditorAPI& api)
 {
     if (!VansEditorWindow::IsWindowOpen(VansEditorWindowId::ParticleDebug))
     {
+        if (m_Lighting) {api.SetParticleLightingView(0);m_Lighting=0;}
         m_Snapshot = {}; m_SelectedEmitter.clear(); m_Frozen = false; m_Frame = -1;
         return;
     }
@@ -71,6 +72,31 @@ void VansParticleDebugWindow::ShowWindow(IEngineEditorAPI& api)
     if (!ImGui::Begin("Particle Debug", VansEditorWindow::WindowOpenState(VansEditorWindowId::ParticleDebug)))
     { ImGui::End(); return; }
     Refresh(api);
+    if (m_Snapshot.available)
+    {
+        const auto& stats=m_Snapshot;
+        ImGui::Text(u8"绘制 %u  丢弃 %u   CPU 准备 %.1f us",stats.drawCount,stats.droppedDraws,stats.prepareUs);
+        ImGui::Text(u8"上传 %.1f KiB   缓冲 %.2f MiB",stats.uploadBytes/1024.,stats.allocatedBytes/1048576.);
+        ImGui::Text(u8"GPU %u 点 / %u 批   CPU 展开 %u",stats.gpuPoints,stats.gpuBatches,stats.cpuExpandedPoints);
+        if (stats.unsupportedOutputs) ImGui::TextWrapped(u8"当前通道不支持的输出 %u（PT 无光栅背景扭曲）",stats.unsupportedOutputs);
+        if (stats.gpuPoints) ImGui::Text(u8"池占用 %u   逐点程序 %u   排序 %u   间接绘制 %u",
+            stats.poolSlots,stats.programPoints,stats.sortedPoints,stats.indirectDraws);
+        if (stats.gpuBatchUs>=0) ImGui::Text(u8"GPU 批更新 %.2f us",stats.gpuBatchUs);
+        else if (stats.gpuBatches) ImGui::TextDisabled(u8"启用性能采集后可查看 GPU 批更新时间");
+        ImGui::SeparatorText(u8"六向光照 · 场景诊断");
+        ImGui::TextDisabled("%s",stats.usesProbeLighting ? u8"Clipmap 世界探针已绑定" : u8"当前未绑定世界探针");
+        const char* views[]={u8"正常",u8"右 +X",u8"上 +Y",u8"后 +Z",u8"左 −X",u8"下 −Y",u8"前 −Z",
+            u8"仅直接光",u8"仅探针间接光",u8"仅自发光",u8"探针发布支持度",u8"探针可见性",
+            u8"取样位置",u8"透明重叠",u8"旋转测试灯"};
+        ImGui::SetNextItemWidth(-1);
+        bool change=ImGui::Combo("##lighting",&m_Lighting,views,IM_ARRAYSIZE(views));
+        if (m_Lighting==14) change|=ImGui::SliderInt(u8"角度",&m_Angle,0,360);
+        if (m_Lighting==12) ImGui::TextWrapped(u8"青色为顶点取样，橙色为逐片元取样。");
+        if (m_Lighting==13) ImGui::TextWrapped(u8"每层固定 18%% 白色，越亮表示重叠越多。背景会影响读数。");
+        if (m_Lighting && ImGui::Button(u8"恢复正常渲染")) {m_Lighting=0;change=true;}
+        if (change) api.SetParticleLightingView(m_Lighting==14 ? 1000u+m_Angle : uint32_t(m_Lighting));
+    }
+    ImGui::SeparatorText(u8"轨迹");
     ImGui::Checkbox(u8"场景叠加（透视遮挡）", &m_Overlay);
     VansEditorWidgets::SameLineIfFits(ImGui::GetFrameHeight() + ImGui::CalcTextSize(u8"节点序号").x);
     ImGui::Checkbox(u8"节点序号", &m_Indices);

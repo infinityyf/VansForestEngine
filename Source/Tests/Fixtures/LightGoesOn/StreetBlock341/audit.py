@@ -34,8 +34,8 @@ for e in s['entities']:
   if typ=='Physics' and d.get('mesh'):ref(d['mesh'],e['name'])
 for p in (M/'Assets/Backdrop').rglob('*.mat'):
  d=read(p)
- for k in ['textures','shaderPasses']:
-  for a in d.get(k,{}).values():
+ for field in d.get('textures',{}).values():
+  for a in (field if isinstance(field,list)else [field]):
    if isinstance(a,dict) and a.get('guid'):ref(a['guid'],str(p.relative_to(M)))
 assert not issues,issues
 for key in ['globalIllumination','postProcess','weather','terrain']:assert s['settings'][key]==before['settings'][key],key

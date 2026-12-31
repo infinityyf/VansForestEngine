@@ -88,7 +88,7 @@ void VansWeatherWindow::ShowWindow(Vans::EditorAPI::IEngineEditorAPI& editorAPI)
             m_Status = "Unable to update Scene wind document"; m_StatusIsError = true;
         }
         ImGui::PushTextWrapPos(0.0f);
-        ImGui::TextDisabled("Direction follows airflow. Turbulence affects hair.");
+        ImGui::TextDisabled("Direction follows airflow. Turbulence affects vegetation, hair and cloth.");
         ImGui::PopTextWrapPos();
     }
 	DrawRuntimeState(settings);

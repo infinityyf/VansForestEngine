@@ -5,7 +5,7 @@
 
 bool VansGraphics::VansMeshLodSkin::IsValid(size_t vertexCount) const
 {
-	static_assert(sizeof(VertexBoneData)==32 && std::is_trivially_copyable_v<VertexBoneData>);
+	static_assert(std::is_trivially_copyable_v<VansSkinInfluenceRow>);
 	if (!paletteSignature || !boneCount || boneCount>MAX_BONES || vertexCount==0 || vertices.size()!=vertexCount)
 		return false;
 	for (const auto& vertex:vertices)

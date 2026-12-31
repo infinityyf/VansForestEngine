@@ -8,12 +8,13 @@
 #include <chrono>
 #include <optional>
 
+namespace Vans { struct VansSerializedValue; }
 namespace VansGraphics
 {
 enum class VansParticleControl
 {
     Play, Pause, Stop, StopEmitting, DetachAndDrain, Restart, Seek, Seed, SimulationRate, Burst, EmitterEnabled, EffectiveEnabled, DeferFirstUpdate, RefreshEmission,
-    SetOwnerWorldTransform, SetEmitterPositionLocal, EmitInitialFrame, SetEmissionPoints
+    SetOwnerWorldTransform, SetEmitterPositionLocal, EmitInitialFrame, SetEmissionPoints, SendEvent
 };
 struct VansParticleCommand
 {
@@ -26,6 +27,7 @@ struct VansParticleCommand
     bool hasOwnerWorld = false;
     bool hasEmitterPositionLocal = false;
     std::optional<std::vector<VansParticleEmissionPoint>> emissionPoints;
+    std::shared_ptr<const VansParticleGraphInstance> graphInstance;
 };
 // 场景拥有实例与后台线程；调用者持有句柄，控制请求在模拟前消费。
 class VansParticleManager
@@ -38,10 +40,13 @@ public:
     Vans::VansGenerationHandle Create(std::shared_ptr<const VansParticleAsset> asset);
     bool Destroy(Vans::VansGenerationHandle handle);
     const VansParticleRuntime* Resolve(Vans::VansGenerationHandle handle) const;
+    bool SendEvent(Vans::VansGenerationHandle handle, const std::string& name);
     bool SetOwnerWorldTransform(Vans::VansGenerationHandle handle, const glm::mat4& ownerWorld);
     bool SetEmitterPositionLocal(Vans::VansGenerationHandle handle, const glm::vec3& position);
     bool SetEmissionPoints(Vans::VansGenerationHandle handle, std::vector<VansParticleEmissionPoint> points);
     bool Queue(Vans::VansGenerationHandle handle, VansParticleControl control, float value = 0.0f, uint32_t index = 0);
+    bool RestartWithParameters(Vans::VansGenerationHandle handle,
+        const Vans::VansSerializedValue& inputs, std::string& error);
     bool QueueBatch(const std::vector<VansParticleCommand>& commands);
     bool SetSimulationFrozen(bool frozen);
     bool TickMainThread(float deltaTime);

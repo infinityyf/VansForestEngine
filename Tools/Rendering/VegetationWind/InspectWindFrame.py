@@ -121,7 +121,7 @@ try:
                     if value['module_sha256'] == compute_hash}
     assert compute_keys, 'No production tree wind dispatch'
     report['dispatches'] = []
-    pose_resources = set()
+    simulated = {}
     for action in actions:
         if keys['compute'].get(action.eventId) not in compute_keys:
             continue
@@ -131,20 +131,33 @@ try:
         module = bytes(reflection.rawBytes)
         assert digest(module) == compute_hash, 'Stale tree wind compute module'
         ds = bindings(pipe, rd.ShaderStage.Compute)
-        pc = struct.unpack_from('<4f2f2I', bytes(controller.GetVulkanPipelineState().pushconsts))
-        assert error(pc[:4], expected_wind) < 1.e-5, 'Compute wind differs from authored weather'
-        time, dt, count, instances = pc[4:]
-        assert time > 0 and 0 < dt <= 1 and count > 1 and instances > 0
+        pc = bytes(controller.GetVulkanPipelineState().pushconsts)
+        assert error(struct.unpack_from('<4f', pc), expected_wind) < 1.e-5, 'Compute wind differs from authored weather'
+        phase = struct.unpack_from('<4f', pc, 16)
+        dt, count, instances, cooperative, warmup, serial = struct.unpack_from('<f3IfI', pc, 48)
+        assert 0 < dt <= 1 and count > 1 and instances > 0 and warmup > 0
+        inverse_length = struct.unpack_from('<f', pc, 120)[0]
+        expected_scale = 1 / wind['turbulenceLengthMeters'] if wind['turbulenceIntensity'] else 0.
+        assert math.isclose(inverse_length, expected_scale, rel_tol=1.e-5)
         bones = read_buffer(ds['bones'], 0, count * 176)
-        sampled_instances = min(instances, 2)
-        states = read_buffer(ds['states'], 0, count * sampled_instances * 96)
-        poses = read_buffer(ds['poses'], 0, count * sampled_instances * 128)
+        # Reservations include hysteresis neighbours. Only slots actually updated this frame count.
+        work = read_buffer(ds['work'], 0, instances * 8)
+        simulated[ds['poses'].resource] = (ds['owners'].resource, phase)
+        samples = []
         joint_error = skin_error = root_error = motion = history_delta = 0.0
-        for instance in range(sampled_instances):
+        for tree, slot in struct.iter_unpack('<II', work):
+            owner, frame, age, previous_age, *velocity = struct.unpack(
+                '<II6f', read_buffer(ds['owners'], slot * 32, 32))
+            if frame != serial or owner != tree + 1:
+                continue
+            assert all(math.isfinite(x) for x in velocity) and 0 <= previous_age <= age <= warmup
+            samples.append(dict(slot=slot, tree=tree, velocityXZ=velocity[:2], previousXZ=velocity[2:]))
+            states = read_buffer(ds['states'], slot * count * 96, count * 96)
+            poses = read_buffer(ds['poses'], slot * count * 128, count * 128)
             for b in range(count):
                 bone_offset = b * 176
-                state_offset = (instance * count + b) * 96
-                pose_offset = (instance * count + b) * 128
+                state_offset = b * 96
+                pose_offset = b * 128
                 parent = struct.unpack_from('<i', bones, bone_offset + 160)[0]
                 angle = struct.unpack_from('<3f', states, state_offset)
                 assert all(math.isfinite(v) for v in angle)
@@ -159,18 +172,20 @@ try:
                     root_error = max(root_error, error(current, identity))
                 else:
                     assert parent < b, 'Non-topological wind hierarchy'
-                    parent_model = matrix(states, (instance * count + parent) * 96 + 32)
+                    parent_model = matrix(states, parent * 96 + 32)
                     rest = matrix(bones, bone_offset)
                     expected = transform(parent_model, rest[12:16])
                     joint_error = max(joint_error, error(model[12:16], expected))
+            if len(samples) == 2:
+                break
         assert joint_error < 1.e-4 and skin_error < 1.e-4 and root_error < 1.e-4
-        assert motion > 1.e-6 and history_delta > 1.e-8, 'Wind poses or history are static'
-        pose_resources.add(ds['poses'].resource)
         report['dispatches'].append(dict(event=action.eventId, bones=count, instances=instances,
-            sampledInstances=sampled_instances, time=time, deltaTime=dt,
+            sampledInstances=len(samples), samples=samples, phase=phase, deltaTime=dt, cooperative=bool(cooperative),
             poseResource=str(ds['poses'].resource), moduleSha256=digest(module),
             jointError=joint_error, skinError=skin_error, rootError=root_error,
             sampledAngle=motion, sampledHistoryDelta=history_delta))
+    assert any(d['sampledAngle'] > 1.e-6 and d['sampledHistoryDelta'] > 1.e-8
+               for d in report['dispatches']), 'No active moving wind slot with history'
     graphics = {}
     graphics_hashes = {digest(artifact(program, 'vert')): kind
         for program, kind in [('TreeShadowGPU', 'shadow'), ('TreeGBuffer', 'main')]}
@@ -194,8 +209,11 @@ try:
         if not bone_count:
             continue
         ds = bindings(pipe, rd.ShaderStage.Vertex)
-        assert ds['treewindposes'].resource in pose_resources, 'Draw does not consume a simulated pose buffer'
-        assert error(struct.unpack_from('<4f', pc, 32), expected_wind) < 1.e-5
+        pose = ds['treewindposes'].resource
+        assert pose in simulated, 'Draw does not consume a simulated pose buffer'
+        owner, phase = simulated[pose]
+        assert ds['treewindowners'].resource == owner, 'Draw uses stale wind history'
+        assert error(struct.unpack_from('<4f', pc, 48 if kind == 'shadow' else 32), phase) < 1.e-5
         reflection = pipe.GetShaderReflection(rd.ShaderStage.Vertex)
         assert graphics_hashes.get(digest(bytes(reflection.rawBytes))) == kind, 'Stale tree draw module'
         if action.numIndices > 0 and action.numInstances > 0:

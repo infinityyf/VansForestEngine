@@ -163,6 +163,7 @@ std::vector<VkDescriptorSetLayoutBinding> VansDescriptorSetLayoutFactory::Global
 		// binding 15: custom material payload SSBO
 		{GLOBAL_BINDING_CUSTOM_MATERIAL_SSBO, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
 		 MATERIAL_STAGES, nullptr},
+		{GLOBAL_BINDING_SURFACE_FIELDS, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
 		// binding 16: cloth extension payload SSBO (same materialIndex as binding 2)
 		{GLOBAL_BINDING_CLOTH_MATERIAL_SSBO, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
 		 MATERIAL_STAGES, nullptr},
@@ -235,6 +236,17 @@ std::vector<VkDescriptorSetLayoutBinding> VansDescriptorSetLayoutFactory::Global
             VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
         {GLOBAL_BINDING_PUNCTUAL_SHADOW_RAW, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
             VANS_PUNCTUAL_SHADOW_ATLAS_COUNT, VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {GLOBAL_BINDING_SMOKE_VIEWS, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
+            VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {GLOBAL_BINDING_SMOKE_MOMENTS, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
+            VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {VOLUME_PARAMS_BINDING, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
+            VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {VOLUME_POOLS_BINDING, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, VOLUME_MAX_POOLS,
+            VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {VOLUME_LIGHTING_BINDING, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
+            VK_SHADER_STAGE_FRAGMENT_BIT | VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
+        {VOLUME_WRITE_BINDING, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
 		// binding 50: Bindless PBR textures (fixed max count, no variable descriptor)
 		{GLOBAL_BINDING_BINDLESS_TEXTURES, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
 		 maxBindlessTextures, BINDLESS_TEX_STAGES, nullptr},
@@ -254,7 +266,10 @@ void VansDescriptorSetLayoutFactory::CreateAndAllocate_Global(
     for(std::size_t i=0;i<bindings.size();++i)
         if ((bindings[i].binding >= GLOBAL_BINDING_TRANSPARENCY_PARAMETERS &&
             bindings[i].binding <= GLOBAL_BINDING_TRANSPARENCY_METADATA) ||
-            bindings[i].binding == GLOBAL_BINDING_TRANSPARENCY_MEASUREMENT)
+            bindings[i].binding == GLOBAL_BINDING_TRANSPARENCY_MEASUREMENT ||
+            bindings[i].binding == VOLUME_POOLS_BINDING ||
+            bindings[i].binding == VOLUME_LIGHTING_BINDING ||
+            bindings[i].binding == VOLUME_WRITE_BINDING)
             bindingFlags[i]|=VK_DESCRIPTOR_BINDING_PARTIALLY_BOUND_BIT;
 	bindingFlags.back() =
 		VK_DESCRIPTOR_BINDING_UPDATE_AFTER_BIND_BIT |
@@ -918,30 +933,6 @@ void VansDescriptorSetLayoutFactory::CreateAndAllocate_HairTexture(
 }
 
 // ============================================================
-// Set 4: Per-Node Subsurface Texture Layout (3 bindings: albedo + normal + thickness)
-// Each subsurface render node owns its own descriptor set with dedicated textures.
-// ============================================================
-void VansDescriptorSetLayoutFactory::CreateAndAllocate_SubsurfaceTexture(
-	VkDescriptorSetLayout& outLayout, std::vector<VkDescriptorSet>& outSets, uint32_t setCount)
-{
-	std::vector<VkDescriptorSetLayoutBinding> bindings = {
-		// binding 0: Subsurface albedo texture
-		{SUBSURFACE_TEXTURE_BINDING_ALBEDO, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
-		 VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-		// binding 1: Subsurface normal texture
-		{SUBSURFACE_TEXTURE_BINDING_NORMAL, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
-		 VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-		// binding 2: Subsurface thickness texture
-		{SUBSURFACE_TEXTURE_BINDING_THICKNESS, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
-		 VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-		// binding 3: Subsurface roughness texture
-		{SUBSURFACE_TEXTURE_BINDING_ROUGHNESS, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
-		 VK_SHADER_STAGE_FRAGMENT_BIT, nullptr},
-	};
-	CreateLayoutAndAllocateSets(bindings, outLayout, outSets, setCount);
-}
-
-// ============================================================
 // Set 4: Per-Node Grass Texture Layout (5 bindings: albedo + normal + roughness + translucency + ao)
 // ============================================================
 void VansDescriptorSetLayoutFactory::CreateAndAllocate_GrassTexture(
@@ -975,13 +966,6 @@ void VansDescriptorSetLayoutFactory::CreateAndAllocate_VegetationBoneSim(
 		 VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
 		{VEG_SIM_BINDING_BONE_MATRICES, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
 		 VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-		{VEG_SIM_BINDING_TERRAIN_HEIGHTMAP, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
-		 VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-		{VEG_SIM_BINDING_LOD_FACTORS, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
-		 VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
-		// P6a: 共享散布偏移改为 UBO
-		{VEG_SIM_BINDING_SCATTER_OFFSETS, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1,
-		 VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
 		{VEG_SIM_BINDING_VISIBILITY_FLAGS, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
 		 VK_SHADER_STAGE_COMPUTE_BIT, nullptr},
 		{VEG_SIM_BINDING_WORKGROUPS, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
@@ -1006,12 +990,7 @@ void VansDescriptorSetLayoutFactory::CreateAndAllocate_VegetationDraw(
 		// P6a: 共享散布偏移改为 UBO
 		{VEG_DRAW_BINDING_SCATTER_OFFSETS, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER, 1,
 		 VK_SHADER_STAGE_VERTEX_BIT, nullptr},
-		{VEG_DRAW_BINDING_LOD_FACTORS, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
-		 VK_SHADER_STAGE_VERTEX_BIT, nullptr},
 		{VEG_DRAW_BINDING_INSTANCE_DATA, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1,
-		 VK_SHADER_STAGE_VERTEX_BIT, nullptr},
-		// P6a: terrain heightmap for VS sub-blade Y sampling
-		{VEG_DRAW_BINDING_TERRAIN_HEIGHTMAP, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1,
 		 VK_SHADER_STAGE_VERTEX_BIT, nullptr},
 	};
 	CreateLayoutAndAllocateSets(bindings, outLayout, outSets, setCount);

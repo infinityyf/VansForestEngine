@@ -27,7 +27,7 @@ constexpr VkBufferUsageFlags Storage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
 constexpr VkMemoryPropertyFlags UploadMemory =
     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
 
-static_assert(sizeof(VertexBoneData) == 32 && offsetof(VertexBoneData, weights) == 16);
+static_assert(offsetof(VansSkinInfluenceRow, values) == 16);
 static_assert(sizeof(VkDrawIndexedIndirectCommand) == 20);
 
 struct PrepareParams
@@ -211,7 +211,9 @@ bool VansVKCrowdDraw::Initialize(VansVKDevice& device, std::string representatio
         section.lod = level;
         section.materialSlot = source.materialSlot;
         const auto& skin = *source.skin;
-        const VkDeviceSize bytes = VkDeviceSize(skin.size()) * sizeof(VertexBoneData);
+        std::vector<VansSkinInfluenceRow> rows;
+        if (!VansSkinInfluenceRow::Pack(skin, rows)) return fail("Crowd section has invalid skin weights");
+        const VkDeviceSize bytes = VkDeviceSize(rows.size()) * sizeof(VansSkinInfluenceRow);
         if (!section.mesh || !section.mesh->GetIndexCount() || !bytes ||
             skin.size() != section.mesh->GetMeshVertexCount() || bytes > limits.maxStorageBufferRange)
             return fail("Crowd section geometry and skin weight counts disagree");
@@ -220,7 +222,7 @@ bool VansVKCrowdDraw::Initialize(VansVKDevice& device, std::string representatio
                 if (joint >= static_cast<int>(boneCount))
                     return fail("Crowd section references a bone outside its palette");
         if (!create(section.skin, bytes, Storage, UploadMemory) ||
-            !section.skin.SetBufferData(skin.data(), 0, bytes) || !allocate(m_SkinLayout, section.sets))
+            !section.skin.SetBufferData(rows.data(), 0, bytes) || !allocate(m_SkinLayout, section.sets))
             return fail("Failed to upload the crowd section skin weights");
         WriteStorage(m_Device, section.sets.front(), 0, section.skin);
         return true;

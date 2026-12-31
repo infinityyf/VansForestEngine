@@ -1,3 +1,5 @@
+#include "../EngineCore/RenderCore/VansShaderManager.h"
+#include "MaterialTestSurface.h"
 #include "FrameSubmitContractTests.h"
 #include "../EngineCore/RenderCore/VulkanCore/VansRenderPass.h"
 #include "../EngineCore/RenderCore/VulkanCore/VansVKCommandBuffer.h"
@@ -416,24 +418,14 @@ bool TestPublishedShadowFrameBoundary()
     static_assert(std::is_trivially_copyable_v<VansRenderShadowDrawInput>,
         "Frozen Shadow inputs must borrow owner bindings without reference-counted copies");
     VansGraphicsShader builtin,custom,pushShader;
-    builtin.SetName("Shadow");custom.SetName("ShadowBoundaryCustom");
+    builtin.SetName(ForestTests::RegisterLitProgram(VansPass::SHADOW));
+    custom.SetName("ShadowBoundaryCustom");
     pushShader.SetName("ShadowBoundaryPushConstants");pushShader.SetPushConstant(4);
     VansMesh mesh;
     VansMaterial material,other;
-    const std::pair<VansMaterialType,bool> globalIndexRules[]{
-        {VAN_PBR,true},{VAN_HAIR,true},{VAN_CUSTOM_SHADER,true},{VAN_COAT,true},
-        {VAN_SKIN,true},{VAN_CLOTH,true},{VAN_SUBSURFACE,true},{VAN_EMISSIVE,true},
-        {VAN_PBR_EMISSIVE,true},{VAN_DECAL,true},{VAN_PBR_TRANSMISSION,true},
-        {VAN_GRASS,false},{VAN_POST_PROCESS,false},{VAN_DEFERRED,false},
-        {VAN_TRANSPARENT,false},{VAN_WATER,false}
-    };
-    for(const auto& rule:globalIndexRules)
-    {
-        material.m_MaterialType=rule.first;
-        if(!check(material.RequiresGlobalMaterialIndex()==rule.second,
-            "Material owner changed the global material-index type contract"))return false;
-    }
-    material.m_MaterialType=VAN_PBR;
+    if(!check(!material.RequiresGlobalMaterialIndex(), "Empty material unexpectedly requires an index")) return false;
+    ForestTests::InitSurface(material, "Lit");
+    if(!check(material.RequiresGlobalMaterialIndex(), "Lit requires a shared material row")) return false;
     material.SetPassShader(VansPass::SHADOW,&builtin);
     const auto originalBinding=material.GetShadowPassBinding();
     if(!check(originalBinding && originalBinding->shader==&builtin && originalBinding->builtinStaticShadow &&
@@ -631,7 +623,7 @@ bool TestPublishedShadowFrameBoundary()
             "Rejected caster identities partially committed publication"))return false;
     }
     auto plainShadow=makeScene();
-    material.m_MaterialType=VAN_GRASS;
+    material.m_Lit.reset();
     for(std::size_t index=0;index<plainShadow->shadowDraws.size();++index)
     {
         auto draw=plainShadow->shadowDraws[index];
@@ -643,9 +635,9 @@ bool TestPublishedShadowFrameBoundary()
     if(!check(SetFixtureScene(*plainAdmission,std::move(*plainShadow)) &&
         bool(FinalizeFixtureFrame(*plainAdmission)),
         "A plain Shadow pass with no global material-index requirement rejected slot -1"))return false;
-    material.m_MaterialType=VAN_PBR;
+    ForestTests::InitSurface(material, "Lit");
     auto punctualOnly=makeScene();
-    material.m_MaterialType=VAN_POST_PROCESS;
+    material.m_Lit.reset();
     for(std::size_t index=0;index<punctualOnly->shadowDraws.size();++index)
     {
         auto draw=punctualOnly->shadowDraws[index];
@@ -670,7 +662,7 @@ bool TestPublishedShadowFrameBoundary()
         {"cached missing bounds",[](auto& s){s.shadowCasters.Edit(0,[](auto& row){row.hasBounds=false;});}},
         {"cached source capacity",[](auto& s){s.shadowOpaqueNodeCount=1;s.shadowHairNodeCount=0;}}
     };
-    material.m_MaterialType=VAN_PBR;
+    ForestTests::InitSurface(material, "Lit");
     for(const auto& change:dependencyChanges)
     {
         auto scene=makeScene();auto warm=makeBuilder();

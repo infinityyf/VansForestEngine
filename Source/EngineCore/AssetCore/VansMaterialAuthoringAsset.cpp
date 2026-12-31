@@ -1,286 +1,197 @@
 #include "VansMaterialAuthoringAsset.h"
-#include "../MaterialCore/VansHairMaterialParameters.h"
-#include "../MaterialCore/VansClothMaterialParameters.h"
-#include "../MaterialCore/VansTreeLeafMaterialParameters.h"
-
-#include "Serialization/VansSerializedValueAccess.h"
+#include "VansShaderAuthoringAsset.h"
 #include "VansAssetReference.h"
+#include "Serialization/VansSerializedValueAccess.h"
 
+#include <unordered_set>
 #include <algorithm>
-#include <cctype>
-#include <utility>
 
 namespace Vans
 {
 namespace
 {
-VansSerializedValue ReadObjectFieldCopy(const VansSerializedValue& root, const std::string& name)
-{
-    const VansSerializedValue* field = FindObjectField(root, name);
-    return field ? *field : VansSerializedValue::Null();
-}
+using Value = VansSerializedValue;
+using Kind = Value::Kind;
 
-std::string LowerAscii(std::string value)
+bool UniqueObject(const Value& object, const std::string& section, std::string& error)
 {
-    std::transform(value.begin(), value.end(), value.begin(),
-        [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
-    return value;
-}
-
-bool ValidateAssetReference(
-    const VansSerializedValue& reference,
-    const std::string& context,
-    std::string& error)
-{
-    VansAssetGuid guid;
-    if (TryReadAssetGuidReference(reference, guid))
-        return true;
-    error = context + " must be an object containing exactly one valid guid";
-    return false;
-}
-
-bool ValidateAssetReferenceMap(
-    const VansSerializedValue& references,
-    const std::string& context,
-    std::string& error)
-{
-    if (references.kind != VansSerializedValue::Kind::Object)
+    if (object.kind != Kind::Object)
     {
-        error = context + " must be an object";
+        error = section + " must be an object";
         return false;
     }
-    for (const auto& [name, reference] : references.objectFields)
-    {
-        if (!ValidateAssetReference(
-            reference, context + " '" + name + "'", error))
+    std::unordered_set<std::string_view> seen;
+    for (const auto& [key, item] : object.objectFields)
+        if (key.empty() || !seen.insert(key).second)
+        {
+            error = section + " has an empty or repeated key '" + key + "'";
             return false;
+        }
+    return true;
+}
+
+bool ApplyValues(const VansShaderAuthoringAsset& definition, const Value& overrides,
+    bool texture, bool authored, Value& result, std::string& error)
+{
+    if (!UniqueObject(overrides, texture ? "textures" : "parameters", error)) return false;
+    for (const auto& [key, value] : overrides.objectFields)
+    {
+        const auto* field = definition.FindField(key);
+        if (!field && authored)
+        {
+            const auto& omitted = definition.inactiveFields;
+            const auto match = std::find_if(omitted.begin(), omitted.end(), [&](const auto& input) {
+                return input.key == key && input.IsTexture() == texture;
+            });
+            if (match != omitted.end())
+            {
+                if (!match->Validate(value, error)) return false;
+                continue;
+            }
+        }
+        if (!field || texture != field->IsTexture())
+        {
+            error = std::string("Unknown material ") + (texture ? "texture " : "parameter ") + key;
+            return false;
+        }
+        if (!field->Validate(value, error)) return false;
+        SetSerializedObjectField(result, key, value);
     }
     return true;
 }
 }
 
-const char* DefaultMaterialAuthoringType()
+VansAssetGuid VansMaterialAuthoringAsset::ShaderGuid() const
 {
-    return "pbr";
-}
-
-std::string MaterialAuthoringTypeOrDefault(const std::string& materialType)
-{
-    return materialType.empty() ? DefaultMaterialAuthoringType() : materialType;
-}
-
-bool IsCustomShaderMaterialAuthoringType(const std::string& materialType)
-{
-    const std::string normalized = LowerAscii(MaterialAuthoringTypeOrDefault(materialType));
-    return normalized == "customshader" || normalized == "custom";
-}
-
-bool IsTransparentMaterialAuthoringType(const std::string& materialType)
-{
-    return LowerAscii(MaterialAuthoringTypeOrDefault(materialType)) == "transparent";
+    VansAssetGuid guid;
+    TryReadAssetGuidReference(shader, guid);
+    return guid;
 }
 
 VansSerializedValue CreatePbrMaterialAuthoringParameters(
-    float albedoR,
-    float albedoG,
-    float albedoB,
-    float metallic,
-    float roughness,
-    float ao)
+    float r, float g, float b, float metallic, float roughness, float ao)
 {
-    return VansSerializedValue::Object({
-        { "albedo", VansSerializedValue::Array({
-            VansSerializedValue::Float(albedoR),
-            VansSerializedValue::Float(albedoG),
-            VansSerializedValue::Float(albedoB) }) },
-        { "metallic", VansSerializedValue::Float(metallic) },
-        { "specular", VansSerializedValue::Float(0.5f) },
-        { "roughness", VansSerializedValue::Float(roughness) },
-        { "ao", VansSerializedValue::Float(ao) }
+    return Value::Object({
+        {"albedo", Value::Array({Value::Float(r), Value::Float(g), Value::Float(b)})},
+        {"metallic", Value::Float(metallic)},
+        {"roughness", Value::Float(roughness)},
+        {"ao", Value::Float(ao)}
     });
 }
 
-bool ReadMaterialAuthoringAsset(
-    const VansSerializedValue& root,
-    VansMaterialAuthoringAsset& asset,
-    std::string& error)
+bool ReadMaterialAuthoringAsset(const Value& root, VansMaterialAuthoringAsset& asset, std::string& error)
 {
-    if (root.kind != VansSerializedValue::Kind::Object)
-    {
-        error = "Material asset root must be an object";
-        return false;
-    }
-
+    if (!UniqueObject(root, "Material", error)) return false;
+    const auto* version = FindObjectField(root, "schemaVersion");
+    if (!version || version->kind != Kind::Int || version->intValue != 2)
+    { error = "Material requires schemaVersion 2"; return false; }
     VansMaterialAuthoringAsset parsed;
-    parsed.guid = ReadSerializedStringField(root, "guid");
-    parsed.materialType = MaterialAuthoringTypeOrDefault(ReadSerializedStringField(root, "materialType"));
-
-    if (const VansSerializedValue* importSource = FindObjectField(root, "importSource"))
+    for (const auto& [key, value] : root.objectFields)
     {
-        parsed.importSource = *importSource;
-        parsed.preferredImportModel = ReadSerializedStringField(*importSource, "model");
-    }
-
-    parsed.shader = ReadObjectFieldCopy(root, "shader");
-    if (!parsed.shader.IsNull() &&
-        !ValidateAssetReference(parsed.shader, "Material shader", error))
-        return false;
-    parsed.shaderPasses = ReadObjectFieldCopy(root, "shaderPasses");
-    if (!parsed.shaderPasses.IsNull() &&
-        !ValidateAssetReferenceMap(parsed.shaderPasses, "Material shader pass", error))
-        return false;
-    parsed.textures = ReadObjectFieldCopy(root, "textures");
-    if (parsed.textures.kind == VansSerializedValue::Kind::Object)
-    {
-        for (const auto& [slot, reference] : parsed.textures.objectFields)
+        if (key == "schemaVersion") continue;
+        if (key == "guid" && value.kind == Kind::String) parsed.guid = value.stringValue;
+        else if (key == "shader") parsed.shader = value;
+        else if (key == "importSource" && value.kind == Kind::Object) parsed.importSource = value;
+        else if (key == "parameters") parsed.parameters = value;
+        else if (key == "textures") parsed.textures = value;
+        else
         {
-            if (!ValidateAssetReference(
-                reference, "Material texture '" + slot + "'", error))
-                return false;
+            error = "Unknown or invalid material property '" + key + "'";
+            return false;
         }
     }
-    else if (parsed.textures.kind == VansSerializedValue::Kind::Array)
+    VansAssetGuid guid;
+    if (!VansAssetGuid::TryParse(parsed.guid, guid) || !parsed.ShaderGuid().IsValid())
     {
-        for (std::size_t index = 0; index < parsed.textures.arrayItems.size(); ++index)
-        {
-            const VansSerializedValue& entry = parsed.textures.arrayItems[index];
-            const VansSerializedValue* reference = entry.kind == VansSerializedValue::Kind::Object
-                ? FindObjectField(entry, "texture")
-                : nullptr;
-            if (reference == nullptr || !ValidateAssetReference(
-                *reference,
-                "Material texture entry " + std::to_string(index),
-                error))
-                return false;
-        }
-    }
-    else if (!parsed.textures.IsNull())
-    {
-        error = "Material textures must be an object or array";
+        error = "Material requires its own guid and exactly one shader {guid} reference";
         return false;
     }
-
-    if (const VansSerializedValue* parameters = FindObjectField(root, "parameters"))
+    if (!UniqueObject(parsed.parameters, "parameters", error) || !UniqueObject(parsed.textures, "textures", error))
+        return false;
+    const auto reference = [&](const std::string& key, const Value& value)
     {
-        parsed.parameters = *parameters;
-        if (const VansSerializedValue* skinProfile = FindObjectField(*parameters, "skinProfile");
-            skinProfile && !ValidateAssetReference(
-                *skinProfile, "Material skinProfile", error))
-            return false;
-        if (const VansSerializedValue* skinProfilePreset =
-            FindObjectField(*parameters, "skinProfilePreset");
-            skinProfilePreset && skinProfilePreset->kind != VansSerializedValue::Kind::String)
-        {
-            error = "Material skinProfilePreset must be a string";
-            return false;
-        }
-    }
-    if (const VansSerializedValue* customParameters = FindObjectField(root, "customParameters"))
-        parsed.customParameters = *customParameters;
-    if (const VansSerializedValue* customTextures = FindObjectField(root, "customTextures"))
-    {
-        parsed.customTextures = *customTextures;
-        if (!ValidateAssetReferenceMap(
-            parsed.customTextures, "Material custom texture", error))
-            return false;
-    }
-
-    if (parsed.materialType == "tree" || parsed.materialType == "pbr")
-    {
-        if (FindObjectField(root, "leaf"))
-        {
-            error = "Material leaf parameters must be authored at parameters.leaf";
-            return false;
-        }
-        if (const auto* leaf = FindObjectField(parsed.parameters, "leaf"))
-        {
-            VansTreeLeafMaterialParameters values;
-            if (!ReadTreeLeafMaterialParameters(*leaf, values, error))
-            {
-                error = "Material parameters.leaf: " + error;
-                return false;
-            }
-            SetSerializedObjectField(parsed.parameters, "leaf", WriteTreeLeafMaterialParameters(values));
-        }
-    }
-    if (parsed.materialType == "hair")
-    {
-        VansHairMaterialParameters hair;
-        if (!ReadHairMaterialParameters(parsed.parameters, hair, error)) return false;
-        parsed.parameters = WriteHairMaterialParameters(hair);
-        if (parsed.textures.kind != VansSerializedValue::Kind::Object)
-        { error = "Hair textures must be an object"; return false; }
-        for (const auto& entry : parsed.textures.objectFields)
-            if (!IsHairTextureSlot(entry.first))
-            { error = "Unknown Hair texture slot: " + entry.first; return false; }
-        if (!FindObjectField(parsed.textures, "alpha"))
-        { error = "Hair requires an explicit linear alpha texture (red channel)"; return false; }
-        if (hair.flowStrength > 0.0f && !FindObjectField(parsed.textures, "flow"))
-        { error = "Hair flowStrength requires a flow texture"; return false; }
-    }
-    if (parsed.materialType == "cloth")
-    {
-        VansClothMaterialParameters cloth;
-        if (!ReadClothMaterialParameters(parsed.parameters, cloth, error)) return false;
-        parsed.parameters = WriteClothMaterialParameters(cloth);
-        if (parsed.textures.IsNull()) parsed.textures = VansSerializedValue::Object({});
-        if (parsed.textures.kind != VansSerializedValue::Kind::Object)
-        { error = "Cloth textures must be an object"; return false; }
-        std::vector<std::string> slots;
-        for (const auto& [slot, reference] : parsed.textures.objectFields)
-        {
-            if (!IsClothTextureSlot(slot))
-            { error = "Unknown Cloth texture slot: " + slot; return false; }
-            if (std::find(slots.begin(), slots.end(), slot) != slots.end())
-            { error = "Duplicate Cloth texture slot: " + slot; return false; }
-            slots.push_back(slot);
-        }
-        if (cloth.alphaMode == VansClothAlphaMode::Mask && !FindObjectField(parsed.textures, "opacity"))
-        { error = "Masked Cloth requires an explicit linear opacity texture"; return false; }
-    }
-    asset = std::move(parsed);
-    return true;
-}
-
-VansMaterialAuthoringAsset MakeOpaquePbrVariant(const VansMaterialAuthoringAsset& source)
-{
-    VansMaterialAuthoringAsset result;
-    result.guid = source.guid;
-    result.textures = VansSerializedValue::Object({});
-    const auto copySlot = [&](const std::string& name, const VansSerializedValue& value) {
-        if (name == "basecolor" || name == "normal" || name == "roughness" || name == "ao")
-            SetSerializedObjectField(result.textures, name, value);
+        if (TryReadAssetGuidReference(value, guid)) return true;
+        error = "Material " + parsed.guid + " requires an exact {guid} reference for " + key;
+        return false;
     };
-    for (const auto& [name, value] : source.textures.objectFields) copySlot(name, value);
-    for (const auto& entry : source.textures.arrayItems)
-        if (const auto* ref = FindObjectField(entry, "texture")) copySlot(ReadSerializedStringField(entry, "slot"), *ref);
-    for (const auto& [name, value] : source.parameters.objectFields)
-        if (name == "albedo" || name == "roughness" || name == "ao" || name == "alphaCutoff")
-            SetSerializedObjectField(result.parameters, name, value);
-    if (ReadSerializedStringField(source.parameters, "alphaMode") == "mask")
-        SetSerializedObjectField(result.parameters, "alphaTest", VansSerializedValue::Bool(true));
-    return result;
+    for (const auto& [key, value] : parsed.textures.objectFields)
+    {
+        if (value.kind == Kind::Array && !value.arrayItems.empty())
+        {
+            for (const auto& item : value.arrayItems) if (!reference(key, item)) return false;
+        }
+        else if (!reference(key, value)) return false;
+    }
+    if (const auto* profile = FindObjectField(parsed.parameters, "skinProfile"))
+        if (!reference("skinProfile", *profile)) return false;
+    asset = std::move(parsed);
+    error.clear();
+    return true;
 }
 
 VansSerializedValue WriteMaterialAuthoringAssetRoot(const VansMaterialAuthoringAsset& asset)
 {
-    VansSerializedValue root = VansSerializedValue::Object({});
-    if (!asset.guid.empty())
-        SetSerializedObjectField(root, "guid", VansSerializedValue::String(asset.guid));
-    SetSerializedObjectField(root, "materialType", VansSerializedValue::String(MaterialAuthoringTypeOrDefault(asset.materialType)));
-    if (!asset.importSource.IsNull())
-        SetSerializedObjectField(root, "importSource", asset.importSource);
-    if (!asset.shader.IsNull())
-        SetSerializedObjectField(root, "shader", asset.shader);
-    if (!asset.shaderPasses.IsNull())
-        SetSerializedObjectField(root, "shaderPasses", asset.shaderPasses);
-    SetSerializedObjectField(root, "parameters", asset.parameters);
-    if (!asset.textures.IsNull())
-        SetSerializedObjectField(root, "textures", asset.textures);
-    if (!asset.customParameters.IsNull())
-        SetSerializedObjectField(root, "customParameters", asset.customParameters);
-    if (!asset.customTextures.IsNull())
-        SetSerializedObjectField(root, "customTextures", asset.customTextures);
+    auto root = Value::Object({{"schemaVersion", Value::Int(2)}, {"guid", Value::String(asset.guid)}, {"shader", asset.shader}});
+    if (!asset.parameters.objectFields.empty()) SetSerializedObjectField(root, "parameters", asset.parameters);
+    if (!asset.textures.objectFields.empty()) SetSerializedObjectField(root, "textures", asset.textures);
+    if (!asset.importSource.IsNull()) SetSerializedObjectField(root, "importSource", asset.importSource);
     return root;
+}
+
+bool ResolveMaterialValues(const VansShaderAuthoringAsset& definition, const VansMaterialAuthoringAsset& asset,
+    VansMaterialValues& values, std::string& error, const VansMaterialValues* session)
+{
+    if (definition.surface.empty() && !definition.FindProgram("SurfaceStamp") &&
+        !definition.FindProgram("Transparent"))
+    {
+        error = "Shader has no material entry for " + asset.guid;
+        return false;
+    }
+    VansMaterialValues candidate;
+    for (const auto& field : definition.fields)
+        if (!field.defaultValue.IsNull())
+            (field.IsTexture() ? candidate.textures : candidate.parameters).objectFields.emplace_back(
+                field.key, field.defaultValue);
+
+    const auto apply = [&](const auto& source, bool authored)
+    {
+        return ApplyValues(definition, source.parameters, false, authored, candidate.parameters, error) &&
+            ApplyValues(definition, source.textures, true, authored, candidate.textures, error);
+    };
+    if (!apply(asset, true) || (session && !apply(*session, false)))
+    {
+        error = "Material " + asset.guid + ", shader " + asset.ShaderGuid().ToString() + ": " + error;
+        return false;
+    }
+    for (const auto& field : definition.fields)
+    {
+        if (field.fallback == "required" && !FindObjectField(candidate.textures, field.key))
+        {
+            error = "Material " + asset.guid + " requires texture " + field.key +
+                " declared on Shader line " + std::to_string(field.line);
+            return false;
+        }
+    }
+    if (definition.surface == "Cloth" && ReadSerializedStringField(candidate.parameters, "alphaMode") == "mask" &&
+        !FindObjectField(candidate.textures, "OpacityMap"))
+    {
+        error = "Masked Cloth requires an explicit linear opacity texture";
+        return false;
+    }
+    if (const auto* strength = FindObjectField(candidate.parameters, "flowStrength");
+        definition.surface == "Hair" && strength && ReadSerializedNumber(*strength) > 0 &&
+        !FindObjectField(candidate.textures, "FlowMap"))
+    {
+        error = "Hair flowStrength requires a flow texture";
+        return false;
+    }
+    if (FindObjectField(candidate.parameters, "skinProfile") && FindObjectField(asset.parameters, "skinProfilePreset"))
+    {
+        error = "Choose either skinProfile or skinProfilePreset";
+        return false;
+    }
+    values = std::move(candidate);
+    error.clear();
+    return true;
 }
 }

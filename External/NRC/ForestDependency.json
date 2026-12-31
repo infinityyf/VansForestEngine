@@ -1,0 +1,32 @@
+{
+  "repository": "https://github.com/NVIDIA-RTX/NRC",
+  "revision": "7de30e4eb2a1a27118eb9a6acf5f715d757240c0",
+  "version": "0.16",
+  "files": [
+    {
+      "path": "Bin/x64/NRC_Vulkan.dll",
+      "sha256": "a7c92c931fc550dcc9bd1c04be85b363a74f718b1dd1670072e723ec3b58dc10",
+      "bytes": 5781616
+    },
+    {
+      "path": "Bin/x64/cudart64_13.dll",
+      "sha256": "d26fd1c2629594759af569a5252f94e4568d4ebeca67dc323834deb141aa278a",
+      "bytes": 551024
+    },
+    {
+      "path": "Bin/x64/nvrtc-builtins64_134.dll",
+      "sha256": "73768e90526e8a43d5eb356f0ffad198468e8c15e95d45a84c6c4b12fb9aa02f",
+      "bytes": 7243376
+    },
+    {
+      "path": "Bin/x64/nvrtc64_130_0.dll",
+      "sha256": "c92027e5eae58b6f272cafb438bf59b55deb02bd326b183956e84e0a180dbd14",
+      "bytes": 106038896
+    },
+    {
+      "path": "Lib/x64/NRC_Vulkan.lib",
+      "sha256": "24b8d0e6aeae286926bd5e638eaef67e6364dbe8db2de782c67cd0411d70ade1",
+      "bytes": 11414
+    }
+  ]
+}

@@ -30,7 +30,7 @@ namespace VansGraphics
     {
         if (!std::isfinite(terrainSize) || terrainSize <= 0.0f) return false;
         auto sources = includeProjected ? scene.CollectProjectedSplineDecals(
-            m_Device, VansProjectedSplineDecalPrograms::ResolveBuiltIns()) :
+            m_Device) :
             std::vector<VansProjectedSplineDecalSource>{};
         std::stable_sort(sources.begin(), sources.end(), [](const auto& a, const auto& b) {
             return a.priority < b.priority;

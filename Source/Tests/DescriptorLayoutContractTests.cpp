@@ -177,8 +177,11 @@ bool TestDescriptorLayoutSharingContract()
         manager->ReleaseDescriptorSetLayout(deferred);
         VkDescriptorSetLayout shadow{};
         VansDescriptorSetLayoutFactory::CreateAndAllocate_ScreenSpaceShadow(shadow, sets, 0);
-        const auto& tiles = createdBindings.at(12);
-        Check(shadow && sets.empty() && createdBindings.size() == 13 && tiles.binding == 12 &&
+        // Slot 11 is reserved. Shader binding numbers are not vector indices.
+        Check(shadow && sets.empty() && createdBindings.size() == 12 && createdBindings[10].binding == 10,
+            "Screen-space shadow layout changed or filled reserved slot 11");
+        const auto& tiles = createdBindings.back();
+        Check(tiles.binding == 12 &&
             tiles.descriptorType == VK_DESCRIPTOR_TYPE_STORAGE_BUFFER && tiles.descriptorCount == 1 &&
             tiles.stageFlags == VK_SHADER_STAGE_COMPUTE_BIT && !tiles.pImmutableSamplers, "Surface classification output ABI changed");
         manager->ReleaseDescriptorSetLayout(shadow);

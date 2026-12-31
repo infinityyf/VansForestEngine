@@ -1,0 +1,6 @@
+# Preserve the exact bytes checked by the pinned SDK manifests.
+/External/NRD/** -text
+/External/NRC/** -text
+/External/RTXDI/** -text
+/External/SHARC/** -text
+/Source/Tests/Fixtures/Particles/Volumes/*.svt binary

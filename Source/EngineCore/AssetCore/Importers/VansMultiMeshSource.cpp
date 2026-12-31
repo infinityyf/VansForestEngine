@@ -59,12 +59,15 @@ namespace
 		const size_t binaryHeader=20+word(12),binaryBase=binaryHeader+8,binarySize=word(binaryHeader);
 		const auto& view=root.at("bufferViews").at(stream->at("vertexBufferView").get<size_t>());
 		const size_t offset=view.value("byteOffset",size_t(0)),size=view.at("byteLength").get<size_t>();
-		if (count==0 || count>16000000 || stream->at("vertexStride")!=sizeof(VertexBoneData) ||
+		if (count==0 || count>16000000 || stream->at("vertexStride")!=sizeof(VansSkinInfluenceRow) ||
 			word(binaryHeader+4)!=0x004e4942 || binarySize>bytes.size()-binaryBase || view.at("buffer")!=0 ||
-			size!=count*sizeof(VertexBoneData) || offset>binarySize || size>binarySize-offset)
+			size%sizeof(VansSkinInfluenceRow) || size/sizeof(VansSkinInfluenceRow)<count ||
+			size/sizeof(VansSkinInfluenceRow)>2*count || offset>binarySize || size>binarySize-offset)
 			throw std::runtime_error("Invalid skeletal LOD GLB stream.");
-		skin.vertices.resize(count);
-		std::memcpy(skin.vertices.data(),bytes.data()+binaryBase+offset,size);
+		std::vector<VansSkinInfluenceRow> rows(size/sizeof(VansSkinInfluenceRow));
+		std::memcpy(rows.data(),bytes.data()+binaryBase+offset,size);
+		if (!VansSkinInfluenceRow::Unpack(rows,count,skin.vertices))
+			throw std::runtime_error("Invalid skeletal LOD influence offsets.");
 		for (const auto& section:stream->at("sections"))
 		{
 			const auto first=section.at("firstVertex").get<uint32_t>();

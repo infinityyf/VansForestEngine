@@ -12,14 +12,10 @@ namespace VansGraphics
 		alignas(16)		float m_roughness;
 		float			m_metallic;
 		float			m_ao;
-		// VAN_PBR 使用该槽传递可选的 alpha cutoff；其他材质类型可保留各自语义。
+		// Lit 在这里传递动态裁剪阈值。
 		float			padding = 0.0f;
 	};
 	static_assert(sizeof(VansBasePBRParam) == 32 && offsetof(VansBasePBRParam, m_specular) == 12 &&
 		offsetof(VansBasePBRParam, m_roughness) == 16, "PBR material GPU ABI changed");
-
-	struct  alignas(16)  VansCoatPBRParam
-	{
-	};
 
 }

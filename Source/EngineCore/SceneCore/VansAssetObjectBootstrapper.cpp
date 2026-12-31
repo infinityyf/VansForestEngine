@@ -206,28 +206,31 @@ namespace
         return dependencies;
     }
 
+    void CollectTextureReferences(const VansSerializedValue& value,
+        VansAssetGuid owner, std::vector<VansAssetGuid>& dependencies)
+    {
+        if (value.kind == VansSerializedValue::Kind::Array)
+            for (const auto& item : value.arrayItems)
+                AppendReferenceDependency(&item, owner, dependencies);
+        else if (!value.IsNull())
+            AppendReferenceDependency(&value, owner, dependencies);
+    }
+
+    std::vector<VansAssetGuid> ShaderDependencies(const VansShaderAuthoringAsset& shader, VansAssetGuid owner)
+    {
+        std::vector<VansAssetGuid> dependencies;
+        for (const auto& field : shader.fields)
+            if (field.IsTexture()) CollectTextureReferences(field.defaultValue, owner, dependencies);
+        return dependencies;
+    }
+
     std::vector<VansAssetGuid> MaterialDependencies(
-        const VansMaterialAuthoringAsset& asset,
-        VansAssetGuid owner)
+        const VansMaterialAuthoringAsset& asset, VansAssetGuid owner)
     {
         std::vector<VansAssetGuid> dependencies;
         AppendReferenceDependency(&asset.shader, owner, dependencies);
-        const auto collectMap = [&](const VansSerializedValue& map)
-        {
-            if (map.kind != VansSerializedValue::Kind::Object) return;
-            for (const auto& [name, reference] : map.objectFields)
-            {
-                (void)name;
-                AppendReferenceDependency(&reference, owner, dependencies);
-            }
-        };
-        collectMap(asset.shaderPasses);
-        if (asset.textures.kind == VansSerializedValue::Kind::Object)
-            collectMap(asset.textures);
-        else if (asset.textures.kind == VansSerializedValue::Kind::Array)
-            for (const VansSerializedValue& entry : asset.textures.arrayItems)
-                AppendReferenceDependency(FindObjectField(entry, "texture"), owner, dependencies);
-        collectMap(asset.customTextures);
+        for (const auto& [key, value] : asset.textures.objectFields)
+            CollectTextureReferences(value, owner, dependencies);
         AppendReferenceDependency(FindObjectField(asset.parameters, "skinProfile"), owner, dependencies);
         return dependencies;
     }
@@ -337,11 +340,20 @@ namespace
         if constexpr (std::is_same_v<Asset,VansPrefabAsset>)
             dependencies = PrefabDependencies(*object, record.guid);
         else if constexpr (std::is_same_v<Asset,VansMaterialAuthoringAsset>)
+        {
+            if (object->guid != record.guid.ToString())
+            {
+                error = "Material guid disagrees with metadata: " + record.sourcePath.u8string();
+                return false;
+            }
             dependencies = MaterialDependencies(*object, record.guid);
+        }
+        else if constexpr (std::is_same_v<Asset,VansShaderAuthoringAsset>)
+            dependencies = ShaderDependencies(*object, record.guid);
         else if constexpr (std::is_same_v<Asset,VansRenderPassAsset>)
             dependencies = CollectRenderPassAssetDependencies(*object);
         else if constexpr (std::is_same_v<Asset,VansGraphics::VansParticleAsset>)
-            dependencies = object->TextureDependencies();
+            dependencies = object->Dependencies();
         else if constexpr (std::is_same_v<Asset,VansGraphics::VansAnimationRigAsset>)
             dependencies = AnimationRigDependencies(*object, record.guid);
         else if constexpr (std::is_same_v<Asset,VansGraphics::AnimatorAssetData>)
@@ -447,6 +459,11 @@ bool VansAssetObjectBootstrapper::PublishSerialized(
 	{
 		auto asset = std::make_shared<VansMaterialAuthoringAsset>();
 		if (!ReadMaterialAuthoringAsset(sourceRoot, *asset, error)) return false;
+        if (asset->guid != record.guid.ToString())
+        {
+            error = "Material guid disagrees with metadata: " + record.guid.ToString();
+            return false;
+        }
 		dependencies = MaterialDependencies(*asset, record.guid);
 		return PublishDecoded(record, contentHash, std::move(asset),
 			std::move(dependencies), repository, error);
@@ -454,8 +471,9 @@ bool VansAssetObjectBootstrapper::PublishSerialized(
 	if (record.type == VansAssetType::Shader)
 	{
 		auto asset = std::make_shared<VansShaderAuthoringAsset>();
-		return ReadShaderAuthoringAsset(sourceRoot, *asset, error) &&
-			PublishDecoded(record, contentHash, std::move(asset), std::move(dependencies), repository, error);
+        if (!ReadShaderAuthoringAsset(sourceRoot, *asset, error)) return false;
+        dependencies = ShaderDependencies(*asset, record.guid);
+        return PublishDecoded(record, contentHash, std::move(asset), std::move(dependencies), repository, error);
 	}
 	if (record.type == VansAssetType::RenderPass)
 	{
@@ -612,7 +630,7 @@ bool VansAssetObjectBootstrapper::PublishSerialized(
 		auto asset = std::make_shared<VansGraphics::VansParticleAsset>();
         if (!VansGraphics::VansParticleAssetJsonCodec::Decode(
             sourceRoot, record.sourcePath, *asset, error)) return false;
-        dependencies = asset->TextureDependencies();
+        dependencies = asset->Dependencies();
         return PublishDecoded(record,contentHash,std::move(asset),std::move(dependencies),repository,error);
 	}
 	if (IsUIJsonAsset(record.type))
@@ -724,7 +742,11 @@ VansAssetObjectBootstrapResult VansAssetObjectBootstrapper::Publish(
 		else if (record.type == VansAssetType::Shader)
 			success = EnsurePublished<VansShaderAuthoringAsset>(record, repository,
 				[&](VansShaderAuthoringAsset& asset, std::string& loadError)
-				{ return VansShaderAuthoringAssetStorage::Load(record.authoringPath, asset, loadError); },
+				{
+                    return record.artifactFormat == VansAssetArtifactFormat::Cooked ?
+                        VansShaderAuthoringAssetStorage::LoadLayout(record.artifactPath, asset, loadError) :
+                        VansShaderAuthoringAssetStorage::Load(record.authoringPath, asset, loadError);
+                },
 				{}, published, error);
 		else if (record.type == VansAssetType::RenderPass)
 			success = EnsurePublished<VansRenderPassAsset>(record, repository,

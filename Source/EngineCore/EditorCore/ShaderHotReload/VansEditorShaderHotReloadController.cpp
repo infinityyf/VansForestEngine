@@ -130,6 +130,8 @@ namespace Vans
 
 			ProgramState state;
 			state.request.programId = snapshot.programId;
+            state.request.definitionPath = snapshot.definitionPath;
+            state.request.publishedLayout = snapshot.publishedLayout;
 			state.request.sourceFolder = NormalizePath(snapshot.sourceFolder);
 			state.request.artifactRoot = NormalizePath(snapshot.artifactRoot);
 			const std::filesystem::path shaderRoot = FindShaderRoot(state.request.sourceFolder);
@@ -209,8 +211,7 @@ namespace Vans
 
 		std::vector<std::string> orderedPrograms(affectedPrograms.begin(), affectedPrograms.end());
 		std::sort(orderedPrograms.begin(), orderedPrograms.end());
-		for (const std::string& programId : orderedPrograms)
-			BuildProgram(programId, engineAPI);
+        if (!orderedPrograms.empty()) BuildPrograms(orderedPrograms, engineAPI);
 	}
 
 	void VansEditorShaderHotReloadController::HandleFileChangedEvent(const VansAssetFileChangedEvent& event)
@@ -225,67 +226,54 @@ namespace Vans
 		pending.lastObserved = change.observedAt;
 	}
 
-	void VansEditorShaderHotReloadController::BuildProgram(
-		const std::string& programId,
-		EditorAPI::IShaderEditorAPI& engineAPI)
-	{
-		auto programIt = m_Programs.find(programId);
-		if (programIt == m_Programs.end())
-			return;
+    void VansEditorShaderHotReloadController::BuildPrograms(const std::vector<std::string>& programs,
+        EditorAPI::IShaderEditorAPI& engineAPI)
+    {
+        std::vector<VansShaderArtifactPrepareResult> prepared;
+        std::vector<EditorAPI::ShaderCandidatePackage> candidates;
+        for (const auto& id : programs)
+        {
+            auto& program = m_Programs.at(id);
+            program.request.sourceRevision = ++program.sourceRevision;
+            auto& result = prepared.emplace_back(VansShaderArtifactCache::Get().Prepare(program.request, false));
+            auto& compiled = result.compileResult;
+            if (!result.success || !compiled.success)
+            {
+                for (const auto& diagnostic : compiled.diagnostics)
+                    VANS_LOG_ERROR("[ShaderHotReload] " << id << ": " << diagnostic);
+                continue;
+            }
+            auto& candidate = candidates.emplace_back();
+            candidate.programId = id;
+            for (auto& stage : compiled.stages)
+                candidate.stages.push_back({std::move(stage.stage), std::move(stage.entryPoint), std::move(stage.spirv)});
+        }
 
-		ProgramState& program = programIt->second;
-		program.request.sourceRevision = ++program.sourceRevision;
-		VANS_LOG("[ShaderHotReload] Compiling '" << programId << "' revision " << program.sourceRevision);
-
-		VansShaderArtifactPrepareResult prepared =
-			VansShaderArtifactCache::Get().Prepare(program.request, false);
-		VansShaderCompileResult& compileResult = prepared.compileResult;
-		const auto keepRetryDependencies = [&]()
-		{
-			AppendUniquePaths(program.resolvedDependencies, compileResult.dependencies.resolvedDependencies);
-			AppendUniquePaths(program.unresolvedDependencies, compileResult.dependencies.unresolvedDependencies);
-			RebuildDependencyIndex();
-			AddDependencyWatches(program);
-		};
-		if (!compileResult.success)
-		{
-			keepRetryDependencies();
-			for (const std::string& diagnostic : compileResult.diagnostics)
-				VANS_LOG_ERROR("[ShaderHotReload] " << programId << ": " << diagnostic);
-			return;
-		}
-
-		EditorAPI::ShaderCandidatePackage package;
-		package.programId = programId;
-		package.sourceRevision = program.sourceRevision;
-		for (auto& stage : compileResult.stages)
-		{
-			EditorAPI::ShaderCompiledStagePackage compiledStage;
-			compiledStage.stage = std::move(stage.stage);
-			compiledStage.entryPoint = std::move(stage.entryPoint);
-			compiledStage.spirv = std::move(stage.spirv);
-			package.stages.emplace_back(std::move(compiledStage));
-		}
-
-		const EditorAPI::ShaderCandidateApplyResult applyResult =
-			engineAPI.ApplyShaderCandidateAtRenderSafePoint(package);
-		if (!applyResult.applied)
-		{
-			keepRetryDependencies();
-			VANS_LOG_ERROR("[ShaderHotReload] Failed to apply '" << programId
-				<< "' revision " << program.sourceRevision << ": " << applyResult.error);
-			return;
-		}
-		if (!VansShaderArtifactCache::Get().CommitActive(prepared))
-		{
-			VANS_LOG_WARN("[ShaderHotReload] Applied '" << programId
-				<< "' but could not update its active artifact manifest");
-		}
-
-		program.resolvedDependencies = std::move(compileResult.dependencies.resolvedDependencies);
-		program.unresolvedDependencies = std::move(compileResult.dependencies.unresolvedDependencies);
-		RebuildDependencyIndex();
-		AddDependencyWatches(program);
-		VANS_LOG("[ShaderHotReload] Applied '" << programId << "' revision " << program.sourceRevision);
-	}
+        std::string error;
+        const bool applied = candidates.size() == programs.size() &&
+            engineAPI.ApplyShaderUpdatesAtRenderSafePoint(std::move(candidates), error);
+        if (!applied)
+            VANS_LOG_ERROR("[ShaderHotReload] Kept all " << programs.size() << " active programs. " << error);
+        for (size_t index = 0; index < programs.size(); ++index)
+        {
+            const auto& id = programs[index];
+            auto& program = m_Programs.at(id);
+            auto& dependencies = prepared[index].compileResult.dependencies;
+            if (applied)
+            {
+                if (!VansShaderArtifactCache::Get().CommitActive(prepared[index]))
+                    VANS_LOG_WARN("[ShaderHotReload] Could not update active artifact for '" << id << "'");
+                program.resolvedDependencies = std::move(dependencies.resolvedDependencies);
+                program.unresolvedDependencies = std::move(dependencies.unresolvedDependencies);
+                VANS_LOG("[ShaderHotReload] Applied '" << id << "' revision " << program.sourceRevision);
+            }
+            else
+            {
+                AppendUniquePaths(program.resolvedDependencies, dependencies.resolvedDependencies);
+                AppendUniquePaths(program.unresolvedDependencies, dependencies.unresolvedDependencies);
+            }
+            AddDependencyWatches(program);
+        }
+        RebuildDependencyIndex();
+    }
 }

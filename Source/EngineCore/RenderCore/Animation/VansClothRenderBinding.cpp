@@ -112,12 +112,14 @@ bool VansClothRenderBinding::BuildFrame(const std::vector<glm::vec3>& particles,
     if(m_TriangleUv.empty())
     {
         m_TriangleUv.reserve(triangles.size()/3);
+        m_UvOrientation.assign(count,0);
         for(std::size_t t=0;t<triangles.size();t+=3)
         {
             const auto a=triangles[t],b=triangles[t+1],c=triangles[t+2];
             const glm::vec2 duv1(uv[b*2]-uv[a*2],uv[b*2+1]-uv[a*2+1]);
             const glm::vec2 duv2(uv[c*2]-uv[a*2],uv[c*2+1]-uv[a*2+1]);
             const float determinant=duv1.x*duv2.y-duv1.y*duv2.x;
+            AccumulateClothUvOrientation(m_UvOrientation,a,b,c,determinant);
             m_TriangleUv.push_back({{duv2.y,duv1.y,-duv2.x,duv1.x},
                 std::abs(determinant)>1.e-8f?1.f/determinant:0.f});
         }
@@ -156,7 +158,8 @@ bool VansClothRenderBinding::BuildFrame(const std::vector<glm::vec3>& particles,
             // 正常 UV 切线不消费退化回退，避免额外计算叉积与归一化。
             const auto tangent=tangentLength>1.0e-8f?orthogonal/tangentLength:
                 normalized(glm::cross(std::abs(normal.y)<0.9f?glm::vec3(0,1,0):glm::vec3(0,0,1),normal),glm::vec3(1,0,0));
-            const float sign=glm::dot(glm::cross(normal,tangent),m_Bitangents[v])<0?-1.0f:1.0f;
+            const float sign=m_UvOrientation[v]==1?1.f:m_UvOrientation[v]==2?-1.f:
+                (glm::dot(glm::cross(normal,tangent),m_Bitangents[v])<0?-1.f:1.f);
             out[8]=glm::packHalf1x16(tangent.x);out[9]=glm::packHalf1x16(tangent.y);
             out[10]=glm::packHalf1x16(tangent.z);out[11]=glm::packHalf1x16(sign);
         }

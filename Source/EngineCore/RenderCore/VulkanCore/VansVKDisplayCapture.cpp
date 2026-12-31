@@ -242,14 +242,23 @@ bool VansVKDevice::CaptureFinalDisplay(VansDisplayCapture& capture,std::string& 
         capture.width=info.extent.width;capture.height=info.extent.height;
         capture.rgb.resize(size_t(capture.width)*capture.height*3);
         const auto* pixels=reinterpret_cast<const uint16_t*>(data.data());
+        // Diagnostic frame sequences convert millions of half values per image.
+        // Cache the exact sRGB transform once, only when a readback is requested.
+        static const auto srgb=[] {
+            std::array<uint8_t,0x3c01> table{}; // positive binary16 from 0 through 1
+            for (uint16_t bits=0;bits<table.size();++bits)
+            {
+                const float value=glm::unpackHalf1x16(bits);
+                const float encoded=value<=0.0031308f?12.92f*value:1.055f*std::pow(value,1.f/2.4f)-0.055f;
+                table[bits]=uint8_t(std::lround(glm::clamp(encoded,0.f,1.f)*255.f));
+            }
+            return table;
+        }();
         for(size_t pixel=0;pixel<capture.rgb.size()/3;++pixel)for(size_t channel=0;channel<3;++channel)
         {
-            const float value=glm::unpackHalf1x16(pixels[pixel*4+channel]);
-            if(!std::isfinite(value))throw std::runtime_error("Final display contains nonfinite pixels.");
-            // FinalDisplay 为线性 LDR；独立 PNG 必须匹配 sRGB swapchain 的呈现转换。
-            const float linear=glm::clamp(value,0.f,1.f);
-            const float encoded=linear<=0.0031308f?12.92f*linear:1.055f*std::pow(linear,1.f/2.4f)-0.055f;
-            capture.rgb[pixel*3+channel]=uint8_t(std::lround(glm::clamp(encoded,0.f,1.f)*255.f));
+            const uint16_t bits=pixels[pixel*4+channel];
+            if((bits&0x7c00u)==0x7c00u)throw std::runtime_error("Final display contains nonfinite pixels.");
+            capture.rgb[pixel*3+channel]=(bits&0x8000u)?0:srgb[(std::min)(size_t(bits),srgb.size()-1)];
         }
         return true;
     }

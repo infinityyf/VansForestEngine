@@ -19,10 +19,12 @@ namespace Vans
 	class VansValidatedSceneSnapshot;
 	struct VansSceneContentBuildPlan;
 	struct VansSceneMaterialConfig;
+    struct VansMaterialValues;
 	struct VansMaterialAuthoringAsset;
 	struct VansSceneAuthoringEntityProjection;
 	struct VansSceneRenderNodeConfig;
 	struct VansSceneLocalVolumetricFogComponentConfig;
+	struct VansSceneSparseVolumeConfig;
 
 	class VansSceneRuntimeProjection
 	{
@@ -31,9 +33,13 @@ namespace Vans
 		static bool ProjectLocalVolumetricFogComponent(
 			const VansSerializedValue& component,
 			VansSceneLocalVolumetricFogComponentConfig& outConfig);
+		static bool ProjectSparseVolumeComponent(
+			const VansSerializedValue& component,
+			VansSceneSparseVolumeConfig& outConfig, std::string& outError);
 
-		static VansSceneMaterialConfig ProjectMaterial(VansAssetGuid guid,
-			const VansMaterialAuthoringAsset& asset, const VansAssetObjectRepository& repository);
+		static bool ProjectMaterial(VansAssetGuid guid, const VansMaterialAuthoringAsset& asset,
+            const VansAssetObjectRepository& repository, VansSceneMaterialConfig& output,
+            std::string& error, const VansMaterialValues* session = nullptr);
 
 		static bool ProjectModelRenderer(const VansSerializedValue& sceneRoot,
 			const std::string& entityGuid, VansSceneRenderNodeConfig& outRender);

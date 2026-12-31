@@ -23,7 +23,7 @@ bool AudioScalarLimits(const std::string& label, const std::string& parentKey,
     float& minValue, float& maxValue, float& speed);
 bool AudioReverbZoneScalarLimits(const std::string& label, const std::string& componentType,
     float& minValue, float& maxValue, float& speed);
-bool LocalVolumetricFogScalarLimits(const std::string& label,
+bool VolumeScalarLimits(const std::string& label,
 	const std::string& componentType, float& minValue, float& maxValue, float& speed);
 bool ParticleAssetScalarLimits(const Vans::EditorAPI::ParticleAuthoringSchemaSnapshot& schema,
     const std::string& pointer, float& minimum, float& maximum, float& step);

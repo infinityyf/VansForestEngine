@@ -73,13 +73,14 @@ def main():
                     grass_materials[material].append(str(source.relative_to(project)))
 
     consumers = defaultdict(list)
-    for path in (assets / 'Materials').rglob('*.mat'):
+    for path in assets.rglob('*.mat'):
         material = read(path)
-        for slot, texture in material.get('textures', {}).items():
-            identity = guid(texture)
-            if identity:
-                consumers[identity].append(dict(material=str(path.relative_to(project)),
-                    materialType=material.get('materialType'), slot=slot))
+        for slot, value in material.get('textures', {}).items():
+            for texture in value if isinstance(value, list) else [value]:
+                identity = guid(texture)
+                if identity:
+                    consumers[identity].append(dict(material=str(path.relative_to(project)),
+                        shader=material['shader']['guid'], slot=slot))
 
     selected = defaultdict(list)
     materials = []
@@ -107,8 +108,8 @@ def main():
         opaque = extrema[3] == (255, 255) and settings.get('mipFilter') not in ('colorCoverage', 'attributeCoverage')
         levels = mip_layout(width, height, channels, compressed, opaque)
         uses = consumers[identity]
-        scalar_only = bool(uses) and all(use['materialType'] == 'grass' and
-            use['slot'] in ('roughness', 'ao', 'translucency') for use in uses)
+        scalar_only = bool(uses) and all(use['shader'] == 'f1d08525-0847-546a-8acc-5230536903fb' and
+            use['slot'] in ('RoughnessMap', 'AoMap', 'TranslucencyMap') for use in uses)
         resident_mip = 0
         limit = settings.get('maxResidentDimension', 0)
         while limit and max(levels[resident_mip]['width'], levels[resident_mip]['height']) > limit:

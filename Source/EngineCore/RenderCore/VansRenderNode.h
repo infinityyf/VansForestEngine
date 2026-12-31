@@ -38,7 +38,6 @@ namespace VansGraphics
 		TERRAIN_NODE = 1 << 6,
 		VEGETATION_NODE = 1 << 7,
 		DECAL_NODE = 1 << 8,    // OBB 贴花节点，叠写 GBuffer
-		WATER_NODE = 1 << 10,   // 水面节点，独立 Water GBuffer Pass
 		FORWARD_OPAQUE_PRE_ATMOSPHERE_NODE = 1 << 11,
 		HAIR_NODE = 1 << 12,
 	};
@@ -61,6 +60,7 @@ namespace VansGraphics
         std::optional<VansRenderBounds> m_ClothWorldBoundsValue;
         VansMesh* m_DrawMeshValue = nullptr;
         std::vector<VansMesh*> m_DrawLodMeshesValue;
+        std::vector<std::pair<std::string, VansGraphicsShader*>> m_RendererPrograms;
         VansMaterial* m_MaterialValue = nullptr;
         bool m_RayTracingEnabledValue = true;
         bool m_InstanceRefractionGlitch = false;
@@ -117,6 +117,8 @@ namespace VansGraphics
 			std::uint32_t GetDrawSkinStream(const VansMesh* mesh) const;
 			void SetDrawMesh(VansMesh* mesh);
 
+        VansGraphicsShader* ResolveProgram(const char* pass) const;
+        bool BindRendererProgram(const char* pass, const char* name, std::string& error);
         VansMaterial* const& m_Material = m_MaterialValue;
             using SourceChangeObserver=std::function<void(VansRenderNode&,VansRenderNodeChange)>;
             void SetSourceChangeObserver(SourceChangeObserver observer) { m_SourceChangeObserver=std::move(observer); }
@@ -421,7 +423,7 @@ namespace VansGraphics
 			return Vans::VansTransformStore::Read(m_TransformIDValue).m_Scale;
 		}
 
-		glm::mat4x4 GetTransformMatrix()
+		glm::mat4x4 GetTransformMatrix() const
 		{
 			return Vans::VansTransformStore::Read(m_TransformIDValue).GetModelMatrix();
 		}
@@ -466,9 +468,9 @@ namespace VansGraphics
 				m_ShadowDescSets[3] = modelBufferDescriptorSets[slot];
 			if (!m_ShadowDescSets.empty()) m_ShadowDescSets[0] = globalSet;
 			if (m_ShadowDescSets.size() > 2) m_ShadowDescSets[2] = objectSet;
-			if (m_Material && m_Material->m_MaterialType == VansMaterialType::VAN_HAIR)
+			if (m_Material && m_Material->m_Hair)
 			{
-				const auto& hairSets = static_cast<VansHairMaterial*>(m_Material)->m_HairOwnedDescSets;
+				const auto& hairSets = m_Material->m_Hair.get()->m_HairOwnedDescSets;
 				if (slot < hairSets.size())
 				{
 					if (m_UsedDescSets.size() > 4) m_UsedDescSets[4] = hairSets[slot];
@@ -567,24 +569,6 @@ namespace VansGraphics
 
 		void Draw(VansVKCommandBuffer& cmd, GlobalStateData& global_state) override;
 		void DrawShadow(VansVKCommandBuffer& cmd, GlobalStateData& global_state);
-	};
-
-	// ── Water render node — flat grid plane at waterLevel, driven by VansWaterConfig ──
-	class VansWaterSystem;
-	struct VansWaterConfig;
-	class VansWaterRenderNode : public VansRenderNode
-	{
-	public:
-		VansWaterRenderNode(VkDevice& device, RenderNodeType type)
-			: VansRenderNode(device, type) {}
-
-		void CreateDescriptorSets(VansCamera* camera, VansLightManager& lightManager, VansMaterialManager& materialManager) override;
-
-		void UpdateRenderData(VansVKDevice* device, VansMaterialManager& materialManager, VansLightManager& lightManager, VansCamera* camera) override;
-
-		void UpdateDescriptorSets(VansMaterialManager& materialManager) override;
-
-		void Draw(VansVKCommandBuffer& cmd, GlobalStateData& global_state) override;
 	};
 
 	class VansTerrain;

@@ -1,13 +1,15 @@
 {
-  "schemaVersion": 1,
-  "materialType": "emissive",
+  "schemaVersion": 2,
+  "shader": {
+    "guid": "8615ca80-1022-5077-8a75-ad4ba6963036"
+  },
   "parameters": {
-    "albedo": [
+    "emissive_color": [
       0.7,
       0.9,
       1.0
     ],
-    "intensity": 128
+    "emissive_intensity": 128
   },
   "textures": {},
   "guid": "967c9f52-6a6f-51d4-b05a-ba7e04ffeb13"

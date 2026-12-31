@@ -2,6 +2,8 @@
 
 #include "../AssetCore/VansSkeletalMeshImportSettings.h"
 #include "../AssetCore/VansRenderPassAsset.h"
+#include "../AssetCore/VansShaderAuthoringAsset.h"
+#include <memory>
 #include "../AssetCore/VansTextureStreamingPolicy.h"
 #include "../AssetCore/VansTextureImportSettings.h"
 #include "../Util/VansFileFingerprint.h"
@@ -85,6 +87,11 @@ struct VansSceneAudioResourceRequest
 	VansReadFileLease input; // Runtime only. Never serialized.
 };
 
+struct VansSceneSparseVolumeRequest
+{
+	std::string assetGuid, name, path;
+};
+
 struct VansSceneVideoResourceRequest
 {
 	std::string name;
@@ -100,27 +107,19 @@ struct VansSceneShaderResourceRequest
 {
 	std::string name;
 	std::string assetGuid;
-	std::string source;
 	std::filesystem::path artifactRoot;
-	std::string kind = "graphics";
+	VansShaderProgramKind kind = VansShaderProgramKind::Graphics;
 	int pushConstantSize = -1;
 	bool depthTest = true;
 	bool depthWrite = true;
-	std::string depthCompare = "lessOrEqual";
 	std::string cull = "back";
 	bool alphaBlend = false;
-	bool decalBlend = false;
-	bool additiveBlend = false;
-	std::uint32_t additiveBlendAttachmentMask = 0;
-	bool premultipliedAlphaBlend = false;
 	int colorAttachmentCount = -1;
-	std::string polygonMode = "fill";
 	std::string frontFace = "counterClockwise";
-	std::string primitiveTopology = "triangleList";
-	std::uint32_t patchControlPoints = 1;
-	std::string renderPath;
 	std::map<std::string, std::string> stages;
-	std::vector<std::string> materialPasses;
+	std::string usage;
+	std::string prototype;
+	std::shared_ptr<const VansShaderAuthoringAsset> definition;
 	std::vector<std::string> colorAttachmentBlends;
 };
 
@@ -131,6 +130,7 @@ struct VansSceneResourceBuildPlan
 	std::vector<VansSceneShaderResourceRequest> shaders;
 	std::vector<VansSceneAudioResourceRequest> audios;
 	std::vector<VansSceneVideoResourceRequest> videos;
+	std::vector<VansSceneSparseVolumeRequest> sparseVolumes;
 	struct ProjectRenderPass
 	{
 		VansAssetGuid guid;

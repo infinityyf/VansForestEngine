@@ -171,23 +171,14 @@ def main():
             metas.append((path, meta))
         elif meta["importer"] == "MaterialImporter":
             material = read(path.with_suffix(""))
-            eligible = (material.get("materialType") == "pbr" and
-                        not material.get("parameters", {}).get("alphaTest", False) and
-                        all(not material.get(k) for k in ("shader", "shaderPasses", "customTextures")))
-            # 仅材质 schema 的 textures 引用；不把任意字符串猜成资产依赖。
-            textures = material.get("textures", {})
-            entries = textures.items() if isinstance(textures, dict) else (
-                (entry.get("slot", ""), entry.get("texture")) for entry in textures)
-            for slot, ref in entries:
-                if isinstance(ref, dict) and set(ref) == {"guid"} and ref["guid"]:
-                    reverse[ref["guid"]].append(dict(material=material["guid"], slot=slot,
-                        materialType=material["materialType"], alphaTest=material.get("parameters", {}).get("alphaTest", False),
-                        materialPolicyEligible=eligible, path=path.with_suffix("").relative_to(project).as_posix()))
-            for slot, ref in (material.get("customTextures") or {}).items():
-                if isinstance(ref, dict) and set(ref) == {"guid"} and ref["guid"]:
-                    reverse[ref["guid"]].append(dict(material=material["guid"], slot="custom:"+slot,
-                        materialType=material["materialType"], alphaTest=material.get("parameters", {}).get("alphaTest", False),
-                        materialPolicyEligible=False, path=path.with_suffix("").relative_to(project).as_posix()))
+            shader = material["shader"]["guid"]
+            clip = material.get("parameters", {}).get("alphaTest", False)
+            # 静态候选只计默认 Lit，实际场景准入仍取决于用途、采样方式和全部读者。
+            eligible = shader == "174db234-e121-565f-9639-c976e9427e87" and not clip
+            for slot, value in material.get("textures", {}).items():
+                for ref in value if isinstance(value, list) else [value]:
+                    reverse[ref["guid"]].append(dict(material=material["guid"], slot=slot, shader=shader,
+                        alphaTest=clip, materialPolicyEligible=eligible, path=path.with_suffix("").relative_to(project).as_posix()))
     rows, missing = [], []
     candidates = collections.defaultdict(list)
     for path, meta in metas:
@@ -204,8 +195,8 @@ def main():
         resident = sum(x[3] for x in d["mips"][first:])
         uses = reverse[guid]
         family = "GtaSnapshotR11" if "GtaSnapshotR11" in source.parts else "/".join(source.relative_to(project).parts[1:3])
-        allowed_slots = {"basecolor", "normal", "metal", "metallic", "roughness", "ao"}
-        policy_candidate = (bool(uses) and all(u["materialPolicyEligible"] and u["slot"].removesuffix("_texture") in allowed_slots for u in uses)
+        allowed_slots = {"BaseMap", "NormalMap", "MetalMap", "RoughnessMap", "AoMap"}
+        policy_candidate = (bool(uses) and all(u["materialPolicyEligible"] and u["slot"] in allowed_slots for u in uses)
                             and settings.get("textureStreaming", "Auto") == "Auto" and settings.get("needMip", True)
                             and settings.get("precision", "low8") == "low8" and settings.get("textureType", "2d") == "2d")
         row = dict(guid=guid, path=source.relative_to(project).as_posix(), metaSHA256=sha(path),

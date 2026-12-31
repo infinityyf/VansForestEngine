@@ -1,3 +1,4 @@
+#include "../../AssetCore/VansShaderAuthoringAsset.h"
 #include "EngineAPIImpl.h"
 #include "../../ProjectSystem/VansProjectManager.h"
 #include "../../PcgCore/VansPcgSplineField.h"
@@ -153,14 +154,21 @@ bool FromPublic(const PcgSplineItem& source,VansPcgSpline& result,std::string& e
     VansPcgSplineEvaluator::ResolveAutoTangents(result);
     return true;
 }
-bool ValidateSplineDecalMaterial(const VansPcgSpline& spline,std::string& error)
+bool ValidateSplineMaterials(const VansPcgSpline& spline, std::string& error)
 {
-    if (spline.kind!=VansPcgSplineKind::Decal) return true;
-    const auto material=VansProjectManager::Get().GetAssetObjectRepository()
-        .ResolveLatest<VansMaterialAuthoringAsset>(spline.material);
-    if (material && material->materialType=="decal") return true;
-    error="Choose a material whose type is Decal for the spline decal.";
-    return false;
+    if (spline.kind == VansPcgSplineKind::River) return true;
+    auto& repository = VansProjectManager::Get().GetAssetObjectRepository();
+    const auto check = [&](const VansAssetGuid& guid, VansPcgSplineSurfaceMode mode)
+    {
+        const auto material = repository.ResolveLatest<VansMaterialAuthoringAsset>(guid);
+        const auto shader = material ? repository.ResolveLatest<VansShaderAuthoringAsset>(material->ShaderGuid()) : nullptr;
+        return ValidateSplineSurface(shader.get(), guid, mode, error);
+    };
+    if (spline.kind == VansPcgSplineKind::Decal)
+        return check(spline.material, VansPcgSplineSurfaceMode::MaterialDecal);
+    return check(spline.material, VansPcgSplineSurfaceMode::RoadMesh) &&
+        (spline.roadRenderMode != VansPcgRoadRenderMode::ProjectedDecal ||
+         check(spline.roadDecalMaterial, VansPcgSplineSurfaceMode::RoadDecal));
 }
 std::string SceneSplineGuid(const VansSceneDocument* document)
 {
@@ -458,7 +466,7 @@ PcgEditorOperationResult EngineAPIImpl::ApplyPcgSplineEdit(const PcgSplineEditRe
     auto found=asset.splines.begin() + (current - working.splines.begin());
     std::string error;
     if (!FromPublic(request.spline,*found,error)) return {false,error};
-    if (!ValidateSplineDecalMaterial(*found,error)) return {false,error};
+    if (!ValidateSplineMaterials(*found,error)) return {false,error};
     if (request.phase==PcgSplineEditPhase::Update)
     {
         if (!state.ReplaceDraft(std::move(asset),error)) return {false,error};
@@ -602,7 +610,7 @@ PcgEditorOperationResult EngineAPIImpl::ExecutePcgSplineCommand(const PcgSplineC
             spline.kind==VansPcgSplineKind::River?"River":"Spline Decal";
         if (spline.kind!=VansPcgSplineKind::River && !VansAssetGuid::TryParse(request.materialGuid,spline.material))
             return {false,spline.kind==VansPcgSplineKind::Decal?"Choose a Decal material.":"Choose a road PBR material."};
-        if (!ValidateSplineDecalMaterial(spline,error)) return {false,error};
+        if (!ValidateSplineMaterials(spline,error)) return {false,error};
         if (spline.kind==VansPcgSplineKind::Decal) spline.shoulder=0;
         VansPcgSplinePoint point;point.id=VansAssetGuid::New().ToString();point.position=request.position;
         spline.points.push_back(point);

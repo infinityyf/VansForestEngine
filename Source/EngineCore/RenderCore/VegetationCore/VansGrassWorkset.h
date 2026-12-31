@@ -153,7 +153,7 @@ inline std::vector<GrassWorkgroupGPU> BuildGrassWorkgroups(
     return groups;
 }
 
-enum class GrassStateBuffer { Bones, Matrices, Lod, Instances };
+enum class GrassStateBuffer { Bones, Matrices, Instances };
 struct GrassStateCopyRegion
 {
     GrassStateBuffer buffer;
@@ -175,14 +175,13 @@ inline std::vector<GrassStateCopyRegion> BuildGrassStateCopyRegions(uint32_t sou
     const uint64_t destinationBone = uint64_t(destination.baseInstance) * boneCount;
     const uint64_t matrices = uint64_t(source.instanceCount) * boneCount;
     std::vector<GrassStateCopyRegion> result;
-    result.reserve(boneCount + 3u);
+    result.reserve(boneCount + 2u);
     for (uint32_t bone = 0; bone < boneCount; ++bone)
         result.push_back({ GrassStateBuffer::Bones, sourceBone + uint64_t(bone) * source.capacity,
             destinationBone + uint64_t(bone) * destination.capacity, source.instanceCount });
     result.push_back({ GrassStateBuffer::Matrices, sourceBone, destinationBone, matrices });
     result.push_back({ GrassStateBuffer::Matrices, sourceBone + uint64_t(sourceCapacity) * boneCount,
         destinationBone + uint64_t(destinationCapacity) * boneCount, matrices });
-    result.push_back({ GrassStateBuffer::Lod, source.baseInstance, destination.baseInstance, source.instanceCount });
     return result;
 }
 }

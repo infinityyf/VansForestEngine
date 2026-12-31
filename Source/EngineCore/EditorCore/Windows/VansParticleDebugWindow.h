@@ -19,6 +19,7 @@ private:
     Vans::EditorAPI::ParticleDebugSnapshot m_Snapshot;
     std::string m_SelectedEmitter;
     int m_Frame = -1, m_Plane = 0;
+    int m_Lighting=0,m_Angle=0;
     bool m_Overlay = true, m_Indices = false, m_Frozen = false;
 };
 }

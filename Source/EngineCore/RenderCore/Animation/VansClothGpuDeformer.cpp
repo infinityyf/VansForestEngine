@@ -90,12 +90,14 @@ bool VansClothGpuDeformer::Initialize(VkDevice device,const VansEngine::VansClot
     const auto restFrames=std::uint32_t(data.size());
     for(const auto& frame:mesh.restSurfaceFrames)for(unsigned axis=0;axis<3;++axis)data.emplace_back(frame[axis],0);
     const auto renderTriangles=std::uint32_t(data.size());
+    std::vector<std::uint8_t> orientation(m_VerticesCount);
     for(std::size_t t=0;t<mesh.originalTriangles.size();t+=3)
     {
         const auto a=mesh.originalTriangles[t],b=mesh.originalTriangles[t+1],c=mesh.originalTriangles[t+2];
         const glm::vec2 uv1(mesh.texCoords[b*2]-mesh.texCoords[a*2],mesh.texCoords[b*2+1]-mesh.texCoords[a*2+1]);
         const glm::vec2 uv2(mesh.texCoords[c*2]-mesh.texCoords[a*2],mesh.texCoords[c*2+1]-mesh.texCoords[a*2+1]);
         const float determinant=uv1.x*uv2.y-uv1.y*uv2.x;
+        AccumulateClothUvOrientation(orientation,a,b,c,determinant);
         data.push_back(Bits({a,b,c,0u}));data.emplace_back(uv2.y,uv1.y,-uv2.x,uv1.x);
         data.emplace_back(std::abs(determinant)>1.e-8f?1.f/determinant:0.f,0,0,0);
     }
@@ -109,7 +111,7 @@ bool VansClothGpuDeformer::Initialize(VkDevice device,const VansEngine::VansClot
     {
         // UVs are static. Preserve the existing importer/GLM half rounding once,
         // rather than relying on hardware-specific tie rounding every frame.
-        auto value=Bits({0u,0u,glm::packHalf2x16(glm::vec2(mesh.texCoords[v*2],mesh.texCoords[v*2+1])),0u});
+        auto value=Bits({0u,0u,glm::packHalf2x16(glm::vec2(mesh.texCoords[v*2],mesh.texCoords[v*2+1])),orientation[v]});
         value.x=mesh.texCoords[v*2];value.y=mesh.texCoords[v*2+1];data.push_back(value);
     }
     data[0]=Bits({m_Particles,m_VerticesCount,mesh.packedStride,m_SurfaceSkinning?1u:0u});

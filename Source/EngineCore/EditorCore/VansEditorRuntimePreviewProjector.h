@@ -27,11 +27,6 @@ SceneEditResult CommitRuntimeEntityPreview(EditorAPI::ISceneInteractionEditorAPI
 
 VansPrepareAssetDocumentEdit PrepareMaterialAssetPreview(EditorAPI::IRenderEditorAPI& api);
 
-EditorAPI::RuntimeMaterialPreviewChange BuildRuntimeMaterialPreviewChange(
-    const std::filesystem::path& assetPath,
-    const VansSerializedValue& assetRoot,
-    const std::string& changedPointer = {});
-
 EditorAPI::RuntimeEntityPreviewChange BuildRuntimeEntityPreviewChange(
     const VansSerializedValue& entity);
 

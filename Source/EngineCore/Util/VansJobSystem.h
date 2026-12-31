@@ -8,6 +8,7 @@
 #include <condition_variable>
 #include <atomic>
 #include <memory>
+#include <memory_resource>
 #include <string>
 #include "VansProfiler.h"
 
@@ -28,6 +29,7 @@ namespace Vans
         uint64_t GetProfileFlowId() const { return m_ProfileFlowId; }
 
     private:
+        friend class VansJobSystem;
         std::atomic<uint32_t> m_Remaining;
         mutable std::mutex m_Mutex;
         std::condition_variable m_Condition;
@@ -53,6 +55,10 @@ namespace Vans
         void QueueJob(Job job);
         std::shared_ptr<VansJobGroup> QueueJobGroup(const std::vector<Job>& jobs);
 
+        // 主线程逐批复用。调用方独占 group，保留 jobs 及其捕获对象至 Wait 返回。
+        // 通用 QueueJobGroup 仍持有作业副本，适合提交后立即释放输入的调用方。
+        void QueueBorrowedJobGroup(const std::vector<Job>& jobs, const std::shared_ptr<VansJobGroup>& group);
+
         // Add a job to run on the main thread (thread safe)
         void QueueMainThreadJob(Job job);
 
@@ -72,7 +78,9 @@ namespace Vans
 
         std::vector<std::thread> m_Workers;
         
-        std::deque<PendingJob> m_WorkerQueue;
+        // 入队、取出和回滚均持有 m_WorkerQueueMutex。队列节点按峰值复用，分配器不需额外加锁。
+        std::pmr::unsynchronized_pool_resource m_WorkerQueueStorage;
+        std::pmr::deque<PendingJob> m_WorkerQueue{&m_WorkerQueueStorage};
         std::mutex m_WorkerQueueMutex;
         std::condition_variable m_WorkerCondition;
 

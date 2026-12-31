@@ -18,8 +18,8 @@ namespace VansGraphics
         m_Age.resize(maxCount, 0.f);
         m_LifeTime.resize(maxCount, 1.f);
         m_NormalizedAge.resize(maxCount, 0.f);
-        m_Flags.resize(maxCount, 0u);
         m_StepDelta.resize(maxCount, -1.0f);
+        m_SeedRandom.resize(maxCount, 0u);
     }
 
     void VansParticlePool::AllocAngularVelocity()
@@ -28,22 +28,10 @@ namespace VansGraphics
             m_AngularVelocity.resize(m_MaxCount, 0.f);
     }
 
-    void VansParticlePool::AllocInitialVelocity()
-    {
-        if (m_InitialVelocity.size() < m_MaxCount)
-            m_InitialVelocity.resize(m_MaxCount, glm::vec3(0.f));
-    }
-
     void VansParticlePool::AllocFrameIndex()
     {
         if (m_FrameIndex.size() < m_MaxCount)
             m_FrameIndex.resize(m_MaxCount, 0.f);
-    }
-
-    void VansParticlePool::AllocSeedRandom()
-    {
-        if (m_SeedRandom.size() < m_MaxCount)
-            m_SeedRandom.resize(m_MaxCount, 0u);
     }
 
     void VansParticlePool::AllocAlphaFade()
@@ -75,23 +63,20 @@ namespace VansGraphics
             m_Age[index]           = m_Age[last];
             m_LifeTime[index]      = m_LifeTime[last];
             m_NormalizedAge[index] = m_NormalizedAge[last];
-            m_Flags[index]         = m_Flags[last];
             m_StepDelta[index] = m_StepDelta[last];
             if (!m_RibbonId.empty())
             {
                 m_RibbonId[index] = m_RibbonId[last];
             }
+            if (!m_TrailSlot.empty()) std::swap(m_TrailSlot[index],m_TrailSlot[last]);
             if (!m_SpawnSequence.empty()) m_SpawnSequence[index] = m_SpawnSequence[last];
 
             // 可选扩展属性（按需复制）
             if (!m_AngularVelocity.empty())
                 m_AngularVelocity[index] = m_AngularVelocity[last];
-            if (!m_InitialVelocity.empty())
-                m_InitialVelocity[index] = m_InitialVelocity[last];
             if (!m_FrameIndex.empty())
                 m_FrameIndex[index] = m_FrameIndex[last];
-            if (!m_SeedRandom.empty())
-                m_SeedRandom[index] = m_SeedRandom[last];
+            m_SeedRandom[index] = m_SeedRandom[last];
             if (!m_SurfaceNormal.empty())
                 m_SurfaceNormal[index] = m_SurfaceNormal[last];
             if (!m_AlphaFade.empty())

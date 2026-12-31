@@ -8,13 +8,13 @@
 namespace VansGraphics
 {
     class VansMesh;
-    class VansPBRMaterial;
+    class VansMaterial;
     // 来源适配器只提交模型、材质和实例；不拥有体素资源，也不依赖构建/查询实现。
     // 指针只在渲染线程提交来源时借用；捕获保留底层 GPU 资源，后台只解析完成的独立读回。
     struct GIVoxelSourcePart
     {
         VansMesh* mesh = nullptr;
-        VansPBRMaterial* material = nullptr;
+        VansMaterial* material = nullptr;
         int submesh = -1;
         // 与原生植被绘制的 Leaves 部件一致；同材质的树干不使用叶片裁剪。
         bool leaf = false;

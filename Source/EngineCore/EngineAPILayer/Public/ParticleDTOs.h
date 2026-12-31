@@ -44,6 +44,11 @@ namespace Vans::EditorAPI
 	};
 	struct ParticleDebugSnapshot
 	{
+        std::uint64_t uploadBytes=0,allocatedBytes=0,birthUploadBytes=0;
+        std::uint32_t poolSlots=0,sortedPoints=0,indirectDraws=0,programPoints=0;
+        std::uint32_t drawCount=0,droppedDraws=0,gpuPoints=0,gpuBatches=0,cpuExpandedPoints=0,unsupportedOutputs=0;
+        double prepareUs=0,gpuBatchUs=-1;
+        bool usesProbeLighting=false;
 		bool available = false, truncated = false;
 		std::uint64_t sceneGeneration = 0, totalPoints = 0, capturedPoints = 0, totalEmitters = 0;
 		std::vector<ParticleDebugEmitter> emitters;

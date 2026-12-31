@@ -1,3 +1,4 @@
+#include "VansShaderManager.h"
 #include "../SceneRuntime/Transform/VansTransformStore.h"
 #include "VansRenderNode.h"
 #include "../../../EngineAssets/Shaders/Deferred/SurfaceTiles.h"
@@ -234,6 +235,23 @@ const VansGraphics::VansGraphicsDrawBinding* VansGraphics::VansRenderNode::GetPu
     return found!=m_MaterialDrawBindings.end()?found->binding:nullptr;
 }
 
+bool VansGraphics::VansRenderNode::BindRendererProgram(const char* pass, const char* name, std::string& error)
+{
+    auto* shader = VansShaderManager::Get().FindGraphicsShader(name);
+    if (!shader || m_MaterialValue || ResolveProgram(pass))
+    { error = "Missing or conflicting renderer program " + std::string(name); return false; }
+    m_RendererPrograms.emplace_back(pass, shader);
+    return true;
+}
+
+VansGraphics::VansGraphicsShader* VansGraphics::VansRenderNode::ResolveProgram(const char* pass) const
+{
+    if (m_MaterialValue) return m_MaterialValue->GetPassShader(pass);
+    for (const auto& [usage, program] : m_RendererPrograms)
+        if (usage == pass) return program;
+    return nullptr;
+}
+
 bool VansGraphics::VansRenderNode::CheckRenderNodeState()
 {
 	if (!m_MeshValue)
@@ -242,7 +260,7 @@ bool VansGraphics::VansRenderNode::CheckRenderNodeState()
 		return false;
 	}
 
-	if (!m_MaterialValue)
+	if (!m_MaterialValue && m_RendererPrograms.empty())
 	{
 		VANS_LOG_ERROR("[VansRenderNode] Skipping draw for node '" << m_NodeNameValue << "': missing material.");
 		return false;
@@ -576,7 +594,7 @@ void VansGraphics::VansRenderNode::DrawPass(VansVKCommandBuffer& cmd, GlobalStat
 		return;
 	}
 
-	auto* shader = m_MaterialValue->GetPassShader(pass);
+	auto* shader = ResolveProgram(pass);
 	if (!shader || !ValidateDescriptorBindings(pass, m_UsedDescSetLayouts, m_UsedDescSets))
 		return;
 
@@ -670,9 +688,9 @@ bool VansGraphics::VansRenderNode::BuildPassDrawPacket(
 void VansGraphics::VansRenderNode::PrewarmDrawPipeline(VkDevice& device, GlobalStateData state, VansPipelineBuild* build, const char* pass)
 {
 	auto* mesh = GetDrawMesh();
-	if (!mesh || !m_MaterialValue)
+	if (!mesh)
 		return;
-	auto* shader = m_MaterialValue->GetPassShader(pass);
+	auto* shader = ResolveProgram(pass);
 	// Descriptor sets are selected at draw time. Compilation only needs valid layouts.
 	if (!shader || std::find(m_UsedDescSetLayouts.begin(), m_UsedDescSetLayouts.end(), VK_NULL_HANDLE) != m_UsedDescSetLayouts.end())
 		return;
@@ -715,11 +733,10 @@ void VansGraphics::VansCommonRenderNode::CreateDescriptorSets(VansCamera* camera
 		m_UsedDescSets.push_back(m_Scene->GetVertexDeformationDescriptorSet());
 	}
 
-	// Set 4: Per-Material Skin Texture (albedo + normal)
-	// Owned by VansSkinMaterial; built once and shared by all nodes using this material.
-	if (m_Material && m_Material->m_MaterialType == VansMaterialType::VAN_SKIN)
+	// 与本帧提交共用 Skin 材质持有的纹理集。
+	if (m_Material && m_Material->m_Skin)
 	{
-		VansSkinMaterial* skin = static_cast<VansSkinMaterial*>(m_Material);
+		VansSkinInputs* skin = m_Material->m_Skin.get();
 		if (skin->m_SkinOwnedLayout == VK_NULL_HANDLE)
 		{
 			skin->BuildSkinTextureDescriptors();
@@ -736,10 +753,10 @@ void VansGraphics::VansCommonRenderNode::CreateDescriptorSets(VansCamera* camera
 	}
 
 	// Set 4: the seven canonical Cloth texture slots.
-	// Owned by VansClothMaterial; built once and shared by all nodes using this material.
-	if (m_Material && m_Material->m_MaterialType == VansMaterialType::VAN_CLOTH)
+	// Owned by VansClothInputs; built once and shared by all nodes using this material.
+	if (m_Material && m_Material->m_Cloth)
 	{
-		VansClothMaterial* cloth = static_cast<VansClothMaterial*>(m_Material);
+		VansClothInputs* cloth = m_Material->m_Cloth.get();
 		if (cloth->m_ClothOwnedLayout == VK_NULL_HANDLE)
 		{
 			cloth->BuildClothTextureDescriptors();
@@ -756,10 +773,10 @@ void VansGraphics::VansCommonRenderNode::CreateDescriptorSets(VansCamera* camera
 	}
 
 	// Set 4: 发片纹理与共享 Hair 参数缓冲
-	// Owned by VansHairMaterial; built once and shared by all nodes using this material.
-	if (m_Material && m_Material->m_MaterialType == VansMaterialType::VAN_HAIR)
+	// Owned by VansHairInputs; built once and shared by all nodes using this material.
+	if (m_Material && m_Material->m_Hair)
 	{
-		VansHairMaterial* hair = static_cast<VansHairMaterial*>(m_Material);
+		VansHairInputs* hair = m_Material->m_Hair.get();
 		if (hair->m_HairOwnedLayout == VK_NULL_HANDLE)
 		{
 			hair->BuildHairDescriptors(materialManager);
@@ -793,18 +810,18 @@ void VansGraphics::VansCommonRenderNode::CreateDescriptorSets(VansCamera* camera
 		m_Scene->GetObjectDescriptorSet(),              // Set 2
 		shadowAnimSet,                               // Set 3
 	};
-	if (m_Material && m_Material->m_MaterialType == VansMaterialType::VAN_CLOTH)
+	if (m_Material && m_Material->m_Cloth)
 	{
-		auto* cloth = static_cast<VansClothMaterial*>(m_Material);
+		auto* cloth = m_Material->m_Cloth.get();
 		if (cloth->m_ClothOwnedLayout == VK_NULL_HANDLE || cloth->m_ClothOwnedDescSets.empty())
 			throw std::runtime_error("Cloth shadow coverage descriptors are not ready");
 		m_ShadowDescSetLayouts.push_back(cloth->m_ClothOwnedLayout);
 		m_ShadowDescSets.push_back(cloth->m_ClothOwnedDescSets[0]);
 	}
 
-	if (m_Material && m_Material->m_MaterialType == VansMaterialType::VAN_HAIR)
+	if (m_Material && m_Material->m_Hair)
 	{
-		VansHairMaterial* hair = static_cast<VansHairMaterial*>(m_Material);
+		VansHairInputs* hair = m_Material->m_Hair.get();
 		if (hair->m_HairOwnedLayout != VK_NULL_HANDLE && !hair->m_HairOwnedDescSets.empty())
 		{
 			m_ShadowDescSetLayouts.push_back(hair->m_HairOwnedLayout);
@@ -884,7 +901,7 @@ void VansGraphics::VansTransparentRenderNode::CreateDescriptorSets(VansCamera* c
 	m_UsedDescSetLayouts.push_back(m_Scene->GetGlobalDescriptorSetLayout());
 	m_UsedDescSets.push_back(m_Scene->GetGlobalDescriptorSet());
 
-	if (m_Material->m_MaterialType == VansMaterialType::VAN_PBR_TRANSMISSION)
+	if (m_Material->m_Glass)
 	{
 		VansVKDevice* device = camera ? static_cast<VansVKDevice*>(camera->GetGraphicsDevice()) : nullptr;
 		const auto binding = device ? device->GetTransmissionGlassBinding(0u) : VansTransmissionGlassBinding{};
@@ -899,31 +916,10 @@ void VansGraphics::VansTransparentRenderNode::CreateDescriptorSets(VansCamera* c
 			m_UsedDescSets.push_back(m_Scene->GetEmptyPassDescriptorSet());
 		}
 	}
-	else if (m_Material->m_MaterialType == VansMaterialType::VAN_CUSTOM_SHADER)
-	{
-		// Custom forward shaders consume global custom material payloads from set 0.
-		// Keep set numbering contiguous so they can still bind set 2 for transforms.
-		m_UsedDescSetLayouts.push_back(m_Scene->GetEmptyPassLayout());
-		m_UsedDescSets.push_back(m_Scene->GetEmptyPassDescriptorSet());
-	}
 	else
 	{
-		// Set 1: Material-owned resources (layout held by VansTransparentMaterial)
-		VansTransparentMaterial* trans = static_cast<VansTransparentMaterial*>(m_Material);
-		if (trans->m_TransparentOwnedLayout == VK_NULL_HANDLE)
-		{
-			// Build layout, allocate set, and write texture bindings from shader slot order
-			trans->BuildTransparentTextureDescriptors();
-		}
-		if (trans->m_TransparentOwnedLayout != VK_NULL_HANDLE && !trans->m_TransparentOwnedDescSets.empty())
-		{
-			m_UsedDescSetLayouts.push_back(trans->m_TransparentOwnedLayout);
-			m_UsedDescSets.push_back(trans->m_TransparentOwnedDescSets[0]);
-		}
-		else
-		{
-			VANS_LOG_ERROR("[VansTransparentRenderNode] " << m_NodeName << ": transparent material descriptors are not ready.");
-		}
+		m_UsedDescSetLayouts.push_back(m_Scene->GetEmptyPassLayout());
+		m_UsedDescSets.push_back(m_Scene->GetEmptyPassDescriptorSet());
 	}
 
 	// Set 2: Object Transforms SSBO (accessed via objectIndex push constant)
@@ -956,7 +952,7 @@ void VansGraphics::VansTransparentRenderNode::BindFrameDescriptorSets(
 	if (slot < modelBufferDescriptorSets.size() && m_UsedDescSets.size() > 3)
 		m_UsedDescSets[3] = modelBufferDescriptorSets[slot];
 	if (m_Material == nullptr ||
-		m_Material->m_MaterialType != VansMaterialType::VAN_PBR_TRANSMISSION ||
+		!m_Material->m_Glass ||
 		m_UsedDescSets.size() < 2 || m_UsedDescSetLayouts.size() < 2)
 		return;
 	VansVKDevice* device = m_Scene->GetRuntimeResourceDevice();
@@ -1291,49 +1287,6 @@ void VansGraphics::VansDeferredRenderNode::Draw(VansVKCommandBuffer& cmd, Global
 }
 
 // ===========================================================================
-// VansWaterRenderNode — 水面渲染节点（复用 Common GBuffer 管线绘制水面平面）
-// ===========================================================================
-#include "WaterCore/VansWaterMaterial.h"
-
-void VansGraphics::VansWaterRenderNode::CreateDescriptorSets(VansCamera* camera, VansLightManager& lightManager, VansMaterialManager& materialManager)
-{
-	// Set 0: Global（Camera + Lights + Materials + IBL + Bindless）
-	m_UsedDescSetLayouts.push_back(m_Scene->GetGlobalDescriptorSetLayout());
-	m_UsedDescSets.push_back(m_Scene->GetGlobalDescriptorSet());
-
-	// Set 1: Per-Pass（empty，水面暂用空集占位）
-	m_UsedDescSetLayouts.push_back(m_Scene->GetEmptyPassLayout());
-	m_UsedDescSets.push_back(m_Scene->GetEmptyPassDescriptorSet());
-
-	// Set 2: Per-Object（Transform SSBO）
-	m_UsedDescSetLayouts.push_back(m_Scene->GetObjectDescriptorSetLayout());
-	m_UsedDescSets.push_back(m_Scene->GetObjectDescriptorSet());
-
-	// Set 3: Animation（水面为静态，绑定共享 dummy set）
-	m_UsedDescSetLayouts.push_back(m_Scene->GetVertexDeformationDescriptorSetLayout());
-	m_UsedDescSets.push_back(m_Scene->GetVertexDeformationDescriptorSet());
-}
-
-void VansGraphics::VansWaterRenderNode::UpdateRenderData(VansVKDevice* device, VansMaterialManager& materialManager, VansLightManager& lightManager, VansCamera* camera)
-{
-	UpdateDescriptorSets(materialManager);
-}
-
-void VansGraphics::VansWaterRenderNode::UpdateDescriptorSets(VansMaterialManager& materialManager)
-{
-	if (!m_DescriptorsetsDirty)
-		return;
-	m_DescriptorsetsDirty = false;
-}
-
-void VansGraphics::VansWaterRenderNode::Draw(VansVKCommandBuffer& cmd, GlobalStateData& global_state)
-{
-	// 复用基类 Common Draw（使用 m_Material 中记录的 PBR/Water shader）
-	VansRenderNode::Draw(cmd, global_state);
-}
-
-// ===========================================================================
-
 VansGraphics::VansTerrainRenderNode::VansTerrainRenderNode(VansVKDevice* device, const TerrainConfig& config, RenderNodeType type) : VansRenderNode(device->GetLogicDevice(), TERRAIN_NODE)
 {
 	m_Terrain = new VansTerrain();
@@ -1426,9 +1379,9 @@ void VansGraphics::VansVegetationRenderNode::CreateDescriptorSets(VansCamera* ca
 	// Ensure grass texture descriptors are built for every material in configs
 	for (auto& cfg : system.GetRenderConfigsGPU())
 	{
-		if (cfg.material && cfg.material->m_MaterialType == VansMaterialType::VAN_GRASS)
+		if (cfg.material && cfg.material->m_Grass)
 		{
-			VansGrassMaterial* grass = static_cast<VansGrassMaterial*>(cfg.material);
+			VansGrassInputs* grass = cfg.material->m_Grass.get();
 			if (grass->m_GrassOwnedLayout == VK_NULL_HANDLE)
 				grass->BuildGrassTextureDescriptors();
 		}

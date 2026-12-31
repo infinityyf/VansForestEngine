@@ -1,4 +1,7 @@
 #include "VansParticleManager.h"
+#include "Serialization/VansParticleAssetJsonCodec.h"
+#include "../AssetCore/Serialization/VansSerializedValueAccess.h"
+#include <unordered_set>
 #include "../Util/VansProfiler.h"
 #include <cassert>
 #include <cmath>
@@ -7,6 +10,77 @@
 
 namespace VansGraphics
 {
+// 参数在播放边界专门化。每个实例只保留当前组合，反复播放同一组输入不再编译。
+struct VansParticleGraphInstance
+{
+    std::shared_ptr<const VansParticleAsset> source, definition;
+    Vans::VansSerializedValue inputs;
+};
+
+bool VansParticleManager::RestartWithParameters(Vans::VansGenerationHandle handle,
+    const Vans::VansSerializedValue& inputs,std::string& error)
+{
+    using Value=Vans::VansSerializedValue;
+    error.clear();
+    const auto fail=[&](const std::string& message){ error=message; return false; };
+    const auto* runtime=Resolve(handle);
+    if (!runtime || !runtime->GetAsset() || !runtime->GetAsset()->m_Graph)
+        return fail("A live particle graph instance is required.");
+    if (inputs.kind!=Value::Kind::Object || inputs.objectFields.size()>256)
+        return fail("Expected up to 256 named particle graph inputs.");
+    if (runtime->m_HasEmissionPoints || std::any_of(m_Commands.begin(),m_Commands.end(),[&](const auto& c) {
+        return c.instance==handle && c.control==VansParticleControl::SetEmissionPoints;
+    })) return fail("A point-driven particle source cannot restart with graph inputs.");
+
+    auto current=runtime->m_GraphInstance;
+    for (auto it=m_Commands.rbegin();it!=m_Commands.rend();++it)
+        if (it->instance==handle && it->graphInstance) { current=it->graphInstance; break; }
+    VansParticleCommand command{handle,VansParticleControl::Restart};
+    if (current && Vans::SerializedValuesEqual(current->inputs,inputs)) command.graphInstance=current;
+    else
+    {
+        auto variant=std::make_shared<VansParticleGraphInstance>();
+        variant->source=current ? current->source : runtime->GetAsset();
+        variant->inputs=inputs;
+        const auto& base=*variant->source;
+        if (inputs.objectFields.empty()) variant->definition=variant->source;
+        else
+        {
+            auto document=VansParticleAssetJsonCodec::Encode(base);
+            auto* parameters=Vans::FindSerializedPointer(document,"/graph/parameters");
+            if (!parameters) return fail("Particle graph has no parameter list.");
+            std::unordered_set<std::string> seen;
+            for (const auto& [name,value] : inputs.objectFields)
+            {
+                if (!seen.insert(name).second) return fail("Duplicate input "+name);
+                auto& list=parameters->arrayItems;
+                const auto found=std::find_if(list.begin(),list.end(),[&](const Value& p) {
+                    return Vans::ReadSerializedStringField(p,"name")==name;
+                });
+                if (found==list.end()) return fail("Unknown particle input "+name);
+                Vans::SetSerializedObjectField(*found,"value",value);
+            }
+            auto specialized=std::make_shared<VansParticleAsset>();
+            if (!VansParticleAssetJsonCodec::Decode(document,"ParticleInstance.particle",*specialized,error)) return false;
+            // 实例不可以重新分配容量、启用未打包的资源或切换玩法消光的归属。
+            for (size_t i=0;i<base.m_Emitters.size();++i)
+            {
+                const auto& a=*base.m_Emitters[i];
+                const auto& b=*specialized->m_Emitters[i];
+                if (a.m_MaxParticles!=b.m_MaxParticles || a.ReservedPoints()!=b.ReservedPoints())
+                    return fail(a.m_Name+" parameter changes reserved capacity.");
+                for (size_t j=0;j<a.m_Outputs.size();++j)
+                    if (a.m_Outputs[j].m_Enabled!=b.m_Outputs[j].m_Enabled)
+                        return fail(a.m_Name+" parameter changes output resource ownership.");
+            }
+            variant->definition=std::move(specialized);
+        }
+        command.graphInstance=std::move(variant);
+    }
+    m_Commands.push_back(std::move(command));
+    return true;
+}
+
 VansParticleManager::VansParticleManager()
     : m_OwnerThread(std::this_thread::get_id())
 {
@@ -19,7 +93,7 @@ VansParticleDebugSnapshot VansParticleManager::CaptureDebugSnapshot() const
     m_Runtimes.ForEach([&](auto handle, const auto& owned) {
         const auto& runtime = *owned;
         const auto& frame = runtime.GetFrameData();
-        for (const auto& range : frame.emitters)
+        for (const auto& range : frame.outputs)
         {
             if (range.ribbonCount == 0) continue;
             ++result.totalEmitters;
@@ -52,7 +126,7 @@ Vans::VansGenerationHandle VansParticleManager::Create(std::shared_ptr<const Van
 {
     if (!CanAccessMainState() || !asset) return {};
     std::uint64_t capacity = 0;
-    for (const auto& emitter : asset->m_Emitters) if (emitter) capacity += emitter->m_MaxParticles;
+    for (const auto& emitter : asset->m_Emitters) if (emitter) capacity += emitter->ReservedPoints();
     if (m_Runtimes.ActiveCount() >= MaxInstances || capacity > MaxPointCapacity-m_PointCapacity)
     { ++m_RejectedInstances; return {}; }
     auto runtime = std::make_unique<VansParticleRuntime>();
@@ -67,7 +141,7 @@ bool VansParticleManager::Destroy(Vans::VansGenerationHandle handle)
     WaitForUpdateAndSwap();
     const auto* runtime = Resolve(handle);
     if (!runtime) return false;
-    for (const auto& emitter : runtime->GetAsset()->m_Emitters) if (emitter) m_PointCapacity -= emitter->m_MaxParticles;
+    for (const auto& emitter : runtime->GetAsset()->m_Emitters) if (emitter) m_PointCapacity -= emitter->ReservedPoints();
     return m_Runtimes.Release(handle);
 }
 const VansParticleRuntime* VansParticleManager::Resolve(Vans::VansGenerationHandle handle) const
@@ -83,6 +157,13 @@ bool VansParticleManager::SetOwnerWorldTransform(Vans::VansGenerationHandle hand
     command.ownerWorld = ownerWorld;
     command.hasOwnerWorld = true;
     if (!CanQueue(command)) return false;
+    // 已排队的局部偏移、移动和重启必须依次执行，不能按上一帧状态合并。
+    if (m_Commands.empty())
+    {
+        const auto* runtime = Resolve(handle);
+        if (runtime && runtime->m_OwnerInitialized &&
+            runtime->EmitterTransform(ownerWorld) == runtime->OwnerWorldTransform()) return true;
+    }
     m_Commands.push_back(std::move(command));
     return true;
 }
@@ -103,6 +184,20 @@ bool VansParticleManager::Queue(Vans::VansGenerationHandle handle, VansParticleC
     if (!CanQueue(command)) return false;
     m_Commands.push_back(command);
     return true;
+}
+bool VansParticleManager::SendEvent(Vans::VansGenerationHandle handle, const std::string& name)
+{
+    const auto* runtime = Resolve(handle);
+    if (!runtime || !runtime->GetAsset() || name.empty() || name.size()>64) return false;
+    // Graph parameter overrides preserve emitter order and cannot bind a string.
+    // Resolve once on the caller thread, then publish once after the entire command list.
+    const auto& definitions = runtime->GetAsset()->m_Emitters;
+    const auto before = m_Commands.size();
+    for (uint32_t i=0; i<definitions.size(); ++i)
+        if (definitions[i] && definitions[i]->m_SpawnConfig.m_Type==VansSpawnType::Event &&
+            definitions[i]->m_SpawnConfig.m_EventName==name)
+            m_Commands.push_back({handle,VansParticleControl::SendEvent,0.f,i});
+    return before != m_Commands.size();
 }
 bool VansParticleManager::SetEmissionPoints(Vans::VansGenerationHandle handle, std::vector<VansParticleEmissionPoint> points)
 {
@@ -128,7 +223,7 @@ bool VansParticleManager::CanQueue(const VansParticleCommand& command) const
 {
     const auto* ownedRuntime = m_Runtimes.Resolve(command.instance);
     const VansParticleRuntime* runtime = ownedRuntime ? ownedRuntime->get() : nullptr;
-    if (!runtime || !std::isfinite(command.value)) return false;
+    if (!runtime || command.graphInstance || !std::isfinite(command.value)) return false;
     if (command.control == VansParticleControl::SetEmissionPoints)
     {
         if (runtime->HasRibbon()) return false;
@@ -172,12 +267,21 @@ void VansParticleManager::ApplyCommands(const std::vector<VansParticleCommand>& 
         case VansParticleControl::Stop: runtime->Stop(); break;
         case VansParticleControl::StopEmitting: runtime->StopEmitting(); break;
         case VansParticleControl::DetachAndDrain: runtime->StopEmitting(true); break;
-        case VansParticleControl::Restart: runtime->Restart(); break;
+        case VansParticleControl::Restart:
+            if (command.graphInstance)
+            {
+                if (runtime->GetAsset()!=command.graphInstance->definition)
+                    runtime->SetAsset(command.graphInstance->definition);
+                runtime->m_GraphInstance=command.graphInstance;
+            }
+            runtime->Restart();
+            break;
         case VansParticleControl::RefreshEmission: runtime->RefreshEmission(); break;
         case VansParticleControl::Seek: runtime->Seek(command.value); break;
         case VansParticleControl::Seed: runtime->SetRandomSeed(command.index); break;
         case VansParticleControl::SimulationRate: runtime->SetSimulationRate(command.value); break;
         case VansParticleControl::Burst: runtime->Burst(command.index); break;
+        case VansParticleControl::SendEvent: runtime->EmitEvent(command.index); break;
         case VansParticleControl::EmitterEnabled:
             runtime->SetEmitterEnabled(command.index, command.value != 0);
             break;
@@ -226,8 +330,8 @@ bool VansParticleManager::TickMainThread(float deltaTime)
         m_Running = true;
         m_UpdateThread = std::thread(&VansParticleManager::UpdateThreadLoop, this);
     }
-    m_WorkerCommands = std::move(m_Commands);
-    m_Commands.clear();
+    // 工作线程消费期间主线程不再写入此槽。交换后复用上一帧的命令容量。
+    m_WorkerCommands.swap(m_Commands);
     m_DeltaTime = m_SimulationFrozen ? 0.0f : deltaTime;
     m_UpdateDone = false;
     m_InFlight.store(true, std::memory_order_release);
@@ -272,23 +376,23 @@ void VansParticleManager::Shutdown()
 void VansParticleManager::UpdateThreadLoop()
 {
     VANS_PROFILE_THREAD("Particle Thread");
+    std::vector<VansParticleRuntime*> pending;
     while (true)
     {
         float delta;
-        std::vector<VansParticleCommand> commands;
         {
             std::unique_lock<std::mutex> lock(m_Mutex);
             m_TickCV.wait(lock, [this] { return !m_Running || m_TickPending; });
             if (!m_Running) return;
             delta = m_DeltaTime;
-            commands = std::move(m_WorkerCommands);
             m_TickPending = false;
         }
-        ApplyCommands(commands);
+        ApplyCommands(m_WorkerCommands);
+        m_WorkerCommands.clear();
         std::uint32_t remainingBudget = MaxResimulationStepsPerTick;
         std::uint32_t resimulationSteps = 0;
         const auto resimulationStarted = std::chrono::steady_clock::now();
-        std::vector<VansParticleRuntime*> pending;
+        pending.clear();
         m_Runtimes.ForEach([&](auto, auto& runtime) {
             if (runtime->HasPendingResimulation()) pending.push_back(runtime.get());
         });

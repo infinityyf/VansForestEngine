@@ -5,21 +5,19 @@
 
 namespace VansEngine
 {
-const std::array<VansClothScalarField, 15>& VansClothScalarFields()
+const std::array<VansClothScalarField, 13>& VansClothScalarFields()
 {
     using Settings = VansClothSettings;
-    static const std::array<VansClothScalarField, 15> fields{{
+    static const std::array<VansClothScalarField, 13> fields{{
         {"simulation", "massPerArea", &Settings::massPerArea, 0, (std::numeric_limits<float>::max)(), true},
         {"simulation", "stretchStiffness", &Settings::stretchStiffness, 0, 1, false},
         {"simulation", "shearStiffness", &Settings::shearStiffness, 0, 1, false},
         {"simulation", "bendStiffness", &Settings::bendStiffness, 0, 1, false},
         {"simulation", "damping", &Settings::damping, 0, 1, false},
         {"simulation", "gravityScale", &Settings::gravityScale, 0, (std::numeric_limits<float>::max)(), false},
-        {"simulation", "convergenceFrequencyHz", &Settings::convergenceFrequencyHz, 480, 7680, false},
         {"collision", "thickness", &Settings::thickness, 0, (std::numeric_limits<float>::max)(), true},
         {"collision", "friction", &Settings::friction, 0, 1, false},
         {"collision", "selfCollisionDistance", &Settings::selfCollisionDistance, 0, (std::numeric_limits<float>::max)(), false},
-        {"collision", "selfCollisionStiffness", &Settings::selfCollisionStiffness, 0, 1, false},
         {"wind", "dragCoefficient", &Settings::dragCoefficient, 0, 1, false},
         {"wind", "liftCoefficient", &Settings::liftCoefficient, 0, 1, false},
         {"reset", "teleportDistance", &Settings::teleportDistance, 0, (std::numeric_limits<float>::max)(), true},

@@ -2898,6 +2898,29 @@ bool RunLeonSourceGraphComparison()
 	std::cout<<"LEON_SOURCE_STAGE_COMPARISON cases="<<oracle["cases"].size()<<" samples="<<samples<<" position="<<maxPosition<<" angle="<<maxAngle<<" scale="<<maxScale<<'\n';return report["passed"].get<bool>();
 }
 
+bool RunSkinInfluenceContract()
+{
+    using namespace VansGraphics;
+    {
+        std::vector<VertexBoneData> vertices(4), restored;
+        for (int i=0; i<8; ++i) vertices[1].AddBoneInfluence(248+i,float(i+1));
+        vertices[1].Normalize();
+        vertices[2].AddBoneInfluence(255,1.f);
+        vertices[3]=vertices[1];
+        std::vector<VansSkinInfluenceRow> rows;
+        if (!Check(VansSkinInfluenceRow::Pack(vertices,rows) && rows.size()==6 &&
+            rows[1].ExtraOffset()==3 && rows[3].ExtraOffset()==2 && rows[2].ExtraOffset()==0 &&
+            VansSkinInfluenceRow::Unpack(rows,4,restored) && restored[1].boneIDs[7]==255 &&
+            restored[1].weights[7]==vertices[1].weights[7] && restored[3].weights[0]==vertices[3].weights[0],
+            "Mixed 4/8 skin stream lost weights or ordering")) return false;
+        rows[3].ids.boneIDs[0] |= 1<<8;
+        if (!Check(!VansSkinInfluenceRow::Unpack(rows,4,restored),"Out-of-bounds skin row accepted")) return false;
+        vertices[1].boneIDs[7]=256;
+        if (!Check(!VansSkinInfluenceRow::Pack(vertices,rows),"Invalid eighth joint accepted")) return false;
+    }
+    return true;
+}
+
 bool RunPoseHistoryBlendContract()
 {
 	using namespace VansGraphics;

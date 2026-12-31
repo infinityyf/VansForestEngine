@@ -41,7 +41,7 @@ void VansGraphics::VansScene::UpdateTimelinesPostScript(double deltaSeconds)
 	if (!m_TimelineRuntime) return;
 	m_TimelineRuntime->UpdateRuntimePostScript(deltaSeconds);
 	if (m_RuntimeWorld)
-		m_RuntimeWorld->CommitCommands(Vans::VansRuntimeCommandCommitPoint::RuntimeFrame);
+		ApplyRuntimeActivity(m_RuntimeWorld->CommitCommands(Vans::VansRuntimeCommandCommitPoint::RuntimeFrame));
 }
 
 void VansGraphics::VansScene::BeginCameraControlFrame()
@@ -84,7 +84,7 @@ void VansGraphics::VansScene::UpdateTimelinePreviewsPostScript(double deltaSecon
 	if (!m_TimelineRuntime) return;
 	m_TimelineRuntime->UpdatePreviewsPostScript(deltaSeconds);
 	if (m_RuntimeWorld)
-		m_RuntimeWorld->CommitCommands(Vans::VansRuntimeCommandCommitPoint::RuntimeFrame);
+		ApplyRuntimeActivity(m_RuntimeWorld->CommitCommands(Vans::VansRuntimeCommandCommitPoint::RuntimeFrame));
 }
 
 void VansGraphics::VansScene::UpdateTimelinePreviewsCamera(double deltaSeconds)

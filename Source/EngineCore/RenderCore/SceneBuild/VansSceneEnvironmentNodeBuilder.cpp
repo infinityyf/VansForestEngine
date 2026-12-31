@@ -6,7 +6,6 @@
 #include "../VulkanCore/VansRenderPass.h"
 #include "../TerrainCore/VansTerrain.h"
 #include "../VegetationCore/VansVegetationSystem.h"
-#include "../WaterCore/VansWaterMaterial.h"
 #include "../WaterCore/VansWaterSystem.h"
 #include "../../PhysicsCore/VansPhysics.h"
 #include "../../PhysicsCore/VansCollisionLayerManager.h"
@@ -123,11 +122,10 @@ bool VansSceneEnvironmentNodeBuilder::BuildTerrainNode(
     return true;
 }
 
-bool VansSceneEnvironmentNodeBuilder::BuildWaterNode(
+bool VansSceneEnvironmentNodeBuilder::BuildWaterSystem(
     VansScene& scene,
     VansVKDevice& device,
     const Vans::VansSceneWaterNodeConfig& waterData,
-    std::shared_ptr<const Vans::VansTerrainAsset> effectiveTerrain,
     std::string& error)
 {
     auto toVec2 = [](const Vans::VansSceneFloat2& value) {
@@ -313,7 +311,6 @@ bool VansSceneEnvironmentNodeBuilder::BuildWaterNode(
 
     config.Validate();
 
-    VansMesh* planeMesh = static_cast<VansMesh*>(scene.FindMeshAsset("plane"));
     VansTexture* detailNormalTexture = static_cast<VansTexture*>(
         scene.GetTextureAsset("waterDetailWaveNormal"));
     VansTexture* neutralNormalTexture = static_cast<VansTexture*>(
@@ -324,50 +321,8 @@ bool VansSceneEnvironmentNodeBuilder::BuildWaterNode(
         return false;
     }
 
-    // 创建只持有当前配置模型的 WaterMaterial。
-    VansWaterMaterial* mat = new VansWaterMaterial();
-    mat->m_MaterialType = VansMaterialType::VAN_WATER;
-    mat->m_Config       = config;
-
-    // ── 注册到场景 ─────────────────────────────────────────────────────────
-    mat->SetName(waterData.name.value_or("WaterMaterial"));
-    scene.AddMaterialAsset(mat);
-
-    // 记录完整配置供 VansWaterSystem 初始化时读取
-    scene.SetWaterRuntimeConfig(config, mat);
-
-    // ── 创建 VansWaterRenderNode，使用引擎内置 "plane" 网格作为水面几何体 ──
-    // 该节点保留现有兼容路径；当前 Water GBuffer 由 WaterSystem geometry clipmap 绘制。
-    {
-        if (!planeMesh)
-        {
-            VANS_LOG_WARN("[BuildWaterNode] Built-in mesh 'plane' is unavailable; "
-                "the compatibility render node was skipped");
-        }
-        else
-        {
-            VkDevice& nativeDevice = device.GetLogicDevice();
-            VansWaterRenderNode* waterNode = new VansWaterRenderNode(nativeDevice, WATER_NODE);
-            waterNode->SetMesh(planeMesh);
-            waterNode->SetMaterial(mat);
-
-            // 有地形时覆盖范围只来自同次 SceneBuild 的有效 Terrain；无地形水场保留既有兼容平面默认。
-            const float terrainHalfSize = effectiveTerrain
-                ? effectiveTerrain->settings.terrainSize * 0.5f
-                : DefaultWaterCompatibilityPlaneHalfExtent;
-            waterNode->SetTransformData(
-                glm::vec3(0.0f, config.m_WaterLevel, 0.0f),  // 位置（Y = water level）
-                glm::vec3(-90.0f, 0.0f, 0.0f),               // 旋转（plane 默认朝 Z，绕 X 旋转 -90° 使其水平）
-                glm::vec3(terrainHalfSize, terrainHalfSize, 1.0f) // 缩放铺满地形
-            );
-
-            const std::string nodeName = waterData.name.value_or("WaterNode");
-            waterNode->SetName(nodeName);
-            scene.RegistRenderNode(waterNode, WATER_NODE);
-        }
-    }
-
-    VANS_LOG("[BuildWaterNode] Water loaded: level=" << config.m_WaterLevel
+    scene.SetWaterRuntimeConfig(config);
+    VANS_LOG("[BuildWaterSystem] Water loaded: level=" << config.m_WaterLevel
         << " geometryLod=" << config.m_Geometry.m_LodCount
         << " spectrumCascades=" << config.m_Spectrum.m_CascadeCount
         << " ssr=" << (config.m_SSR.m_Enabled ? "on" : "off"));
@@ -378,7 +333,7 @@ bool VansSceneEnvironmentNodeBuilder::BuildWaterNode(
     {
         auto waterSystem = std::make_unique<VansWaterSystem>();
         waterSystem->SetWaterLevel(config.m_WaterLevel);
-        waterSystem->SetWaterMaterial(mat);
+        waterSystem->SetWaterConfig(&scene.GetWaterConfig());
         waterSystem->SetDetailNormalTextures(detailNormalTexture, neutralNormalTexture);
         waterSystem->Initialize(&device,
             static_cast<uint32_t>(device.GetRenderWidth()),

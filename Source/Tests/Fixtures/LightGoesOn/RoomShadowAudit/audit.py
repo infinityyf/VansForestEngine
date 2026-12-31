@@ -38,7 +38,7 @@ def main():
     def mat(g):
         if g not in materials:
             path=assets.get(g); d=read(path)if path and path.suffix=='.mat'else{}
-            materials[g]={'guid':g,'path':str(path.relative_to(P))if path else None,'materialType':d.get('materialType'),'parameters':d.get('parameters',{})}
+            materials[g]={'guid':g,'path':str(path.relative_to(P))if path else None,'shaderGuid':d['shader']['guid'],'parameters':d.get('parameters',{})}
         return materials[g]
     rows=[];lights=[];decals=[]
     for e in s['entities']:

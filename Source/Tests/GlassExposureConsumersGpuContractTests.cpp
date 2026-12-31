@@ -340,7 +340,7 @@ void VerifyDirectTransmission(VansTests::ScenePreviewFixture& fixture,
     const std::vector<VansRenderNode*>& glass, bool automaticExposure)
 {
     for (const auto* node : glass)
-        Check(node->m_Material->m_MaterialType == VansMaterialType::VAN_PBR_TRANSMISSION &&
+        Check(node->m_Material->m_Glass &&
             node->m_Material->GetPassShader(VansPass::FORWARD_TRANSPARENT),
             "The authored window has no native forward transmission program");
 
@@ -702,8 +702,7 @@ void Run(VansVKDevice& device, const char* project, const std::filesystem::path&
             continue;
         const auto* shader = node->IsEnabled() && node->m_Material ?
             node->m_Material->GetPassShader(VansPass::TRANSPARENCY_CAPTURE) : nullptr;
-        if (shader && (shader->m_AssetName == "TransmissionGlassCapture" ||
-            shader->m_AssetName == "AssetsvilleGlassTwoSidedCapture"))
+        if (shader && node->m_Material->m_Glass)
             glass.push_back(node);
     }
     Check(!glass.empty(), "The authored villa window has no enabled native capture program");

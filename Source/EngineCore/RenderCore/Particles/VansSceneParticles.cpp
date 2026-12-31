@@ -1,10 +1,12 @@
 #include "../../SceneRuntime/Transform/VansTransformStore.h"
 #include "../VansScene.h"
+#include "../VulkanCore/VansMesh.h"
 #include "../../ProjectSystem/VansProjectManager.h"
 #include "../../RuntimeCore/VansThreadContract.h"
 #include "../../GameplayActionAdapters/VFX/VansVFXActionService.h"
 #include "../../SceneRuntime/VansRuntimeComponentTypes.h"
 #include "../../AssetCore/VansAssetObjectRepository.h"
+#include "../../AssetCore/VansShaderAuthoringAsset.h"
 #include "../../Util/VansLog.h"
 #include <algorithm>
 #include <cmath>
@@ -172,7 +174,7 @@ Vans::VansVFXSceneBackend VansScene::MakeVFXSceneBackend()
     backend.sampleExtinction = [this](auto instance,const auto& positions,auto& values) {
         const auto* runtime=m_ParticleManager.Resolve(instance);
         if (!runtime || !runtime->HasVolumetricInjectionEnabled() || positions.size()>256
-            || runtime->GetVolumetricRenderBuffer().size()>VansParticleMaxEmissionPoints) return false;
+            || runtime->GetFrameData().medium.size()>VansParticleMaxEmissionPoints) return false;
         values.clear(); values.reserve(positions.size());
         for (const auto& position : positions) values.push_back(runtime->SampleVolumetricExtinction(position));
         return true;
@@ -218,25 +220,55 @@ std::shared_ptr<const VansParticleRenderAsset> VansScene::PrepareParticleRenderA
     const auto found = m_ParticleRenderAssets.find(asset.get());
     if (found != m_ParticleRenderAssets.end()) if (auto cached = found->second.lock()) return cached;
     auto binding = std::make_shared<VansParticleRenderAsset>(); binding->definition = asset;
-    const auto texture = [&](const std::string& guid) -> VansTexture* {
-        return static_cast<VansTexture*>(FindTextureAssetByGuid(guid));
-    };
-    binding->textures.resize(asset->m_Emitters.size());
-    for (std::size_t i=0; i<asset->m_Emitters.size(); ++i)
+    binding->firstOutput.reserve(asset->m_Emitters.size());
+    for (const auto& emitter : asset->m_Emitters)
     {
-        if (!asset->m_Emitters[i]) continue;
-        const auto& config = asset->m_Emitters[i]->m_RendererConfig;
-        if (config.m_Type == VansParticleRendererType::None) continue;
-        if (config.m_LightingMode == VansParticleLightingMode::SixWayLit)
+        binding->firstOutput.push_back(static_cast<std::uint32_t>(binding->textures.size()));
+        if (!emitter) continue;
+        for (const auto& output : emitter->m_Outputs)
         {
-            binding->textures[i].positiveAxes = texture(config.m_SixWayLighting.m_PositiveAxesTextureGuid);
-            binding->textures[i].negativeAxes = texture(config.m_SixWayLighting.m_NegativeAxesTextureGuid);
+            auto& textures = binding->textures.emplace_back();
+            if (output.m_Enabled && output.m_Type==VansParticleRendererType::Mesh)
+            {
+                // Borrow only the immutable GPU range owned by the scene's registered static model.
+                const auto* mesh=dynamic_cast<const VansMesh*>(FindMeshAsset(output.m_MeshGuid));
+                if (mesh)
+                {
+                    const auto& layout=mesh->m_VertexInputAttributeDescriptions;
+                    const auto range=mesh->GetDrawGeometry();
+                    const auto stride=mesh->GetMeshVertexStride();
+                    const auto& bounds=mesh->GetLocalOBB();
+                    const auto radius=glm::length(bounds.center)+glm::length(bounds.halfExtent);
+                    if (range.vertexBuffer && range.indexBuffer && range.indexCount && range.indexCount%3==0 &&
+                        (stride==16 || stride==24) && layout.size()>=2 &&
+                        layout[0].binding==0 && layout[0].offset==0 && layout[0].format==VK_FORMAT_R16G16B16_SFLOAT &&
+                        layout[1].binding==0 && layout[1].offset==6 && layout[1].format==VK_FORMAT_R16G16_SFLOAT &&
+                        bounds.IsValid() && std::isfinite(radius) && radius>0)
+                        textures.mesh=std::make_shared<VansParticleMeshBinding>(VansParticleMeshBinding{
+                            range,stride,mesh->GetMeshVertexCount(),radius*1.001f+1.e-6f});
+                }
+                if (!textures.mesh) VANS_LOG_ERROR("[Particle] " << emitter->m_Name << " output " << output.m_NodeId
+                    << " requires a resident single static mesh with position and UV: " << output.m_MeshGuid);
+            }
+            if (output.m_Enabled && output.m_LightingMode==VansParticleLightingMode::ProjectGLSL && output.m_ProjectShader)
+            {
+                Vans::VansAssetGuid guid;
+                const auto& program=*output.m_ProjectShader;
+                Vans::VansAssetGuid::TryParse(program.forwardGuid,guid);
+                const auto declaration=Vans::VansProjectManager::Get().GetAssetObjectRepository()
+                    .ResolveLatest<Vans::VansShaderAuthoringAsset>(guid);
+                auto slots=std::make_shared<VansParticleShaderSlots>();
+                std::string error;
+                if (declaration && program.Pack(*declaration,*slots,error))
+                    textures.projectParameters=std::move(slots);
+                else VANS_LOG_ERROR("[Particle] " << emitter->m_Name << " output " << output.m_NodeId
+                    << " shader " << program.forwardGuid << " " << (declaration ? error : "missing declaration"));
+            }
+            output.VisitTextures([&](VansParticleTextureSlot slot, const std::string& guid) {
+                textures.slots[static_cast<std::size_t>(slot)] =
+                    static_cast<VansTexture*>(FindTextureAssetByGuid(guid));
+            });
         }
-        else binding->textures[i].color = texture(config.m_TextureGuid);
-        if (config.m_LightingMode == VansParticleLightingMode::SpriteCard && !config.m_Card.lookupTextureGuid.empty())
-            binding->textures[i].lookup = texture(config.m_Card.lookupTextureGuid);
-        if (config.m_LightingMode == VansParticleLightingMode::SpriteCard && config.m_Card.breakup != VansParticleCardBreakup::None)
-            binding->textures[i].breakup = texture(config.m_Card.breakupTextureGuid);
     }
     for (auto iterator=m_ParticleRenderAssets.begin(); iterator!=m_ParticleRenderAssets.end();)
         if (iterator->second.expired()) iterator = m_ParticleRenderAssets.erase(iterator); else ++iterator;

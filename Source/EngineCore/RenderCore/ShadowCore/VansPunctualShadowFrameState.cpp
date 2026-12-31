@@ -22,6 +22,7 @@ void VansGraphics::VansPunctualShadowFrameState::PreparePublishedFrame(
         m_ResidentLightMaterials.clear();
         m_MaterialResidentLights.clear();
 		m_CasterCandidates.clear();
+        m_SubmittedDrawBounds.clear();
 		m_SceneEpoch = snapshot.sceneEpoch;
 		m_HasSceneEpoch = true;
         // 场景切换只撤销旧发布；正在读取的不可变借用仍可安全退役。
@@ -37,6 +38,15 @@ void VansGraphics::VansPunctualShadowFrameState::PreparePublishedFrame(
 		return;
 	}
 
+    // 临时实例流每帧重建。相交光源的旧内容不能沿用动态投影的错峰帧，
+    // 否则一次提交可能在本帧缺席，或在停交首帧仍有残影。
+    m_PendingDrawBounds.clear();
+    for (const auto& draw : snapshot.frameDraws.meshes)
+        if (draw.punctual) m_PendingDrawBounds.push_back(draw.bounds.aabb);
+    for (const auto& bounds : m_SubmittedDrawBounds)
+        m_Manager.InvalidateCastersInBounds(bounds, {}, VansShadowDirty_ResourceContents);
+    for (const auto& bounds : m_PendingDrawBounds)
+        m_Manager.InvalidateCastersInBounds({}, bounds, VansShadowDirty_ResourceContents);
 	ApplyCasterChanges(casters);
     InvalidateMaterialContents(changedMaterialIdentities,casters);
 	m_Manager.PrepareFrame(
@@ -159,6 +169,7 @@ void VansGraphics::VansPunctualShadowFrameState::NotifyRenderJobsSubmitted()
 {
     const auto& jobs = m_Manager.GetRenderJobs();
     if (jobs.size() != m_JobMaterialIdentities.size()) return;
+    m_SubmittedDrawBounds.swap(m_PendingDrawBounds);
     m_Manager.NotifyRenderJobsSubmitted();
     // The manager emits each allocation in face order. A pending group cut short
     // by view capacity does not replace any of the submitted faces.

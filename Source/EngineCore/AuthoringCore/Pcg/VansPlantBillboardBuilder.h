@@ -12,5 +12,7 @@ class VansPlantBillboardBuilder
 public:
     static bool Build(VansAssetDatabase& database,const VansPlantVariant& source,
         VansModelLodBuildMode mode,VansPlantBillboardAsset& result,std::string& error);
+    static bool PreviewVertexAO(VansAssetDatabase& database,const VansPlantVariant& source,
+        const std::filesystem::path& output,float strength,std::string& error);
 };
 }

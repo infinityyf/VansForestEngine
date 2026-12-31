@@ -1,6 +1,7 @@
 #include "../EngineCore/AuthoringCore/Navigation/VansNavigationBakePublication.h"
 #include "../EngineCore/NavigationCore/Storage/VansNavigationSettingsStorage.h"
 #include "../EngineCore/AuthoringCore/Pcg/VansPlantLodOrchestrator.h"
+#include "../EngineCore/AuthoringCore/Pcg/VansPlantBillboardBuilder.h"
 #include "../EngineCore/AuthoringCore/ModelLod/VansModelLodBuilder.h"
 #include "../EngineCore/PcgCore/Storage/VansPlantTypeAssetStorage.h"
 #include "../EngineCore/AnimationCore/VansAnimatorIO.h"
@@ -101,6 +102,7 @@ namespace
 		ValidateLuaScript,
 		BakeNavigation,
 		BuildPcgLods,
+		PreviewTreeAO,
 		AdaptFixedVegetation,
 		BuildModelLods
 	};
@@ -123,6 +125,7 @@ namespace
 		Vans::VansAssetGuid modelLodMaterial;
 		std::vector<float> modelLodRatios;
 		float modelLodError = Vans::VansModelLodSettings{}.maximumError;
+		float treeAoStrength = 0.7f;
 		std::vector<std::string> boneNames;
 		bool write = false;
 		bool showHelp = false;
@@ -135,6 +138,7 @@ namespace
 			<< "Usage:\n"
             << "  ForestAssetTool cook-textures --project <path> (--dry-run|--write)\n"
             << "  ForestAssetTool build-pcg-lods --project <path> --source <asset-relative-vplant> (--dry-run|--write)\n"
+            << "  ForestAssetTool preview-tree-ao --project <path> --source <asset-relative-vplant> --output <new-directory> [--strength 0..1] (first variant, LOD0/1)\n"
             << "  ForestAssetTool adapt-fixed-vegetation --project <path> --source <asset-relative-recipe> --settings <project-relative-plan> (--dry-run|--write)\n"
 			<< "  ForestAssetTool build-model-lods --project <path> --source <asset-relative-model> --material <guid>"
 				" [--ratio <number>]... [--max-error <number>] (--dry-run|--write)\n"
@@ -178,6 +182,7 @@ namespace
 		else if (command == "inspect-skeleton") options.command = Command::InspectSkeleton;
 		else if (command == "validate-lua-script") options.command = Command::ValidateLuaScript;
 		else if (command == "build-pcg-lods") options.command = Command::BuildPcgLods;
+		else if (command == "preview-tree-ao") options.command = Command::PreviewTreeAO;
 		else if (command == "adapt-fixed-vegetation") options.command = Command::AdaptFixedVegetation;
 		else if (command == "build-model-lods") options.command = Command::BuildModelLods;
 		else if (command == "bake-navigation") options.command = Command::BakeNavigation;
@@ -232,7 +237,8 @@ namespace
 					return false;
 				}
 			}
-			else if (options.command == Command::BuildModelLods && (argument == "--ratio" || argument == "--max-error"))
+			else if ((options.command == Command::BuildModelLods && (argument == "--ratio" || argument == "--max-error"))
+				|| (options.command == Command::PreviewTreeAO && argument == "--strength"))
 			{
 				if (++index >= argc)
 				{
@@ -249,6 +255,7 @@ namespace
 					return false;
 				}
 				if (argument=="--ratio") options.modelLodRatios.push_back(number);
+				else if (argument=="--strength") options.treeAoStrength=number;
 				else options.modelLodError=number;
 			}
 			else if (argument == "--skeleton")
@@ -403,6 +410,9 @@ namespace
 			error = "Lua validation requires --script and --entry and does not accept a rewrite mode.";
 			return false;
 		}
+        if (options.command == Command::PreviewTreeAO && (modeCount || options.sourcePath.empty()
+            || options.outputPath.empty() || options.treeAoStrength<0 || options.treeAoStrength>1))
+        { error="Tree AO preview requires --source, --output, optional --strength in [0,1] and no write mode."; return false; }
         if (options.command == Command::BuildPcgLods && (modeCount != 1 || options.sourcePath.empty()))
         { error = "LOD build requires --source and exactly one of --dry-run or --write."; return false; }
         if(options.command==Command::AdaptFixedVegetation && (modeCount!=1 || options.sourcePath.empty() || options.navigationSettingsPath.empty()))
@@ -1590,6 +1600,16 @@ namespace
         if(!scan){for(const auto& error:scan.errors)std::cerr<<error<<'\n';return 2;}
         Vans::VansPlantTypeAsset plant;std::string error;
         if(!Vans::VansPlantTypeAssetStorage::Load(path,plant,error)){std::cerr<<error<<'\n';return 1;}
+        if(options.command==Command::PreviewTreeAO)
+        {
+            if(plant.category!=Vans::VansPlantCategory::Tree || plant.variants.empty())
+            {std::cerr<<"Preview needs a tree variant.\n";return 2;}
+            const auto output=fs::weakly_canonical(fs::absolute(options.outputPath));
+            if(!Vans::VansPlantBillboardBuilder::PreviewVertexAO(database,plant.variants.front(),output,options.treeAoStrength,error))
+            {std::cerr<<error<<'\n';return 1;}
+            std::cout<<"Tree AO preview: "<<plant.variants.front().id<<" -> "<<output<<'\n';
+            return 0;
+        }
         Vans::VansPlantTypeAsset built;
         std::vector<Vans::VansPlantLodVariantSummary> summaries;
         const auto mode=options.write?Vans::VansModelLodBuildMode::Publish:Vans::VansModelLodBuildMode::Inspect;
@@ -1699,7 +1719,7 @@ namespace
 			std::cerr << "Project has no Assets directory: " << assetsRoot << '\n';
 			return 2;
 		}
-		if (options.command == Command::BuildPcgLods)
+		if (options.command == Command::BuildPcgLods || options.command == Command::PreviewTreeAO)
             return BuildPcgLods(fs::weakly_canonical(assetsRoot),options);
 		if (options.command == Command::BuildModelLods)
 			return BuildModelLods(fs::weakly_canonical(assetsRoot),options);

@@ -24,6 +24,7 @@ struct VansSceneAuthoringComponentProjection
 	std::string type;
 	bool enabled = true;
 	std::optional<VansSerializedValue> localVolumetricFogComponent;
+	std::optional<VansSerializedValue> sparseVolumeComponent;
 	std::optional<VansSerializedValue> navigationData;
     std::optional<VansSerializedValue> clothData;
     // Residual authoring data not consumed by this incremental projection.

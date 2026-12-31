@@ -152,8 +152,19 @@ namespace VansGraphics
 		glm::vec4 flowTilingOffset{ 0.0f };
 		glm::vec4 flowSpeedDistancePhaseLod{ 0.0f };
 		glm::vec4 flowFallbackDirectionPadding{ 0.0f };
+		glm::vec4 noiseVelocityRoll{ 0.0f };
 	};
-	static_assert(sizeof(VansLocalFogVolumeGPU) == 272);
+	static_assert(sizeof(VansLocalFogVolumeGPU) == 288);
+
+	// 相机剔除前的投影体。球体直接带密度参数，雾区引用同帧材质与字段表。
+	struct alignas(16) VansMediumCaster final
+	{
+		glm::vec4 bounds;
+		glm::vec4 optics; // 消光、软边、尺度、强度。
+		glm::vec4 phase;
+		glm::uvec4 source{}; // x=0 球，1 局部雾，2 SVT。y 为对应材质表下标。
+	};
+	static_assert(sizeof(VansMediumCaster) == 64);
 
 	struct alignas(16) VansVolumetricParticleParamsGPU final
 	{
@@ -177,10 +188,13 @@ namespace VansGraphics
 		// Unculled media for rays outside the camera frustum. Publish only at frame preparation or idle.
 		std::shared_ptr<const VansWorldFogFrame> CaptureWorldFog();
 		void Record(VansVKCommandBuffer& commandBuffer);
-		void PrepareVolumetricParticles(
+		void Prepare(
 			const VansRenderViewSnapshot& view,
 			bool featureRequested,
 			const std::vector<VansVolumetricParticleInstanceData>& instances);
+		const std::vector<VansMediumCaster>& MediumCasters() const { return m_MediumCasters; }
+		VkDescriptorSetLayout FieldLayout() const { return m_PassLayout; }
+		VkDescriptorSet FieldSet(std::uint32_t slot) const { return m_PassSets.at(slot)[m_FrameParity & 1u]; }
 		void InvalidateHistory() { m_HistoryValid = false; }
 		void DiscardRecordedFrame();
         bool GrowFramesAtIdle(std::uint32_t count);
@@ -241,6 +255,8 @@ namespace VansGraphics
 		void UploadParameters(std::uint32_t slot);
 		void RefreshLocalFogRegistry();
 		void CollectLocalFogVolumes(std::uint32_t slot);
+		void PrepareVolumetricParticles(const VansRenderViewSnapshot& view, bool featureRequested,
+			const std::vector<VansVolumetricParticleInstanceData>& instances);
 		void TransitionForWrite(VansVKCommandBuffer& commandBuffer,
 			VansVKImage& image, bool initialized);
 		void BarrierForSampling(VansVKCommandBuffer& commandBuffer, VansVKImage& image);
@@ -272,6 +288,7 @@ namespace VansGraphics
 		std::shared_ptr<const VansWorldFogFrame> m_WorldFog;
 		// 每帧重写内容但复用容量，避免候选表造成瞬时分配。
 		std::vector<VansLocalFogVolumeGPU> m_LocalFogVolumeScratch;
+		std::vector<VansMediumCaster> m_MediumCasters;
 		std::vector<glm::uvec2> m_LocalFogTileMasks;
 		std::vector<VansLocalFogVolumeGPU> m_PreviousVolumes;
 		std::vector<VansVolumetricParticleInstanceData> m_VolumetricParticleScratch;

@@ -32,7 +32,7 @@ namespace VansGraphics
     }
 
     void VansUpdateColorOverLifetime::ExecuteInit(VansParticlePool& pool,
-        uint32_t startIndex, uint32_t endIndex, const glm::mat4&) const
+        uint32_t startIndex, uint32_t endIndex, const VansParticleBirthContext&) const
     {
         if (!m_ScaleInitialAlpha) return;
         pool.AllocInitialAlpha();
@@ -60,7 +60,7 @@ namespace VansGraphics
     }
 
     void VansUpdateAlphaFadeModule::ExecuteInit(VansParticlePool& pool,
-        uint32_t startIndex, uint32_t endIndex, const glm::mat4&) const
+        uint32_t startIndex, uint32_t endIndex, const VansParticleBirthContext&) const
     {
         if (!m_FadeIn.enabled && !m_FadeOut.enabled) return;
         pool.AllocAlphaFade();
@@ -188,18 +188,18 @@ namespace VansGraphics
     void VansUpdateRotationOverLifetime::ExecuteInit(VansParticlePool& pool,
                                                       uint32_t startIndex,
                                                       uint32_t endIndex,
-                                                      const glm::mat4&) const
+                                                      const VansParticleBirthContext&) const
     {
-        // 若角速度为随机模式，提前分配扩展数组并记录每粒子角速度
-        if (m_AngularVelocity.m_Mode != FloatCurveMode::Constant)
+        const auto mode=m_AngularVelocity.m_Mode;
+        if (mode==FloatCurveMode::Constant) return;
+        // Keep the historical draw from the birth stream even for a single curve.
+        // Two curves use one stable interpolation weight for the lifetime of the point.
+        if (mode!=FloatCurveMode::Curve) pool.AllocAngularVelocity();
+        for (uint32_t i=startIndex;i<endIndex;++i)
         {
-            pool.AllocAngularVelocity();
-            for (uint32_t i = startIndex; i < endIndex; ++i)
-            {
-                uint32_t& seed = pool.m_SeedRandom[i];
-                float r = RandFloat(seed);
-                pool.m_AngularVelocity[i] = m_AngularVelocity.Evaluate(0.f, r);
-            }
+            const float r=RandFloat(pool.m_SeedRandom[i]);
+            if (mode==FloatCurveMode::RandomBetweenCurves) pool.m_AngularVelocity[i]=r;
+            else if (mode==FloatCurveMode::RandomBetween) pool.m_AngularVelocity[i]=m_AngularVelocity.Evaluate(0.f,r);
         }
     }
 
@@ -213,13 +213,21 @@ namespace VansGraphics
             for (uint32_t i = 0; i < pool.m_AliveCount; ++i)
                 pool.m_Rotation[i] += m_AngularVelocity.m_Value * pool.StepDelta(i, deltaTime);
         }
+        else if (m_AngularVelocity.m_Mode==FloatCurveMode::RandomBetween)
+        {
+            if (pool.m_AngularVelocity.empty()) return;
+            for (uint32_t i=0;i<pool.m_AliveCount;++i)
+                pool.m_Rotation[i]+=pool.m_AngularVelocity[i]*pool.StepDelta(i,deltaTime);
+        }
         else
         {
-            // 每粒子独立角速度（存储在扩展数组中）
-            if (!pool.m_AngularVelocity.empty())
+            const bool varying=m_AngularVelocity.m_Mode==FloatCurveMode::RandomBetweenCurves;
+            if (varying && pool.m_AngularVelocity.empty()) return;
+            for (uint32_t i=0;i<pool.m_AliveCount;++i)
             {
-                for (uint32_t i = 0; i < pool.m_AliveCount; ++i)
-                    pool.m_Rotation[i] += pool.m_AngularVelocity[i] * pool.StepDelta(i, deltaTime);
+                const float weight=varying ? pool.m_AngularVelocity[i] : 0.f;
+                const float speed=m_AngularVelocity.Evaluate(pool.m_NormalizedAge[i],weight);
+                pool.m_Rotation[i]+=speed*pool.StepDelta(i,deltaTime);
             }
         }
     }
@@ -231,7 +239,7 @@ namespace VansGraphics
     void VansUpdateSpriteAnimModule::ExecuteInit(VansParticlePool& pool,
                                                   uint32_t startIndex,
                                                   uint32_t endIndex,
-                                                  const glm::mat4&) const
+                                                  const VansParticleBirthContext&) const
     {
         pool.AllocFrameIndex();
         for (uint32_t i = startIndex; i < endIndex; ++i)

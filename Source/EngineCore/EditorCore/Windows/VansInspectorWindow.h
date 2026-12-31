@@ -18,6 +18,7 @@ public:
     VansInspectorWindow(Vans::EditorAPI::IAudioEditorAPI& audioAPI, VansEditorSceneDocumentSession& sceneDocuments);
     ~VansInspectorWindow() override;
     bool HasPendingEntityDraft() const;
+    void RequestParticleGraph();
 
 private:
     void ShowWindow(Vans::EditorAPI::IEngineEditorAPI&) override;

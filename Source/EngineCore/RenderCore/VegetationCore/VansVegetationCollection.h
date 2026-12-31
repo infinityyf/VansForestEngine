@@ -12,7 +12,7 @@
 #include <string>
 #include <vector>
 #include <vulkan/vulkan_core.h>
-namespace Vans { struct VansPcgResourcePlan; struct VansWindSample; }
+namespace Vans { struct VansPcgResourcePlan; }
 namespace VansGraphics
 {
 class VansScene;
@@ -57,7 +57,7 @@ public:
     void ForEachViewRelevant(const std::function<void(VansVegetationSystem&)>& visit) const;
     void PrepareTreeTemporalTarget(VkImageView hints, uint64_t targetGeneration, uint32_t frameSlot) const;
     void RecordSimulation(VansVKCommandBuffer& command, uint32_t frameSlot, bool sameQueue,
-        float deltaTime, const Vans::VansWindSample& wind, const VansDirectionalLightGPU* shadowLight,
+        float deltaTime, const VansDirectionalLightGPU* shadowLight,
         bool producesHZB, const VansCameraDataGPU& camera) const;
     void ResolveRecordedTransfers(bool submitted) const;
     enum class FrameAccess { SimulationAndDraw, Simulation, Draw };

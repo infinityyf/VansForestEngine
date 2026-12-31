@@ -5,11 +5,11 @@ namespace VansGraphics
 {
     struct VansReplayTestClock
     {
-        static void Tick(double seconds)
+        static void Tick(double seconds, bool advanceSimulation = true)
         {
             VansTimer::m_RealDeltaTime = seconds;
-            VansTimer::m_LastFrameDelta = seconds;
-            VansTimer::m_FrameTime += seconds;
+            VansTimer::m_LastFrameDelta = advanceSimulation ? seconds : 0.0;
+            VansTimer::m_FrameTime += VansTimer::m_LastFrameDelta;
             VansTimer::m_IsInitialized = true;
         }
     };

@@ -14,8 +14,7 @@
 
 namespace VansGraphics
 {
-    std::vector<VansProjectedSplineDecalSource> VansScene::CollectProjectedSplineDecals(const VansVKDevice& device,
-        const VansProjectedSplineDecalPrograms& programs) const
+    std::vector<VansProjectedSplineDecalSource> VansScene::CollectProjectedSplineDecals(const VansVKDevice& device) const
     {
         const auto* field = m_SplineFieldResources ? m_SplineFieldResources->Snapshot() : nullptr;
         if (!field) return {};
@@ -30,7 +29,8 @@ namespace VansGraphics
             const bool road = found->second->mode == Vans::VansPcgSplineSurfaceMode::RoadDecal;
             const auto* shader = runtime.node->m_Material->GetPassShader(
                 road ? VansPass::ROAD_DECAL_MODIFIER : VansPass::SPLINE_DECAL_MODIFIER);
-            if (shader && shader == (road ? programs.road : programs.spline))
+            const auto& definition = runtime.node->m_Material->m_Config.definition;
+            if (shader && definition && definition->fixedSurface)
                 splines.emplace(runtime.node, found->second);
         }
         const auto& materials = device.GetCurrentRenderSceneSnapshot().materials;
@@ -93,7 +93,7 @@ namespace VansGraphics
         if (baseAxis)
         {
             VANS_PROFILE_SCOPE("Terrain RVT::PCG Contributors",Vans::ProfileCategory::CommandRecord);
-            sources = CollectProjectedSplineDecals(*device, m_TerrainRvtDecals->ProjectedPrograms());
+            sources = CollectProjectedSplineDecals(*device);
         }
         if (requestedOwnership && hasProjectedSplines && sources.empty())
         {

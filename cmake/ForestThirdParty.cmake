@@ -74,9 +74,6 @@ target_include_directories(ForestThirdParty
         "${FOREST_EXTERNAL_DIR}/STBImge"
         "${FOREST_EXTERNAL_DIR}/GUI/glfw-3.3.9/include"
         "${FOREST_EXTERNAL_DIR}/Graphics/Vulkan/1.4.321.1/Include"
-        "${FOREST_EXTERNAL_DIR}/NvCloth/include"
-        "${FOREST_EXTERNAL_DIR}/NvCloth/extensions/include"
-        "${FOREST_EXTERNAL_DIR}/NvCloth/PxShared/include"
         "${FOREST_EXTERNAL_DIR}"
         "${FOREST_EXTERNAL_DIR}/VMA"
         "${FOREST_EXTERNAL_DIR}/ffmpeg/include"
@@ -111,7 +108,6 @@ target_link_directories(ForestThirdParty
     INTERFACE
         "$<$<CONFIG:Debug>:${FOREST_EXTERNAL_DIR}/PhysX/lib/debug>"
         "$<$<NOT:$<CONFIG:Debug>>:${FOREST_EXTERNAL_DIR}/PhysX/lib/release>"
-        "${FOREST_EXTERNAL_DIR}/NvCloth/lib"
         "${FOREST_EXTERNAL_DIR}/FidelityFX/PrebuiltSignedDLL"
         "${FOREST_EXTERNAL_DIR}/assimp/build/lib/Release"
         "${FOREST_EXTERNAL_DIR}/GUI/glfw-3.3.9/build/src/$<CONFIG>"
@@ -131,8 +127,6 @@ target_link_libraries(ForestThirdParty
         PhysXCharacterKinematic_static_64
         PhysXPvdSDK_static_64
         PhysXVehicle2_static_64
-        "$<$<CONFIG:Debug>:NvClothDEBUG_x64>"
-        "$<$<NOT:$<CONFIG:Debug>>:NvCloth_x64>"
         glfw3
         assimp-vc143-mt
         "$<$<CONFIG:Debug>:amd_fidelityfx_vkd>"

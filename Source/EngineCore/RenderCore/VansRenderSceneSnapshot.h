@@ -6,6 +6,7 @@
 #include "../TerrainCore/VansTerrainInteraction.h"
 #include "BRDFData/VansLightCookie.h"
 #include "Particles/VansParticleRenderAsset.h"
+#include "VolumeCore/VansVolumeFrame.h"
 #include "../ParticleCore/VansParticleFrameData.h"
 #include "../RuntimeCore/VansGenerationPool.h"
 #include "SkyLightingCore/VansSkyLightingTypes.h"
@@ -19,6 +20,7 @@
 #include "VansRenderWorld.h"
 #include "VansRenderPublishedArray.h"
 #include "VansProjectRenderPassState.h"
+#include "VansFrameDraws.h"
 #include "BRDFData/VansLightFrameTypes.h"
 #include "BRDFData/VansPBR.h"
 #include "ShadowCore/VansPunctualShadowTypes.h"
@@ -157,6 +159,7 @@ namespace VansGraphics
         bool pathUpscaling = false;
         bool pathRRBloom = false;
         bool hasSurfaceParticles = false;
+        bool usesParticleGI = false;
         bool usesFixedWorldGI = false;
     bool ssgiEnabled = true;
     bool ssrEnabled = true;
@@ -311,7 +314,7 @@ namespace VansGraphics
     {
         Vans::VansGenerationHandle instance;
         std::shared_ptr<const VansParticleRenderAsset> asset;
-        VansParticleFrameData data;
+        std::shared_ptr<const VansParticleFrameData> data;
         bool volumetricInjectionEnabled = false;
     };
 
@@ -337,6 +340,7 @@ namespace VansGraphics
 		VansRenderMaterialBufferSnapshot treeLeaf;
 		VansRenderMaterialBufferSnapshot skin;
 		VansRenderMaterialBufferSnapshot custom;
+        VansRenderMaterialBufferSnapshot surfaceFields;
 		bool materialTextureBindingsChanged = false;
 		std::uint64_t clothLightingRevision = 0;
         std::shared_ptr<const VansGIVoxelMaterialInputs> voxelMaterials;
@@ -408,14 +412,16 @@ namespace VansGraphics
 		std::vector<std::vector<VansCrowdRenderInstance>> crowd;
 		std::vector<VansRenderClothFrameData> cloth;
 		std::vector<VansRenderParticleFrameData> particles;
+		std::vector<VansVolumeFrame> volumes;
 		std::vector<VansRenderRectLightVideoFrameData> rectLightVideos;
 		VansRenderMaterialFrameData materials;
 		VansProjectRenderPassFrameInput projectPasses;
+        VansFrameDrawSnapshot frameDraws;
 		VansRenderGIFrameData gi;
 		VansRenderPostProcessFrameData postProcess;
 		VansSurfaceWeatherFrameData surfaceWeather;
 		Vans::VansWindSample wind;
-        VansTreeWindFrame treeWind;
+        VansVegetationWindFrame vegetationWind;
 		std::vector<VansRenderTerrainRegionUpload> terrainUploads;
 		Vans::VansTerrainInteraction terrainInteraction;
 		std::shared_ptr<const Vans::VansPcgSplineFieldSnapshot> splineFieldUpdate;

@@ -40,7 +40,7 @@ def inventory(project):
             indices=sum(3*(len(q.split())-3) for q in p.read_text().splitlines() if q.startswith('f '))
             material=index[v['materialOverrides']['default']['guid']];mat=read(material)
             eligible=bool(c['enabled'] and v.get('renderType','opaque')=='opaque' and v.get('rayTracingMode','auto')!='disabled' and settings.get('buildRayTracingData'))
-            shelves.append(dict(name=e['name'],rack=parent['name'],entity=e['id'],component=c['id'],enabled=c['enabled'],settings=v,model=p.relative_to(project).as_posix(),modelSHA=sha(p),materialType=mat.get('materialType'),importSettings=settings,authorRTCandidate=eligible,indices=indices,matrix=world(e).T.flatten().tolist()))
+            shelves.append(dict(name=e['name'],rack=parent['name'],entity=e['id'],component=c['id'],enabled=c['enabled'],settings=v,model=p.relative_to(project).as_posix(),modelSHA=sha(p),shaderGuid=mat.get('shader',{}).get('guid'),importSettings=settings,authorRTCandidate=eligible,indices=indices,matrix=world(e).T.flatten().tolist()))
     require(shelves,'Missing shelves')
     jacket=None
     for e in by.values():

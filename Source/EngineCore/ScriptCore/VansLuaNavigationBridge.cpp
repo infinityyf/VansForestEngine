@@ -447,7 +447,7 @@ void RetireSubscription(lua_State* state,LuaNavigationSubscription& value)
                 if(empty)
                 {
                     lua_pushlstring(state,value.owner.data(),value.owner.size()); lua_pushnil(state); lua_rawset(state,root);
-                    if (auto* context = VansScriptContext::GetInstance()) context->NavigationSubscriptionsChanged();
+                    if (auto* context = VansScriptContext::GetInstance()) context->NavigationSubscriptionsChanged(value.owner);
                 }
             }
             lua_pop(state,1);
@@ -546,7 +546,7 @@ int Subscribe(lua_State* state)
     {
         lua_pop(state,1); lua_newtable(state); lua_pushlstring(state,owner.data(),owner.size());
         lua_pushvalue(state,-2); lua_rawset(state,root);
-        if (auto* context = VansScriptContext::GetInstance()) context->NavigationSubscriptionsChanged();
+        if (auto* context = VansScriptContext::GetInstance()) context->NavigationSubscriptionsChanged(owner);
     }
     lua_pushvalue(state,userdata); lua_rawseti(state,-2,static_cast<lua_Integer>(value->handle.serial)); lua_pop(state,2);
     return 1;
@@ -572,9 +572,9 @@ bool InvokeSubscription(lua_State* state,LuaNavigationSubscription& subscription
     error=message?std::string(message,length):"Navigation event callback failed";
     lua_pop(state,1); RetireSubscription(state,subscription); return false;
 }
-bool DispatchSubscriptions(lua_State* state,const std::string& owner,std::string& error)
+}
+bool VansLuaNavigationBridge::DispatchOwner(lua_State* state,const std::string& owner,std::string& error)
 {
-    if(!VansLuaNavigationBridge::HasSubscriptions(state,owner)) { error.clear(); return true; }
     const int top=lua_gettop(state);
     const int list=SubscriptionSnapshot(state,&owner); const auto count=lua_rawlen(state,list);
     for(std::size_t i=1;i<=count;++i)
@@ -618,7 +618,6 @@ bool DispatchSubscriptions(lua_State* state,const std::string& owner,std::string
     }
     lua_settop(state,top); error.clear(); return true;
 }
-}
 void VansLuaNavigationBridge::CancelOwner(const std::string& owner)
 {
     if(auto* world=NavigationWorld()) world->CancelOwner(owner);
@@ -640,8 +639,6 @@ bool VansLuaNavigationBridge::HasSubscriptions(lua_State* state, const std::stri
     lua_settop(state, top);
     return subscribed;
 }
-bool VansLuaNavigationBridge::DispatchOwner(lua_State* state,const std::string& owner,std::string& error)
-{ return DispatchSubscriptions(state,owner,error); }
 void VansLuaNavigationBridge::Register(lua_State* state,const VansLuaNavigationAccess& access)
 {
     auto* stored=static_cast<VansLuaNavigationAccess*>(lua_newuserdatauv(state,sizeof(VansLuaNavigationAccess),0));

@@ -116,7 +116,24 @@ NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(VansSceneFeatures, terrain, vege
 	clouds, weather, punctualShadows, occlusion, temporalUpscaling, ssgi, ssr, physicalSky)
 NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(VansLightingFeatures,
 	skin, cloth, subsurface, foliageTransmission, rectLight, localReflectionProbe)
-NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(VansRenderStartupResources,
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(VansSmokeShadowQuality,
+	enabled, mainResolution, localResolution, pointLights, spotLights, coverageMeters)
+static constexpr const char* kVolumeTiers[] = {"Ultra", "High", "Medium", "Low"};
+void to_json(nlohmann::json& out, VansVolumeResolution value)
+{
+    const auto index = static_cast<unsigned>(value);
+    if (index >= std::size(kVolumeTiers)) throw std::runtime_error("Invalid sparseVolume.resolution");
+    out = kVolumeTiers[index];
+}
+void from_json(const nlohmann::json& in, VansVolumeResolution& value)
+{
+    for (unsigned i=0; i<std::size(kVolumeTiers); ++i)
+        if (in == kVolumeTiers[i]) { value = static_cast<VansVolumeResolution>(i); return; }
+    throw std::runtime_error("sparseVolume.resolution must be Ultra, High, Medium or Low");
+}
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(VansSparseVolumeQuality,
+    resolution, temporalReconstruction, historyWeight, edgeThreshold, shadowStepVoxels, adaptiveSampling)
+NLOHMANN_DEFINE_TYPE_NON_INTRUSIVE_WITH_DEFAULT(VansRenderStartupResources, smokeShadows, sparseVolume,
 	cascadeResolution, punctualAtlasResolution, worldShadowResolution, textureStreamingBudgetMiB, textureMipBias, uploadStagingMiB,
 	maxSceneHeight, heapBlockMiB, minimumSwapchainImages, rayTracing, lightingFeatures, depthOfField, debugPreviews, automaticMipBias, features,
 	dlssFrameGeneration)
@@ -350,9 +367,16 @@ bool VansProjectSettingsJsonCodec::DecodeRenderSettings(
 #ifdef FOREST_SHIPPING
 		settings.startupResources.debugPreviews = settings.upscalerSettings.fsrDebugView = false;
 #endif
-		if (!settings.startupResources.Valid())
+		if (!settings.startupResources.sparseVolume.Valid())
+        {
+            error = "Invalid sparseVolume settings. Expected edgeThreshold 0.001..1, historyWeight 0..0.5, shadowStepVoxels 0 or 0.25..4";
+            return false;
+        }
+        if (!settings.startupResources.Valid())
 		{
-			error = "startupResources requires power-of-two shadow sizes (256..8192), textureMipBias 0..8, upload staging 32..1024 MiB and a streaming budget of 0 or 8..65536 MiB";
+			error = settings.startupResources.smokeShadows.Valid() ?
+				"startupResources requires power-of-two shadow sizes (256..8192), textureMipBias 0..8, upload staging 32..1024 MiB and a streaming budget of 0 or 8..65536 MiB" :
+				"Invalid smokeShadows. Use main 256..2048, local 64..512 (powers of two, local <= main), 0..2 points, 0..4 spots and coverage 1..4096 m";
 			return false;
 		}
 		auto& nearMediaSettings = settings.nearMediaQualitySettings;

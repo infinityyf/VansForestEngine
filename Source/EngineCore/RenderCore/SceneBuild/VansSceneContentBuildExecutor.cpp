@@ -165,8 +165,8 @@ VansSceneContentBuildResult VansSceneContentBuildExecutor::BuildFromPlan(
 	if (features.water && buildPlan.water)
 	{
 		std::string error;
-		if (!VansSceneEnvironmentNodeBuilder::BuildWaterNode(
-			scene, device, *buildPlan.water, effectiveTerrain, error))
+		if (!VansSceneEnvironmentNodeBuilder::BuildWaterSystem(
+			scene, device, *buildPlan.water, error))
 		{
 			VANS_LOG_ERROR("[SceneBuild] Water node build failed: " << error);
 			return failure(

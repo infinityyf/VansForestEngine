@@ -1,3 +1,4 @@
+#include "../EngineCore/AssetCore/VansBuiltInAssetCatalog.h"
 #include "../EngineCore/NavigationCore/VansNavigationQueryContext.h"
 #include "../EngineCore/NavigationCore/Storage/VansNavigationSettingsStorage.h"
 #include "GAFContractTests.h"
@@ -9121,7 +9122,7 @@ static bool RunDemoHallWhisperAIContractForProject(const std::filesystem::path& 
 		whisperRoot / "Materials/Whisper_Body.mat", material, error))
 		return ExpectGAF(false, error.c_str());
 	const auto textures = material.value("textures", nlohmann::ordered_json::object());
-	if (!ExpectGAF(material.value("materialType", std::string{}) == "pbr" &&
+	if (!ExpectGAF(material.at("shader").at("guid") == Vans::VansBuiltInAssetCatalog::LitShader &&
 		textures.size() == 5 &&
 		fs::is_regular_file(whisperRoot / "Textures/Whisper_Body_Albedo.png") &&
 		fs::is_regular_file(whisperRoot / "Textures/Whisper_Body_Normal.png") &&

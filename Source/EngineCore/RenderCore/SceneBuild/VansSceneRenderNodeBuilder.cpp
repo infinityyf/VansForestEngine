@@ -1,3 +1,4 @@
+#include "../../AssetCore/VansBuiltInAssetCatalog.h"
 #include "../../SceneRuntime/Transform/VansTransformStore.h"
 #include "VansSceneRenderNodeBuilder.h"
 
@@ -51,7 +52,6 @@ bool TryParseRenderNodeType(
 	else if (s == "forward_opaque_pre_atmosphere")
 		outType = VansGraphics::FORWARD_OPAQUE_PRE_ATMOSPHERE_NODE;
 	else if (s == "transparent") outType = VansGraphics::TRANSPARENT_NODE;
-	else if (s == "post_process") outType = VansGraphics::POSTPROCESS_NODE;
 	else if (s == "decal") outType = VansGraphics::DECAL_NODE;
 	else
 	{
@@ -61,34 +61,15 @@ bool TryParseRenderNodeType(
 	return true;
 }
 
-static VansGraphics::RenderNodeType ResolveMaterialRenderNodeType(
-    const VansGraphics::VansMaterial* material,
-    VansGraphics::RenderNodeType serializedType)
+RenderNodeType ResolveModelNodeType(const VansMaterial& material, RenderNodeType requested)
 {
-    if (!material || material->m_MaterialType != VansGraphics::VansMaterialType::VAN_CUSTOM_SHADER)
-        return serializedType;
-
-    if (material->HasPass(VansGraphics::VansPass::GBUFFER))
-        return VansGraphics::RenderNodeType::OPAQUE_NODE;
-
-    return material->m_CustomShaderDepthWrite
-        ? VansGraphics::RenderNodeType::FORWARD_OPAQUE_PRE_ATMOSPHERE_NODE
-        : VansGraphics::RenderNodeType::TRANSPARENT_NODE;
-}
-
-bool IsTransparentMaterial(const VansMaterial& material)
-{
-    return material.m_MaterialType == VAN_TRANSPARENT || material.m_MaterialType == VAN_PBR_TRANSMISSION;
-}
-
-RenderNodeType ResolveModelNodeType(const VansMaterial& material, RenderNodeType type,
-    bool sliced, bool useHairNode)
-{
-    if (sliced || type == OPAQUE_NODE)
-        type = IsTransparentMaterial(material) ? TRANSPARENT_NODE : OPAQUE_NODE;
-    if (useHairNode && material.m_MaterialType == VAN_HAIR)
-        return HAIR_NODE;
-    return ResolveMaterialRenderNodeType(&material, type);
+    if (requested == DECAL_NODE && (material.HasPass(VansPass::DECAL_MODIFIER) ||
+        material.HasPass(VansPass::ROAD_DECAL_MODIFIER))) return DECAL_NODE;
+    if (material.HasPass(VansPass::HAIR_VISIBILITY)) return HAIR_NODE;
+    if (material.HasPass(VansPass::FORWARD_TRANSPARENT)) return TRANSPARENT_NODE;
+    if (material.HasPass(VansPass::GBUFFER)) return OPAQUE_NODE;
+    if (material.HasPass(VansPass::FORWARD_OPAQUE_PRE_ATMOSPHERE)) return FORWARD_OPAQUE_PRE_ATMOSPHERE_NODE;
+    return NONE_NODE;
 }
 
 std::unique_ptr<VansRenderNode> CreateRenderNode(VkDevice& device, RenderNodeType type,
@@ -108,8 +89,6 @@ std::unique_ptr<VansRenderNode> CreateRenderNode(VkDevice& device, RenderNodeTyp
     }
     case TRANSPARENT_NODE:
         return std::make_unique<VansTransparentRenderNode>(device, type);
-    case POSTPROCESS_NODE:
-        return std::make_unique<VansPostProcessRenderNode>(device, type);
     case DECAL_NODE:
         return std::make_unique<VansDecalRenderNode>(device);
     default:
@@ -162,42 +141,51 @@ static std::string MakeUniqueMaterialName(const VansGraphics::VansScene& scene, 
 std::unique_ptr<VansMaterial> CreateImportedSubmeshMaterial(VansScene& scene, const FBXSubmeshMaterialInfo& info,
     const std::string& name, std::string& error)
 {
-    const auto type = info.IsTransparent() ? VAN_TRANSPARENT : VAN_PBR;
-    std::unique_ptr<VansMaterial> material(VansSceneMaterialBuilder::CreateMaterialForType(type));
-    material->m_MaterialType = type;
-    material->SetName(MakeUniqueMaterialName(scene, name));
-    VansSceneMaterialBuilder::PopulateMaterialPassShaders(material.get(), type);
+    const bool transparentInput = info.IsTransparent();
+    const char* shaderGuid = transparentInput ? Vans::VansBuiltInAssetCatalog::SimpleColorShader :
+        Vans::VansBuiltInAssetCatalog::LitShader;
+    const auto* entry = VansShaderManager::Get().FindProjectShaderEntry(shaderGuid,
+        transparentInput ? VansPass::FORWARD_TRANSPARENT : VansPass::GBUFFER);
+    if (!entry || !entry->definition)
+    { error = "Missing imported surface program for " + name; return {}; }
+    auto material = std::make_unique<VansMaterial>();
+    const auto assetName = MakeUniqueMaterialName(scene, name);
+    Vans::VansSceneMaterialConfig config;
+    config.guid = Vans::VansAssetGuid::FromStableName("ImportedSubmesh", assetName);
+    Vans::VansAssetGuid::TryParse(shaderGuid, config.shaderGuid);
+    config.definition = entry->definition;
+    Vans::VansMaterialAuthoringAsset asset;
+    asset.guid = config.guid.ToString();
+    if (!transparentInput)
+        asset.parameters = Vans::CreatePbrMaterialAuthoringParameters(info.diffuseColor[0], info.diffuseColor[1],
+            info.diffuseColor[2], info.metallic, info.roughness, 1.f);
+    if (!Vans::ResolveMaterialValues(*config.definition, asset, config.values, error) ||
+        !VansSceneMaterialBuilder::PopulateMaterial(scene, *material, config, error)) return {};
+    material->SetName(assetName);
     const auto paths = info.BoundTexturePaths();
     std::array<VansTexture*, 5> textures{};
     for (std::size_t i = 0; i < paths.size(); ++i)
         if (paths[i] && !paths[i]->empty() &&
             !VansSceneProjectResourceBuilder::ResolveImportedTextureForBinding(scene, *paths[i], i == 0, textures[i], error))
             return {};
-    if (type == VAN_PBR)
+    if (!transparentInput)
     {
-        auto& pbr = static_cast<VansPBRMaterial&>(*material);
+        auto& pbr = *material->m_Lit;
         pbr.m_BaseColorTexture = scene.ResolveTextureAssetOrDefault(textures[0], "defaultAlbedo");
         pbr.m_NormalTexture = scene.ResolveTextureAssetOrDefault(textures[1], "defaultNormal");
         pbr.m_MetalTexture = scene.ResolveTextureAssetOrDefault(textures[2], "defaultMetal");
         pbr.m_RoughnessTexture = scene.ResolveTextureAssetOrDefault(textures[3], "defaultRoughness");
         pbr.m_AoTexture = scene.ResolveTextureAssetOrDefault(textures[4], "defaultAo");
-        pbr.m_BasePBRParam.m_albedo = glm::vec3(info.diffuseColor[0], info.diffuseColor[1], info.diffuseColor[2]);
-        pbr.m_BasePBRParam.m_metallic = info.metallic;
-        pbr.m_BasePBRParam.m_roughness = info.roughness;
-        pbr.m_BasePBRParam.m_ao = 1.0f;
+        material->m_FieldTextures.at("BaseMap").front() = pbr.m_BaseColorTexture;
+        material->m_FieldTextures.at("NormalMap").front() = pbr.m_NormalTexture;
+        material->m_FieldTextures.at("MetalMap").front() = pbr.m_MetalTexture;
+        material->m_FieldTextures.at("RoughnessMap").front() = pbr.m_RoughnessTexture;
+        material->m_FieldTextures.at("AoMap").front() = pbr.m_AoTexture;
     }
     else
     {
-        auto& transparent = static_cast<VansTransparentMaterial&>(*material);
-        const auto bind = [&](const char* slot, VansTexture* texture)
-        {
-            if (!texture)
-                return;
-            transparent.m_TransparentTextureMap.push_back({slot, texture->m_AssetName});
-            transparent.m_TransparentTextures.push_back(texture);
-        };
-        bind("diffuse", textures[0]);
-        bind("opacity", textures[1]);
+        if (textures[0]) material->m_FieldTextures.at("Diffuse").front() = textures[0];
+        material->m_FieldTextures.at("OpacityMap").front() = textures[1];
     }
     return material;
 }
@@ -344,9 +332,8 @@ bool VansSceneRenderNodeBuilder::ApplyMaterialOverride(VansScene& scene,
                     throw std::runtime_error("Model renderer group member is missing");
             }
 
-            const auto type = ResolveModelNodeType(*material, expanded ? OPAQUE_NODE : serializedType,
-                expanded || after.submesh.has_value(), !expanded || !after.materials.submeshMaterialOverrides.empty());
-            if (type == TRANSPARENT_NODE && !IsTransparentMaterial(*material) && material->m_MaterialType != VAN_CUSTOM_SHADER)
+            const auto type = ResolveModelNodeType(*material, expanded ? OPAQUE_NODE : serializedType);
+            if (type == NONE_NODE)
                 throw std::runtime_error("Material does not provide the transparent render layout: " + to);
             auto node = CreateRenderNode(previous->m_Device, type, after.supportShadow, after.shadowCasterMask);
             node->ShareTransform(*previous);
@@ -366,7 +353,7 @@ bool VansSceneRenderNodeBuilder::ApplyMaterialOverride(VansScene& scene,
             node->SetInstanceGlitchStrength(previous->InstanceGlitchStrength());
             node->SetDecalReceiverId(previous->m_DecalReceiverId);
             node->SetDecalMinimumNormalDot(previous->m_DecalMinimumNormalDot);
-            node->SetRayTracingEnabled(after.rayTracingMode != "disabled" && !IsTransparentMaterial(*material));
+            node->SetRayTracingEnabled(after.rayTracingMode != "disabled" && !material->HasPass(VansPass::FORWARD_TRANSPARENT));
             node->SetName(previous->m_NodeName);
             node->SetEnabled(previous->IsEnabled());
             if (!scene.StageRenderNodeDeformation(after.entityGuid, *previous, *node, error))
@@ -374,10 +361,9 @@ bool VansSceneRenderNodeBuilder::ApplyMaterialOverride(VansScene& scene,
             node->CreateDescriptorSets(scene.m_Camera, scene.m_LightManager, scene.m_MaterialManager);
             std::vector<VkDescriptorSetLayout> layouts;
             std::vector<VkDescriptorSet> sets;
-            const auto materialType = material->m_MaterialType;
-            const bool materialSet = materialType == VAN_SKIN || materialType == VAN_CLOTH || materialType == VAN_HAIR;
+            const bool materialSet = material->m_Skin || material->m_Cloth || material->m_Hair;
             if (!node->CopyProjectDrawBindings(layouts, sets) || (materialSet && sets.size() < 5) ||
-                (materialType == VAN_TRANSPARENT && sets.size() < 4))
+                (material->IsSimpleColor() && sets.size() < 4))
                 throw std::runtime_error("Model renderer material descriptors are incomplete: " + to);
 
             geometry.removedNodes.insert(previous);
@@ -444,44 +430,19 @@ bool VansSceneRenderNodeBuilder::BuildScreenPassNodes(
 		return false;
 	}
 
-    auto material = std::make_unique<VansDeferredMaterial>();
-    material->m_MaterialType = VAN_DEFERRED;
-    VansSceneMaterialBuilder::PopulateMaterialPassShaders(material.get(), VAN_DEFERRED);
-    for (const auto& [pass, program] : VansSceneMaterialBuilder::GetDefaultMaterialPasses(VAN_DEFERRED))
-        if (!material->HasPass(pass))
-        {
-            error = "Missing deferred lighting shader: " + std::string(program);
-            return false;
-        }
-    material->SetName("DeferredMaterial");
     auto renderNode = std::make_unique<VansDeferredRenderNode>(device, DEFERRED_NODE);
+    if (!renderNode->BindRendererProgram(VansPass::DEFERRED, "Deferred", error) ||
+        !renderNode->BindRendererProgram(VansPass::THIN, "DeferredThin", error) ||
+        !renderNode->BindRendererProgram(VansPass::PROBE_VIEW, "DeferredProbe", error)) return false;
     renderNode->SetMesh(mesh);
-    renderNode->SetMaterial(material.get());
     renderNode->SetName("DeferredNode");
-    scene.AddMaterialAsset(material.release());
     scene.RegistRenderNode(renderNode.release(), DEFERRED_NODE);
 
-    // Scenes without an authored post-process node still need the standard display conversion.
-    if (scene.GetPostProcessRenderNodes().empty())
-    {
-        std::unique_ptr<VansMaterial> displayMaterial = std::make_unique<VansPostProcessMaterial>();
-        displayMaterial->m_MaterialType = VAN_POST_PROCESS;
-        VansSceneMaterialBuilder::PopulateMaterialPassShaders(displayMaterial.get(), VAN_POST_PROCESS);
-        if (!displayMaterial->HasPass(VansPass::POST_PROCESS))
-        {
-            error = "Required display post-process shader is missing";
-            return false;
-        }
-        displayMaterial->SetName(MakeUniqueMaterialName(scene, "DefaultDisplayPostProcess"));
-
-        auto displayNode = std::make_unique<VansPostProcessRenderNode>(device, POSTPROCESS_NODE);
-        displayNode->SetName("DefaultDisplayPostProcess");
-        displayNode->SetMesh(mesh);
-        displayNode->SetMaterial(displayMaterial.get());
-        if (!scene.AdoptNodeMaterial(*displayNode, displayMaterial, error))
-            return false;
-        scene.RegistRenderNode(displayNode.release(), POSTPROCESS_NODE);
-    }
+    auto display = std::make_unique<VansPostProcessRenderNode>(device, POSTPROCESS_NODE);
+    if (!display->BindRendererProgram(VansPass::POST_PROCESS, "Postprocess", error)) return false;
+    display->SetName("DisplayPostProcess");
+    display->SetMesh(mesh);
+    scene.RegistRenderNode(display.release(), POSTPROCESS_NODE);
 	return true;
 }
 
@@ -583,7 +544,7 @@ VansRenderNodeBuildResult VansSceneRenderNodeBuilder::BuildRenderNode(
 		return result;
 	}
 
-    type = ResolveModelNodeType(*material, type, hasSerializedSubmesh, true);
+    type = ResolveModelNodeType(*material, type);
     auto renderNode = CreateRenderNode(device, type, sceneRenderNode.supportShadow, sceneRenderNode.shadowCasterMask);
 	if (!renderNode)
 	{
@@ -612,7 +573,7 @@ VansRenderNodeBuildResult VansSceneRenderNodeBuilder::BuildRenderNode(
 		decal->m_DecalSortPriority = sceneRenderNode.decalSortPriority;
 	}
 	const std::string rayTracingMode = sceneRenderNode.rayTracingMode;
-	renderNode->SetRayTracingEnabled(rayTracingMode != "disabled" && !IsTransparentMaterial(*material));
+	renderNode->SetRayTracingEnabled(rayTracingMode != "disabled" && !material->HasPass(VansPass::FORWARD_TRANSPARENT));
 	renderNode->SetName(sceneRenderNode.name);
 	if (!scene.AdoptNodeMaterial(*renderNode, imported, result.error))
 		return result;
@@ -780,8 +741,7 @@ VansRenderNodeBuildResult VansSceneRenderNodeBuilder::ExpandMultiMeshToRenderNod
             return result;
         }
 
-        const auto nodeType = ResolveModelNodeType(*material, OPAQUE_NODE, true,
-            !materials.submeshMaterialOverrides.empty());
+        const auto nodeType = ResolveModelNodeType(*material, OPAQUE_NODE);
         auto renderNode = CreateRenderNode(device, nodeType, supportShadow, shadowCasterMask);
 
         std::string renderNodeName = MakeUniqueRenderNodeName(scene, nodeBaseName);
@@ -793,7 +753,7 @@ VansRenderNodeBuildResult VansSceneRenderNodeBuilder::ExpandMultiMeshToRenderNod
         renderNode->SetMaterial(material);
         renderNode->m_ParentGroupKey = groupKey;
         renderNode->m_ParentEntityGuid = parentEntityGuid;
-		renderNode->SetRayTracingEnabled(rayTracingEnabled && !IsTransparentMaterial(*material));
+		renderNode->SetRayTracingEnabled(rayTracingEnabled && !material->HasPass(VansPass::FORWARD_TRANSPARENT));
 
         if (hasNodeTransformAnimation)
         {

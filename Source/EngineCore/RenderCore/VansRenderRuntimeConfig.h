@@ -2,6 +2,8 @@
 
 #include "UpscalingCore/VansUpscalerTypes.h"
 #include "VansRenderBootstrapSettings.h"
+#include "VolumeCore/VansVolumeQuality.h"
+#include "../../../EngineAssets/Shaders/Lights/LightCapacity.h"
 #include "PathTracingCore/VansPathTracingConfig.h"
 
 #include <cstdint>
@@ -9,6 +11,25 @@
 
 namespace VansGraphics
 {
+	struct VansSmokeShadowQuality
+	{
+		bool enabled = true;
+		std::uint32_t mainResolution = 1024;
+		std::uint32_t localResolution = 256;
+		std::uint32_t pointLights = 1;
+		std::uint32_t spotLights = 2;
+		float coverageMeters = 32.f;
+
+		bool Valid() const
+		{
+			const auto valid = [](std::uint32_t n) { return n && !(n & (n - 1)); };
+			return valid(mainResolution) && mainResolution >= 256 && mainResolution <= 2048 &&
+				valid(localResolution) && localResolution >= 64 && localResolution <= 512 &&
+				localResolution <= mainResolution && pointLights <= LIGHT_SMOKE_MAX_POINTS &&
+				spotLights <= LIGHT_SMOKE_MAX_SPOTS && coverageMeters >= 1.f && coverageMeters <= 4096.f;
+		}
+	};
+
 	// Standalone resources fixed before the first render pass is created.
 	struct VansRenderStartupResources
 	{
@@ -16,6 +37,8 @@ namespace VansGraphics
 		std::uint32_t punctualAtlasResolution = kVansRenderBootstrapSettings.punctualShadowAtlasWidth;
 		std::uint32_t textureStreamingBudgetMiB = 0;
 		std::uint32_t worldShadowResolution = 2048;
+		VansSmokeShadowQuality smokeShadows;
+		VansSparseVolumeQuality sparseVolume;
 		std::uint32_t textureMipBias = 0;
 		std::uint32_t uploadStagingMiB = 512;
 		std::uint32_t maxSceneHeight = 0; // Off backend only. Display and UI keep the requested output extent.
@@ -35,7 +58,7 @@ namespace VansGraphics
 		{
 			const auto validSize = [](std::uint32_t n) { return n >= 256 && n <= 8192 && !(n & (n - 1)); };
 			return validSize(cascadeResolution) && validSize(punctualAtlasResolution) &&
-				validSize(worldShadowResolution) && textureMipBias <= 8 &&
+				validSize(worldShadowResolution) && smokeShadows.Valid() && sparseVolume.Valid() && textureMipBias <= 8 &&
 				(!maxSceneHeight || (maxSceneHeight >= 144 && maxSceneHeight <= 16384)) &&
 				heapBlockMiB >= 8 && heapBlockMiB <= 256 && !(heapBlockMiB & (heapBlockMiB - 1)) &&
 				uploadStagingMiB >= 32 && uploadStagingMiB <= 1024 &&

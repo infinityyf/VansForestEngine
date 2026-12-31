@@ -1,4 +1,5 @@
 #pragma once
+#include "../../RenderCore/VolumeCore/VansVolumeQuality.h"
 
 #include "EngineDTOs.h"
 #include "../../AuthoringCore/VansAssetDocumentEditService.h"
@@ -25,6 +26,8 @@ namespace Vans::EditorAPI
 		virtual ApplyUpscalerSettingsResult ApplyUpscalerSettings(
 			const UpscalerSettingsSnapshot& settings) = 0;
 		virtual CommandRecordingSettingsSnapshot GetCommandRecordingSettings() const = 0;
+        virtual VansGraphics::VansSparseVolumeQuality GetVolumeQuality() const = 0;
+        virtual bool ApplyVolumeQuality(const VansGraphics::VansSparseVolumeQuality& quality, std::string& message) = 0;
 		virtual TransparencySettingsSnapshot GetTransparencySettings() const = 0;
 		virtual ApplyTransparencySettingsResult ApplyTransparencySettings(const TransparencySettingsSnapshot& settings) = 0;
         virtual PathTracingSettingsSnapshot GetPathTracingSettings() const = 0;
