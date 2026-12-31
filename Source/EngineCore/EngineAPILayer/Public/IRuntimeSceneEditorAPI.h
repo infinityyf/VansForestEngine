@@ -9,6 +9,7 @@ namespace Vans::EditorAPI
 	{
 		VansSceneRuntimeSnapshot document;
 		RuntimeSceneLoadMode mode = RuntimeSceneLoadMode::Editor;
+        bool playTransition = false;
 	};
 
 	class IRuntimeSceneEditorAPI
@@ -30,5 +31,7 @@ namespace Vans::EditorAPI
 			const RuntimeSceneLoadRequest& request) = 0;
 		virtual void UnloadRuntimeScene() = 0;
 		virtual void UnloadRuntimeProjectResources() = 0;
+        virtual std::string PendingPlaySceneName() const = 0;
+        virtual void FinishPlaySceneRequest(bool loaded) = 0;
 	};
 }

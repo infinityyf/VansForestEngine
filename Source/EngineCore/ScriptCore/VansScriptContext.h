@@ -19,6 +19,7 @@
 #include "../RuntimeUI/Public/VansUIRuntimeHandles.h"
 #include "../SceneRuntime/VansRuntimeHandle.h"
 #include "../SceneCore/VansSceneLocalVolumetricFogComponentConfig.h"
+#include "../SceneCore/VansSceneSparseVolumeConfig.h"
 
 #include <cstdint>
 #include <filesystem>
@@ -92,8 +93,8 @@ public:
 	bool IsEnabled() const { return m_Enabled; }
 	bool IsEffectivelyEnabled() const { return m_EffectiveEnabled; }
 	virtual void MirrorRuntimeEnabledState(bool selfEnabled, bool effectiveEnabled);
-	virtual void MirrorRuntimeOpenScreens(const std::vector<std::uint64_t>& openScreens) {}
 	void ApplyOwnerActive(bool active);
+	void ApplyEnabledState(bool selfEnabled, bool effectiveEnabled);
 	void Destroy();
 	virtual void RebindSceneLightIndex(
 		VansScriptLightIndexKind kind,
@@ -106,8 +107,6 @@ protected:
 	virtual void OnDestroy() {}
 
 private:
-	void RefreshEffectiveEnabled();
-
 	bool m_OwnerActive = true;
 	bool m_EffectiveEnabled = true;
 	bool m_Destroyed = false;
@@ -129,6 +128,7 @@ public:
 	bool IsActive() const { return m_Active; }
 	void AddComponent(VansScriptComponent* comp);
     bool RemoveComponent(VansScriptComponent* comp);
+	VansScriptComponent* FindComponentByGuid(const std::string& guid) const;
     const std::vector<VansScriptComponent*>& GetComponents() const { return m_Components; }
     // Scene 拥有此对象，且其成员关系版本在对象销毁后才退役；只在 Main 访问。
     void BindComponentMembershipRevision(std::uint64_t& revision) { m_ComponentMembershipRevision=&revision; }
@@ -348,6 +348,20 @@ public:
 	int m_Priority = 0;
 };
 
+class VansScriptSparseVolumeComponent final : public VansScriptComponent
+{
+public:
+	explicit VansScriptSparseVolumeComponent(VansScriptObject& owner, const Vans::VansSceneSparseVolumeConfig& settings)
+		: m_Owner(owner), m_Settings(settings)
+	{
+		m_ComponentName = "SparseVolume";
+		SetEnabled(settings.enabled);
+	}
+	VansScriptObject& m_Owner;
+	Vans::VansSceneSparseVolumeConfig m_Settings;
+	double m_PlayedSeconds = 0;
+};
+
 class VansScriptLocalVolumetricFogComponent : public VansScriptComponent
 {
 public:
@@ -419,8 +433,8 @@ public:
 	std::string m_EntryName;
 	std::unordered_map<std::string, VansScriptSerializedFieldValue> m_SerializedFields;
 	VansScriptObject* m_OwnerObject = nullptr;
-	bool m_IsValid = false;
-	bool m_EnableRequested = true;
+	bool m_InitialEnabled = true;
+	bool IsLoaded() const { return m_State == VansLuaScriptState::Active || m_State == VansLuaScriptState::Disabled; }
 	VansLuaScriptState m_State = VansLuaScriptState::Unloaded;
 
 	int m_ModuleRef = LUA_NOREF;
@@ -440,6 +454,8 @@ public:
 	bool m_HasStarted = false;
 
 	bool Instantiate(VansLuaEntryChunk* previous = nullptr);
+	static VansLuaScriptComponent* Current(lua_State* state);
+	bool ProtectedCall(lua_State* state, int arguments, const char* phase, int results = 0);
 	void SetEnabled(bool enabled) override;
 	void Enable();
 	void Disable();
@@ -463,7 +479,7 @@ private:
 	void CacheCallback(lua_State* luaState, const char* name, int& ref);
 	void ReleaseLuaRefs(lua_State* luaState);
 	void ReleaseInstance();
-	void PublishState();
+	bool Start();
 	void EnterFaultedState(const char* phase, const std::string& error);
 };
 
@@ -481,7 +497,6 @@ public:
 	void ReleasePreloaded();
 	void OpenConfiguredScreens();
 	void CloseOpenedScreens();
-	void MirrorRuntimeOpenScreens(const std::vector<std::uint64_t>& openScreens) override;
 
 protected:
 	void OnEnable() override;
@@ -498,7 +513,9 @@ public:
 
 	void VansScriptSetup();
 	bool StartRuntimePlugins(std::string& error);
-	void StopRuntimePlugins();
+	void StopRuntimeScripts();
+	bool IsStoppingScripts() const { return m_StoppingScripts; }
+	bool RuntimePluginsReady() const;
 	void VansScriptUpdate();
 	void VansScriptUpdateNonCameraScripts();
 	void VansScriptUpdateCameraScripts();
@@ -508,20 +525,37 @@ public:
 	void AttachSceneWithoutRebuild(VansGraphics::VansScene* scene);
 	bool RegisterScriptComponent(VansScriptObject* owner, VansLuaScriptComponent* component);
 	void UnregisterScriptComponent(VansLuaScriptComponent* component);
-	void NavigationSubscriptionsChanged() { m_FrameScriptsDirty = true; }
+	Vans::VansComponentHandle RuntimeHandle(VansLuaScriptComponent* component);
+	VansLuaScriptComponent* FindScript(Vans::VansComponentHandle handle, bool requireActive = false);
+	void ApplyScriptActivity(const std::vector<Vans::VansComponentHandle>& changes);
+	void RefreshFrameMembership(VansLuaScriptComponent* component);
+	void NavigationSubscriptionsChanged(const std::string& owner);
 	VansGraphics::VansScene* GetScene() const { return m_Scene; }
 
 	void ClearTrackedModules();
 	void ShutdownLua();
-	void ReloadAllLuaScripts();
+	void ReloadAllLuaScripts(bool runScripts = true);
 	lua_State* GetLuaState() const { return m_LuaState; }
 	const std::string& GetActiveProjectRoot() const { return m_ActiveProjectRoot; }
 	void SetActiveProjectRoot(const std::string& projectRoot);
 
+    // Owned by this Play session. Never retain a VM reference or entity across a world load.
+    struct PlaySceneSession
+    {
+        bool enabled = false;
+        std::string pendingScene, pendingData, entryData;
+        void Finish(bool loaded)
+        {
+            if (loaded) entryData.swap(pendingData);
+            pendingScene.clear();
+            pendingData.clear();
+        }
+    };
+    PlaySceneSession m_PlayScene;
+
 	static VansScriptContext* GetInstance() { return s_Instance; }
 
 private:
-	friend class VansLuaScriptComponent;
 	struct ScheduledScript
 	{
 		VansLuaScriptComponent* component = nullptr;
@@ -542,13 +576,17 @@ private:
 	std::unordered_map<std::uint32_t, std::vector<VansLuaScriptComponent*>> m_EventSubscribers;
 	std::vector<std::size_t> m_FrameScripts;
 	bool m_FrameScriptsDirty = false;
+	bool m_StoppingScripts = false;
+	using ActivityBatch = std::vector<std::pair<std::size_t, Vans::VansComponentHandle>>;
+	ActivityBatch* m_PendingActivity = nullptr;
 	Vans::VansScopedEventConnections m_EventConnections;
 
 	void VansScriptPreUpdate();
 	void UpdateScriptComponents(bool cameraScriptsOnly, bool skipCameraScripts);
 	void RebuildScriptSchedule();
 	void RebuildFrameScripts();
-	bool ResolveRuntimeHandles(ScheduledScript& subscriber) const;
+	bool ResolveRuntimeHandles(ScheduledScript& subscriber, bool requireEnabled = false) const;
+	bool NeedsFrame(const VansLuaScriptComponent& component) const;
 	void HandlePhysicsContactEvent(const VansEngine::VansPhysicsContactEvent& event);
 	void HandleCharacterJumpEvent(const VansEngine::VansCharacterJumpEvent& event);
 	void DispatchToEntityScripts(std::uint32_t transformID,

@@ -9,7 +9,6 @@
 
 #include "../AICore/VansAIRuntimeComponents.h"
 #include "../NavigationCore/VansNavigationRuntimeComponents.h"
-#include "../AssetCore/Serialization/VansSerializedObjectReference.h"
 #include "../AudioCore/VansAudioDirectionality.h"
 #include "../AudioCore/VansAudioOcclusion.h"
 #include "../AudioCore/VansAudioReverbPreset.h"
@@ -19,7 +18,6 @@
 #include <memory>
 #include <string>
 #include <typeinfo>
-#include <unordered_map>
 #include <vector>
 
 namespace VansGraphics
@@ -141,53 +139,9 @@ enum class VansRuntimeAudioEnvironmentKind : std::uint8_t
 	Volume
 };
 
-struct VansRuntimeUIComponent
-{
-	std::vector<std::string> autoOpenScreenAssetGuids;
-	std::vector<std::string> preloadScreenAssetGuids;
-	std::vector<std::uint64_t> openScreens;
-};
-
-enum class VansRuntimeScriptFieldType : std::uint8_t
-{
-	Null,
-	Bool,
-	Int,
-	Float,
-	String,
-	ObjectReference
-};
-
-enum class VansRuntimeScriptState : std::uint8_t
-{
-	Unloaded,
-	Loading,
-	Active,
-	Disabled,
-	Faulted,
-	Destroyed
-};
-
-struct VansRuntimeScriptFieldValue
-{
-	VansRuntimeScriptFieldType type = VansRuntimeScriptFieldType::Null;
-	bool boolValue = false;
-	std::int64_t intValue = 0;
-	double floatValue = 0.0;
-	std::string stringValue;
-	Vans::SerializedObjectReferenceValue objectReference;
-};
-
-struct VansRuntimeScriptComponent
-{
-	std::string scriptPath;
-	std::string entryName;
-	std::unordered_map<std::string, VansRuntimeScriptFieldValue> serializedFields;
-	bool enableRequested = true;
-	VansRuntimeScriptState state = VansRuntimeScriptState::Unloaded;
-	bool isValid = false;
-	bool hasStarted = false;
-};
+// 公共组件头保存身份和启停请求。UI 界面和 Lua 实例由对应挂载持有。
+struct VansRuntimeUIComponent {};
+struct VansRuntimeScriptComponent {};
 
 struct VansRuntimeVideoComponent
 {

@@ -735,17 +735,17 @@ bool RunEditorTimelineAssetsGpuContractTests()
             const auto stateBefore = particle->GetState();
             start(isolated(TimelineNames::Particle), "particle", 6000); flushParticles(); particle=particles.Resolve(particleHandle);
             std::cout<<"EDITOR_TIMELINE_PARTICLE_OBSERVED seed="<<particle->GetRandomSeed()<<" time="<<particle->GetPlayTime()
-                <<" instances="<<particle->GetRenderBuffer().size()<<" pending="<<particles.PendingResimulations()
+                <<" instances="<<particle->GetFrameData().instances.size()<<" pending="<<particles.PendingResimulations()
                 <<" effective="<<particle->IsEffectivelyEnabled()<<'\n';
-            Check(particle->GetRandomSeed()==137 && sameFloat(particle->GetPlayTime(),.1f) && !particle->GetRenderBuffer().empty(),
+            Check(particle->GetRandomSeed()==137 && sameFloat(particle->GetPlayTime(),.1f) && !particle->GetFrameData().instances.empty(),
                 "Particle commands did not produce actual simulated instances");
-            const auto instances = particle->GetRenderBuffer().size();
+            const auto instances = particle->GetFrameData().instances.size();
             frame("particle"); update(); flushParticles();
             Check(sameFloat(particles.Resolve(particleHandle)->GetPlayTime(),.1f), "Stationary particle simulation drifted");
             stop("particle"); flushParticles(); particle=particles.Resolve(particleHandle);
             Check(particle->GetRandomSeed()==seedBefore && sameFloat(particle->GetSimulationRate(),rateBefore) &&
                 sameFloat(particle->GetPlayTime(),timeBefore) && particle->IsPlaying()==playingBefore &&
-                particle->GetState()==stateBefore && particle->GetRenderBuffer().empty(), "Particle Stop failed to restore state");
+                particle->GetState()==stateBefore && particle->GetFrameData().instances.empty(), "Particle Stop failed to restore state");
             std::cout << "EDITOR_TIMELINE_PARTICLE simulated_instances=" << instances << " restored=1\n";
             auto* video = fixture.scene.GetVideoManager()->GetByAssetGuid("14dd465e-9e61-41d3-80c2-6c7b36c5c261");
             Check(video && video->IsReady() && video->GetWidth()==64, "Actual AVI decoder is not ready");

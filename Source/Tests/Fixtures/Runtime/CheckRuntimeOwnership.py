@@ -44,7 +44,10 @@ if args.acceptance:
         subsystem = int.from_bytes(pe.read(2), "little")
     if (subsystem == 2 and launcher.parent != root) or (subsystem == 3 and launcher != nested):
         raise RuntimeError(f"Unexpected package layout for launcher subsystem {subsystem}")
-    check = subprocess.run([launcher, "--no-window"], cwd=home, capture_output=True, timeout=60)
+    # Launch from outside the package. Driver helpers may inherit the working
+    # directory past shutdown, so keep it separate from the disposable profile.
+    work_dir = root.parent
+    check = subprocess.run([launcher, "--no-window"], cwd=work_dir, capture_output=True, timeout=60)
     print((check.stdout + check.stderr).decode("utf8", errors="replace"), flush=True)
     expected = {2: (2, b"Automation disabled in Shipping"), 3: (0, b"packaged-project stage")}
     code, marker = expected[subsystem]
@@ -68,7 +71,7 @@ if args.acceptance:
 
     log = home / "launcher.log"
     with log.open("wb") as output, subprocess.Popen([launcher, "--width", "960", "--height", "540"],
-            cwd=home, stdout=output, stderr=subprocess.STDOUT) as process:
+            cwd=work_dir, stdout=output, stderr=subprocess.STDOUT) as process:
         try:
             deadline = time.monotonic() + 180
             handle = None

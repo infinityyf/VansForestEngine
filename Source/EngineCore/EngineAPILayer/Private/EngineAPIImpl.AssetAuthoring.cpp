@@ -1,5 +1,7 @@
 #include "EngineAPIImpl.h"
 #include "AnimationAuthoringBridge.h"
+#include "../../ParticleCore/Authoring/VansParticleAuthoringSchema.h"
+#include "../../ParticleCore/Serialization/VansParticleAssetJsonCodec.h"
 #include "../../AnimationCore/Procedural/VansAnimationRig.h"
 #include "../../AssetCore/VansAssetDatabase.h"
 #include "../../AssetCore/VansAssetGuid.h"
@@ -210,7 +212,7 @@ namespace Vans::EditorAPI
 		{
 			VansNamedAuthoringAsset input;
 			input.directory = std::filesystem::u8path(request.directoryPath);
-			input.allowedRoot = type == VansAssetType::Material
+			input.allowedRoot = type == VansAssetType::Material || type == VansAssetType::Particle
 				? database->AssetsRoot()
 				: std::filesystem::path(project.GetProjectRootPath());
 			input.name = std::move(name);
@@ -267,6 +269,13 @@ namespace Vans::EditorAPI
 			return create(VansAssetType::BoneMask, "New Bone Mask",
 				[](const auto& path, auto, auto& source, auto& error) {
 					return AnimationAuthoringBridge::EncodeNewBoneMask(path.stem().u8string(), source, error);
+				});
+		case ProjectAssetCreationKind::Particle:
+			return create(VansAssetType::Particle, request.name.empty() ? "New Particle Effect" : request.name,
+				[](const auto& path, auto, auto& source, auto& error) {
+					source = VansGraphics::VansParticleAuthoringSchema::NewEffect(path.stem().u8string());
+					VansGraphics::VansParticleAsset compiled;
+					return VansGraphics::VansParticleAssetJsonCodec::Decode(source, path, compiled, error);
 				});
 		case ProjectAssetCreationKind::ClothMaterial:
 			return create(VansAssetType::Material, "Cloth Material",

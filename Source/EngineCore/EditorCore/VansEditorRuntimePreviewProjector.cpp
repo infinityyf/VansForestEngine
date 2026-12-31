@@ -274,6 +274,9 @@ EditorAPI::RuntimeEntityPreviewChange TranslateRuntimeEntityPreview(
 		if (component.localVolumetricFogComponent)
 			change.localVolumetricFogEdits.push_back({
 				projection.entityGuid, component.guid, *component.localVolumetricFogComponent });
+		if (component.sparseVolumeComponent)
+			change.sparseVolumeEdits.push_back({
+				projection.entityGuid, component.guid, *component.sparseVolumeComponent });
 		if(component.navigationData) change.navigationEdits.push_back({
 			projection.entityGuid,component.guid,component.type,*component.navigationData});
         if(component.clothData) cloth={projection.entityGuid,component.guid,*component.clothData,component.enabled};

@@ -75,11 +75,11 @@ namespace
 	}
 }
 
-const std::array<VansGraphics::VansEditorAssetMenuEntry, 20>&
+const std::array<VansGraphics::VansEditorAssetMenuEntry, 21>&
 VansGraphics::VansEditorShellMenu::AssetCreationEntries()
 {
 	using Kind = Vans::EditorAPI::ProjectAssetCreationKind;
-	static constexpr std::array<VansEditorAssetMenuEntry, 20> entries = {{
+	static constexpr std::array<VansEditorAssetMenuEntry, 21> entries = {{
 		{ "Timeline", VansEditorAssetMenuGroup::Root, Kind::Timeline },
 		{ "Action", VansEditorAssetMenuGroup::GameplayAction, Kind::ActionDefinition },
 		{ "Action Set", VansEditorAssetMenuGroup::GameplayAction, Kind::ActionSet },
@@ -94,6 +94,7 @@ VansGraphics::VansEditorShellMenu::AssetCreationEntries()
 		{ "Camera Rig", VansEditorAssetMenuGroup::GameplayAction, Kind::CameraRigProfile },
 		{ "Camera Shake", VansEditorAssetMenuGroup::GameplayAction, Kind::CameraShakeProfile },
 		{ "Skin Profile", VansEditorAssetMenuGroup::Rendering, Kind::SkinProfile },
+		{ "Particle Effect", VansEditorAssetMenuGroup::Rendering, Kind::Particle },
 		{ "Cloth Material", VansEditorAssetMenuGroup::Rendering, Kind::ClothMaterial },
 		{ "Animator Controller", VansEditorAssetMenuGroup::Animation, Kind::AnimatorController },
 		{ "Bone Mask", VansEditorAssetMenuGroup::Animation, Kind::BoneMask },

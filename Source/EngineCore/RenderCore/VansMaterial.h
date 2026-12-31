@@ -960,6 +960,8 @@ namespace VansGraphics
         float normalStrength = 1.0f;
         float transmissionStrength = 0.5f;
         float indirectDiffuseStrength = 1.0f; // 草专用环境漫反射/透射倍率，不改变直接光或镜面反射。
+        float rootAoStrength = 0.0f; // 独立于贴图微结构 AO，旧材质默认关闭。
+        float rootAoFalloff = 1.0f;
     };
 
 

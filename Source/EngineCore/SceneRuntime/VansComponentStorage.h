@@ -30,13 +30,14 @@ public:
 	virtual bool Contains(VansComponentHandle handle) const = 0;
 	virtual VansComponentHandle FindByStableGuid(const std::string& stableGuid) const = 0;
 	virtual const VansComponentHeader* GetHeaderUntyped(VansComponentHandle handle) const = 0;
-	virtual bool SetEnabled(VansComponentHandle handle, bool enabled, bool ownerActive) = 0;
+	virtual bool SetEnabled(VansComponentHandle handle, bool enabled, bool ownerActive,
+		std::vector<VansComponentHandle>* changes = nullptr) = 0;
 	virtual bool Remove(VansComponentHandle handle) = 0;
 	virtual void RemoveOwnedBy(VansEntityHandle owner) = 0;
 	virtual void CollectOwnedBy(VansEntityHandle owner, std::vector<VansComponentHandle>& outComponents) const = 0;
 	virtual VansComponentHandle FindFirstOwnedBy(VansEntityHandle owner) const = 0;
 	virtual void RefreshOwnerActivity(const VansEntityRegistry& entities,
-		const std::vector<VansEntityHandle>& owners) = 0;
+		const std::vector<VansEntityHandle>& owners, std::vector<VansComponentHandle>* changes = nullptr) = 0;
 	virtual void Clear() = 0;
 	virtual std::size_t Size() const = 0;
 };
@@ -161,7 +162,8 @@ public:
 		return GetHeader(handle);
 	}
 
-	bool SetEnabled(VansComponentHandle handle, bool enabled, bool ownerActive) override
+	bool SetEnabled(VansComponentHandle handle, bool enabled, bool ownerActive,
+		std::vector<VansComponentHandle>* changes = nullptr) override
 	{
 		VansComponentHeader* header = MutableHeader(handle);
 		if (!header)
@@ -170,7 +172,11 @@ public:
         const bool changed = header->selfEnabled != enabled || header->effectiveEnabled != effective;
         header->selfEnabled = enabled;
         header->effectiveEnabled = effective;
-        if (changed) PublishSourceChange(VansRuntimeSourceChangeKind::ComponentEnabled, header->owner, handle);
+        if (changed)
+		{
+			if (changes) changes->push_back(handle);
+			PublishSourceChange(VansRuntimeSourceChangeKind::ComponentEnabled, header->owner, handle);
+		}
 		return true;
 	}
 
@@ -257,7 +263,7 @@ public:
 	}
 
 	void RefreshOwnerActivity(const VansEntityRegistry& entities,
-		const std::vector<VansEntityHandle>& owners) override
+		const std::vector<VansEntityHandle>& owners, std::vector<VansComponentHandle>* changes = nullptr) override
 	{
 		// Resolve dense positions after all swap-removes, preserving notification order.
 		auto refresh = [&](VansComponentHeader& header) {
@@ -265,6 +271,7 @@ public:
 			if (header.effectiveEnabled == effective)
 				return;
 			header.effectiveEnabled = effective;
+			if (changes) changes->push_back(header.self);
 			PublishSourceChange(VansRuntimeSourceChangeKind::ComponentEnabled, header.owner, header.self);
 		};
 		std::vector<std::uint32_t> indices;

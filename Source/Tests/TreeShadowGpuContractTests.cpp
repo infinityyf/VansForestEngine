@@ -131,9 +131,9 @@ void VerifyTreeShadowGpu(VansGraphics::VansVKDevice& device)
     Buffer(device,r.windVertices,sizeof(windVertices),VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,windVertices.data());
     Buffer(device,r.windPoses,sizeof(windPoses),VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,windPoses.data());
     const uint32_t windSlot=0;
-    const std::array<uint32_t,4> windOwner{1,1,0x3f800000u,0x3f800000u};
+    const TreeWindOwnerGPU windOwner{1,1,1.f,1.f,{}};
     Buffer(device,r.windSlots,sizeof(windSlot),VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,&windSlot);
-    Buffer(device,r.windOwners,sizeof(windOwner),VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,windOwner.data());
+    Buffer(device,r.windOwners,sizeof(windOwner),VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,&windOwner);
     std::array<glm::vec4,64> cameraData{};
     cameraData[0]={0,0,5,1};
     Buffer(device,r.camera,sizeof(cameraData),VK_BUFFER_USAGE_UNIFORM_BUFFER_BIT,cameraData.data());

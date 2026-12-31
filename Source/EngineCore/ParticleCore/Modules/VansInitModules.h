@@ -33,7 +33,7 @@ namespace VansGraphics
         void Execute(VansParticlePool&, float, const glm::mat4&) const override {}
 
         void ExecuteInit(VansParticlePool& pool, uint32_t startIndex,
-                         uint32_t endIndex, const glm::mat4&) const override;
+                         uint32_t endIndex, const VansParticleBirthContext&) const override;
 
     };
 
@@ -52,7 +52,7 @@ namespace VansGraphics
         void Execute(VansParticlePool&, float, const glm::mat4&) const override {}
 
         void ExecuteInit(VansParticlePool& pool, uint32_t startIndex,
-                         uint32_t endIndex, const glm::mat4& localToWorld) const override;
+                         uint32_t endIndex, const VansParticleBirthContext& birth) const override;
 
     };
 
@@ -73,7 +73,7 @@ namespace VansGraphics
         void Execute(VansParticlePool&, float, const glm::mat4&) const override {}
 
         void ExecuteInit(VansParticlePool& pool, uint32_t startIndex,
-                         uint32_t endIndex, const glm::mat4&) const override;
+                         uint32_t endIndex, const VansParticleBirthContext&) const override;
 
     };
 
@@ -88,7 +88,7 @@ namespace VansGraphics
         void Execute(VansParticlePool&, float, const glm::mat4&) const override {}
 
         void ExecuteInit(VansParticlePool& pool, uint32_t startIndex,
-                         uint32_t endIndex, const glm::mat4&) const override;
+                         uint32_t endIndex, const VansParticleBirthContext&) const override;
 
     };
 
@@ -108,7 +108,7 @@ namespace VansGraphics
         void Execute(VansParticlePool&, float, const glm::mat4&) const override {}
 
         void ExecuteInit(VansParticlePool& pool, uint32_t startIndex,
-                         uint32_t endIndex, const glm::mat4&) const override;
+                         uint32_t endIndex, const VansParticleBirthContext&) const override;
 
     };
 
@@ -125,7 +125,7 @@ namespace VansGraphics
         void Execute(VansParticlePool&, float, const glm::mat4&) const override {}
 
         void ExecuteInit(VansParticlePool& pool, uint32_t startIndex,
-                         uint32_t endIndex, const glm::mat4& localToWorld) const override;
+                         uint32_t endIndex, const VansParticleBirthContext& birth) const override;
 
     };
 
@@ -136,7 +136,7 @@ namespace VansGraphics
         bool m_LocalCoordinates=true;
         void Execute(VansParticlePool&,float,const glm::mat4&) const override {}
         void ExecuteInit(VansParticlePool& pool,uint32_t startIndex,uint32_t endIndex,
-                         const glm::mat4& localToWorld) const override;
+                         const VansParticleBirthContext& birth) const override;
     };
 
 } // namespace VansGraphics

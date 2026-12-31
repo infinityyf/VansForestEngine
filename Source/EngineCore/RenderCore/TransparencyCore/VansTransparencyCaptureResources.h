@@ -99,6 +99,8 @@ namespace VansGraphics
         bool RecordBeginMediaQueries(std::uint32_t frameSlot, VansVKCommandBuffer& command);
         bool RecordHairLightingParameters(std::uint32_t frameSlot,const VansTransparencyCaptureWindow& region,
             VansVKCommandBuffer& command, bool preservePackedLayout = false);
+        bool RecordCompactWindow(std::uint32_t slot, const VansTransparencyCaptureWindow& region,
+            std::uint32_t mode, VansVKCommandBuffer& command);
         bool RestorePackedCaptureMode(std::uint32_t frameSlot, VansVKCommandBuffer& command);
         bool RecordParameters(std::uint32_t frameSlot, std::uint32_t mode,
             std::uint32_t rank, VansVKCommandBuffer& command, std::uint32_t peelIndex = 0,

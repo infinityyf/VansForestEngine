@@ -65,6 +65,7 @@ namespace VansGraphics
 
 	void VansVKDevice::SetTextureStreamingIO(std::shared_ptr<Vans::VansAsyncIO> io)
 	{
+		if (m_TextureStreamingIO != io) m_Volumes.ReleaseAtIdle();
 		m_TextureStreamingIO = std::move(io);
 	}
 
@@ -1104,6 +1105,8 @@ namespace VansGraphics
 		m_ProjectRenderPassRuntime.ShutdownAtIdle();
 		m_RenderTextureCatalog.Clear();
 		m_PunctualShadowPreview.ReleaseAtIdle();
+        m_SmokeShadows.ReleaseAtIdle();
+        m_Volumes.ReleaseAtIdle();
 		m_Hair.ReleaseLightingAtIdle();
 		m_GTAO.ReleaseAtIdle();
 		m_GIReceiverVisibility.Destroy(m_VansVKLogicDevice);

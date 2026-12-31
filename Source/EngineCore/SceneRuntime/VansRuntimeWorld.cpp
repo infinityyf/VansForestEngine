@@ -4,6 +4,7 @@
 #include "../RuntimeCore/VansThreadContract.h"
 
 #include <cassert>
+#include <tuple>
 
 namespace Vans
 {
@@ -66,11 +67,7 @@ void VansRuntimeWorld::SetSourceChangeObserver(VansRuntimeSourceChangeObserver o
 
 VansEntityHandle VansRuntimeWorld::CreateEntity(const VansEntityCreateDesc& desc)
 {
-	const VansEntityHandle entity = m_Entities.CreateEntity(desc);
-	// New entities have no components. AddComponent reads the final parent activity.
-	if (m_CommandCommitInProgress)
-		m_HierarchyActivityChanged = true;
-	return entity;
+	return m_Entities.CreateEntity(desc);
 }
 
 bool VansRuntimeWorld::DestroyEntity(VansEntityHandle entity, VansDestroyChildrenPolicy childrenPolicy)
@@ -103,7 +100,8 @@ bool VansRuntimeWorld::SetComponentEnabled(VansComponentHandle component, bool e
 {
 	IVansComponentStorage* storage = FindStorage(component.typeId);
 	const auto* header = storage ? storage->GetHeaderUntyped(component) : nullptr;
-	return header && storage->SetEnabled(component, enabled, m_Entities.IsHierarchyActive(header->owner));
+	return header && storage->SetEnabled(component, enabled, m_Entities.IsHierarchyActive(header->owner),
+		m_Commit ? &m_Commit->enabledChanges : nullptr);
 }
 
 bool VansRuntimeWorld::RemoveComponent(VansComponentHandle component)
@@ -215,21 +213,29 @@ VansRuntimeCommandCommitResult VansRuntimeWorld::CommitCommands(
 {
 	VANS_ASSERT_MAIN_THREAD();
 	VANS_ASSERT_FRAME_PHASE(VansFramePhase::GameLogic);
-	assert(!m_CommandCommitInProgress);
-	if (m_CommandCommitInProgress)
+	assert(!m_Commit);
+	if (m_Commit)
 		return {};
 
 	(void)commitPoint;
 	std::vector<VansEntityCommand> commands = m_Commands.TakeCommands();
 	VansRuntimeCommandCommitResult result;
 	result.consumedCommandCount = commands.size();
-	m_CommandCommitInProgress = true;
-	m_HierarchyActivityChanged = false;
+	m_Commit = &result;
 	for (VansEntityCommand& command : commands)
 		command(*this);
-	m_CommandCommitInProgress = false;
-	result.hierarchyActivityChanged = m_HierarchyActivityChanged;
+	auto& changes = result.enabledChanges;
+	// 层级刷新按组件去重。只有直接写入才可能重复或与刷新重叠。
+	const bool directWrites = !changes.empty();
 	FlushActivityChanges();
+	m_Commit = nullptr;
+	if (directWrites && changes.size() > 1)
+	{
+		std::sort(changes.begin(), changes.end(), [](const auto& a, const auto& b) {
+			return std::tie(a.typeId, a.index, a.generation) < std::tie(b.typeId, b.index, b.generation);
+		});
+		changes.erase(std::unique(changes.begin(), changes.end()), changes.end());
+	}
 	if (result.consumedCommandCount != 0 && m_PostCommitObserver)
 		m_PostCommitObserver(*this);
 	return result;
@@ -240,15 +246,14 @@ void VansRuntimeWorld::FlushActivityChanges()
 	if (m_ActivityChanges.empty())
 		return;
 	for (auto& entry : m_ComponentStorages)
-		entry.second->RefreshOwnerActivity(m_Entities, m_ActivityChanges);
+		entry.second->RefreshOwnerActivity(m_Entities, m_ActivityChanges,
+			m_Commit ? &m_Commit->enabledChanges : nullptr);
 	m_ActivityChanges.clear();
 }
 
 void VansRuntimeWorld::OnHierarchyMutation()
 {
-	if (m_CommandCommitInProgress)
-		m_HierarchyActivityChanged = true;
-	else
+	if (!m_Commit)
 		FlushActivityChanges();
 }
 
@@ -256,8 +261,7 @@ void VansRuntimeWorld::Clear()
 {
 	m_Commands.Clear();
 	m_PostCommitObserver = {};
-	m_CommandCommitInProgress = false;
-	m_HierarchyActivityChanged = false;
+	m_Commit = nullptr;
 	m_ActivityChanges.clear();
 	for (auto& entry : m_ComponentStorages)
 		entry.second->Clear();

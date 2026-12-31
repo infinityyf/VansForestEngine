@@ -101,6 +101,16 @@ bool VansSceneResourceBatchExecutor::ExecuteBatch(VansScene& scene,
 		return false;
 	}
 	VkDevice nativeDevice = vkDevice->GetLogicDevice();
+	for (const auto& volume : resourcePlan.sparseVolumes)
+	{
+		auto locator=loadContext.LocateSparseVolume(volume.assetGuid);
+		if (!locator)
+		{
+			VANS_LOG_ERROR("[SceneResource] Sparse volume missing from content mount: " << volume.assetGuid);
+			return false;
+		}
+		scene.m_VolumeSources[volume.assetGuid]=std::make_shared<const Vans::VansContentLocator>(std::move(*locator));
+	}
 
 	auto phaseStart = SceneLoadStart();
 	if (!VansSceneProjectResourceBuilder::LoadMeshes(scene, resourcePlan.meshes, loadContext, nativeDevice, vkDevice))

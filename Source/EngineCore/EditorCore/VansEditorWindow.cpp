@@ -891,6 +891,12 @@ void VansGraphics::VansEditorWindow::OpenAssetForAuthoring(const std::string& so
 		OpenUIAssetPreview(std::filesystem::u8path(sourcePath));
 		return;
 	}
+    if (assetType == Vans::VansAssetType::Particle)
+    {
+        Vans::VansEditorSelectionService::Get().SelectAsset(sourcePath, "ParticleGraph");
+        if (auto* inspector = Window<VansInspectorWindow>()) inspector->RequestParticleGraph();
+        return;
+    }
     if (assetType == Vans::VansAssetType::Prefab) { QueuePrefabOpen(sourcePath); return; }
 
 	if (assetType == Vans::VansAssetType::AnimatorController)
@@ -1077,27 +1083,45 @@ void VansGraphics::VansEditorWindow::DetachEditorViewportCamerasFromSceneTransfo
 
 void VansGraphics::VansEditorWindow::ProcessPendingSceneLoad()
 {
-    if (!m_SceneLoadSession.HasPendingRequest())
-        return;
-	VansEditorSceneLoadContext context;
-	context.pendingScenePath = m_SceneLoadSession.PendingPath();
-	context.currentScenePath = m_SceneLoadSession.CurrentScenePath();
-	context.mode = m_SceneLoadSession.PendingMode();
-	context.hasPrefabSession = HasPrefabSession();
-	context.sceneDirty = GetSceneDocument() && GetSceneDocument()->IsDirty();
-	const std::filesystem::path normalizedPendingScenePath =
-		std::filesystem::path(context.pendingScenePath).lexically_normal();
-	context.canReuseCurrentDocument =
-		GetSceneDocument() != nullptr &&
-		GetSceneDocument()->SourcePath().lexically_normal() == normalizedPendingScenePath;
-
-	Vans::SceneDocumentLoadResult pendingDocumentLoad;
-	Vans::VansSceneDocument* sceneDocument = GetSceneDocument();
-	auto& editorAPI = GetMutableEditorAPI();
-	Vans::EditorAPI::IPlayModeEditorAPI& playModeAPI = editorAPI;
-	Vans::EditorAPI::IProjectEditorAPI& projectAPI = editorAPI;
-	Vans::EditorAPI::IRuntimePhysicsEditorAPI& runtimePhysicsAPI = editorAPI;
-	Vans::EditorAPI::IRuntimeSceneEditorAPI& runtimeSceneAPI = editorAPI;
+    auto& editorAPI = GetMutableEditorAPI();
+    Vans::EditorAPI::IPlayModeEditorAPI& playModeAPI = editorAPI;
+    Vans::EditorAPI::IProjectEditorAPI& projectAPI = editorAPI;
+    Vans::EditorAPI::IRuntimePhysicsEditorAPI& runtimePhysicsAPI = editorAPI;
+    Vans::EditorAPI::IRuntimeSceneEditorAPI& runtimeSceneAPI = editorAPI;
+    const auto target = runtimeSceneAPI.PendingPlaySceneName();
+    if (!m_SceneLoadSession.HasPendingRequest() && target.empty()) return;
+    VansEditorSceneLoadContext context;
+    context.currentScenePath = m_SceneLoadSession.CurrentScenePath();
+    context.hasPrefabSession = HasPrefabSession();
+    context.sceneDirty = GetSceneDocument() && GetSceneDocument()->IsDirty();
+    if (!target.empty())
+    {
+        // The editor keeps its original scene, including unsaved edits, for Stop.
+        // Resolve once at the loader boundary and exclude links outside Scenes.
+        namespace fs = std::filesystem;
+        std::error_code ec;
+        const auto root = fs::canonical(fs::u8path(projectAPI.GetProjectRootPath()),ec);
+        const auto path = ec ? fs::path{} : fs::canonical(root/"Scenes"/(target+".json"),ec);
+        if (ec || path.parent_path() != root/"Scenes" || !fs::is_regular_file(path,ec))
+        {
+            runtimeSceneAPI.FinishPlaySceneRequest(false);
+            VANS_LOG_WARN("[PlayScene] Unavailable scene " << target);
+            return;
+        }
+        context.playTransition = true;
+        context.pendingScenePath = path.u8string();
+        context.mode = Vans::EditorAPI::RuntimeSceneLoadMode::Runtime;
+    }
+    else
+    {
+        context.pendingScenePath = m_SceneLoadSession.PendingPath();
+        context.mode = m_SceneLoadSession.PendingMode();
+        context.canReuseCurrentDocument = GetSceneDocument() &&
+            GetSceneDocument()->SourcePath().lexically_normal() ==
+                std::filesystem::path(context.pendingScenePath).lexically_normal();
+    }
+    Vans::SceneDocumentLoadResult pendingDocumentLoad;
+    Vans::VansSceneDocument* sceneDocument = GetSceneDocument();
 	VansEditorSceneLoadOperations operations;
 	operations.clearPendingRequest = [] { m_SceneLoadSession.ClearPending(); };
 	operations.prepareDocument = [&](const std::string& scenePath)
@@ -1126,6 +1150,7 @@ void VansGraphics::VansEditorWindow::ProcessPendingSceneLoad()
 	{
 		Vans::EditorAPI::RuntimeSceneLoadRequest request;
 		request.document = sceneDocument->CreateRuntimeSnapshot();
+        request.playTransition = context.playTransition;
 		request.mode = mode;
 		const Vans::EditorAPI::RuntimeSceneLoadResult result =
 			runtimeSceneAPI.LoadRuntimeScene(request);
@@ -1182,7 +1207,15 @@ void VansGraphics::VansEditorWindow::ProcessPendingSceneLoad()
 	operations.logWarning = [](const std::string& message) { VANS_LOG_WARN(message); };
 	operations.logError = [](const std::string& message) { VANS_LOG_ERROR(message); };
 
-	VansEditorSceneLoadController::Execute(context, operations);
+	const auto outcome = VansEditorSceneLoadController::Execute(context, operations);
+    if (context.playTransition)
+    {
+        const bool loaded = outcome == VansEditorSceneLoadOutcome::LoadedRuntime &&
+            playModeAPI.GetPlayState() == Vans::EditorAPI::EnginePlayState::Play;
+        runtimeSceneAPI.FinishPlaySceneRequest(loaded);
+        if (loaded) VANS_LOG("[PlayScene] Loaded " << target);
+        else if (IsEditing()) ReloadCurrentSceneForEditing();
+    }
 }
 
 void VansGraphics::VansEditorWindow::ProcessPendingProjectLoad()
@@ -2438,8 +2471,10 @@ bool VansGraphics::VansEditorWindow::StartEditorLoop(
 		// by immutable frame snapshots.  It is rare structural maintenance, so
 		// drain the ordered RT stream before touching those objects; steady-state
 		// gameplay keeps the one-frame overlap and never takes this barrier.
-		const bool pendingStructuralMaintenance = m_ProjectSession.HasPendingRequest() ||
-			m_SceneLoadSession.HasPendingRequest() || HasPendingPrefabRequests();
+		const bool editorLoadPending = m_ProjectSession.HasPendingRequest() ||
+            m_SceneLoadSession.HasPendingRequest() || HasPendingPrefabRequests();
+        const auto playTarget = runtimeSceneAPI.PendingPlaySceneName();
+        const bool pendingStructuralMaintenance = editorLoadPending || !playTarget.empty();
 #if VANS_PROFILER_ENABLED
 		if (pendingStructuralMaintenance)
 		{
@@ -2473,7 +2508,10 @@ bool VansGraphics::VansEditorWindow::StartEditorLoop(
         // Load Scene content after the AssetDatabase dependency closure.
         {
             VANS_PROFILE_SCOPE("Resource::ProcessPendingSceneLoad", Vans::ProfileCategory::IO);
-			ProcessPendingSceneLoad();
+			// Stop/project changes win over a request from the previous script tick.
+            if (!playTarget.empty() && (editorLoadPending || HasPrefabSession()))
+                runtimeSceneAPI.FinishPlaySceneRequest(false);
+            ProcessPendingSceneLoad();
 			ProcessPrefabRequests();
 		}
         if (automationPlayObservationSeconds > 0.0 && !automationPlayRequested)

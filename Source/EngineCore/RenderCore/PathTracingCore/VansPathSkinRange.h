@@ -4,7 +4,8 @@
 
 namespace VansGraphics
 {
-// Skin.comp.hlsl indexes a packed uint16 stream and one int4/float4 per vertex.
+// Skin.comp.hlsl indexes a packed uint16 stream and one base int4/float4 per vertex.
+// Optional tail rows are packed by the validated raster binding in the same buffers.
 // Empty animation streams can own a placeholder allocation, so byte size alone
 // does not establish how many influences have actually been uploaded.
 struct VansPathSkinRange

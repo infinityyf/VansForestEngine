@@ -208,18 +208,18 @@ void VansEntityCommandBuffer::AddAudioReverbZoneComponent(
 
 void VansEntityCommandBuffer::AddUIComponent(
 	VansEntityHandle entity, std::string stableGuid,
-	VansRuntimeUIComponent component, bool enabled)
+	bool enabled)
 {
 	AddComponentCommand(entity, VansRuntimeComponentType_UI, std::move(stableGuid),
-		std::move(component), enabled);
+		VansRuntimeUIComponent{}, enabled);
 }
 
 void VansEntityCommandBuffer::AddScriptComponent(
 	VansEntityHandle entity, std::string stableGuid,
-	VansRuntimeScriptComponent component, bool enabled)
+	bool enabled)
 {
 	AddComponentCommand(entity, VansRuntimeComponentType_Script, std::move(stableGuid),
-		std::move(component), enabled);
+		VansRuntimeScriptComponent{}, enabled);
 }
 
 void VansEntityCommandBuffer::AddVideoComponent(

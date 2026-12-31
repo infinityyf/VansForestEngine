@@ -53,6 +53,7 @@ namespace Vans::EditorAPI
         Prefab,
         RenderPass,
         NavigationMesh,
-        AIBehavior
+        AIBehavior,
+        SparseVolume
 	};
 }

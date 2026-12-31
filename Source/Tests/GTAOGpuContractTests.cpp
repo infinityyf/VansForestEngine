@@ -725,6 +725,41 @@ namespace
         Expect(passed, "Distant contact was lost during half-resolution GTAO");
     }
 
+    void TestGrassGroundContact()
+    {
+        // 俯视平面中心露土。只切换邻居材质，在同一份深度上隔离草叶接触项。
+        Fixture gpu(97, 97, true);
+        gpu.Initialize();
+        gpu.camera.viewMatrix = glm::rotate(glm::mat4(1), glm::radians(90.f), glm::vec3(1,0,0));
+        gpu.camera.inverseViewMatrix = glm::inverse(gpu.camera.viewMatrix);
+        const auto contact = [&](float height, float occluder, glm::vec4 receiver, float range = 2.f)
+        {
+            gpu.Plane(range);
+            for (uint32_t i = 0; i < gpu.Count; ++i)
+            {
+                const int x = int(i % gpu.Width) - 48, y = int(i / gpu.Width) - 48;
+                const bool blade = x*x + y*y > 4;
+                const float depth = range - (blade ? height : 0.f);
+                const glm::vec3 view = glm::vec3(gpu.position[i]) * (depth / range);
+                gpu.position[i] = glm::vec4(glm::mat3(gpu.camera.inverseViewMatrix) * view, depth);
+                gpu.normal[i] = glm::vec4(0,1,0,0);
+                gpu.material[i] = blade ? glm::vec4(0,1,occluder,0) : receiver;
+            }
+            gpu.Frame();
+            return gpu.Read(Raw)[gpu.SearchWidth * (gpu.SearchHeight / 2) + gpu.SearchWidth / 2].x;
+        };
+        const glm::vec4 terrain(0.9f,1,1,-1024), soil(0,1,1.125f,0), metal(1,1,1,0);
+        const float plain = contact(.018f, 1, terrain);
+        const float nearGrass = contact(.018f, 8, terrain);
+        Expect(nearGrass < plain - .1f && nearGrass > 0.f, "Grass contact missing on terrain");
+        Expect(contact(.018f, 8, soil) == nearGrass, "PBR ground does not match terrain");
+        Expect(contact(.018f, 8, metal) == plain, "Ground contact leaked onto metal");
+        for (float height : {-.02f, 0.f, .35f})
+            Expect(contact(height, 8, soil) == contact(height, 1, soil), "Detached grass darkened the ground");
+        Expect(contact(.018f, 8, soil, 14.f) == contact(.018f, 1, soil, 14.f), "Far contact did not fade out");
+        std::cout << "Grass ground contact GPU PASS base=" << plain << " contact=" << nearGrass << '\n';
+    }
+
     void TestGrassOcclusionProjection()
     {
         Fixture gpu; gpu.Initialize();
@@ -1003,6 +1038,7 @@ bool TestGTAOGpuContract()
         }
         BenchmarkPasses();
         TestGrassOcclusionProjection();
+        TestGrassGroundContact();
         TestSpatialQuality();
         TestTiltedPlanes();
         TestAnalyticContact();

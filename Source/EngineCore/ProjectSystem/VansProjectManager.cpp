@@ -504,6 +504,13 @@ bool VansProjectManager::SetProjectCommandRecordingSettings(bool parallelEnabled
 	return true;
 }
 
+bool VansProjectManager::SetProjectVolumeQuality(const VansGraphics::VansSparseVolumeQuality& quality)
+{
+    if (!m_Loaded || !m_ProjectSettings.SetVolumeQuality(quality)) return false;
+    MarkProjectDocumentsDirty(ProjectDocumentMask(VansProjectDocumentDomain::RenderSettings));
+    return true;
+}
+
 bool VansProjectManager::SetProjectTransparencySettings(const VansProjectTransparencySettings& settings, std::string& error)
 {
     if (!m_Loaded) { error = "No project is loaded"; return false; }

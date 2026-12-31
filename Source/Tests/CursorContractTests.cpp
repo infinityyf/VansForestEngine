@@ -94,7 +94,6 @@ bool RunCursorContractTests()
         script.m_InstanceRef = luaL_ref(state, LUA_REGISTRYINDEX);
         if (!RunLua(state, "return function(self, e) contact = e end")) return false;
         script.m_CollisionEnterRef = luaL_ref(state, LUA_REGISTRYINDEX);
-        script.m_IsValid = true;
         script.m_State = VansLuaScriptState::Active;
         VansEngine::VansPhysicsContactEvent event;
         event.nameA = "A";

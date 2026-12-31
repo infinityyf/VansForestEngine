@@ -102,6 +102,23 @@ const VansAssetRecord* VansAssetResolver::FindIndexedAsset(
 	return &record;
 }
 
+std::optional<VansContentLocator> VansAssetResolver::LocateSparseVolume(const std::string& assetGuid) const
+{
+	VansResolvedAsset resolved;
+	if (!FindIndexedAsset(assetGuid, VansAssetType::SparseVolume, resolved))
+		return std::nullopt;
+	// SVT 已是可流送产物。发行时只能使用包索引，不能回退到制作目录。
+	const auto& path = m_Mode == VansAssetAccessMode::Package ? resolved.artifactPath : resolved.sourcePath;
+	for (const auto& mount : m_ContentMounts)
+	{
+		const auto entry = MountedArtifactEntry(path, mount);
+		if (entry.empty()) continue;
+		VansContentLocator locator;
+		if (!mount.Locate(entry, locator)) return locator;
+	}
+	return std::nullopt;
+}
+
 std::optional<VansLocatedCookedTexture> VansAssetResolver::LocateCookedTexture(const std::string& assetGuid) const
 {
 	VansResolvedAsset resolved;

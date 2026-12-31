@@ -261,6 +261,7 @@ bool RunOfficeMaleLocalAnimatorProjectContract(const std::string&, const std::st
 #include "../EngineCore/ProjectSystem/Serialization/VansProjectSettingsJsonCodec.h"
 #include "../EngineCore/ProjectSystem/Storage/VansProjectSettingsStorage.h"
 #include "../EngineCore/GameplayActionSchema/VansGAFProjectConfiguration.h"
+#include "../EngineCore/GameplayActionCore/VansActionHost.h"
 #include "../EngineCore/AssetCore/Storage/VansFileStorage.h"
 #include "../EngineCore/ProjectSystem/Storage/VansProjectConfigStorage.h"
 #include "../EngineCore/RuntimeUI/VansUIAssetResolver.h"
@@ -6192,7 +6193,7 @@ bool TestLocalVolumetricFogRuntimePreviewProjectionContract()
 		"Local Fog Inspector preview did not carry the current component schema"))
 		return false;
 
-	const Vans::EditorAPI::RuntimeLocalVolumetricFogEdit& edit =
+	const Vans::EditorAPI::RuntimeVolumeComponentEdit& edit =
 		change.localVolumetricFogEdits.front();
 	Vans::VansSceneLocalVolumetricFogComponentConfig projected;
 	if (!Expect(edit.entityGuid == "live-local-fog-entity" &&
@@ -7065,7 +7066,7 @@ bool TestRuntimeWorldClearInvalidatesHandlesContract()
 bool TestRuntimeComponentKeyCanonicalizationContract()
 {
 	const auto& descriptors = Vans::VansComponentTypeCatalog::All();
-	if (!Expect(descriptors.size() == 34,
+	if (!Expect(descriptors.size() == 35,
 		"Component type catalog did not retain all registered component identities"))
 		return false;
 	for (std::size_t i = 0; i < descriptors.size(); ++i)
@@ -7081,10 +7082,10 @@ bool TestRuntimeComponentKeyCanonicalizationContract()
 		}
 	}
 
-	static constexpr std::array<std::string_view, 28> expectedInspectorOrder{
+	static constexpr std::array<std::string_view, 29> expectedInspectorOrder{
 		"ModelRenderer", "LODGroup", "Physics", "Camera", "Animation",
 		"CharacterController", "DirectionalLight", "PointLight", "SpotLight", "RectLight",
-		"Audio", "AudioVolume", "AudioReverbZone", "LocalVolumetricFog", "PostProcessVolume", "Video", "Particle",
+		"Audio", "AudioVolume", "AudioReverbZone", "LocalVolumetricFog", "SparseVolume", "PostProcessVolume", "Video", "Particle",
 		"Cloth", "HairPhysics", "Vehicle", "ActionHost", "Script", "NavigationAgent", "NavigationSurface", "NavigationSource", "NavigationModifier", "NavigationObstacle", "NavigationLink"
 	};
 	std::vector<std::string_view> inspectorTypes;
@@ -7309,13 +7310,13 @@ bool TestRuntimeWorldCommandBufferContract()
 	Vans::VansEntityHandle queued = world.Entities().FindByGuid("queued-guid");
 	if (!Expect(world.IsAlive(queued) &&
 		createCommit.consumedCommandCount == 1 &&
-		createCommit.hierarchyActivityChanged,
+		createCommit.enabledChanges.empty(),
 		"Runtime world typed commit did not publish exactly one create command"))
 		return false;
 	const Vans::VansRuntimeCommandCommitResult emptyCommit =
 		world.CommitCommands(Vans::VansRuntimeCommandCommitPoint::SceneAssembly);
 	if (!Expect(emptyCommit.consumedCommandCount == 0 &&
-		!emptyCommit.hierarchyActivityChanged,
+		emptyCommit.enabledChanges.empty(),
 		"Runtime world empty typed commit reported mutation"))
 		return false;
 
@@ -7751,50 +7752,18 @@ bool TestRuntimeWorldCommandBufferContract()
 		"Runtime world command buffer did not store light component data"))
 		return false;
 
-	Vans::VansRuntimeUIComponent uiComponentData;
-	uiComponentData.autoOpenScreenAssetGuids = { "MainMenu", "Hud" };
-	uiComponentData.preloadScreenAssetGuids = { "Inventory" };
-	uiComponentData.openScreens = { 10, 11 };
-	world.Commands().AddUIComponent(
-		queued,
-		"queued-ui-guid",
-		uiComponentData,
-		true);
+	world.Commands().AddUIComponent(queued, "queued-ui-guid", true);
 	world.CommitCommands(Vans::VansRuntimeCommandCommitPoint::SceneAssembly);
 	Vans::VansComponentHandle uiComponent = world.FindComponentByGuid(
 		"queued-ui-guid",
 		Vans::VansRuntimeComponentType_UI);
 	auto* uiStorage = world.FindStorage<Vans::VansRuntimeUIComponent>(
 		Vans::VansRuntimeComponentType_UI);
-	const Vans::VansRuntimeUIComponent* storedUIComponent =
-		uiStorage ? uiStorage->Get(uiComponent) : nullptr;
-	if (!Expect(
-		storedUIComponent &&
-			storedUIComponent->autoOpenScreenAssetGuids.size() == 2 &&
-			storedUIComponent->autoOpenScreenAssetGuids[0] == "MainMenu" &&
-			storedUIComponent->preloadScreenAssetGuids.size() == 1 &&
-			storedUIComponent->preloadScreenAssetGuids[0] == "Inventory" &&
-			storedUIComponent->openScreens.size() == 2 &&
-			storedUIComponent->openScreens[1] == 11,
-		"Runtime world command buffer did not store UI component data"))
+	if (!Expect(uiStorage && uiStorage->Get(uiComponent) && world.GetComponentHeader(uiComponent)->owner == queued &&
+		world.IsComponentSelfEnabled(uiComponent), "Missing UI attachment or enabled state"))
 		return false;
 
-	Vans::VansRuntimeScriptComponent scriptComponentData;
-	scriptComponentData.scriptPath = "Scripts/player.lua";
-	scriptComponentData.entryName = "Player";
-	scriptComponentData.enableRequested = true;
-	scriptComponentData.state = Vans::VansRuntimeScriptState::Unloaded;
-	scriptComponentData.isValid = false;
-	scriptComponentData.hasStarted = false;
-	Vans::VansRuntimeScriptFieldValue scriptField;
-	scriptField.type = Vans::VansRuntimeScriptFieldType::Float;
-	scriptField.floatValue = 4.5;
-	scriptComponentData.serializedFields.emplace("speed", scriptField);
-	world.Commands().AddScriptComponent(
-		queued,
-		"queued-script-guid",
-		scriptComponentData,
-		true);
+	world.Commands().AddScriptComponent(queued, "queued-script-guid", true);
 	world.CommitCommands(Vans::VansRuntimeCommandCommitPoint::SceneAssembly);
 	Vans::VansComponentHandle componentOwnedByDestroyedEntity = world.FindComponentByGuid(
 		"queued-script-guid",
@@ -7804,15 +7773,15 @@ bool TestRuntimeWorldCommandBufferContract()
 	if (!Expect(scriptStorage && scriptStorage->Contains(componentOwnedByDestroyedEntity),
 		"Runtime world command buffer did not add destroy-owned component"))
 		return false;
-	const Vans::VansRuntimeScriptComponent* storedScriptComponent =
-		scriptStorage->Get(componentOwnedByDestroyedEntity);
-	if (!Expect(
-		storedScriptComponent &&
-			storedScriptComponent->scriptPath == "Scripts/player.lua" &&
-			storedScriptComponent->entryName == "Player" &&
-			storedScriptComponent->serializedFields.count("speed") == 1 &&
-			storedScriptComponent->serializedFields.at("speed").floatValue == 4.5,
-		"Runtime world command buffer did not store script component data"))
+	const auto* header = world.GetComponentHeader(componentOwnedByDestroyedEntity);
+	if (!Expect(header && header->owner == queued && header->selfEnabled &&
+		header->stableGuid == "queued-script-guid", "Script identity or initial request lost"))
+		return false;
+	world.Commands().SetComponentEnabled(componentOwnedByDestroyedEntity, false);
+	world.Commands().SetComponentEnabled(componentOwnedByDestroyedEntity, true);
+	const auto toggled = world.CommitCommands(Vans::VansRuntimeCommandCommitPoint::RuntimeFrame);
+	if (!Expect(toggled.enabledChanges.size() == 1 && toggled.enabledChanges.front() == componentOwnedByDestroyedEntity &&
+		world.IsComponentSelfEnabled(componentOwnedByDestroyedEntity), "Repeated writes did not resolve to one handle"))
 		return false;
 
 	world.Commands().DestroyEntity(queued);
@@ -7922,26 +7891,6 @@ bool TestScriptParticleRuntimeEnabledMirrorContract()
     component.Pause(); manager.TickMainThread(0); manager.WaitForUpdateAndSwap();
     return Expect(!component.IsPlaying() && component.GetRuntime()->IsEffectivelyEnabled(),
         "Explicit pause overwrote component enablement");
-}
-
-bool TestScriptUIRuntimeOpenScreensMirrorContract()
-{
-	VansScriptUIComponent component;
-	component.MirrorRuntimeOpenScreens({ 17, 23 });
-	if (!Expect(component.m_OpenScreens.size() == 2 &&
-		component.m_OpenScreens[0] == 17 &&
-		component.m_OpenScreens[1] == 23,
-		"UI runtime mirror did not copy open screen handles"))
-		return false;
-
-	component.MirrorRuntimeEnabledState(false, false);
-	if (!Expect(!component.IsEnabled() && !component.IsEffectivelyEnabled(),
-		"UI runtime mirror did not update enabled facade state"))
-		return false;
-
-	component.MirrorRuntimeOpenScreens({});
-	return Expect(component.m_OpenScreens.empty(),
-		"UI runtime mirror did not clear open screen handles");
 }
 
 bool TestScriptObjectOwnedTransformReleaseContract()
@@ -10656,23 +10605,60 @@ bool TestLuaScriptLifecycleContract()
         file << R"lua(
 trace = trace or ""
 local starts = 0
+local function subscribe(fn)
+    return assert(vans.action.subscribe_action_event("22222222-2222-4222-8222-222222222222", "started", fn))
+end
 return {
     Receiver = {
         on_start = function(self)
             starts = starts + 1
-            assert(starts == 1)
+            assert(starts == 1 and self.speed == 4.5)
+            assert(self.target:get_guid() == "Driver")
+            if token then assert(not vans.action.unsubscribe_action_event(token)) end
+            token = subscribe(function()
+                first = (first or 0) + 1
+                if failAction then error("expected action fault") end
+                if not self.extra then self.extra = subscribe(function() extra = (extra or 0) + 1 end) end
+            end)
+            weak = setmetatable({self}, {__mode="v"})
+            local function count() uiCalls = (uiCalls or 0) + self.speed end
+            self.action = vans.ui.on_action("Lifecycle", count)
+            coroutine.wrap(function() self.prepare = vans.ui.on_prepare(count) end)()
+            vm = vans.ui.create_vm({})
+            vm:command("go", count)
             trace = trace .. "S"
             owner = self:get_object()
             cached = self:get_transform()
             receiver = owner:get_component_by_index(0)
             driver = owner:get_component_by_index(2)
+            receiver:set_enabled(false)
+            assert(not receiver:is_enabled())
+            if not stopAtStart then receiver:set_enabled(true) end
         end,
-        on_enable = function() trace = trace .. "E" end,
-        on_disable = function() trace = trace .. "D" end,
-        on_jump = function() trace = trace .. "J" end
+        on_enable = function()
+            trace = trace .. "E"
+            if retireDriver then retireDriver() end
+        end,
+        on_disable = function()
+            trace = trace .. "D"
+            if wakeOnStop then driver:set_enabled(true) vans.ui.dispatch("Lifecycle") end
+        end,
+        on_jump = function() trace = trace .. "J" if fault then error("expected event fault") end end
     },
     Starter = {
+        on_start = function()
+            coroutine.wrap(function() ownToken = subscribe(function() second = (second or 0) + 1 end) end)()
+            survivor = vans.ui.on_action("Lifecycle", function() uiOther = (uiOther or 0) + 1 end)
+        end,
+        on_disable = function()
+            hadPlugin = vans.websocket ~= nil
+            if checkStop then
+                retired = vans.action.unsubscribe_action_event(token)
+                own = vans.action.unsubscribe_action_event(ownToken)
+            end
+        end,
         on_update = function()
+            frames = (frames or 0) + 1
             if arm then arm = false driver:set_enabled(true) end
         end
     },
@@ -10689,7 +10675,11 @@ return {
         return Expect(false, error.c_str());
     auto project = Vans::VansProjectManager::Get().CaptureSceneProjectContext();
     project.gameplayConfiguration = &configuration;
+    VkDevice device = VK_NULL_HANDLE;
+    TestRenderSystemDevice cameraDevice;
+    VansGraphics::VansCamera camera(&cameraDevice);
     auto scene = std::make_unique<VansGraphics::VansScene>();
+    scene->InjectCamera(&camera);
     VansScriptContext scripts;
     scripts.VansScriptSetup();
     scripts.AttachSceneWithoutRebuild(scene.get());
@@ -10701,11 +10691,32 @@ return {
     } unload{*scene, scripts};
 
     Vans::VansSceneObjectBuildPlan plan;
+    constexpr auto parentGuid = "11111111-1111-4111-8111-111111111111";
+    constexpr auto rootGuid = "22222222-2222-4222-8222-222222222222";
+    auto& root = plan.objects.emplace_back();
+    root.entityGuid = rootGuid;
+    root.name = "Root";
+    root.active = false;
+    root.transform.emplace();
+    root.componentGuids["transform"] = "rootPose";
+    root.actionHost.emplace();
+    root.componentGuids["action_host"] = "rootHost";
+    auto& parent = plan.objects.emplace_back();
+    parent.entityGuid = parentGuid;
+    parent.parent.emplace().kind = Vans::VansSceneParentKind::Entity;
+    if (!Vans::VansAssetGuid::TryParse(rootGuid, parent.parent->entityGuid)) return false;
+    parent.name = "Parent";
+    parent.transform.emplace();
+    parent.componentGuids["transform"] = "parentPose";
     auto& object = plan.objects.emplace_back();
     object.entityGuid = "lifecycle";
+    object.parent.emplace().kind = Vans::VansSceneParentKind::Entity;
+    if (!Vans::VansAssetGuid::TryParse(parentGuid, object.parent->entityGuid)) return false;
     object.name = "Lifecycle";
     object.transform.emplace();
     object.componentGuids["transform"] = "pose";
+    object.localVolumetricFog.emplace().enabled = true;
+    object.componentGuids["localvolumetricfog"] = "fog";
     for (const char* entry : {"Receiver", "Starter", "Driver"})
     {
         auto& script = object.scriptComponents.emplace_back();
@@ -10713,8 +10724,13 @@ return {
         script.entryName = entry;
         script.scriptPath = path.string();
         script.enabled = script.entryName != "Driver";
+        auto& speed = script.serializedFields["speed"];
+        speed.type = VansScriptSerializedFieldType::Float;
+        speed.floatValue = 4.5;
     }
-    VkDevice device = VK_NULL_HANDLE;
+    auto& target = object.scriptComponents.front().serializedFields["target"];
+    target.type = VansScriptSerializedFieldType::ObjectReference;
+    target.objectReference = {"SceneComponent", {}, {}, object.entityGuid, "Driver", "LuaScript"};
     const auto result = VansGraphics::VansSceneAssembly::BuildObjects(
         *scene, device, plan, project);
     if (!Expect(result.m_Built, result.m_Error.c_str())) return false;
@@ -10722,8 +10738,11 @@ return {
     if (!Expect(owner != nullptr, "Missing published script owner")) return false;
     auto* world = scene->GetRuntimeWorld();
     const auto entity = world->Entities().FindByGuid(object.entityGuid);
-    auto* storage = world->FindStorage<Vans::VansRuntimeScriptComponent>(Vans::VansRuntimeComponentType_Script);
-    const auto* driver = storage ? storage->Get(storage->FindByStableGuid("Driver")) : nullptr;
+    const auto driverHandle = world->FindComponentByGuid("Driver", Vans::VansRuntimeComponentType_Script);
+    const auto receiverHandle = world->FindComponentByGuid("Receiver", Vans::VansRuntimeComponentType_Script);
+    auto* driver = dynamic_cast<VansLuaScriptComponent*>(owner->FindComponentByGuid("Driver"));
+    auto* fog = owner->GetComponent<VansScriptLocalVolumetricFogComponent>();
+    if (!Expect(fog && fog->IsEnabled() && !fog->IsEffectivelyEnabled(), "Inactive parent leaked fog at assembly")) return false;
     auto check = [&](const char* code) {
         auto* lua = scripts.GetLuaState();
         if (luaL_dostring(lua, code) == LUA_OK) return true;
@@ -10731,40 +10750,262 @@ return {
         lua_pop(lua, 1);
         return false;
     };
+    // 用已发布但父级停用的对象验证真实 PhysX 命中，不加载项目资源。
+    {
+        using namespace VansEngine;
+        auto& physics = VansPhysicsSystem::GetInstance();
+        if (!Expect(physics.Initialize(), "Lua physics hit fixture failed")) return false;
+        struct Shutdown { ~Shutdown() { VansPhysicsSystem::GetInstance().Shutdown(); } } shutdown;
+        PhysicsNodeProperties props;
+        props.enabled = true;
+        props.boxExtents = {1, .25f, 1};
+        VansPhysicsNode box;
+        box.Initialize(props, owner->m_TransformID);
+        if (!check(R"lua(
+            local q = vans.physics_query
+            local r = {origin={x=0,y=3,z=0}, direction={x=0,y=-1,z=0}, distance=5, radius=.2, half_height=.3}
+            local function valid(hit) assert(hit.object:get_guid() == 'lifecycle') end
+            for _,cast in ipairs({q.raycast, q.sweep_sphere, q.sweep_capsule}) do
+                r.include_object = nil
+                local full = cast(r)
+                valid(full)
+                r.include_object = false
+                local geo = cast(r)
+                assert(not geo.object and geo.hit and geo.transform_id == full.transform_id)
+                assert(geo.distance == full.distance and geo.normal.y == full.normal.y and not geo.initial_overlap)
+                r.include_object = true
+                valid(cast(r))
+            end
+            valid(q.raycast(r.origin, r.direction, r.distance))
+            valid(q.raycast_all(r.origin, r.direction, r.distance)[1])
+            valid(q.overlap_sphere({x=0,y=0,z=0}, .5)[1])
+            r.ignored_transform_id = q.raycast(r).transform_id
+            assert(not q.raycast(r))
+        )lua")) return false;
+    }
     auto jump = [&]() { Vans::VansEventBus::Get().PublishNow(VansEngine::VansCharacterJumpEvent{owner->m_TransformID}); };
+    auto action = [&]() { Vans::VansEventBus::Get().PublishNow(
+        Vans::VansActionStartedEvent{world->Entities().FindByGuid(rootGuid)}); };
+    auto dispatchUI = [&]() {
+        Vans::VansEventBus::Get().PublishNow(VansRuntime::VansUIPrepareEvent{});
+        return check("vans.ui.dispatch('Lifecycle') vm:run_command('go') vm:run_command('go', 'param')");
+    };
+    scripts.VansScriptUpdate();
+    jump();
+    if (!check("assert(trace == '' and not frames, trace)") || !scene->SetEntityActiveByGuid(rootGuid, true)) return false;
     scripts.VansScriptUpdate();
     jump();
     if (!check("assert(trace == 'SEJ', trace) assert(cached:get_position()) arm = true")) return false;
+    if (!check("assert(owner:get_component_by_index(0):get_guid() == 'Receiver' and owner:get_parent():get_name() == 'Parent') "
+               "assert(vans.find_object_by_guid('lifecycle'):get_guid() == 'lifecycle')")) return false;
+    if (!check(("assert(vans.find_entity(" + std::to_string(entity.index) + "," +
+        std::to_string(entity.generation) + "):is_valid())").c_str())) return false;
+    action();
+    if (!check("assert(first == 1 and second == 1 and not extra, 'initial subscriptions')")) return false;
+    if (!check("collectgarbage()") || !dispatchUI() ||
+        !check("assert(uiCalls == 18 and uiOther == 1, 'UI dispatch')")) return false;
+
     scripts.VansScriptUpdate();
     if (!check("assert(trace == 'SEJAU', trace)")) return false;
     scripts.VansScriptUpdate();
-    if (!Expect(driver && !driver->enableRequested && driver->hasStarted &&
-        driver->state == Vans::VansRuntimeScriptState::Disabled, "Self-disable not mirrored")) return false;
-    owner->SetActive(true, false);
+    if (!Expect(driver && !world->IsComponentSelfEnabled(driverHandle) && driver->m_HasStarted &&
+        driver->m_State == VansLuaScriptState::Disabled, "Self-disable lost")) return false;
+    if (!scene->SetEntityActiveByGuid(parentGuid, false)) return false;
+    if (world->IsComponentEffectivelyEnabled(receiverHandle) || fog->IsEffectivelyEnabled()) return false;
+    action();
+    if (!check("assert(first == 1 and second == 1 and not extra, 'disabled script received action')")) return false;
+    if (!dispatchUI() || !check("assert(uiCalls == 18 and uiOther == 1, 'disabled UI callback')")) return false;
     jump();
-    owner->SetActive(true, true);
+    if (!scene->SetEntityActiveByGuid(parentGuid, true)) return false;
     jump();
-    if (!check("assert(trace == 'SEJAUDEJ', trace)")) return false;
+    if (!fog->IsEffectivelyEnabled() || !check("assert(trace == 'SEJAUDEJ', trace)")) return false;
+    action();
+    if (!check("assert(first == 2 and second == 2 and extra == 1, 'resume or nested subscription')")) return false;
+
+    if (!check("assert(not driver:is_enabled()) trace = '' saved = frames")) return false;
+    if (!dispatchUI() || !check("assert(uiCalls == 36 and uiOther == 2, 'resumed UI callback')")) return false;
+    world->Commands().SetComponentEnabled(receiverHandle, false);
+    world->Commands().SetComponentEnabled(receiverHandle, true);
+    scene->UpdateTimelinesPostScript(0);
+    if (!check("assert(trace == '', trace)")) return false;
+    if (!scene->SetEntityActiveByGuid(rootGuid, false)) return false;
+    scripts.VansScriptUpdate();
+    if (!check("assert(frames == saved and receiver:is_enabled()) receiver:set_enabled(false)")) return false;
+    if (!scene->SetEntityActiveByGuid(rootGuid, true) || !check("assert(trace == 'D', trace)")) return false;
+    if (!scene->SetEntityActiveByGuid(rootGuid, false) || !check("receiver:set_enabled(true) assert(trace == 'D', trace)")) return false;
+    const auto* rootRef = &*plan.objects[1].parent;
+    if (scene->SetEntityParentReferenceByGuid(rootGuid, &*object.parent, Vans::VansTransformReparentMode::KeepLocal) ||
+        !scene->SetEntityParentReferenceByGuid(parentGuid, rootRef, Vans::VansTransformReparentMode::KeepLocal))
+        return Expect(false, "Cyclic reparent accepted or unchanged parent rejected");
+    auto reparent = [&](const Vans::VansSceneParentReference* target) {
+        return scene->SetEntityParentReferenceByGuid(object.entityGuid, target, Vans::VansTransformReparentMode::KeepLocal);
+    };
+    if (!reparent(nullptr) || !reparent(&*object.parent) || !check("assert(trace == 'DED', trace)")) return false;
+    if (!scene->SetEntityActiveByGuid(rootGuid, true) || !check("assert(trace == 'DEDE', trace) trace = ''")) return false;
+
+    if (!Vans::VansSceneGameplayComposition::ConfigureTimelineRuntime(*scene, project.repository, error))
+        return Expect(false, error.c_str());
+    Vans::VansTimelineAsset timeline;
+    timeline.durationTicks = 1000;
+    timeline.workRange = timeline.playbackRange = {0, 1000};
+    auto& binding = timeline.bindings.emplace_back();
+    binding.id = "root";
+    binding.targetGuid = rootGuid;
+    auto& track = timeline.tracks.emplace_back();
+    track.id = "mute";
+    track.type = Vans::VansTimelineTrackTypeRef::FromName("Timeline.Activation");
+    track.bindingId = binding.id;
+    auto& section = track.sections.emplace_back();
+    section.id = "inactive";
+    section.durationTicks = section.sourceOutTick = 1000;
+    section.extensionData = Vans::VansSerializedValue::Object({
+        {"stateWhenInside", Vans::VansSerializedValue::Bool(false)}});
+    if (!scene->StartTimelinePreview("activation", Vans::VansTimelineSerialization::Encode(timeline).dump(),
+        rootGuid, false, false, error)) return Expect(false, error.c_str());
+    if (!scene->PlayTimelinePreview("activation")) return Expect(false, "Activation preview failed");
+    scene->UpdateTimelinePreviewsPostScript(0.001);
+    if (!check("assert(trace == 'D', trace)") || !scene->StopTimelinePreview("activation")) return false;
+    scene->UpdateTimelinePreviewsPostScript(0);
+    if (!check("assert(trace == 'DE', trace) trace = ''")) return false;
 
     const auto oldPose = world->FindComponentByGuid("pose", Vans::VansRuntimeComponentType_Transform);
     if (!world->RemoveComponent(oldPose)) return false;
     world->Commands().AddTransformComponent(entity, "pose", owner->m_TransformID, true);
     world->CommitCommands(Vans::VansRuntimeCommandCommitPoint::RuntimeFrame);
     if (!check("assert(cached:get_position() == nil and owner:get_transform():get_position())")) return false;
+    if (!scene->SetEntityActiveByGuid(parentGuid, false) || !check("stopAtStart = true")) return false;
     scripts.ReloadAllLuaScripts();
     scripts.VansScriptUpdate();
     jump();
-    if (!check("assert(trace == 'SEJAUDEJDSEJ', trace)")) return false;
-    scripts.ClearTrackedModules();
+    if (!check("assert(trace == 'D', trace)") || !scene->DestroyEntity(scene->FindObjectByGuid(parentGuid))) return false;
+    if (!check("assert(trace == 'DS', trace) receiver:set_enabled(true) assert(trace == 'DSE', trace) fault = true")) return false;
+    action();
     jump();
-    if (!check("assert(trace == 'SEJAUDEJDSEJD', trace)")) return false;
-    if (!scene->QueueDestroyEntity(owner)) return false;
+    action();
+    auto* receiver = dynamic_cast<VansLuaScriptComponent*>(owner->FindComponentByGuid("Receiver"));
+    if (!Expect(receiver && receiver->m_State == VansLuaScriptState::Faulted && receiver->m_InstanceRef == LUA_NOREF &&
+        receiver->m_ModuleRef == LUA_NOREF, "Fault retained Lua references")) return false;
+    if (!check("assert(first == 3 and second == 4 and extra == 1, 'fault or reload leaked callbacks')")) return false;
+    if (!scene->SetEntityActiveByGuid(object.entityGuid, false) || !scene->SetEntityActiveByGuid(object.entityGuid, true)) return false;
+    jump();
+    if (!check("assert(trace == 'DSEJ' and not receiver:is_enabled() and receiver:is_valid(), trace) fault = false stopAtStart = false")) return false;
+    scripts.ReloadAllLuaScripts();
+    jump();
+    if (!check("assert(trace == 'DSEJSEJ', trace) trace = ''")) return false;
+    if (!check("wakeOnStop = true uiOther = 0 checkStop = true")) return false;
+    scripts.StopRuntimeScripts();
+    if (!check("assert(trace == 'D' and uiOther == 0, 'retiring batch dispatched: '..trace)")) return false;
+    if (!check("assert(retired == false and own == true, 'token lifetime during stop') checkStop = nil "
+               "wakeOnStop = nil trace = ''") || !world->IsComponentSelfEnabled(driverHandle)) return false;
+    scripts.ReloadAllLuaScripts();
+    if (!check("assert(trace == 'SEA', trace) driver:set_enabled(false) trace = ''")) return false;
+    // 交换注册顺序。旧 Driver 未启动，只有重载后的新实例可以开始。
+    scripts.UnregisterScriptComponent(receiver);
+    if (!scripts.RegisterScriptComponent(owner, receiver)) return false;
+    scripts.ReloadAllLuaScripts();
+    if (!check("assert(trace == 'DSE', trace) wakeOnStop = true trace = ''")) return false;
+    scripts.ReloadAllLuaScripts();
+    if (!check("assert(trace == 'DASE', trace) wakeOnStop = nil driver:set_enabled(false) trace = ''")) return false;
+    scripts.SetScene(nullptr);
+    if (!check("collectgarbage() assert(trace == 'D' and not weak[1], 'scene detach retained script')")) return false;
+    scripts.SetScene(scene.get());
+    scripts.ReloadAllLuaScripts();
+    if (!check("assert(trace == 'DSE', trace) trace = ''")) return false;
+    // 较早的启用回调注销同一批次内尚未轮到的挂载。
+    auto* state = scripts.GetLuaState();
+    lua_pushlightuserdata(state, driver);
+    lua_pushcclosure(state, [](lua_State* L) {
+        static_cast<VansLuaScriptComponent*>(lua_touserdata(L, lua_upvalueindex(1)))->Teardown();
+        return 0;
+    }, 1);
+    lua_setglobal(state, "retireDriver");
+    if (!scene->SetEntityActiveByGuid(object.entityGuid, false) || !check("driver:set_enabled(true)") ||
+        !scene->SetEntityActiveByGuid(object.entityGuid, true)) return false;
     scripts.VansScriptUpdate();
+    if (!check("assert(trace == 'DE', trace) retireDriver = nil")) return false;
+    // 只切换临时项目配置，模拟会话中途缺失必需插件。
+    auto& manager = Vans::VansProjectManager::Get();
+    struct Close { Vans::VansProjectManager& manager; ~Close() { manager.CloseProject(); } } close{manager};
+    auto configure = [&](const char* id) {
+        Vans::VansProjectConfig config;
+        config.SetDefaults("Lifecycle");
+        config.plugins = {id};
+        std::ofstream(temp.path / "ForestProject.json") << Vans::VansProjectConfigJsonCodec::EncodeProjectConfig(config);
+        Vans::VansProjectOpenRequest request;
+        request.m_ProjectRootPath = temp.path.string();
+        request.m_Options.m_LoadProjectSettings = request.m_Options.m_UpdateRecentProjects = false;
+        request.m_Options.m_AssetLoadMode = Vans::VansProjectAssetLoadMode::None;
+        return manager.OpenProject(request).m_Opened;
+    };
+    if (!configure("websocket")) return Expect(false, "Plugin fixture failed");
+    scripts.SetActiveProjectRoot(manager.GetProjectRootPath());
+    scripts.ReloadAllLuaScripts(false);
+    if (!check("assert(not vans.websocket and trace == 'DED', trace) trace = ''")) return false;
+    scripts.ReloadAllLuaScripts();
+    if (!check("assert(vans.websocket and trace == 'SE') trace = ''") || !configure("missing_lifecycle_plugin")) return false;
+    scripts.ReloadAllLuaScripts();
+    scripts.VansScriptUpdate();
+    scripts.VansScriptUpdate();
+    if (!check("assert(hadPlugin and not vans.websocket and trace == 'D', trace) receiver:set_enabled(false)")) return false;
+    if (!configure("websocket")) return false;
+    scripts.ReloadAllLuaScripts();
+    if (!check("assert(vans.websocket and trace == 'D') receiver:set_enabled(true) assert(trace == 'DSE', trace)")) return false;
+    if (!check("failAction = true uiCalls = 0 uiOther = 0")) return false;
+    action();
+    action();
+    if (!check("assert(not vans.action.unsubscribe_action_event(token))")) return false;
+    if (!check("assert(first == 4 and second == 6 and not receiver:is_enabled(), 'action fault did not retire owner')")) return false;
+    if (!dispatchUI() || !check("collectgarbage() assert(not weak[1] and uiCalls == 0 and uiOther == 1, 'fault retained UI')")) return false;
+    scripts.ClearTrackedModules();
+    if (!dispatchUI() || !check("assert(uiOther == 1 and uiCalls == 0, 'retired UI callback')")) return false;
+    action();
+    jump();
+    if (!check("assert(second == 6 and trace == 'DSE' and hadPlugin and not vans.websocket, 'callbacks after teardown')")) return false;
+    // 同 GUID 复用组件槽位不能让旧 Lua 引用重新取得新挂载。
+    if (!world->RemoveComponent(receiverHandle)) return false;
+    world->Commands().AddScriptComponent(entity, "Receiver", true);
+    world->CommitCommands(Vans::VansRuntimeCommandCommitPoint::RuntimeFrame);
+    if (!check("assert(not receiver:is_valid() and receiver:get_guid() == '')")) return false;
+    auto* rootObject = scene->FindObjectByGuid(rootGuid);
+    if (!scene->QueueDestroyEntity(rootObject) || !scene->QueueDestroyEntity(owner) ||
+        !scene->QueueDestroyEntity(owner)) return false;
+    // 让同一批次在预检出口被拒绝，恢复后需保留两项请求。
+    rootObject->m_EntityGuid.clear();
+    scene->FlushPendingEntityDestructions();
+    rootObject->m_EntityGuid = rootGuid;
+    if (!Expect(scene->FindObjectByEntity(entity) == owner && scene->FindObjectByGuid(rootGuid) == rootObject,
+        "Partial destruction on failed preflight")) return false;
+    scripts.VansScriptUpdate();
+    if (!Expect(!scene->FindObjectByGuid(rootGuid) && !scene->FindObjectByEntity(entity),
+        "Rejected destruction batch lost on retry")) return false;
     const auto replacement = world->CreateEntity({object.entityGuid, object.name});
     if (!Expect(replacement.index == entity.index && replacement != entity &&
         !scene->FindObjectByEntity(entity) && !scene->FindObjectByEntity(replacement),
         "Unpublished slot reuse exposed a retired object")) return false;
     if (!check("assert(not owner:is_valid() and not receiver:is_valid() and not cached:get_position())")) return false;
+
+    Vans::VansSceneObjectBuildPlan recycle;
+    auto& targetObject = recycle.objects.emplace_back();
+    targetObject.name = targetObject.entityGuid = "recycle";
+    targetObject.transform.emplace();
+    targetObject.componentGuids["transform"] = "recyclePose";
+    auto spawn = [&] { return VansGraphics::VansSceneAssembly::BuildObjects(*scene, device, recycle, project).m_Built; };
+    if (!spawn()) return Expect(false, "Cannot create deferred destruction target");
+    auto* old = scene->FindObjectByGuid("recycle");
+    if (!scene->QueueDestroyEntity(old) || !scene->DestroyEntity(old)) return false;
+    std::ofstream(path) << "return {Exit={on_disable=function(self) queued=self:get_object():destroy() end}}";
+    auto& exitScript = targetObject.scriptComponents.emplace_back();
+    exitScript.componentGuid = exitScript.entryName = "Exit";
+    exitScript.scriptPath = path.string();
+    exitScript.enabled = true;
+    if (!spawn()) return false;
+    scene->FlushPendingEntityDestructions();
+    if (!Expect(scene->FindObjectByGuid("recycle") != nullptr, "Old request destroyed replacement")) return false;
+    scripts.ReloadAllLuaScripts();
+    scene->UnloadScene(nullptr);
+    if (!check("assert(queued, 'on_disable did not queue destruction')") || !spawn()) return false;
+    scene->FlushPendingEntityDestructions();
+    if (!Expect(scene->FindObjectByGuid("recycle") != nullptr, "Unloaded request escaped its scene")) return false;
 
     // Same path and length, different source. Each load must create a fresh _ENV upvalue.
     auto* lua = scripts.GetLuaState();
@@ -29209,6 +29450,7 @@ bool TestAtmosphereMathAndDataContract()
 		"EngineAssets/Shaders/Atmosphere/AtmosphereMediaComposition.glsl");
 	const std::string sceneMediaBackgroundShader = readText(
 		"EngineAssets/Shaders/Transparency/SceneMediaBackgroundResolve.comp") + readText(
+        "EngineAssets/Shaders/Transparency/SceneMediaBackground.glsl") + readText(
 		"EngineAssets/Shaders/Atmosphere/AtmosphereBackgroundPath.glsl") + readText(
         "EngineAssets/Shaders/Atmosphere/AtmosphereCloudFootprint.glsl");
 	const std::string aerialPerspectiveShader = readText(
@@ -29217,9 +29459,11 @@ bool TestAtmosphereMathAndDataContract()
 		"EngineAssets/Shaders/Atmosphere/LocalMediaIntegration.comp");
 	const std::string localMediaInjectionShader = readText(
 		"EngineAssets/Shaders/Atmosphere/LocalMediaInjection.comp") + readText(
+		"EngineAssets/Shaders/Atmosphere/LocalFogVolume.glsl") + readText(
 		"EngineAssets/Shaders/Atmosphere/NearMediaInjectionCommon.glsl");
 	const std::string nearMediaLightingShader = readText(
-		"EngineAssets/Shaders/Atmosphere/NearMediaLighting.comp");
+		"EngineAssets/Shaders/Atmosphere/NearMediaLighting.comp") + readText(
+		"EngineAssets/Shaders/Atmosphere/NearMediaLightTransport.glsl");
 	const std::string localMediaTemporalResolveShader = readText(
 		"EngineAssets/Shaders/Atmosphere/LocalMediaTemporalResolve.comp") + readText(
 		"EngineAssets/Shaders/Atmosphere/NearMediaTemporalResolveCommon.glsl");
@@ -29492,7 +29736,7 @@ bool TestAtmosphereMathAndDataContract()
 		nearMediaSystemSource.find("VansLocalFogFieldResourceTable::RegisterScalar") != std::string::npos &&
 		nearMediaSystemSource.find("VK_BORDER_COLOR_FLOAT_OPAQUE_BLACK") != std::string::npos &&
 		nearMediaSystemHeader.find("sizeof(VansNearMediaParamsGPU) == 48") != std::string::npos &&
-		nearMediaSystemHeader.find("sizeof(VansLocalFogVolumeGPU) == 272") != std::string::npos &&
+		nearMediaSystemHeader.find("sizeof(VansLocalFogVolumeGPU) == 288") != std::string::npos &&
 		nearMediaSystemHeader.find("void InvalidateHistory()") != std::string::npos &&
 		rendererSource.find("nearMedia->InvalidateHistory()") != std::string::npos &&
 		runtimeProjectionSource.find("FindComponent(entity, \"LocalVolumetricFog\")") != std::string::npos &&
@@ -29939,6 +30183,9 @@ bool TestAtmosphereMathAndDataContract()
 	qualitySettings.startupResources.features = {false, true, false, true, false, false};
 	qualitySettings.startupResources.cascadeResolution = 512;
 	qualitySettings.startupResources.textureStreamingBudgetMiB = 48;
+    using Tier = VansGraphics::VansVolumeResolution;
+    auto& volumeQuality = qualitySettings.startupResources.sparseVolume;
+    volumeQuality = {Tier::Medium,true,.25f,.04f,.5f};
 	qualitySettings.atmosphereQualitySettings.farAerialTileSize = 8u;
 	qualitySettings.nearMediaQualitySettings.farDistanceMeters = 2000.0f;
 	qualitySettings.nearMediaQualitySettings.historyWeight = 0.85f;
@@ -29980,6 +30227,11 @@ bool TestAtmosphereMathAndDataContract()
         !decodedQuality.startupResources.features.hair && !decodedQuality.startupResources.features.decals &&
 		decodedQuality.startupResources.cascadeResolution == 512 &&
 		decodedQuality.startupResources.textureStreamingBudgetMiB == 48 &&
+        decodedQuality.startupResources.sparseVolume.resolution == Tier::Medium &&
+        decodedQuality.startupResources.sparseVolume.temporalReconstruction &&
+        decodedQuality.startupResources.sparseVolume.historyWeight == .25f &&
+        decodedQuality.startupResources.sparseVolume.edgeThreshold == .04f &&
+        decodedQuality.startupResources.sparseVolume.shadowStepVoxels == .5f &&
 		decodedQuality.atmosphereQualitySettings.farAerialTileSize == 8u &&
 		std::abs(decodedQuality.nearMediaQualitySettings.historyWeight - 0.85f) <
 			1.0e-6f &&
@@ -29993,6 +30245,26 @@ bool TestAtmosphereMathAndDataContract()
 		return false;
 	}
 	auto invalid = encodedQuality;
+    invalid["startupResources"].erase("sparseVolume");
+    if (!Expect(Vans::VansProjectSettingsJsonCodec::DecodeRenderSettings(
+        invalid, decodedQuality, qualityWarnings, qualityError) &&
+        decodedQuality.startupResources.sparseVolume.resolution == Tier::Ultra &&
+        !decodedQuality.startupResources.sparseVolume.temporalReconstruction, "Legacy SVT defaults changed")) return false;
+    for (auto tier : {Tier::Ultra,Tier::High,Tier::Medium,Tier::Low})
+    {
+        volumeQuality.resolution=tier;
+        const auto n = 4u-static_cast<unsigned>(tier);
+        if (!Expect(volumeQuality.Scaled(3840)==960*n && volumeQuality.Scaled(2160)==540*n &&
+            volumeQuality.Scaled(1081)==270*n+1 && volumeQuality.Scaled(1)==1, "SVT tier extent mismatch")) return false;
+    }
+    for (const auto& bad : {nlohmann::json{{"resolution","Auto"}},nlohmann::json{{"edgeThreshold",0}},
+        nlohmann::json{{"historyWeight",.75}},nlohmann::json{{"shadowStepVoxels",.01}}})
+    {
+        invalid["startupResources"]["sparseVolume"]=bad;
+        if (!Expect(!Vans::VansProjectSettingsJsonCodec::DecodeRenderSettings(
+            invalid, decodedQuality, qualityWarnings, qualityError), "Invalid SVT quality accepted")) return false;
+    }
+    invalid = encodedQuality;
 	invalid["startupResources"]["cascadeResolution"] = 513;
 	return Expect(!Vans::VansProjectSettingsJsonCodec::DecodeRenderSettings(
 		invalid, decodedQuality, qualityWarnings, qualityError), "Invalid shadow size accepted");
@@ -30475,7 +30747,7 @@ bool TestGAFParticleDependencyClosure()
         {"authoringGuid",decoyModelGuid},
         {"effect",particleGuid}};
     const nlohmann::json particle = {{"name","DependencySmoke"},{"global",nlohmann::json::object()},
-        {"emitters",nlohmann::json::array({{{"renderer",{{"type","Ribbon"},{"textureGuid",textureGuid}}}}})}};
+        {"emitters",nlohmann::json::array({{{"outputs", nlohmann::json::array({{{"type","Ribbon"},{"textureGuid",textureGuid}}})}}})}};
     std::ofstream(assets/"Shot.vactiongraph") << graph.dump();
     std::ofstream(assets/"Smoke.particle") << particle.dump();
     std::ofstream(assets/"Smoke.png") << "texture plan fixture";
@@ -33103,15 +33375,58 @@ bool TestUIAssetMemoryBootstrapContract()
 	if (!Expect(!modelLife.expired() && frames.size() == 1, "Direct document lost its data context")) return false;
 	manager.PopScreen();
 	if (!Expect(modelLife.expired(), "Popped screen leaked its model")) return false;
-	std::cout << "UI_MEMORY_PASS preview=1 rollback=1 open_close=1000 reload=100 direct_vm=1" << std::endl;
 	const auto events = Vans::VansIOAudit::Snapshot();
-	return Expect(
+	if (!Expect(
 		std::none_of(events.begin(), events.end(), [](const Vans::VansIOEvent& event)
 		{
 			return event.operation == Vans::VansIOOperation::Read ||
 				event.operation == Vans::VansIOOperation::ReadRange;
 		}),
-		"Runtime UI asset resolution performed disk I/O after memory bootstrap");
+		"Runtime UI asset resolution performed disk I/O after memory bootstrap")) return false;
+
+	// 使用真实的内存屏幕，验证 Timeline 同批关开不重开、不丢句柄。
+	Vans::VansGAFProjectConfiguration configuration;
+	const auto engine = fs::path(__FILE__).parent_path().parent_path().parent_path();
+	if (!Vans::VansGAFProjectConfiguration::Load(engine / "EngineAssets/GAF/ProjectSettings", configuration, error))
+		return Expect(false, error.c_str());
+	TestRenderSystemDevice cameraDevice;
+	VansGraphics::VansCamera camera(&cameraDevice);
+	auto scene = std::make_unique<VansGraphics::VansScene>();
+	scene->InjectCamera(&camera);
+	struct Unload { VansGraphics::VansScene& scene; ~Unload() { scene.UnloadScene(nullptr); } } unload{*scene};
+	Vans::VansSceneObjectBuildPlan plan;
+	auto& root = plan.objects.emplace_back();
+	root.name = root.entityGuid = "Menu";
+	root.transform.emplace();
+	root.componentGuids["transform"] = "menuPose";
+	auto& config = root.uiComponents.emplace_back();
+	config.componentGuid = "ui";
+	config.enabled = true;
+	config.autoOpenScreenAssetGuids = {id};
+	VkDevice device = VK_NULL_HANDLE;
+	auto project = projectManager.CaptureSceneProjectContext();
+	project.gameplayConfiguration = &configuration;
+	const auto result = VansGraphics::VansSceneAssembly::BuildObjects(*scene, device, plan, project);
+	if (!Expect(result.m_Built, result.m_Error.c_str())) return false;
+	auto* world = scene->GetRuntimeWorld();
+	const auto handle = world->FindComponentByGuid("ui", Vans::VansRuntimeComponentType_UI);
+	auto* controller = scene->FindObjectByGuid("Menu")->GetComponent<VansScriptUIComponent>();
+	if (!Expect(controller && handle.IsValid() && controller->m_OpenScreens.size() == 1, "Auto-open failed")) return false;
+	const auto opened = controller->m_OpenScreens;
+	world->Commands().SetComponentEnabled(handle, false);
+	world->Commands().SetComponentEnabled(handle, true);
+	scene->UpdateTimelinesPostScript(0);
+	ui.Update(0.016f);
+	ui.CollectFrames(frames);
+	if (!Expect(controller->m_OpenScreens == opened && manager.GetScreen(opened.front()) && frames.size() == 1,
+		"No-op commit replaced or duplicated the screen")) return false;
+	world->Commands().SetComponentEnabled(handle, false);
+	scene->UpdateTimelinesPostScript(0);
+	ui.CollectFrames(frames);
+	if (!Expect(controller->m_OpenScreens.empty() && !manager.GetScreen(opened.front()) && frames.empty(),
+		"Disabling the controller leaked screens")) return false;
+	std::cout << "UI_MEMORY_PASS preview=1 rollback=1 open_close=1000 reload=100 direct_vm=1 auto_open=1" << std::endl;
+	return true;
 }
 
 bool TestSerializedDependencySchemaContract()
@@ -33676,9 +33991,9 @@ bool TestVolumetricParticleInjectionContract()
 				  { "color", ParticleTestJson::array({ 1.0, 1.0, 1.0, 1.0 }) } }
 			}) },
 			{ "update", ParticleTestJson::array() },
-			{ "renderer", {
+			{ "outputs", ParticleTestJson::array({{
 				{ "type", "Billboard" }, { "simulationOrder", "Stable" },
-				{ "renderSortMode", "None" } } }
+				{ "renderSortMode", "None" } }}) }
 		} }) }
 	};
 
@@ -33689,7 +34004,7 @@ bool TestVolumetricParticleInjectionContract()
 		surfaceDefinition, "surfaceDefinition.particle", surfaceAsset, error),
 		"A surfaceDefinition particle asset without renderer.volumetric was rejected") ||
 		!Expect(surfaceAsset.m_Emitters.size() == 1u &&
-			!surfaceAsset.m_Emitters[0]->m_RendererConfig.m_Volumetric.m_Enabled,
+			surfaceAsset.m_Emitters[0]->m_Outputs.front().m_Type == VansParticleRendererType::Billboard,
 			"Surface particle assets did not default volumetric injection to disabled"))
 		return false;
 	VansGraphics::VansParticleRuntime surfaceRuntime;
@@ -33697,17 +34012,16 @@ bool TestVolumetricParticleInjectionContract()
 	surfaceRuntime.Play();
 	surfaceRuntime.Update(0.11f);
 	surfaceRuntime.SwapBuffers();
-	if (!Expect(!surfaceRuntime.GetRenderBuffer().empty() &&
-		surfaceRuntime.GetVolumetricRenderBuffer().empty() &&
+	if (!Expect(!surfaceRuntime.GetFrameData().instances.empty() &&
+		surfaceRuntime.GetFrameData().medium.empty() &&
 		!surfaceRuntime.HasVolumetricInjectionEnabled(),
 		"The disabled volumetric option changed the surfaceDefinition surface-particle path"))
 		return false;
 
 	ParticleTestJson volumetric = surfaceDefinition;
 	volumetric["name"] = "VolumetricParticle";
-	volumetric["emitters"][0]["renderer"]["type"] = "None";
-	volumetric["emitters"][0]["renderer"]["volumetric"] = {
-		{ "enabled", true },
+	volumetric["emitters"][0]["outputs"][0]["type"] = "Volume";
+	volumetric["emitters"][0]["outputs"][0]["volumetric"] = {
 		{ "radiusScale", 1.25 }, { "maxDistanceMeters", 80.0 },
 		{ "densityMultiplier", 0.8 }, { "extinctionPerMeter", 1.5 },
 		{ "singleScatteringAlbedo", { 0.7, 0.8, 0.9 } },
@@ -33728,38 +34042,38 @@ bool TestVolumetricParticleInjectionContract()
 	volumetricRuntime.Play();
 	volumetricRuntime.Update(0.11f);
 	volumetricRuntime.SwapBuffers();
-	if (!Expect(volumetricRuntime.GetRenderBuffer().empty() &&
-		!volumetricRuntime.GetVolumetricRenderBuffer().empty() &&
+	if (!Expect(volumetricRuntime.GetFrameData().instances.empty() &&
+		!volumetricRuntime.GetFrameData().medium.empty() &&
 		volumetricRuntime.HasVolumetricInjectionEnabled() &&
 		volumetricRuntime.AliveInstanceCount() > 0u,
 		"A volume-only emitter did not suppress only its surface instances") ||
-		!Expect(volumetricRuntime.GetVolumetricRenderBuffer()[0].m_Metadata.w == 201u &&
-			std::abs(volumetricRuntime.GetVolumetricRenderBuffer()[0].
-				m_DistanceAndPadding.x - 80.0f) < 1.0e-5f,
+		!Expect(volumetricRuntime.GetFrameData().medium[0].m_Metadata.w == 201u &&
+			std::abs(volumetricRuntime.GetFrameData().medium[0].
+				m_DistanceNoiseShadow.x - 80.0f) < 1.0e-5f,
 			"Volumetric particle candidate parameters were not baked into frame data"))
 		return false;
 	const ParticleTestJson encoded = encodeParticle(volumetricAsset);
-	if (!Expect(encoded["emitters"][0]["renderer"].contains("volumetric") &&
-		encoded["emitters"][0]["renderer"]["volumetric"]["enabled"].get<bool>() &&
-		encoded["emitters"][0]["renderer"]["volumetric"]["injectionPriority"].get<unsigned>() == 201u,
+	if (!Expect(encoded["emitters"][0]["outputs"][0].contains("volumetric") &&
+		encoded["emitters"][0]["outputs"][0]["enabled"].get<bool>() &&
+		encoded["emitters"][0]["outputs"][0]["volumetric"]["injectionPriority"].get<unsigned>() == 201u,
 		"Volumetric particle authoring parameters did not round-trip"))
 		return false;
 	auto disabledJson = volumetric;
-    disabledJson["emitters"][0]["renderer"]["volumetric"]["enabled"] = false;
-    disabledJson["emitters"][0]["renderer"]["volumetric"]["extinctionPerMeter"] = 2.25f;
+    disabledJson["emitters"][0]["outputs"][0]["enabled"] = false;
+    disabledJson["emitters"][0]["outputs"][0]["volumetric"]["extinctionPerMeter"] = 2.25f;
     VansParticleAsset disabledAsset;
     if (!Expect(decodeParticle(disabledJson, "disabled.particle", disabledAsset, error),
         "Disabled particle definition failed to decode")) return false;
     const auto disabledTuningEncoded = encodeParticle(disabledAsset);
 	if (!Expect(
-		disabledTuningEncoded["emitters"][0]["renderer"].contains("volumetric") &&
-		!disabledTuningEncoded["emitters"][0]["renderer"]["volumetric"]["enabled"].get<bool>() &&
-		std::abs(disabledTuningEncoded["emitters"][0]["renderer"]["volumetric"]
+		disabledTuningEncoded["emitters"][0]["outputs"][0].contains("volumetric") &&
+		!disabledTuningEncoded["emitters"][0]["outputs"][0]["enabled"].get<bool>() &&
+		std::abs(disabledTuningEncoded["emitters"][0]["outputs"][0]["volumetric"]
 			["extinctionPerMeter"].get<float>() - 2.25f) < 1.0e-5f,
 		"Disabled volumetric tuning was discarded before the artist opted in"))
 		return false;
 	ParticleTestJson invalid = volumetric;
-	invalid["emitters"][0]["renderer"]["volumetric"]["anisotropy"] = 1.0;
+	invalid["emitters"][0]["outputs"][0]["volumetric"]["anisotropy"] = 1.0;
 	VansParticleAsset invalidAsset;
 	error.clear();
 	if (!Expect(!decodeParticle(
@@ -33860,7 +34174,7 @@ bool TestVolumetricParticleInjectionContract()
 	const std::string sharedInjection = readText(shaderRoot /
 		"NearMediaInjectionCommon.glsl");
 	const std::string sharedLighting = readText(shaderRoot /
-		"NearMediaLighting.comp");
+		"NearMediaLighting.comp") + readText(shaderRoot / "NearMediaLightTransport.glsl");
 	const std::string particleProvider = readText(shaderRoot /
 		"VolumetricParticleMediumProvider.glsl");
 	const std::string temporal = readText(shaderRoot /
@@ -33884,8 +34198,10 @@ bool TestVolumetricParticleInjectionContract()
 		nearMedia.find("CreateVolumetricParticleResources()") != std::string::npos &&
 		nearMedia.find("m_VolumetricParticleFeatureRequested &&") != std::string::npos &&
 		nearMedia.find("m_NearMediaUnifiedInjectionShader") != std::string::npos &&
-		nearMedia.find("CreateDescriptors(false)") != std::string::npos &&
-		nearMedia.find("CreateDescriptors(true)") != std::string::npos &&
+		nearMedia.find("GrowPassSlots(false,") != std::string::npos &&
+		nearMedia.find("GrowPassSlots(true,") != std::string::npos &&
+		nearMedia.find("BuildNearMediaPassBindings(withParticles)") != std::string::npos &&
+		nearMedia.find("m_VolumetricParticlePassSets[slot][target] : m_PassSets[slot][target]") != std::string::npos &&
 		nearMedia.find("{ 5, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE") != std::string::npos &&
 		nearMedia.find("{ 6, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE") != std::string::npos &&
 		nearMedia.find("bindings[index].binding == 10u") != std::string::npos &&
@@ -33934,12 +34250,12 @@ bool TestVolumetricParticleInjectionContract()
 		return false;
 
 	const fs::path workspaceRoot = sourceRoot.parent_path().parent_path();
-	const fs::path demoAsset = workspaceRoot / "DemoHallProject" / "Assets" /
+	const fs::path demoAsset = workspaceRoot / "DemoHall2Project" / "Assets" /
 		"Particles" / "VolumetricSmokeTest.particle";
 	const fs::path demoMeta = fs::path(demoAsset.string() + ".meta");
-	const fs::path demoScene = workspaceRoot / "DemoHallProject" / "Scenes" / "DemoHall.json";
+	const fs::path demoScene = workspaceRoot / "DemoHall2Project" / "Scenes" / "DemoHall2.json";
 	if (!Expect(fs::exists(demoAsset) && fs::exists(demoMeta) && fs::exists(demoScene),
-		"DemoHall volumetric-particle test files are missing"))
+		"DemoHall2 volumetric-particle test files are missing"))
 		return false;
 	const nlohmann::json demoAssetJson = nlohmann::json::parse(readText(demoAsset));
 	const nlohmann::json demoMetaJson = nlohmann::json::parse(readText(demoMeta));
@@ -33976,11 +34292,11 @@ bool TestVolumetricParticleInjectionContract()
 		demoManager.TickMainThread(0); demoManager.WaitForUpdateAndSwap();
 	}
 	if (!Expect(demoManager.PendingResimulations() == 0 &&
-		!demoRuntime->GetVolumetricRenderBuffer().empty(),
+		!demoRuntime->GetFrameData().medium.empty(),
 		"DemoHall prewarmed test asset produced no immediately previewable volume instances") ||
-		!Expect(std::abs(demoRuntime->GetVolumetricRenderBuffer()[0].
+		!Expect(std::abs(demoRuntime->GetFrameData().medium[0].
 			m_WorldPositionRadius.x + 3.0f) < 2.5f &&
-			std::abs(demoRuntime->GetVolumetricRenderBuffer()[0].
+			std::abs(demoRuntime->GetFrameData().medium[0].
 				m_WorldPositionRadius.z) < 2.5f,
 			"Prewarmed volumetric particles were simulated before the object transform"))
 		return false;
@@ -33990,7 +34306,7 @@ bool TestVolumetricParticleInjectionContract()
 	float maximumHeight = -1000000.0f;
 	float minimumExtinction = 1000000.0f;
 	float maximumExtinction = 0.0f;
-	for (const auto& instance : demoRuntime->GetVolumetricRenderBuffer())
+	for (const auto& instance : demoRuntime->GetFrameData().medium)
 	{
 		minimumRadius = std::min(minimumRadius, instance.m_WorldPositionRadius.w);
 		maximumRadius = std::max(maximumRadius, instance.m_WorldPositionRadius.w);
@@ -34001,7 +34317,7 @@ bool TestVolumetricParticleInjectionContract()
 		maximumExtinction = std::max(
 			maximumExtinction, instance.m_ScatteringAlbedoExtinction.a);
 	}
-	if (!Expect(demoRuntime->GetVolumetricRenderBuffer().size() > 180u &&
+	if (!Expect(demoRuntime->GetFrameData().medium.size() > 180u &&
 		maximumHeight - minimumHeight > 1.5f,
 		"DemoHall smoke does not form a dense, continuous rising column") ||
 		!Expect(maximumRadius > minimumRadius * 2.0f,
@@ -34010,7 +34326,7 @@ bool TestVolumetricParticleInjectionContract()
 			"DemoHall smoke does not fade through volumetric extinction"))
 		return false;
 	demoManager.TickMainThread(0); demoManager.WaitForUpdateAndSwap();
-	if (!Expect(!demoRuntime->GetVolumetricRenderBuffer().empty(),
+	if (!Expect(!demoRuntime->GetFrameData().medium.empty(),
 		"DemoHall prewarmed volume instances did not survive the first frame swap"))
 		return false;
 	VansScriptParticleComponent facadeComponent;
@@ -34024,13 +34340,13 @@ bool TestVolumetricParticleInjectionContract()
 		if (facadeManager.PendingResimulations() == 0) break;
 	}
 	if (!Expect(facadeComponent.IsPlaying() &&
-		!facadeComponent.GetRuntime()->GetVolumetricRenderBuffer().empty(),
+		!facadeComponent.GetRuntime()->GetFrameData().medium.empty(),
 		"Particle component Play bypassed runtime prewarm"))
 		return false;
 	facadeComponent.Stop(); facadeManager.TickMainThread(0); facadeManager.WaitForUpdateAndSwap();
 	if (!Expect(!facadeComponent.IsPlaying() &&
-		facadeComponent.GetRuntime()->GetRenderBuffer().empty() &&
-		facadeComponent.GetRuntime()->GetVolumetricRenderBuffer().empty(),
+		facadeComponent.GetRuntime()->GetFrameData().instances.empty() &&
+		facadeComponent.GetRuntime()->GetFrameData().medium.empty(),
 		"Particle component Stop left stale surface or volume instances"))
 		return false;
 	const std::string demoGuid = demoMetaJson.value("guid", "");
@@ -34058,11 +34374,10 @@ bool TestVolumetricParticleInjectionContract()
 			});
 	};
 	return Expect(
-		demoAssetJson["emitters"][0]["renderer"]["volumetric"]
-			.value("enabled", false) &&
-		demoAssetJson["emitters"][0]["renderer"]["volumetric"]
+		demoAssetJson["emitters"][0]["outputs"][0].value("type", "") == "Volume" && demoAssetJson["emitters"][0]["outputs"][0].value("enabled", true) &&
+		demoAssetJson["emitters"][0]["outputs"][0]["volumetric"]
 			.value("densityMultiplier", 0.0f) > 0.0f &&
-		demoAssetJson["emitters"][0]["renderer"]["volumetric"]
+		demoAssetJson["emitters"][0]["outputs"][0]["volumetric"]
 			.value("densityMultiplier", 1000.0f) <= 1.0f &&
 		hasEnabledModule("UpdateColorOverLifetime") &&
 		hasEnabledModule("UpdateSizeOverLifetime") &&
@@ -35381,11 +35696,13 @@ bool TestGrassWorksetGpuContract();
 bool TestGTAOGpuContract();
 bool TestGrassLightingGpuContract();
 bool TestParticleCoreContract();
+bool RunSmokeVolumeContracts();
+bool MeasureParticleCpu();
 bool TestDescriptorLayoutSharingContract();
 bool TestShaderStageSharingContract();
 bool TestPathTracingCompilerContract();
 bool RunPathTracingConfigContractTests();
-void TestPathTracingSceneGpu(VansGraphics::VansVKDevice& device, bool glass);
+void TestPathTracingSceneGpu(VansGraphics::VansVKDevice& device, bool glass, bool particlesOnly);
 void TestPathTracingProjectGpu(VansGraphics::VansVKDevice&, const char*, const char*, const char*);
 bool TestEditorHierarchyScaleContract();
 bool TestEditorTimelineScaleContract();
@@ -35461,6 +35778,7 @@ bool RunTreeWindGpuContractTests(const std::string& source,const std::string& ar
 bool RunTreeLodGpuContractTests();
 bool RunGrassPoolGpuContractTests();
 bool TestEditorSceneInteractionContract();
+bool TestParticleEditorContract();
 
 bool RunCursorContractTests();
 bool TestGAFDemoHallVehicleContract();
@@ -35741,6 +36059,7 @@ int main(int argc, char** argv)
         catch (const std::exception& error) { std::cerr << "PREFAB_CONTRACT_FAIL " << error.what() << '\n'; return 1; }
     }
     if (argc == 2 && std::string(argv[1]) == "--editor-scene-interaction") return TestEditorSceneInteractionContract() ? 0 : 209;
+    if (argc == 2 && std::string(argv[1]) == "--particle-editor") return TestParticleEditorContract() ? 0 : 209;
     if (argc == 2 && std::string(argv[1]) == "--editor-hierarchy-scale") return TestEditorHierarchyScaleContract() ? 0 : 209;
     if (argc == 2 && std::string(argv[1]) == "--editor-timeline-scale") return TestEditorTimelineScaleContract() ? 0 : 209;
     if (argc == 3 && std::string(argv[1]) == "--editor-browser-scale") return TestEditorBrowserScaleContract(argv[2]) ? 0 : 209;
@@ -35755,6 +36074,7 @@ int main(int argc, char** argv)
         return TestTerrainCdlodSelectionContract() ? 0 : 188;
     if (argc == 2 && std::string(argv[1]) == "--descriptor-layout-sharing")
         return TestDescriptorLayoutSharingContract() ? 0 : 201;
+    if (argc == 2 && std::string(argv[1]) == "--particle-performance") return MeasureParticleCpu() ? 0 : 170;
     if (argc == 2 && std::string(argv[1]) == "--particle-core")
         return TestParticleCoreContract() ? 0 : 170;
 	VANS_INIT_MAIN_THREAD();
@@ -35856,9 +36176,11 @@ int main(int argc, char** argv)
     if (argc == 5 && std::string(argv[1]) == "--path-tracing-project-gpu")
         return TestMeshGeometryGpuContract(true, [&](auto& device) { TestPathTracingProjectGpu(device,argv[2],argv[3],argv[4]); },
             320, VansGraphics::VansPresentationMode::Offscreen) ? 0 : 185;
-    if (argc == 2 && (std::string(argv[1]) == "--path-tracing-gpu" || std::string(argv[1]) == "--path-tracing-glass-gpu"))
+    if (argc == 2 && (std::string(argv[1]) == "--path-tracing-gpu" || std::string(argv[1]) == "--path-tracing-glass-gpu" ||
+        std::string(argv[1]) == "--path-tracing-particles-gpu"))
         return TestMeshGeometryGpuContract(true, [&](auto& device) { TestPathTracingSceneGpu(device,
-            std::string(argv[1]) == "--path-tracing-glass-gpu"); }, 320, VansGraphics::VansPresentationMode::Offscreen) ? 0 : 185;
+            std::string(argv[1]) == "--path-tracing-glass-gpu",std::string(argv[1]) == "--path-tracing-particles-gpu"); },
+            320, VansGraphics::VansPresentationMode::Offscreen) ? 0 : 185;
 	if (argc == 2 && std::string(argv[1]) == "--mesh-geometry-gpu")
 		return TestMeshGeometryGpuContract(false, {}) ? 0 : 185;
 	if (argc == 2 && std::string(argv[1]) == "--mesh-geometry-gpu-device")
@@ -36150,7 +36472,7 @@ int main(int argc, char** argv)
 			TestLocalVolumetricFogRuntimePreviewProjectionContract() &&
 			TestLocalVolumetricFogFieldDependencyContract() ? 0 : 146;
 	if (argc == 2 && std::string(argv[1]) == "--volumetric-particles")
-		return TestVolumetricParticleInjectionContract() ? 0 : 169;
+		return TestVolumetricParticleInjectionContract() && RunSmokeVolumeContracts() ? 0 : 169;
 	if (argc == 2 && std::string(argv[1]) == "--projectile-smoke")
 		return TestProjectileSmokeContract() ? 0 : 170;
 	if (argc == 2 && std::string(argv[1]) == "--transform-graph")
@@ -36275,6 +36597,53 @@ int main(int argc, char** argv)
 		return RunIndependentCharacterMotionContract() ? 0 : 129;
 	if (argc == 2 && std::string(argv[1]) == "--masked-local-delta")
 		return RunMaskedLocalDeltaContract() ? 0 : 129;
+    if ((argc == 2 || argc == 3) && std::string(argv[1]) == "--skin-influences")
+    {
+        using namespace VansGraphics;
+        if (!RunSkinInfluenceContract()) return 129;
+        if (argc == 2) return 0;
+        const std::filesystem::path model(argv[2]);
+        Vans::VansAssetMeta meta;
+        std::string error;
+        if (!Vans::VansAssetMetaStorage::Load(Vans::VansAssetMeta::MetaPathFor(model), meta, error))
+        { std::cerr << error << std::endl; return 129; }
+        Assimp::Importer importer;
+        const auto* source = importer.ReadFile(model.string(), aiProcess_Triangulate | aiProcess_FlipUVs | aiProcess_GenNormals);
+        if (!source) { std::cerr << importer.GetErrorString() << std::endl; return 129; }
+        const auto settings = Vans::ReadSkeletalMeshImportSettings(meta);
+        Skeleton skeleton;
+        VansSkinnedMeshLoader::ExtractSkeleton(source, skeleton, 1.0f, settings);
+        uint32_t count = 0;
+        for (unsigned i = 0; i < source->mNumMeshes; ++i) count += source->mMeshes[i]->mNumVertices;
+        std::vector<VertexBoneData> vertices, decoded;
+        VansSkinnedMeshLoader::ExtractVertexBoneData(source, skeleton, count, vertices, settings);
+        std::vector<VansSkinInfluenceRow> rows;
+        if (!count || skeleton.bones.empty() || !VansSkinInfluenceRow::Pack(vertices, rows) ||
+            !VansSkinInfluenceRow::Unpack(rows, count, decoded)) return 129;
+        unsigned histogram[MAX_BONE_INFLUENCE+1]{};
+        for (size_t v = 0; v < count; ++v)
+        {
+            unsigned width = 0;
+            double total = 0;
+            for (unsigned k = 0; k < MAX_BONE_INFLUENCE; ++k)
+            {
+                const float weight = decoded[v].weights[k];
+                if (weight != vertices[v].weights[k]) return 129;
+                if (!weight) continue;
+                if (decoded[v].boneIDs[k] != vertices[v].boneIDs[k] ||
+                    unsigned(decoded[v].boneIDs[k]) >= skeleton.bones.size()) return 129;
+                ++width;
+                total += weight;
+            }
+            if (std::abs(total - 1.0) > 1e-5) return 129;
+            ++histogram[width];
+        }
+        std::cout << "SKIN_STREAM_PASS bones=" << skeleton.bones.size() << " vertices=" << count
+                  << " extraRows=" << rows.size()-count << " histogram[0..8]=";
+        for (unsigned n : histogram) std::cout << ' ' << n;
+        std::cout << std::endl;
+        return 0;
+    }
 	if (argc == 2 && std::string(argv[1]) == "--pose-history-blend")
 		return RunPoseHistoryBlendContract() ? 0 : 129;
 	if (argc == 2 && std::string(argv[1]) == "--leon-source-graph")
@@ -36528,7 +36897,7 @@ int main(int argc, char** argv)
 		return 145;
     if (!RunJobGroupContractTests())
         return 1;
-    if (!RunAnimationRenderBindingContractTests())
+    if (!RunSkinInfluenceContract() || !RunAnimationRenderBindingContractTests())
         return 1;
     if (!TestAssetPolicies())
         return 2;
@@ -36604,8 +36973,6 @@ int main(int argc, char** argv)
         return 35;
     if (!TestScriptParticleRuntimeEnabledMirrorContract())
         return 36;
-    if (!TestScriptUIRuntimeOpenScreensMirrorContract())
-        return 37;
 	if (!TestUIActionEventContract())
 		return 210;
 	if (!TestLuaUIActionEventContract())

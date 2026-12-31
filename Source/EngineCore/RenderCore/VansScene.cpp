@@ -63,8 +63,6 @@
 #include "VegetationCore/VansVegetationCollection.h"
 #include "Particles/VansParticleRenderSystem.h"
 #include "../ParticleCore/VansParticleManager.h"
-#include "../RuntimeUI/Public/VansUIScreen.h"
-#include "../RuntimeUI/Public/VansUISystem.h"
 #include "../SceneRuntime/VansRuntimeComponentTypes.h"
 #include "../SceneRuntime/VansRuntimeWorld.h"
 #include "../AnimationCore/VansAnimationNode.h"
@@ -139,26 +137,6 @@ namespace
 			}
 		}
 		return nullptr;
-	}
-
-	Vans::VansRuntimeScriptState ToRuntimeScriptState(VansLuaScriptState state)
-	{
-		switch (state)
-		{
-		case VansLuaScriptState::Loading:
-			return Vans::VansRuntimeScriptState::Loading;
-		case VansLuaScriptState::Active:
-			return Vans::VansRuntimeScriptState::Active;
-		case VansLuaScriptState::Disabled:
-			return Vans::VansRuntimeScriptState::Disabled;
-		case VansLuaScriptState::Faulted:
-			return Vans::VansRuntimeScriptState::Faulted;
-		case VansLuaScriptState::Destroyed:
-			return Vans::VansRuntimeScriptState::Destroyed;
-		case VansLuaScriptState::Unloaded:
-		default:
-			return Vans::VansRuntimeScriptState::Unloaded;
-		}
 	}
 
 	void RegisterAssetByName(
@@ -1500,6 +1478,8 @@ void VansGraphics::VansScene::UnloadScene(VansVKDevice* device)
 	// ── 2. 清理脚本对象（组件 Destroy 负责自身生命周期收尾）─────────────────
 	VANS_UNLOAD_STEP(2, "Clear script objects and script modules");
     m_LodSelectionComponents.Clear();
+    m_VolumeComponents.Clear();
+	m_PendingEntityDestructions.clear();
 	m_SceneObjectSlots.clear();
 	for (auto* obj : m_SceneObjects)
 	{
@@ -1796,7 +1776,7 @@ void VansGraphics::VansScene::UnloadScene(VansVKDevice* device)
 			buffer.DestroyVulkanBuffer(nativeDevice);
 	m_RainRuntime.Configure({});
 	m_WindRuntime = Vans::VansWindRuntime{};
-    m_TreeWindRuntime = VansTreeWindRuntime{};
+    m_VegetationWindRuntime = VansVegetationWindRuntime{};
 
 	// ── 18. 暂停视频播放（视频为项目级资源，GPU 纹理保留，切换场景 Play 时复用）────────
     VANS_UNLOAD_STEP(18, "Pause project videos");
@@ -1848,6 +1828,9 @@ void VansGraphics::VansScene::UnloadProjectResources(VansVKDevice* device)
 
 	m_AssetRegistry.ClearProjectMeshAliases();
     RebuildAssetLookup();
+    // SVT locators belong to the project resource batch. Play rebuilds the scene
+    // after loading the batch. The scene and render stream still release their instances.
+    m_VolumeSources.clear();
     m_ProjectMaterialGuids.clear();
     m_ResourcesLoaded = false;
 	m_UsingPackagedProjectAssets = false;
@@ -3556,83 +3539,63 @@ bool VansGraphics::VansScene::ApplyRuntimeComponentEnabled(
             VansParticleControl::EffectiveEnabled, effectiveEnabled ? 1.0f : 0.0f);
 		return true;
 	}
-	case Vans::VansRuntimeComponentType_UI:
-	{
-		auto* storage = m_RuntimeWorld->FindStorage<Vans::VansRuntimeUIComponent>(component.typeId);
-		auto* runtimeComponent = storage ? storage->Get(component) : nullptr;
-		if (!runtimeComponent)
-			return false;
-
-		if (!VansRuntime::VansUISystem::Get().IsInitialized())
-		{
-			if (!effectiveEnabled)
-				runtimeComponent->openScreens.clear();
-			return true;
-		}
-
-		if (effectiveEnabled)
-		{
-			for (const std::string& assetGuid : runtimeComponent->preloadScreenAssetGuids)
-				VansRuntime::VansUISystem::Get().PreloadScreen(assetGuid);
-			runtimeComponent->openScreens.clear();
-			for (const std::string& assetGuid : runtimeComponent->autoOpenScreenAssetGuids)
-			{
-				auto screen = VansRuntime::VansUISystem::Get().LoadScreen(assetGuid);
-				if (screen)
-					runtimeComponent->openScreens.push_back(screen->GetHandleId());
-			}
-		}
-		else
-		{
-			for (std::uint64_t screenId : runtimeComponent->openScreens)
-				VansRuntime::VansUISystem::Get().CloseScreen(screenId);
-			runtimeComponent->openScreens.clear();
-			for (const std::string& assetGuid : runtimeComponent->preloadScreenAssetGuids)
-				VansRuntime::VansUISystem::Get().ReleaseScreen(assetGuid);
-		}
-		return true;
-	}
-	case Vans::VansRuntimeComponentType_Script:
-		return false;
 	default:
 		return false;
 	}
 }
 
-bool VansGraphics::VansScene::CopyRuntimeUIOpenScreens(
-	Vans::VansComponentHandle component,
-	std::vector<std::uint64_t>& outOpenScreens) const
+bool VansGraphics::VansScene::ApplyRuntimeActivity(const Vans::VansRuntimeCommandCommitResult& commit)
 {
-	outOpenScreens.clear();
-	if (!m_RuntimeWorld || component.typeId != Vans::VansRuntimeComponentType_UI)
-		return false;
-	auto* storage = m_RuntimeWorld->FindStorage<Vans::VansRuntimeUIComponent>(component.typeId);
-	const auto* runtimeComponent = storage ? storage->Get(component) : nullptr;
-	if (!runtimeComponent)
-		return false;
-	outOpenScreens = runtimeComponent->openScreens;
-	return true;
-}
-
-bool VansGraphics::VansScene::SyncRuntimeScriptComponentFromFacade(
-	const std::string& componentGuid,
-	const VansLuaScriptComponent& component)
-{
-	if (!m_RuntimeWorld || componentGuid.empty())
-		return false;
-	const Vans::VansComponentHandle runtimeComponentHandle = m_RuntimeWorld->FindComponentByGuid(
-		componentGuid,
-		Vans::VansRuntimeComponentType_Script);
-	auto* storage = m_RuntimeWorld->FindStorage<Vans::VansRuntimeScriptComponent>(
-		Vans::VansRuntimeComponentType_Script);
-	auto* runtimeComponent = storage ? storage->Get(runtimeComponentHandle) : nullptr;
-	if (!runtimeComponent)
-		return false;
-	runtimeComponent->enableRequested = component.m_EnableRequested;
-	runtimeComponent->state = ToRuntimeScriptState(component.m_State);
-	runtimeComponent->isValid = component.m_IsValid;
-	runtimeComponent->hasStarted = component.m_HasStarted;
-	return true;
+	bool success = true;
+	bool scriptsChanged = false;
+	for (const auto handle : commit.enabledChanges)
+	{
+		if (handle.typeId == Vans::VansRuntimeComponentType_Script)
+		{
+			scriptsChanged = true;
+			continue;
+		}
+		const auto* header = m_RuntimeWorld->GetComponentHeader(handle);
+		if (!header) continue;
+		if (handle.typeId == Vans::VansRuntimeComponentType_Vehicle)
+		{
+			success &= ApplyRuntimeComponentEnabled(handle, header->effectiveEnabled);
+			continue;
+		}
+		auto* owner = FindObjectByEntity(header->owner);
+		if (owner && handle.typeId == Vans::VansRuntimeComponentType_Transform)
+		{
+			// 局部体积雾等没有独立组件头，随所属实体的 Transform 一起刷新。
+			const auto* entity = m_RuntimeWorld->Entities().Get(header->owner);
+			if (!entity) continue;
+			owner->m_Active = entity->selfActive;
+			for (auto* facade : owner->GetComponents())
+			{
+				const auto* type = facade ? Vans::VansComponentTypeCatalog::Find(facade->m_ComponentName) : nullptr;
+				if (type && type->runtimeTypeId == Vans::VansInvalidComponentTypeId)
+					facade->ApplyOwnerActive(entity->hierarchyActive);
+			}
+			continue;
+		}
+		auto* component = owner ? owner->FindComponentByGuid(header->stableGuid) : nullptr;
+		// 这些代理的回调还负责移动限制、音频历史或粒子命令，只驱动一次。
+		if (component && (handle.typeId == Vans::VansRuntimeComponentType_CharacterController ||
+			handle.typeId == Vans::VansRuntimeComponentType_Audio || handle.typeId == Vans::VansRuntimeComponentType_Particle))
+		{
+			component->ApplyEnabledState(header->selfEnabled, header->effectiveEnabled);
+			continue;
+		}
+		const bool applied = ApplyRuntimeComponentEnabled(handle, header->effectiveEnabled);
+		if (!component) continue;
+		if (!applied)
+			component->ApplyEnabledState(header->selfEnabled, header->effectiveEnabled);
+		else
+			component->MirrorRuntimeEnabledState(header->selfEnabled, header->effectiveEnabled);
+	}
+	auto* scripts = VansScriptContext::GetInstance();
+	if (scriptsChanged && m_SceneState != VansSceneState::Unloading && scripts && scripts->GetScene() == this)
+		scripts->ApplyScriptActivity(commit.enabledChanges);
+	return success;
 }
 
 bool VansGraphics::VansScene::SyncRuntimeAudioComponentFromFacade(VansScriptAudioComponent& component)
@@ -3749,19 +3712,13 @@ bool VansGraphics::VansScene::SyncRuntimeParticleComponentFromFacade(VansScriptP
 
 bool VansGraphics::VansScene::QueueDestroyEntity(VansScriptObject* obj)
 {
-    if (!obj || obj->m_EntityGuid.empty())
-        return false;
+    if (!obj || !m_RuntimeWorld) return false;
+    const auto handle = m_RuntimeWorld->Entities().FindByGuid(obj->m_EntityGuid);
+    if (FindObjectByEntity(handle) != obj) return false;
 
-    const auto liveIt = std::find(m_SceneObjects.begin(), m_SceneObjects.end(), obj);
-    if (liveIt == m_SceneObjects.end())
-        return false;
-
-    if (std::find(m_PendingEntityDestructionGuids.begin(),
-                  m_PendingEntityDestructionGuids.end(),
-                  obj->m_EntityGuid) == m_PendingEntityDestructionGuids.end())
-    {
-        m_PendingEntityDestructionGuids.push_back(obj->m_EntityGuid);
-    }
+    auto& pending = m_PendingEntityDestructions;
+    if (std::find(pending.begin(), pending.end(), handle) == pending.end())
+        pending.push_back(handle);
     return true;
 }
 
@@ -3773,8 +3730,7 @@ Vans::VansProjectileSceneBackend VansGraphics::VansScene::MakeProjectileSceneBac
 		{ return SpawnPhysicsInstance(request, repository, error); },
 		[this](Vans::VansEntityHandle entity)
 		{
-			const auto* record = m_RuntimeWorld ? m_RuntimeWorld->Entities().Get(entity) : nullptr;
-			return record && QueueDestroyEntity(FindObjectByGuid(record->stableGuid));
+			return QueueDestroyEntity(FindObjectByEntity(entity));
 		},
 		[this](Vans::VansEntityHandle owner, const std::string& object, const std::string& animation,
 			const std::string& socket, std::string& error)
@@ -3895,7 +3851,7 @@ Vans::VansEntityHandle VansGraphics::VansScene::SpawnPhysicsInstance(
 		particleComponent->Control(VansParticleControl::DeferFirstUpdate);
 	}
 	m_RuntimeWorld->Commands().CreateEntity({guid, object->m_ObjectName, {}, true});
-	m_RuntimeWorld->CommitCommands(Vans::VansRuntimeCommandCommitPoint::RuntimeFrame);
+	const auto commit = m_RuntimeWorld->CommitCommands(Vans::VansRuntimeCommandCommitPoint::RuntimeFrame);
 	const auto entity = m_RuntimeWorld->Entities().FindByGuid(guid);
 	m_RuntimeWorld->Commands().AddTransformComponent(entity, Vans::VansAssetGuid::New().ToString(), object->m_TransformID, true);
 	m_RuntimeWorld->Commands().AddRenderComponent(entity, renderComponent->m_ComponentGuid, render.get(), {}, true);
@@ -3909,6 +3865,7 @@ Vans::VansEntityHandle VansGraphics::VansScene::SpawnPhysicsInstance(
 	RegistRenderNode(render.get(), render->GetNodeType());
 	m_PhysicsNodes.push_back(body.release());
 	PublishSceneObject(entity, std::move(object));
+	ApplyRuntimeActivity(commit);
 	VANS_LOG("[Projectile] Spawned entity=" << guid << " source=" << request.source
 		<< " position=" << pose.m_Position.x << "," << pose.m_Position.y << "," << pose.m_Position.z
 		<< " velocity=" << request.velocity.x << "," << request.velocity.y << "," << request.velocity.z
@@ -3920,7 +3877,8 @@ Vans::VansEntityHandle VansGraphics::VansScene::SpawnPhysicsInstance(
 
 void VansGraphics::VansScene::FlushPendingEntityDestructions()
 {
-    if (m_PendingEntityDestructionGuids.empty())
+    auto& pending = m_PendingEntityDestructions;
+    if (pending.empty())
         return;
 
 	// Frame N-1 may still reference render nodes and GPU allocations owned by
@@ -3934,13 +3892,14 @@ void VansGraphics::VansScene::FlushPendingEntityDestructions()
 		return;
 	}
 
-    auto pending = std::move(m_PendingEntityDestructionGuids);
-    m_PendingEntityDestructionGuids.clear();
-    for (const std::string& guid : pending)
-    {
-        if (VansScriptObject* obj = FindObjectByGuid(guid))
-            DestroyEntity(obj);
-    }
+    // 仅消费本轮快照。预检失败保留原请求，销毁回调追加的请求留给下一轮。
+    const auto count = pending.size();
+    std::vector<VansScriptObject*> entities;
+    entities.reserve(count);
+    for (const auto handle : pending)
+        if (auto* obj = FindObjectByEntity(handle)) entities.push_back(obj);
+    if (entities.empty() || DestroyEntities(entities))
+        pending.erase(pending.begin(), pending.begin() + count);
 }
 
 bool VansGraphics::VansScene::DestroyEntity(VansScriptObject* obj)
@@ -3960,7 +3919,7 @@ bool VansGraphics::VansScene::DestroyEntities(const std::vector<VansScriptObject
         if (!entity || entity->m_EntityGuid.empty() || !guids.insert(entity->m_EntityGuid).second)
             return false;
         const auto handle = m_RuntimeWorld->Entities().FindByGuid(entity->m_EntityGuid);
-        if (!handle.IsValid())
+        if (FindObjectByEntity(handle) != entity)
             return false;
         handles.push_back(handle);
     }
@@ -3981,12 +3940,19 @@ bool VansGraphics::VansScene::DestroyEntities(const std::vector<VansScriptObject
         }
     }
 
+    // 整批退役后再恢复被提升为根的子级，跳过同批已销毁的挂载。
+    Vans::VansRuntimeCommandCommitResult changes;
     for (std::size_t i = 0; i < entities.size(); ++i)
-        DestroyEntityAfterGeometryRetired(entities[i], handles[i]);
+    {
+        auto commit = DestroyEntityAfterGeometryRetired(entities[i], handles[i]);
+        changes.enabledChanges.insert(changes.enabledChanges.end(),
+            commit.enabledChanges.begin(), commit.enabledChanges.end());
+    }
+    ApplyRuntimeActivity(changes);
     return true;
 }
 
-void VansGraphics::VansScene::DestroyEntityAfterGeometryRetired(
+Vans::VansRuntimeCommandCommitResult VansGraphics::VansScene::DestroyEntityAfterGeometryRetired(
     VansScriptObject* obj, Vans::VansEntityHandle runtimeEntity)
 {
     const std::string name = obj->m_ObjectName;
@@ -4065,7 +4031,7 @@ void VansGraphics::VansScene::DestroyEntityAfterGeometryRetired(
 	m_RuntimeWorld->Commands().DestroyEntity(
 		runtimeEntity,
 		Vans::VansDestroyChildrenPolicy::ReparentToRoot);
-	m_RuntimeWorld->CommitCommands(Vans::VansRuntimeCommandCommitPoint::RuntimeFrame);
+	auto commit = m_RuntimeWorld->CommitCommands(Vans::VansRuntimeCommandCommitPoint::RuntimeFrame);
 
     // ══════════════════════════════════════════════════════════════════════════════
     //  4. 持物理锁：清理 Ragdoll / Vehicle / CCT / Cloth / Physics
@@ -4236,6 +4202,7 @@ void VansGraphics::VansScene::DestroyEntityAfterGeometryRetired(
 
     VANS_LOG("[Scene] DestroyEntity: '" << name
         << "' active=" << m_TransformSlotAllocator.GetActiveCount());
+    return commit;
 }
 
 bool VansGraphics::VansScene::BeginPostProcessOverride(const std::string& owner,

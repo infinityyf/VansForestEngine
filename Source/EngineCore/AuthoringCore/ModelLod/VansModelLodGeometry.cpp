@@ -72,7 +72,9 @@ bool ReadSkinnedGeometry(const std::filesystem::path& path, float scale, int sec
                 const auto weight=weights[v].weights[j];
                 influences[j]={weight>0.f?weights[v].boneIDs[j]:0,weight};
             }
-            std::sort(influences.begin(),influences.end());
+            std::sort(influences.begin(),influences.end(),[](const auto& a,const auto& b) {
+                return (a.second>0)!=(b.second>0) ? a.second>0 : a<b;
+            });
             for (size_t j=0;j<influences.size();++j)
             {
                 vertex.skin.boneIDs[j]=influences[j].first;

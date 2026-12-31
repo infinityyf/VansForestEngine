@@ -8,6 +8,7 @@
 #include <mutex>
 #include "../ParticleCore/VansParticleManager.h"
 #include "Particles/VansParticleRenderSystem.h"
+#include "VolumeCore/VansVolumeFrame.h"
 
 #include "VansRenderNode.h"
 #include "VulkanCore/VansPipeline.h"
@@ -124,7 +125,6 @@ namespace VansGraphics { class VansVKCommandBuffer; class VansPipelineBuild; }
 
 class VansScriptObject;
 class VansScriptVehicleComponent;
-class VansLuaScriptComponent;
 class VansScriptAudioComponent;
 class VansScriptVideoComponent;
 class VansScriptParticleComponent;
@@ -536,6 +536,7 @@ namespace VansGraphics
 		std::vector<VansRenderNode*> m_PostProcessRenderNodes;
 		std::vector<VansRenderNode*> m_DecalRenderNodes;
         VansParticleRenderSystem m_ParticleRenderSystem;
+        std::weak_ptr<const struct VansParticleScenePreview> m_ParticlePreview;
         std::unordered_map<const VansParticleAsset*,std::weak_ptr<const VansParticleRenderAsset>> m_ParticleRenderAssets;
         struct ParticleSourceBinding
         {
@@ -745,7 +746,7 @@ namespace VansGraphics
 		std::uint64_t m_EnvironmentSettingsGeneration = 0;
 		Vans::VansRainRuntime m_RainRuntime;
 		Vans::VansWindRuntime m_WindRuntime;
-        VansTreeWindRuntime m_TreeWindRuntime;
+        VansVegetationWindRuntime m_VegetationWindRuntime;
 		VansVKBuffer m_DummyBoneIDBuffer;
 		VansVKBuffer m_DummyBoneBuffer;
 		VansVKBuffer m_DummyWeightBuffer;
@@ -797,8 +798,10 @@ namespace VansGraphics
 		std::uint64_t m_SceneObjectCollectionGeneration = 0;
         std::uint64_t m_SceneComponentMembershipRevision=0;
         VansScriptComponentView<VansScriptLodGroupComponent> m_LodSelectionComponents;
+        VansScriptComponentView<VansScriptSparseVolumeComponent> m_VolumeComponents;
+        std::unordered_map<std::string,std::shared_ptr<const Vans::VansContentLocator>> m_VolumeSources;
 
-		std::vector<std::string> m_PendingEntityDestructionGuids;
+		std::vector<Vans::VansEntityHandle> m_PendingEntityDestructions;
 		VansParticleManager m_ParticleManager;
 		std::unique_ptr<Vans::VansRuntimeWorld> m_RuntimeWorld;
 		std::unique_ptr<Vans::VansPcgPhysicsInstances> m_PcgPhysicsInstances;
@@ -818,6 +821,7 @@ namespace VansGraphics
 		friend class VansSceneAssembly;
 		friend class VansProjectRenderPassRuntime;
         friend class VansSceneRenderResourceProjector;
+        friend class VansSceneResourceBatchExecutor;
         friend class VansSceneRenderNodeBuilder;
 
 
@@ -895,6 +899,8 @@ namespace VansGraphics
 		{
 			return m_SceneObjectCollectionGeneration;
 		}
+        void AttachParticlePreview(const std::shared_ptr<const VansParticleScenePreview>& preview)
+        { m_ParticlePreview = preview; }
         VansSceneParticleDiagnostics CaptureParticleDiagnostics(bool includePoints = false) const;
         VansParticleDebugSnapshot CaptureParticleDebugSnapshot() const { return m_ParticleManager.CaptureDebugSnapshot(); }
 		VansParticleManager& GetParticleManager() { return m_ParticleManager; }
@@ -918,12 +924,7 @@ namespace VansGraphics
 		bool ApplyRuntimeComponentEnabled(
 			Vans::VansComponentHandle component,
 			bool effectiveEnabled);
-		bool CopyRuntimeUIOpenScreens(
-			Vans::VansComponentHandle component,
-			std::vector<std::uint64_t>& outOpenScreens) const;
-		bool SyncRuntimeScriptComponentFromFacade(
-			const std::string& componentGuid,
-			const VansLuaScriptComponent& component);
+		bool ApplyRuntimeActivity(const Vans::VansRuntimeCommandCommitResult& commit);
 		bool SyncRuntimeAudioComponentFromFacade(VansScriptAudioComponent& component);
 		bool SwitchRuntimeVideoSource(const std::string& componentGuid,
 			const std::string& oldAssetGuid, const std::string& newAssetGuid);
@@ -1351,7 +1352,7 @@ namespace VansGraphics
 
 
 	private:
-		void DestroyEntityAfterGeometryRetired(VansScriptObject* obj, Vans::VansEntityHandle runtimeEntity);
+		Vans::VansRuntimeCommandCommitResult DestroyEntityAfterGeometryRetired(VansScriptObject* obj, Vans::VansEntityHandle runtimeEntity);
 		TransformSlotAllocator m_TransformSlotAllocator;
 
 	public:

@@ -222,6 +222,7 @@ const char* ToString(EditorAPI::AssetType assetType)
     case EditorAPI::AssetType::Shader: return "Shader";
     case EditorAPI::AssetType::Audio: return "Audio";
     case EditorAPI::AssetType::Video: return "Video";
+    case EditorAPI::AssetType::SparseVolume: return "SparseVolume";
     case EditorAPI::AssetType::Scene: return "Scene";
     case EditorAPI::AssetType::Particle: return "Particle";
     case EditorAPI::AssetType::NavigationMesh: return "NavigationMesh";
@@ -278,6 +279,7 @@ EditorAPI::AssetType EditorAssetTypeFromString(const std::string& value)
     if (type == "shader") return EditorAPI::AssetType::Shader;
     if (type == "audio") return EditorAPI::AssetType::Audio;
     if (type == "video") return EditorAPI::AssetType::Video;
+    if (type == "sparsevolume") return EditorAPI::AssetType::SparseVolume;
     if (type == "scene") return EditorAPI::AssetType::Scene;
     if (type == "particle") return EditorAPI::AssetType::Particle;
     if (type == "navigationmesh") return EditorAPI::AssetType::NavigationMesh;

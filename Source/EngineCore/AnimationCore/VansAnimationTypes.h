@@ -23,7 +23,7 @@ namespace VansGraphics
 	// Keep this in sync with the GPU bone-matrix storage capacity; the shaders
 	// use a runtime-sized SSBO, so raising the CPU-side allocation is sufficient.
 	constexpr uint32_t MAX_BONES          = 256;
-	constexpr uint32_t MAX_BONE_INFLUENCE = 4;
+	constexpr uint32_t MAX_BONE_INFLUENCE = 8;
 	constexpr uint32_t VCLIP_VERSION      = 1;
 	constexpr char     VCLIP_MAGIC[]      = "VCLIP";
 
@@ -425,30 +425,35 @@ namespace VansGraphics
 		glm::mat4 boneMatrices[MAX_BONES];
 	};
 
-	// Vertex Bone Data (per-vertex, 4 influences max)
+	// Vertex Bone Data (per-vertex, 8 influences max)
 	// Full struct used during import/extraction on CPU side.
 
 	struct VertexBoneData
 	{
-		int   boneIDs[MAX_BONE_INFLUENCE]  = { -1, -1, -1, -1 };
-		float weights[MAX_BONE_INFLUENCE]  = { 0.0f, 0.0f, 0.0f, 0.0f };
+		int   boneIDs[MAX_BONE_INFLUENCE]  = { -1, -1, -1, -1, -1, -1, -1, -1 };
+		float weights[MAX_BONE_INFLUENCE]  = {};
 
 		void AddBoneInfluence(int boneID, float weight);
 		void Normalize();
 	};
 
-	// GPU-side split structs (separate SSBO per submesh, no offset needed)
-	// Binding 0: Per-vertex bone IDs
-	struct VertexBoneID
-	{
-		int boneIDs[MAX_BONE_INFLUENCE] = { -1, -1, -1, -1 };
-	};
+	// 每顶点一行，只有额外权重非零时才在尾部追加一行。首 ID 低 8 位是骨号，
+	// 高 24 位是到附加行的相对距离。两组权重均为 float32，不按组归一化。
+	struct VertexBoneID { int boneIDs[4] = {}; };
+	struct VertexBoneWeight { float weights[4] = {}; };
 
-	// Binding 2: Per-vertex bone weights
-	struct VertexBoneWeight
+	struct VansSkinInfluenceRow
 	{
-		float weights[MAX_BONE_INFLUENCE] = { 0.0f, 0.0f, 0.0f, 0.0f };
+		VertexBoneID ids;
+		VertexBoneWeight values;
+
+		uint32_t ExtraOffset() const { return uint32_t(ids.boneIDs[0]) >> 8; }
+		VertexBoneData Expand(const VansSkinInfluenceRow* extra) const;
+		static bool Pack(const std::vector<VertexBoneData>& vertices, std::vector<VansSkinInfluenceRow>& rows);
+		static bool Unpack(const std::vector<VansSkinInfluenceRow>& rows, size_t count,
+			std::vector<VertexBoneData>& vertices);
 	};
+	static_assert(MAX_BONES <= 256 && MAX_BONE_INFLUENCE == 8 && sizeof(VansSkinInfluenceRow) == 32);
 
 	// Import Result (returned by VansSkinnedMeshLoader)
 

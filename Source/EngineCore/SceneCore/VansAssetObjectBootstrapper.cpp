@@ -341,7 +341,7 @@ namespace
         else if constexpr (std::is_same_v<Asset,VansRenderPassAsset>)
             dependencies = CollectRenderPassAssetDependencies(*object);
         else if constexpr (std::is_same_v<Asset,VansGraphics::VansParticleAsset>)
-            dependencies = object->TextureDependencies();
+            dependencies = object->Dependencies();
         else if constexpr (std::is_same_v<Asset,VansGraphics::VansAnimationRigAsset>)
             dependencies = AnimationRigDependencies(*object, record.guid);
         else if constexpr (std::is_same_v<Asset,VansGraphics::AnimatorAssetData>)
@@ -612,7 +612,7 @@ bool VansAssetObjectBootstrapper::PublishSerialized(
 		auto asset = std::make_shared<VansGraphics::VansParticleAsset>();
         if (!VansGraphics::VansParticleAssetJsonCodec::Decode(
             sourceRoot, record.sourcePath, *asset, error)) return false;
-        dependencies = asset->TextureDependencies();
+        dependencies = asset->Dependencies();
         return PublishDecoded(record,contentHash,std::move(asset),std::move(dependencies),repository,error);
 	}
 	if (IsUIJsonAsset(record.type))

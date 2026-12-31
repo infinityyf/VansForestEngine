@@ -51,6 +51,7 @@ public:
 	VansResolvedAsset Resolve(const std::string& assetGuid, VansAssetType expectedType) const;
 	// 仅定位索引发布的 cooked 纹理。此入口不访问作者文件，也不打开产物。
 	std::optional<VansLocatedCookedTexture> LocateCookedTexture(const std::string& assetGuid) const;
+	std::optional<VansContentLocator> LocateSparseVolume(const std::string& assetGuid) const;
 
 private:
 	const VansAssetRecord* FindIndexedAsset(const std::string& assetGuid, VansAssetType expectedType,

@@ -144,18 +144,25 @@ bool VansScene::ConfigureHairPhysics(const std::string& entityGuid,
                 const auto d = surface.positions[v] - config.guides[g].points.front();
                 if (glm::dot(d,d) < distance) { distance = glm::dot(d,d); nearest = v; }
             }
-            VertexBoneID id; VertexBoneWeight weight;
-            std::memcpy(&id, static_cast<const char*>(ids.GetMappedPtr()) + nearest * sizeof(id), sizeof(id));
-            std::memcpy(&weight, static_cast<const char*>(weights.GetMappedPtr()) + nearest * sizeof(weight), sizeof(weight));
+            const auto readSkinRow = [&](std::size_t index) {
+                VansSkinInfluenceRow row;
+                std::memcpy(&row.ids, static_cast<const char*>(ids.GetMappedPtr()) + index * sizeof(row.ids), sizeof(row.ids));
+                std::memcpy(&row.values, static_cast<const char*>(weights.GetMappedPtr()) + index * sizeof(row.values), sizeof(row.values));
+                return row;
+            };
+            const auto primary = readSkinRow(nearest);
+            const auto tail = nearest + primary.ExtraOffset();
+            if (tail >= ids.GetBufferSize()/sizeof(VertexBoneID) || tail >= weights.GetBufferSize()/sizeof(VertexBoneWeight))
+            { error = "Hair root skin extension is out of bounds"; return false; }
+            const auto extra = primary.ExtraOffset() ? readSkinRow(tail) : VansSkinInfluenceRow{};
+            const auto& vertex = runtime->rootSkin[g] = primary.Expand(&extra);
             float weightSum = 0;
-            for (std::size_t i = 0; i < 4; ++i)
+            for (std::size_t i = 0; i < MAX_BONE_INFLUENCE; ++i)
             {
-                if (!std::isfinite(weight.weights[i]) || weight.weights[i] < 0 ||
-                    (weight.weights[i] > 0 && (id.boneIDs[i] < 0 || id.boneIDs[i] >= static_cast<int>(MAX_BONES))))
+                if (!std::isfinite(vertex.weights[i]) || vertex.weights[i] < 0 ||
+                    (vertex.weights[i] > 0 && uint32_t(vertex.boneIDs[i]) >= MAX_BONES))
                 { error = "Hair root has an invalid source skin influence"; return false; }
-                runtime->rootSkin[g].boneIDs[i] = id.boneIDs[i];
-                runtime->rootSkin[g].weights[i] = weight.weights[i];
-                weightSum += weight.weights[i];
+                weightSum += vertex.weights[i];
             }
             if (std::abs(weightSum - 1.0f) > 0.001f)
             { error = "Hair root source skin weights must sum to one"; return false; }
@@ -275,7 +282,7 @@ void VansScene::UpdateHairPhysics(float gameplayDelta, float previewDelta, const
             {
                 skin = glm::mat4(0);
                 const auto& matrices = r.sourceDeformation.poseSource->GetBoneSSBO();
-                for (int i = 0; i < 4; ++i)
+                for (uint32_t i = 0; i < MAX_BONE_INFLUENCE; ++i)
                 {
                     const int bone = r.rootSkin[g].boneIDs[i];
                     if (bone >= 0 && bone < static_cast<int>(MAX_BONES)) skin += matrices.boneMatrices[bone] * r.rootSkin[g].weights[i];

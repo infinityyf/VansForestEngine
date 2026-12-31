@@ -110,7 +110,6 @@ void VansVegetationSystem::Init(VkDevice device, std::vector<GrassInstance> gras
 		CreateBoneBuffer(device);
 		CreateBoneMatrixBuffer(device);
 		CreateGrassWorkBuffers(device);
-		CreateLodFactorsBuffer(device);
 		CreateScatterOffsetUBO(device);
         m_GrassLodCount=1;
         for(const auto& part:m_RenderConfigs)m_GrassLodCount=std::max(m_GrassLodCount,part.lod+1);
@@ -397,7 +396,6 @@ VansVegetationSystem::GrassPageUploads VansVegetationSystem::PrepareGrassPageUpd
 		std::memcpy(bytes.data() + base + layout.boneOffset, bones.data(), bones.size() * sizeof(GrassBone));
 		const std::vector<glm::mat4> matrices(page.instances.size() * m_BoneCountPerInstance * 2u, glm::mat4(1));
 		std::memcpy(bytes.data() + base + layout.matrixOffset, matrices.data(), matrices.size() * sizeof(glm::mat4));
-		// LOD starts at zero; cull/sim establish the new page's first frame value.
 		for (auto region : layout.regions)
 		{
 			region.sourceOffset += base;
@@ -442,11 +440,11 @@ void VansVegetationSystem::RecordGrassStateTransfer(VansVKCommandBuffer& command
 			{
 				const auto buffer = region.buffer;
 				const auto& from = buffer == GrassStateBuffer::Bones ? source.m_BoneBuffer :
-					buffer == GrassStateBuffer::Matrices ? source.m_BoneMatrixBuffer : source.m_LodFactorsBuffer;
+					source.m_BoneMatrixBuffer;
 				const auto& to = buffer == GrassStateBuffer::Bones ? m_BoneBuffer :
-					buffer == GrassStateBuffer::Matrices ? m_BoneMatrixBuffer : m_LodFactorsBuffer;
+					m_BoneMatrixBuffer;
 				const VkDeviceSize stride = buffer == GrassStateBuffer::Bones ? sizeof(GrassBone) :
-					buffer == GrassStateBuffer::Matrices ? sizeof(glm::mat4) : sizeof(float);
+					sizeof(glm::mat4);
 				command.CopyBuffer(from.GetNativeBuffer(), to.GetNativeBuffer(), region.sourceElement * stride,
 					region.destinationElement * stride, region.elementCount * stride);
 			}
@@ -466,7 +464,7 @@ void VansVegetationSystem::RecordGrassStateTransfer(VansVKCommandBuffer& command
 		{
 			const auto& destination = region.buffer == GrassStateBuffer::Instances ? m_InstanceBuffer :
 				region.buffer == GrassStateBuffer::Bones ? m_BoneBuffer :
-				region.buffer == GrassStateBuffer::Matrices ? m_BoneMatrixBuffer : m_LodFactorsBuffer;
+				m_BoneMatrixBuffer;
 			command.CopyBuffer(upload->staging.GetNativeBuffer(), destination.GetNativeBuffer(),
 				region.sourceOffset, region.destinationOffset, region.byteCount);
 		}
@@ -506,18 +504,6 @@ void VansVegetationSystem::ResolveGrassStateTransfer(bool submitted)
 			if (submitted && upload->recorded) upload->accepted = true;
 			else if (!submitted) upload->recorded = false;
 		}
-}
-
-// ============================================================================
-// CreateLodFactorsBuffer  - one float per instance, written by bone sim
-// ============================================================================
-void VansVegetationSystem::CreateLodFactorsBuffer(VkDevice device)
-{
-	VkDeviceSize bufferSize = sizeof(float) * std::max(m_InstanceCount, 1u);
-	if (!m_LodFactorsBuffer.CreatVulkanBuffer(device, bufferSize, VK_FORMAT_R32_SFLOAT,
-		VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-		VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT))
-		throw std::runtime_error("Grass LOD allocation failed.");
 }
 
 // ============================================================================
@@ -690,18 +676,7 @@ void VansVegetationSystem::WriteBoneSimDescriptors()
 			VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
 			{{ m_BoneMatrixBuffer.GetNativeBuffer(), 0, m_BoneMatrixBuffer.GetBufferSize() }});
 
-		// Terrain heightmap (binding 3)  - always write a valid descriptor
-
-
-		// LOD factors buffer (binding 4)
-		descMgr->WriteBufferDescriptor(set, VEG_SIM_BINDING_LOD_FACTORS, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-			{{ m_LodFactorsBuffer.GetNativeBuffer(), 0, m_LodFactorsBuffer.GetBufferSize() }});
-
-		// P6a: Scatter offset UBO (binding 5)  -  - subBladeCount 个共享散布偏 -
-		descMgr->WriteBufferDescriptor(set, VEG_SIM_BINDING_SCATTER_OFFSETS, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
-			{{ m_ScatterOffsetUBO.GetNativeBuffer(), 0, m_ScatterOffsetUBO.GetBufferSize() }});
-
-		// Binding 6：读取本帧 cull 输出的可见性标记，用于跳过不可见草实例的模拟。
+		// 读取本帧 cull 输出的可见性标记，用于跳过不可见草实例的模拟。
 		descMgr->WriteBufferDescriptor(set, VEG_SIM_BINDING_VISIBILITY_FLAGS, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
 			{{ m_VisibilityBuffer.GetNativeBuffer(), 0, m_VisibilityBuffer.GetBufferSize() }});
 		descMgr->WriteBufferDescriptor(set, VEG_SIM_BINDING_WORKGROUPS, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
@@ -792,16 +767,9 @@ void VansVegetationSystem::WriteDrawDescriptors(GrassRenderConfigGPU& cfg)
 	descMgr->WriteBufferDescriptor(set, VEG_DRAW_BINDING_SCATTER_OFFSETS, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER,
 		{{ m_ScatterOffsetUBO.GetNativeBuffer(), 0, m_ScatterOffsetUBO.GetBufferSize() }});
 
-	// Binding 4: LOD factors
-	descMgr->WriteBufferDescriptor(set, VEG_DRAW_BINDING_LOD_FACTORS, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
-		{{ m_LodFactorsBuffer.GetNativeBuffer(), 0, m_LodFactorsBuffer.GetBufferSize() }});
-
-	// Binding 5: Instance data (positions, rotations, etc.)
+	// Binding 4: Instance data (positions, rotations, etc.)
 	descMgr->WriteBufferDescriptor(set, VEG_DRAW_BINDING_INSTANCE_DATA, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER,
 		{{ m_InstanceBuffer.GetNativeBuffer(), 0, m_InstanceBuffer.GetBufferSize() }});
-
-	// Binding 6: P6a  - Terrain heightmap for VS sub-blade Y sampling
-
 
 	descMgr->CommitDescriptorUpdates();
 }
@@ -1048,7 +1016,7 @@ void VansVegetationSystem::CopyTreeCullCounts(VansVKCommandBuffer& computeCmd, u
 // ============================================================================
 // Update  - dispatches bone sim compute pass (skinning now in vertex shader)
 // ============================================================================
-void VansVegetationSystem::UpdateGrassSimulation(VansVKCommandBuffer& computeCmd, float deltaTime, float time, const Vans::VansWindSample& wind,
+void VansVegetationSystem::UpdateGrassSimulation(VansVKCommandBuffer& computeCmd, float deltaTime,
                                  bool useCullVisibilityMask,
                                  bool sameQueueGraphicsConsumer, uint32_t frameSlot)
 {
@@ -1063,16 +1031,14 @@ void VansVegetationSystem::UpdateGrassSimulation(VansVKCommandBuffer& computeCmd
 	// ── Pass 1: Bone Simulation ─────────────────────────────────────
 	GrassSimPushConstants simPC = {};
 	simPC.deltaTime     = deltaTime;
-	simPC.time          = time;
-    simPC.windSpeedMetersPerSecond = wind.speedMetersPerSecond;
-    simPC.windDirX = wind.direction[0];
-    simPC.windDirZ = wind.direction[2];
+	simPC.velocityX = m_WindCurrent.meanVelocity.x;
+	simPC.velocityZ = m_WindCurrent.meanVelocity.y;
+	simPC.gust = m_WindCurrent.gust;
 	simPC.stiffness     = m_SimStiffness;
 	simPC.damping       = m_SimDamping;
 	simPC.softness      = m_SimSoftness;
 	simPC.lodFullDist        = m_SimLodFullDist;
 	simPC.lodFadeDist        = m_SimLodFadeDist;
-	simPC.subBladeCount      = static_cast<int>(m_SubBladeCount);
 	simPC.grassHeight        = m_BladeHeight;
 	simPC.cullVisibilityEnabled = useCullVisibilityMask ? 1u : 0u;
 	simPC.boneCount          = m_BoneCountPerInstance;
@@ -1190,6 +1156,8 @@ void VansVegetationSystem::DrawGrassPass(VansVKCommandBuffer& graphicsCmd, Globa
 			pc.normalStrength = grassMat ? grassMat->m_GrassParams.normalStrength : 1.0f;
 			pc.transmissionStrength = grassMat ? grassMat->m_GrassParams.transmissionStrength : 0.5f;
             pc.indirectDiffuseStrength = grassMat ? grassMat->m_GrassParams.indirectDiffuseStrength : 1.0f;
+            pc.rootAoStrength = grassMat && cfg.hasHeightRange ? grassMat->m_GrassParams.rootAoStrength : 0.0f;
+            pc.rootAoFalloff = grassMat ? grassMat->m_GrassParams.rootAoFalloff : 1.0f;
 			pc.instanceCount = m_InstanceCount;
             pc.visibleOffset=cfg.lod*m_InstanceCount;
 			graphicsCmd.UpdatePushConstants(*shader.GetGraphicsPipeline(),
@@ -1286,9 +1254,7 @@ void VansVegetationSystem::DrawTrees(VansVKCommandBuffer& graphicsCmd,
         pc.windBoneCount=cfg.visibilityGroupIndex==0?m_TreeWindBoneCount:0u;
         pc.windFullDistance=m_TreeLodSettings->midDistance*(1.f-m_TreeLodSettings->hysteresis);
         pc.windExitDistance=m_TreeLodSettings->midDistance*(1.f+m_TreeLodSettings->hysteresis);
-        pc.windPhase=m_TreeWindCurrent.phase;pc.previousWindPhase=m_TreeWindPrevious.phase;
-        pc.windDirectionSpeed=m_TreeWindCurrent.directionSpeed;
-        pc.previousWindDirectionSpeed=m_TreeWindPrevious.directionSpeed;
+        pc.windPhase=m_WindCurrent.phase;pc.previousWindPhase=m_PreviousWindPhase;
         pc.billboardAnchorRadius=cfg.billboardAnchorRadius;pc.billboardLayout=cfg.billboardLayout;
 		graphicsCmd.UpdatePushConstants(*shader->GetGraphicsPipeline(),
 			VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT,
@@ -1330,10 +1296,7 @@ void VansVegetationSystem::DrawTreeCascadeShadow(VansVKCommandBuffer& graphicsCm
     pc.alphaFootprintScale = alphaFootprintScale;
     pc.windFullDistance = m_TreeLodSettings->midDistance * (1.f - m_TreeLodSettings->hysteresis);
     pc.windExitDistance = m_TreeLodSettings->midDistance * (1.f + m_TreeLodSettings->hysteresis);
-    pc.windPhase = m_TreeWindCurrent.phase;
-    pc.previousWindPhase = m_TreeWindPrevious.phase;
-    pc.windDirectionSpeed = m_TreeWindCurrent.directionSpeed;
-    pc.previousWindDirectionSpeed = m_TreeWindPrevious.directionSpeed;
+    pc.windPhase = m_WindCurrent.phase;
 	for (auto& cfg : m_TreeDrawConfigsGPU)
 	{
 		if(cfg.purpose==TreeDrawPurpose::MainOnly)continue;
@@ -1449,7 +1412,6 @@ void VansVegetationSystem::Cleanup(VkDevice device)
 		delete m_TemplateMesh;
 		m_TemplateMesh = nullptr;
 	}
-	m_LodFactorsBuffer.DestroyVulkanBuffer(device);
 	m_VisibleIndexBuffer.DestroyVulkanBuffer(device);
 	for (auto& buffer : m_GrassWorkBuffers) buffer.DestroyVulkanBuffer(device);
 	m_GrassWorkgroupCounts.fill(0);
@@ -1667,6 +1629,7 @@ void VansVegetationSystem::GenerateBoneWeights(GrassRenderConfigGPU& cfg, VansMe
         yMin=std::min(yMin,y);yMax=std::max(yMax,y);
     }
 	float yRange = (yMax - yMin);
+    cfg.hasHeightRange = yRange >= 1e-6f && m_BoneCountPerInstance > 1;
 	if (yRange < 1e-6f) yRange = 1.0f;
 
 	uint32_t segments = m_BoneCountPerInstance - 1;

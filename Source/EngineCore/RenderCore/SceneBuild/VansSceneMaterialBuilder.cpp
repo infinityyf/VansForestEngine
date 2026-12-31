@@ -1210,6 +1210,10 @@ bool VansSceneMaterialBuilder::PopulateMaterial(
             ReadMaterialFloatField(sceneMaterial, "transmissionStrength", grass->m_GrassParams.transmissionStrength), 0.0f, 1.0f);
         grass->m_GrassParams.indirectDiffuseStrength = std::clamp(
             ReadMaterialFloatField(sceneMaterial, "indirectDiffuseStrength", grass->m_GrassParams.indirectDiffuseStrength), 0.0f, 2.0f);
+        grass->m_GrassParams.rootAoStrength = std::clamp(
+            ReadMaterialFloatField(sceneMaterial, "rootAoStrength", 0.0f), 0.0f, 1.0f);
+        grass->m_GrassParams.rootAoFalloff = std::clamp(
+            ReadMaterialFloatField(sceneMaterial, "rootAoFalloff", 1.0f), 0.1f, 8.0f);
         break;
     }
     case VansMaterialType::VAN_EMISSIVE:

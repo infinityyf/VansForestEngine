@@ -371,7 +371,7 @@ void VansVKHair::RecordFullscreen(const VansHairRenderFrame& frame, VansGraphics
     frame.command.Draw(3, 1, 0, 0);
 }
 
-void VansVKHair::RecordComposite(const VansHairRenderFrame& frame, bool overflowOnly)
+void VansVKHair::RecordComposite(const VansHairRenderFrame& frame)
 {
     if (!m_CompositeShader || m_CompositeSets.empty())
         return;
@@ -384,8 +384,6 @@ void VansVKHair::RecordComposite(const VansHairRenderFrame& frame, bool overflow
     frame.command.BindDescriptorSets(VK_PIPELINE_BIND_POINT_GRAPHICS, shader, 0,
         {frame.scene.GetGlobalDescriptorSet(), m_CompositeSets[frame.slot]}, {});
     frame.command.BindGraphicsPipeline(*pipeline);
-    const std::uint32_t mode = overflowOnly;
-    frame.command.UpdatePushConstants(*pipeline, VK_SHADER_STAGE_VERTEX_BIT | VK_SHADER_STAGE_FRAGMENT_BIT, 0, sizeof(mode), &mode);
     frame.command.Draw(3, 1, 0, 0);
 }
 

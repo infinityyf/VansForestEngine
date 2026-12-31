@@ -66,7 +66,8 @@ enum class VansAssetType
 	PcgSpline,
 	DamageProfile,
         Prefab,
-        RenderPass
+        RenderPass,
+        SparseVolume
 };
 
 struct VansAssetTypeDescriptor

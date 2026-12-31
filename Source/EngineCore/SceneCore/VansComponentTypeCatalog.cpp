@@ -276,6 +276,20 @@ Value DefaultLocalVolumetricFog()
 		VansSceneLocalVolumetricFogComponentConfig{});
 }
 
+Value DefaultSparseVolume()
+{
+	return Value::Object({
+		{ "source", GuidReference() }, { "nearMedia", Value::Bool(false) },
+		{ "playing", Value::Bool(true) }, { "loop", Value::Bool(true) },
+		{ "timeSeconds", Value::Float(0) }, { "playbackRate", Value::Float(1) },
+		{ "firstFrame", Value::Int(0) }, { "lastFrame", Value::Int(-1) },
+		{ "extinctionPerMeter", Value::Float(3) }, { "albedo", Vec3(.83,.85,.87) },
+		{ "anisotropy", Value::Float(.15) }, { "emission", Vec3(0,0,0) },
+		{ "emissionPower", Value::Float(1) }, { "castSmokeShadow", Value::Bool(true) },
+		{ "stepVoxels", Value::Float(.8) }
+	});
+}
+
 Value DefaultVideo()
 {
 	return Value::Object({ { "source", GuidReference() } });
@@ -372,11 +386,11 @@ Value DefaultScript()
 }
 }
 
-const std::array<VansComponentTypeDescriptor, 34>& VansComponentTypeCatalog::All()
+const VansComponentTypeCatalog::Registry& VansComponentTypeCatalog::All()
 {
-	static const std::array<VansComponentTypeDescriptor, 34> descriptors = []
+	static const Registry descriptors = []
 	{
-		std::array<VansComponentTypeDescriptor, 34> result{{
+		Registry result{{
 		{ "Transform", "transform", VansRuntimeComponentType_Transform,
             VansComponentTypeTrait::None, true, false, true },
 		{ "ModelRenderer", "render", VansRuntimeComponentType_Render,
@@ -407,6 +421,8 @@ const std::array<VansComponentTypeDescriptor, 34>& VansComponentTypeCatalog::All
 			VansComponentTypeTrait::None, true, true, false, &DefaultAudioVolume },
 		{ "LocalVolumetricFog", "localvolumetricfog", VansInvalidComponentTypeId,
 			VansComponentTypeTrait::None, true, true, false, &DefaultLocalVolumetricFog },
+		{ "SparseVolume", "sparse_volume", VansInvalidComponentTypeId,
+			VansComponentTypeTrait::None, true, true, false, &DefaultSparseVolume },
         {"PostProcessVolume","post_process_volume",VansRuntimeComponentType_PostProcessVolume,
             VansComponentTypeTrait::None,true,true,true,&VansDefaultPostProcessVolumeData},
 		{ "Video", "video", VansRuntimeComponentType_Video,
@@ -485,6 +501,8 @@ const std::array<VansComponentTypeDescriptor, 34>& VansComponentTypeCatalog::All
 			{ "data", "presetasset", "AudioReverbPreset", Storage::GuidObject } });
 		setAssetRules("Video", {
 			{ "data", "source", "Video", Storage::GuidObject } });
+		setAssetRules("SparseVolume", {
+			{ "data", "source", "SparseVolume", Storage::GuidObject } });
 		setAssetRules("Timeline", {
 			{ "data", "timeline", "Timeline", Storage::GuidObject } });
 		setAssetRules("UIController", {

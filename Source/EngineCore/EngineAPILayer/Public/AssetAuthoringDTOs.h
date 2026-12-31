@@ -36,7 +36,8 @@ namespace Vans::EditorAPI
 		AudioBusSnapshot,
 		AudioDuckingRules,
 		ClothMaterial,
-		GAFEditorLayout
+		GAFEditorLayout,
+		Particle
 	};
 
 	struct ProjectAssetCreateRequest

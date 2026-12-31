@@ -7,6 +7,7 @@ bool RunWeaponRayAlignmentContract();
 bool RunRetargetControllerRoutingContract();
 bool RunIndependentCharacterMotionContract();
 bool RunMaskedLocalDeltaContract();
+bool RunSkinInfluenceContract();
 bool RunPoseHistoryBlendContract();
 bool RunLeonSourceGraphComparison();
 bool RunLeonUEPoseComparison();

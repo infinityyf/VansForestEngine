@@ -19,6 +19,7 @@
 #include <glm/gtc/color_space.hpp>
 #include <nlohmann/json.hpp>
 #include <algorithm>
+#include <chrono>
 #include <cmath>
 #include <iomanip>
 #include <limits>
@@ -175,8 +176,14 @@ std::string Png(const std::vector<unsigned char>& bytes,int size=AtlasSize)
     if(!stbi_write_png_to_func(write,&result,size,size,4,bytes.data(),size*4))throw std::runtime_error("Could not encode billboard atlas.");
     return result;
 }
+struct PreviewAO
+{
+    const std::vector<float>& vertices;
+    std::vector<float>& pixels;
+};
 void Raster(const Part& geometry,const Material& material,const glm::mat3& basis,
-    glm::vec3 anchor,float radius,std::vector<float>& depth,std::vector<Surface>& pixels)
+    glm::vec3 anchor,float radius,std::vector<float>& depth,std::vector<Surface>& pixels,
+    const PreviewAO* preview=nullptr)
 {
     const float rasterScale=RasterSize/(2.f*radius);
     for(size_t triangle=0;triangle<geometry.indices.size();triangle+=3)
@@ -211,18 +218,147 @@ void Raster(const Part& geometry,const Material& material,const glm::mat3& basis
                 glm::vec4(material.roughness*(packed?1.f-rough.a:rough.r),material.leaf?0.f:material.metallic*material.textures[2].Sample(uv).r,
                     material.ao*(packed?ao.g:ao.r),material.leaf?std::clamp((ao.g>.001f?ao.g:1.f)*material.scattering.transmission,0.f,1.f):0.f),
                 a.position*w.x+b.position*w.y+c.position*w.z};
+            if(preview)
+            {
+                const auto* ids=geometry.indices.data()+triangle;
+                const auto& ao=preview->vertices;
+                preview->pixels[index]=ao[ids[0]]*w.x+ao[ids[1]]*w.y+ao[ids[2]]*w.z;
+            }
             depth[index]=z;
         }
     }
 }
+
+// Both LODs see the same LOD0 occluders. No derived asset or mesh channel is published.
+bool PreviewLevels(VansAssetDatabase& database,const VansPlantVariant& source,
+    const std::vector<Part>& parts,const std::vector<Material>& materials,glm::vec3 anchor,float radius,
+    const std::filesystem::path& output,float strength,std::string& error)
+{
+    if(source.lod.levels.empty()||source.lod.levels.front().parts.empty())
+        throw std::runtime_error("Tree AO preview requires a published LOD1.");
+    TreeOcclusionCapture occlusion(parts,materials,radius);
+    VansJobSystem localJobs;auto* jobs=&VansJobSystem::Get();
+    if(!jobs->IsRunning()){localJobs.Initialize(12);jobs=&localJobs;}
+    Json report={{"variant",source.id},{"strength",strength},{"raysPerVertex",128},{"radius",radius},
+        {"anchor",{anchor.x,anchor.y,anchor.z}},{"color","linear albedo * AO, encoded sRGB; ambient only"}};
+    for(int lod=0;lod<2;++lod)
+    {
+        std::vector<Part> simplified;
+        std::vector<size_t> materialIds;
+        if(lod==0)for(size_t i=0;i<parts.size();++i)materialIds.push_back(i);
+        else for(const auto& part:source.lod.levels.front().parts)
+        {
+            const auto model=database.Find(part.model);
+            if(!model||part.sourcePart>=materials.size()||part.material!=source.parts[part.sourcePart].material)
+                throw std::runtime_error("Invalid tree LOD1 part or material mapping.");
+            VansAssetMeta meta;
+            if(!VansAssetMetaStorage::Load(model->metaPath,meta,error))return false;
+            const bool multi=meta.ReadBoolSetting("loadMultiMesh",false);
+            if(!ReadGeometry(model->sourcePath,meta.ReadFloatSetting("scaleFactor",1),multi?part.submesh:-1,
+                multi,simplified.emplace_back(),error))return false;
+            materialIds.push_back(part.sourcePart);
+        }
+        const auto& meshes=lod?simplified:parts;
+        const auto start=std::chrono::steady_clock::now();
+        size_t count=0,missingNormals=0,degenerate=0;
+        std::vector<std::vector<glm::vec3>> normals(meshes.size());
+        std::vector<std::vector<float>> values(meshes.size());
+        std::vector<VansJobSystem::Job> batch;
+        for(size_t i=0;i<meshes.size();++i)
+        {
+            const size_t n=meshes[i].vertices.size();
+            values[i].resize(n);count+=n;
+            // A few imported vertices have no normal. Use the largest incident face
+            // for preview sampling only. Isolated/degenerate vertices stay unoccluded.
+            const auto& mesh=meshes[i];
+            auto& directions=normals[i];
+            directions.resize(n,glm::vec3(0));
+            const auto length2=[](glm::vec3 v){return glm::dot(v,v);};
+            for(size_t face=0;face<mesh.indices.size();face+=3)
+            {
+                const auto* ids=mesh.indices.data()+face;
+                const auto a=mesh.vertices[ids[0]].position;
+                const auto normal=glm::cross(mesh.vertices[ids[1]].position-a,mesh.vertices[ids[2]].position-a);
+                for(int k=0;k<3;++k)
+                    if(length2(normal)>length2(directions[ids[k]]))directions[ids[k]]=normal;
+            }
+            for(size_t j=0;j<n;++j)
+            {
+                const auto normal=mesh.vertices[j].normal;
+                if(std::isfinite(length2(normal))&&length2(normal)>1.e-12f)directions[j]=normal;
+                else
+                {
+                    ++missingNormals;
+                    if(length2(directions[j])>0)directions[j]=glm::normalize(directions[j]);
+                    else ++degenerate;
+                }
+            }
+            for(size_t first=0;first<n;first+=128)batch.emplace_back([&,i,first,n] {
+                for(size_t j=first;j<std::min(n,first+128);++j)
+                {
+                    const auto& v=meshes[i].vertices[j];
+                    const auto normal=normals[i][j];
+                    const float visibility=glm::dot(normal,normal)>0?occlusion.Capture(v.position,normal).ao:1.f;
+                    if(!std::isfinite(visibility))throw std::runtime_error("Invalid vertex AO.");
+                    values[i][j]=visibility;
+                }
+            });
+        }
+        auto group=jobs->QueueJobGroup(batch);group->Wait();
+        if(group->HasErrors())throw std::runtime_error(group->GetError());
+        const auto key="LOD"+std::to_string(lod);
+        report[key]={{"vertices",count},{"sampleSeconds",std::chrono::duration<double>(std::chrono::steady_clock::now()-start).count()}};
+        report[key]["missingNormals"]=missingNormals;
+        report[key]["degenerateVertices"]=degenerate;
+        for(const int view:{16,20})
+        {
+            constexpr size_t size=RasterSize*RasterSize;
+            std::vector<Surface> pixels(size);
+            std::vector<float> depth(size,-std::numeric_limits<float>::max()),visibility(size,1.f);
+            const auto basis=ViewBasis(ViewDirection(view));
+            for(size_t i=0;i<meshes.size();++i)
+            {
+                const PreviewAO preview{values[i],visibility};
+                Raster(meshes[i],materials[materialIds[i]],basis,anchor,radius,depth,pixels,&preview);
+            }
+            const std::string label=key+(view==16?"_front":"_back");
+            constexpr const char* names[]={"material","geometry","combined","before","after"};
+            std::array<std::vector<unsigned char>,5> images;
+            for(auto& image:images)image.resize(size*4);
+            size_t covered=0;
+            for(size_t j=0;j<size;++j)
+            {
+                if(pixels[j].color.a==0)continue;
+                ++covered;
+                const float original=std::clamp(pixels[j].material.b,0.f,1.f);
+                const float combined=std::min(original,1.f-strength*(1.f-visibility[j]));
+                const glm::vec3 base(pixels[j].color);
+                const glm::vec3 colors[]={glm::vec3(original),glm::vec3(visibility[j]),glm::vec3(combined),
+                    glm::convertLinearToSRGB(base*original),glm::convertLinearToSRGB(base*combined)};
+                for(size_t k=0;k<images.size();++k)
+                {
+                    for(int c=0;c<3;++c)images[k][j*4+c]=static_cast<unsigned char>(std::clamp(colors[k][c],0.f,1.f)*255.f+.5f);
+                    images[k][j*4+3]=255;
+                }
+            }
+            if(!covered)throw std::runtime_error("No visible tree samples.");
+            report[key][view==16?"frontPixels":"backPixels"]=covered;
+            for(size_t k=0;k<images.size();++k)
+                if(!VansFileStorage::WriteAtomicBytes(output/(label+"_"+names[k]+".png"),Png(images[k],RasterSize),error))return false;
+        }
+    }
+    return VansFileStorage::WriteAtomicBytes(output/"stats.json",report.dump(2),error);
 }
-bool VansPlantBillboardBuilder::Build(VansAssetDatabase& database,const VansPlantVariant& source,
-    VansModelLodBuildMode mode,VansPlantBillboardAsset& result,std::string& error)
+
+bool CapturePlant(VansAssetDatabase& database,const VansPlantVariant& source,
+    VansModelLodBuildMode mode,VansPlantBillboardAsset& result,std::string& error,
+    const std::filesystem::path* preview=nullptr,float strength=0)
 {
     error.clear();
     try
     {
-        VansScopedIOContext io(VansIODomain::Authoring,"Authoring.BuildPlantBillboard",true);
+        VansScopedIOContext io(preview?VansIODomain::SessionDiagnostics:VansIODomain::Authoring,
+            preview?"Diagnostics.TreeVertexAO":"Authoring.BuildPlantBillboard",!preview);
         const auto hashFile=[&](const std::filesystem::path& path){VansFileFingerprint value;if(!ComputeFileFingerprint(path,value,&error))throw std::runtime_error(error);return value.contentHash;};
         Json fingerprint={{"compiler",VANS_PLANT_BILLBOARD_COMPILER_FINGERPRINT},{"centerRadius",source.lod.centerRadius}};
         std::vector<std::pair<std::filesystem::path,uint64_t>> inputs;
@@ -272,6 +408,7 @@ bool VansPlantBillboardBuilder::Build(VansAssetDatabase& database,const VansPlan
         const auto captureCenter=(low+high)*.5f;float captureRadius=0;
         for(const auto& part:parts)for(const auto& vertex:part.vertices)captureRadius=std::max(captureRadius,glm::length(vertex.position-captureCenter));
         captureRadius*=1.08f;
+        if(preview)return PreviewLevels(database,source,parts,materials,captureCenter,captureRadius,*preview,strength,error);
         built.anchorRadius={captureCenter.x,captureCenter.y,captureCenter.z,captureRadius};
         const auto location=VansDerivedArtifactLayout::PlantBillboardAuthoringAssetSet(database.AssetsRoot(),built.buildKey);
         if(!location)throw std::runtime_error("Invalid billboard artifact location.");const auto& directory=location.path;
@@ -385,5 +522,27 @@ bool VansPlantBillboardBuilder::Build(VansAssetDatabase& database,const VansPlan
         if(publish&&!transaction.Publish(error))return false;result=std::move(built);return true;
     }
     catch(const std::exception& exception){error=exception.what();return false;}
+}
+}
+bool VansPlantBillboardBuilder::Build(VansAssetDatabase& database,const VansPlantVariant& source,
+    VansModelLodBuildMode mode,VansPlantBillboardAsset& result,std::string& error)
+{
+    return CapturePlant(database,source,mode,result,error);
+}
+bool VansPlantBillboardBuilder::PreviewVertexAO(VansAssetDatabase& database,const VansPlantVariant& source,
+    const std::filesystem::path& output,float strength,std::string& error)
+{
+    namespace fs=std::filesystem;
+    if(!std::isfinite(strength)||strength<0||strength>1||!output.is_absolute()||fs::exists(output))
+    {error="Expected a new absolute preview directory and strength in [0,1].";return false;}
+    const auto project=database.AssetsRoot().parent_path();
+    for(auto parent=fs::weakly_canonical(output).parent_path();!parent.empty();parent=parent.parent_path())
+    {
+        if(fs::exists(parent)&&fs::equivalent(parent,project))
+        {error="Tree AO previews must be outside the project.";return false;}
+        if(parent==parent.root_path())break;
+    }
+    VansPlantBillboardAsset unused;
+    return CapturePlant(database,source,VansModelLodBuildMode::Inspect,unused,error,&output,strength);
 }
 }

@@ -16,6 +16,16 @@ struct VansWindSettings final
     float turbulenceLengthMeters = 0.5f;
 };
 
+// Scalar arrays use the same stride as the std430 compute push constants.
+struct VansWindHarmonics final
+{
+    static constexpr unsigned Count = 6;
+    float offset[Count]{};
+    float gain[Count]{};
+    float inverseLength = 0.f;
+};
+static_assert(sizeof(VansWindHarmonics) == 52);
+
 struct VansWindSample final
 {
     std::array<float, 3> direction{1.0f, 0.0f, 0.0f};
@@ -29,6 +39,7 @@ struct VansWindSample final
         return {direction[0] * speedMetersPerSecond, 0.0f,
             direction[2] * speedMetersPerSecond};
     }
+    VansWindHarmonics HorizontalHarmonics(float sampleInterval) const;
     // 平均风加随平均气流平移的无散度多尺度扰动；时间由消费者的物理子步提供。
     std::array<float, 3> VelocityAt(const std::array<float, 3>& position, double sampleTimeSeconds) const;
 };

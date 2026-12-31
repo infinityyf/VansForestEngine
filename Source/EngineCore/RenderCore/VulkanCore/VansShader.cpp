@@ -49,7 +49,7 @@ VkShaderStageFlagBits VansGraphics::ResolveVulkanShaderStage(std::string_view na
 
 namespace
 {
-using ShaderInterface = std::map<std::array<std::uint32_t, 4>, std::vector<std::uint32_t>>;
+using ShaderInterface = std::map<std::array<std::uint32_t, 4>, std::vector<std::vector<std::uint32_t>>>;
 enum InterfaceClass : std::uint32_t
 {
     AtomicCounter = 0x10000u,
@@ -112,14 +112,17 @@ ShaderInterface ReflectMaterialPassInterface(const VansGraphics::ShaderModuleDat
                 compiler.get_decoration(entry.id, stageIo ? spv::DecorationComponent : spv::DecorationBinding),
                 compiler.get_decoration(entry.id, spv::DecorationIndex)};
             const auto [value, added] = result.try_emplace(key);
-            if (!added)
+            // Packed records can use multiple typed views of the same storage buffer.
+            // A reload must preserve the complete set, independent of declaration order.
+            if (!added && category != VK_DESCRIPTOR_TYPE_STORAGE_BUFFER)
                 throw std::runtime_error("Ambiguous material pass shader interface");
+            auto& shape=value->second.emplace_back();
             for (const auto decoration : {spv::DecorationNonWritable, spv::DecorationNonReadable,
                     spv::DecorationFlat, spv::DecorationNoPerspective, spv::DecorationPatch,
                     spv::DecorationCentroid, spv::DecorationSample})
-                value->second.push_back(compiler.has_decoration(entry.id, decoration));
-            value->second.push_back(compiler.get_decoration(entry.id, spv::DecorationInputAttachmentIndex));
-            AppendInterfaceType(compiler, entry.type_id, value->second);
+                shape.push_back(compiler.has_decoration(entry.id, decoration));
+            shape.push_back(compiler.get_decoration(entry.id, spv::DecorationInputAttachmentIndex));
+            AppendInterfaceType(compiler, entry.type_id, shape);
         }
     };
     add(resources.uniform_buffers, VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER);
@@ -134,6 +137,7 @@ ShaderInterface ReflectMaterialPassInterface(const VansGraphics::ShaderModuleDat
     add(resources.push_constant_buffers, PushConstant);
     add(resources.stage_inputs, StageInput, true);
     add(resources.stage_outputs, StageOutput, true);
+    for (auto& [key,views]:result) if (views.size()>1) std::sort(views.begin(),views.end());
     return result;
 }
 

@@ -1,12 +1,13 @@
 #pragma once
 #include "VansParticleAsset.h"
 #include "VansParticleEmitterRuntime.h"
-#include <array>
+#include <memory>
 #include <atomic>
 
 namespace VansGraphics
 {
 enum class VansParticlePlaybackState { Stopped, Delayed, Emitting, Draining, Finished };
+struct VansParticleGraphInstance;
 class VansParticleRuntime
 {
 public:
@@ -52,9 +53,9 @@ public:
     VansParticlePlaybackState GetState() const { return m_State; }
     float GetPlayTime() const { return static_cast<float>(m_Time); }
     void SwapBuffers();
-    const VansParticleFrameData& GetFrameData() const { return m_Frames[m_Front]; }
-    const std::vector<VansParticleInstanceData>& GetRenderBuffer() const { return GetFrameData().instances; }
-    const std::vector<VansVolumetricParticleInstanceData>& GetVolumetricRenderBuffer() const { return GetFrameData().medium; }
+    const VansParticleFrameData& GetFrameData() const { return *m_Front; }
+    // 跨线程发布只读帧，渲染端持有期间模拟不能回写此页。
+    std::shared_ptr<const VansParticleFrameData> ShareFrame() const { return m_Front; }
     bool HasVolumetricInjectionEnabled() const;
     // Sample the published sphere-density material before view-dependent froxel
     // integration. The owner must use the same synchronized read phase as rendering.
@@ -67,15 +68,18 @@ private:
     uint32_t AdvanceResimulation(uint32_t stepBudget);
     bool HasPendingResimulation() const { return m_ResimulationKind != VansParticleResimulationKind::None; }
     bool NeedsWorkerTick() const { return m_FrameDirty || HasPendingResimulation(); }
+    void EmitEvent(std::size_t index);
     void SetEmitterEnabled(std::size_t index, bool enabled);
     void SetEmissionPoints(const std::vector<VansParticleEmissionPoint>& points);
     void Advance(float seconds, const glm::mat4& transform, bool skip = false);
     void Capture();
+    glm::mat4 EmitterTransform(const glm::mat4& owner) const;
     void Finish();
     std::shared_ptr<const VansParticleAsset> m_Asset;
+    std::shared_ptr<const VansParticleGraphInstance> m_GraphInstance;
     std::vector<std::unique_ptr<VansParticleEmitterRuntime>> m_Emitters;
-    std::array<VansParticleFrameData,2> m_Frames;
-    uint32_t m_Front = 0, m_Back = 1;
+    std::shared_ptr<VansParticleFrameData> m_Front = std::make_shared<VansParticleFrameData>();
+    std::shared_ptr<VansParticleFrameData> m_Back;
     VansParticlePlaybackState m_State = VansParticlePlaybackState::Stopped;
     bool m_Paused = false, m_EffectiveEnabled = true, m_DeferFirstUpdate = false, m_Prewarmed = false;
     bool m_OwnerInitialized = false, m_HasMovingSource = false;

@@ -28,7 +28,7 @@ enum class VansRuntimeCommandCommitPoint : std::uint8_t
 struct VansRuntimeCommandCommitResult
 {
 	std::size_t consumedCommandCount = 0;
-	bool hierarchyActivityChanged = false;
+	std::vector<VansComponentHandle> enabledChanges;
 };
 
 class VansRuntimeWorld
@@ -153,8 +153,7 @@ private:
 	PostCommitObserver m_PostCommitObserver;
 	VansRuntimeSourceChangeObserver m_SourceChangeObserver;
 	std::unordered_map<std::uint16_t, std::unique_ptr<IVansComponentStorage>> m_ComponentStorages;
-	bool m_CommandCommitInProgress = false;
-	bool m_HierarchyActivityChanged = false;
+	VansRuntimeCommandCommitResult* m_Commit = nullptr;
 	std::vector<VansEntityHandle> m_ActivityChanges;
 };
 }

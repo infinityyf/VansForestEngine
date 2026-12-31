@@ -1117,6 +1117,10 @@ namespace VansGraphics
 	bool VansVKDevice::StageRenderRuntimeConfig(const VansRenderRuntimeConfig& config,
 		VansVKImage* preparedOutput, std::string& error)
 	{
+        if (!config.startupResources.sparseVolume.Valid())
+        { error = "Invalid sparse volume settings"; return false; }
+        if (!config.startupResources.smokeShadows.Valid())
+        { error = "Invalid smoke shadow settings"; return false; }
         if (!ValidatePathTracingConfig(config.pathTracing, error)) return false;
         if (config.startupResources.rayTracing != m_StartupResources.rayTracing && m_Scene && m_Scene->IsSceneReady())
         { error = "Unload scene resources before changing the project ray tracing setting"; return false; }
@@ -1266,6 +1270,12 @@ namespace VansGraphics
             const bool applied = ApplyPathTracingConfigAtIdle(*tracing, error);
             return result(applied, std::move(error));
         }
+        if (const auto* volume = std::get_if<VansSparseVolumeQuality>(&change))
+        {
+            if (!volume->Valid()) return result(false, "Invalid sparse volume settings");
+            m_StartupResources.sparseVolume = *volume;
+            return result(true);
+        }
 		if (const auto* transparency = std::get_if<VansTransparencyConfig>(&change))
 		{
 			const bool applied = ApplyTransparencyConfigAtSafePoint(*transparency, error);
@@ -1367,6 +1377,10 @@ namespace VansGraphics
         if (project)
         {
             m_StartupResources.rayTracing = project->startupResources.rayTracing;
+            // The editor creates its device before it opens a project. The atlas
+            // is allocated lazily, so commit its budget with the project transaction.
+            m_StartupResources.smokeShadows = project->startupResources.smokeShadows;
+            m_StartupResources.sparseVolume = project->startupResources.sparseVolume;
             VANS_LOG("[VansVKDevice] Project ray tracing requested=" << m_StartupResources.rayTracing
                 << " supported=" << m_ShaderTarget.rayTracing << " enabled=" << SupportsRayTracing()
                 << " SSGI=" << m_StartupResources.features.ssgi);

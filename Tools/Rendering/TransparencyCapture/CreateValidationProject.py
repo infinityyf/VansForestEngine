@@ -125,8 +125,7 @@ def add_particle_grid(root, scene, quad_guid, baseline_scene, make_entity):
         ribbon = name.startswith('Ribbon')
         renderer = dict(type='Ribbon' if ribbon else 'Billboard', textureGuid=red,
             lightingMode='SpriteCard' if name.startswith('Card') else 'SixWayLit' if name=='SixWay' else 'UnlitFlipbook',
-            simulationOrder='Stable', renderSortMode='None', spriteSheet=dict(enabled=False, columns=1, rows=1),
-            volumetric=dict(enabled=False))
+            simulationOrder='Stable', renderSortMode='None', spriteSheet=dict(enabled=False, columns=1, rows=1))
         if name.startswith('Card'):
             output = name[4:].removesuffix('Soft')
             renderer['spriteCard'] = dict(output=output, softIntersection=0.5 if name.endswith('Soft') else 0)
@@ -147,7 +146,7 @@ def add_particle_grid(root, scene, quad_guid, baseline_scene, make_entity):
             emissionFrame='World', fixedStep=0, maxSubsteps=8, drainFade=0),
             'emitters': [dict(name=name, enabled=True, maxParticles=count,
                 spawn=dict(type='Burst', bursts=[dict(time=0, count=count, cycles=1, interval=1)]),
-                initialize=initialize, update=[], renderer=renderer)]}
+                initialize=initialize, update=[], outputs=[renderer])]}
         if ribbon: asset['emitters'][0]['spawn'] = dict(type='RateOverTime', rate=6)
         guid = identifier()
         write_json(root/('Assets/Particles/'+name+'.particle'), asset)

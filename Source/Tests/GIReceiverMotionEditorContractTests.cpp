@@ -5,10 +5,16 @@
 #include "../EngineCore/RenderCore/GeometryCore/VansSceneGeometrySnapshot.h"
 #include "../EngineCore/RenderCore/RayTracingCore/VansRayTracingGeometry.h"
 #include "../EngineCore/RenderCore/VulkanCore/VansRenderPass.h"
+#include "../EngineCore/RenderCore/VulkanCore/VansVKMemoryAllocator.h"
 #include "../EngineCore/Interfaces/INativeWindowProvider.h"
 #include "../EngineCore/Util/VansProfiler.h"
+#include "../EngineCore/AssetCore/Serialization/VansSerializedValueJsonAdapter.h"
 #include "../EngineCore/EditorCore/VansEditorCameraController.h"
-#include "../EngineCore/VansTimer.h"
+#include "VansReplayTestClock.h"
+#include "../EngineCore/RenderCore/VansShaderManager.h"
+#include "../EngineCore/EditorCore/ShaderHotReload/VansEditorShaderHotReloadController.h"
+#include "../EngineCore/EventCore/VansEventBus.h"
+#include <thread>
 #define GLFW_INCLUDE_NONE
 #include <GLFW/glfw3.h>
 #include <glm/gtc/packing.hpp>
@@ -17,6 +23,7 @@
 #include <cstring>
 #include <memory>
 #include <map>
+#include <limits>
 
 namespace
 {
@@ -28,6 +35,70 @@ struct Window final : INativeWindowProvider
     GLFWwindow* handle = nullptr;
     void* GetNativeWindowHandle() const override { return handle; }
     ~Window() { if (handle) glfwDestroyWindow(handle); glfwTerminate(); }
+};
+// Only the disposable PyroSixWay project installs this fixture include.
+struct ParticleShaderEdit
+{
+    Vans::VansEditorShaderHotReloadController watcher;
+    std::filesystem::path path;
+    std::string source;
+    using Binaries=std::array<std::vector<uint8_t>,3>;
+    Binaries initial;
+    bool dirty=false;
+
+    static Binaries Fragments()
+    {
+        Binaries result;
+        size_t i=0;
+        for (const auto* name:{"TintedParticle","TintedParticleCapture","TintedParticlePT"})
+        {
+            auto* shader=VansShaderManager::Get().FindGraphicsShader(name);
+            Check(shader,"Missing particle test shader");
+            const auto& bytes=shader->m_ShaderModuleDataMap.at(VK_SHADER_STAGE_FRAGMENT_BIT).m_ShaderSPIRVCode;
+            result[i++].assign(bytes.begin(),bytes.end());
+        }
+        return result;
+    }
+    void Start(const std::string& root,Vans::EditorAPI::IShaderEditorAPI& api)
+    {
+        path=std::filesystem::u8path(root)/"Assets/Shaders/TintedParticle/Tint.glsl";
+        std::ifstream file(path,std::ios::binary);
+        source.assign(std::istreambuf_iterator<char>(file),{});
+        Check(source.find("// PyroSixWay reload fixture")==0 && source.find("*tint*")!=std::string::npos,
+              "Expected generated particle reload include");
+        initial=Fragments();
+        watcher.Initialize(api);
+    }
+    void Apply(Vans::EditorAPI::IShaderEditorAPI& api,bool restore)
+    {
+        std::string text=source;
+        if (!restore) text.replace(text.find("*tint*"),6,"*tint.bgr*");
+        dirty=true;
+        std::ofstream file(path,std::ios::binary|std::ios::trunc);
+        file << text;
+        file.close();
+        Check(file.good(),"Cannot change test shader");
+        dirty=!restore;
+        const auto deadline=std::chrono::steady_clock::now()+std::chrono::seconds(20);
+        do
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            Vans::VansEventBus::Get().Flush(Vans::VansEventLane::Editor);
+            watcher.TickAndApply(api);
+            const auto current=Fragments();
+            if (std::equal(initial.begin(),initial.end(),current.begin(),
+                [restore](const auto& a,const auto& b){return (a==b)==restore;}))
+            {
+                std::cout << "[ParticleReload] fragments=3 restored=" << restore << std::endl;
+                return;
+            }
+        } while (std::chrono::steady_clock::now()<deadline);
+        Check(false,"Particle material binary did not hot reload");
+    }
+    ~ParticleShaderEdit()
+    {
+        if (dirty) std::ofstream(path,std::ios::binary|std::ios::trunc) << source;
+    }
 };
 struct GPUProfilerLifetime
 {
@@ -51,13 +122,28 @@ struct FixedPreviewFrameSource final : IVansRenderFrameSource
 {
     VansScene* scene=nullptr;
     std::optional<double> fixedDelta;
+    bool advanceSimulation = false;
+    bool expandParticleReference = false;
+    void Tick() const
+    {
+        // BeginFrame copies the clock into both scene preparation and the GPU packet.
+        // Overriding only the scene input lets capture I/O change the Verlet time step.
+        if(fixedDelta) VansReplayTestClock::Tick(*fixedDelta,advanceSimulation);
+        else VansTimer::Update();
+    }
     std::optional<VansRenderFrameSourceOutput> PrepareMainThreadRenderFrame(
         const VansRenderFramePreparationContext& context) override
     {
-        auto input=context;
-        // 固定模拟步长与诊断回读的墙钟耗时分离，不改变生产场景时钟。
-        if(fixedDelta){input.timing.deltaSeconds=0;input.timing.renderDeltaSeconds=*fixedDelta;}
-        return scene->PrepareMainThreadRenderFrame(input);
+        auto frame=scene->PrepareMainThreadRenderFrame(context);
+        if (frame && expandParticleReference)
+            for (auto& effect:frame->scene.particles)
+                if (effect.data && !effect.data->gpuBatches.empty())
+                {
+                    auto expanded=std::make_shared<VansParticleFrameData>();
+                    effect.data->ExpandGpuBatches(*expanded);
+                    effect.data=std::move(expanded);
+                }
+        return frame;
     }
 };
 class RebuildWithoutHardwareRayGeometry final : public IVansRenderThreadTransaction
@@ -101,9 +187,17 @@ class CaptureFrame final : public IVansRenderThreadTransaction
     bool captureWorldShadows;
     std::vector<std::string> imageNames;
     std::optional<glm::uvec4> captureRegion;
+    bool verifyParticleStreams=false,verifyOffscreenSplit=false;
     std::vector<uint8_t> Buffer(VansVKDevice& device, const char* name, const VansVKBuffer& source, VkDeviceSize bytes)
     {
         if(!imageNames.empty())return {}; // 选择性图像读回不复制无消费者的整套世界缓冲。
+        Check(bytes <= source.GetBufferSize(), "GI capture exceeds buffer");
+        auto data=ReadRange(device,source.GetNativeBuffer(),0,bytes);
+        if(name)WriteBytes(output / (std::string(name) + ".bin"),data.data(),data.size());
+        return data;
+    }
+    std::vector<uint8_t> ReadRange(VansVKDevice& device,VkBuffer source,VkDeviceSize offset,VkDeviceSize bytes)
+    {
         Readback readback{device.GetLogicDevice()};
         Check(readback.buffer.CreatVulkanBuffer(device.GetLogicDevice(), bytes, VK_FORMAT_R32_UINT,
             VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT) &&
@@ -113,18 +207,150 @@ class CaptureFrame final : public IVansRenderThreadTransaction
         VkMemoryBarrier barrier{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
         barrier.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT; barrier.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
         command.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, {barrier});
-        VkBufferCopy copy{0, 0, bytes};
-        Check(bytes <= source.GetBufferSize(), "GI capture exceeds buffer");
-        vkCmdCopyBuffer(command.GetVKCommandBuffer(), source.GetNativeBuffer(), readback.buffer.GetNativeBuffer(), 1, &copy);
+        VkBufferCopy copy{offset, 0, bytes};
+        vkCmdCopyBuffer(command.GetVKCommandBuffer(), source, readback.buffer.GetNativeBuffer(), 1, &copy);
         barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; barrier.dstAccessMask = VK_ACCESS_HOST_READ_BIT;
         command.PipelineBarrier(VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_HOST_BIT, {barrier});
         Check(command.EndCommandBufferRecord() && VansVKCommandBuffer::SubmitCommands(device.GetGraphicsQueue(), device.GetLogicDevice(),
             {command.GetVKCommandBuffer()}, {}, {}, command.m_CommandBufferFinishSubmitFence) && command.ResetCommandBuffer(false),
             "GI buffer capture submission failed");
         readback.buffer.InvalidateMappedRange(0, bytes);
-        if(name)WriteBytes(output / (std::string(name) + ".bin"), readback.buffer.GetMappedPtr(), size_t(bytes));
         const auto* begin=static_cast<const uint8_t*>(readback.buffer.GetMappedPtr());
         return std::vector<uint8_t>(begin,begin+bytes);
+    }
+    // Opt-in fixture only. Production never maps a GPU counter or waits for sorting.
+    void VerifyParticleStreams(VansVKDevice& device)
+    {
+        const auto& draws=scene.GetPreparedParticles().DrawItems();
+        const auto& view=device.GetCurrentRenderViewSnapshot().view;
+        size_t index=0,points=0,culled=0;
+        const auto& camera=device.GetCurrentRenderViewSnapshot();
+        const auto rows=glm::transpose(camera.projection*view);
+        float peak=0;
+        for (const auto& effect:device.GetCurrentRenderSceneSnapshot().particles)
+        {
+            if (!effect.data) continue;
+            VansParticleFrameData reference;
+            effect.data->ExpandGpuBatches(reference);
+            for (auto& range:reference.outputs)
+            {
+                Check(index<draws.size() && range.surfaceCount,"Missing particle draw");
+                const auto& item=draws[index++];
+                Check(item.indirectBuffer && item.instanceBuffer,"Expected indirect particle draw");
+                auto args=ReadRange(device,item.indirectBuffer,item.indirectOffset,sizeof(VkDrawIndexedIndirectCommand));
+                VkDrawIndexedIndirectCommand draw{};
+                std::memcpy(&draw,args.data(),sizeof(draw));
+                const auto flat=effect.asset->firstOutput[range.emitterIndex]+range.outputIndex;
+                const auto* mesh=effect.asset->textures[flat].mesh.get();
+                // The culling fixture places a second cluster 40 m to the right.
+                // Use this construction as an independent oracle, not the shader's plane math.
+                const auto& source=effect.data->outputs[&range-reference.outputs.data()];
+                size_t slots=0;
+                for (uint32_t b=0;b<source.gpuBatchCount;++b)
+                    slots+=effect.data->gpuBatches.at(source.gpuBatch+b).page->records.size();
+                float scale=0;
+                for (const auto& output:effect.data->outputs) if (output.gpuBatch==source.gpuBatch)
+                {
+                    const auto& binding=effect.asset->textures[effect.asset->firstOutput[output.emitterIndex]+output.outputIndex];
+                    scale=std::max(scale,binding.mesh ? binding.mesh->radius : std::sqrt(.5f));
+                }
+                const auto visible=[&](uint32_t i) {
+                    const auto& point=reference.instances[i];
+                    if (verifyOffscreenSplit) return point.m_WorldPosition.x<20.f;
+                    if (slots<128 || device.GetTransparencyConfig().enabled) return true;
+                    const auto center=glm::vec4(point.m_WorldPosition,1);
+                    const auto clip=camera.projection*(view*center);
+                    const float radius=scale*std::abs(point.m_Size)+.001f;
+                    const float padding[]={4.f/camera.viewportWidth,4.f/camera.viewportHeight,0};
+                    for (int axis=0;axis<3;++axis)
+                        for (float side:{-1.f,1.f})
+                        {
+                            float edge=1.f+padding[axis];
+                            float normal=glm::length(glm::vec3(rows[3]*edge+rows[axis]*side));
+                            if (normal>1.e-8f && clip.w*edge+clip[axis]*side < -normal*radius) return false;
+                        }
+                    return true;
+                };
+                std::vector<uint32_t> expected;
+                for (uint32_t i=0;i<range.surfaceCount;++i)
+                    if (visible(range.surfaceFirst+i)) expected.push_back(range.surfaceFirst+i);
+                Check(draw.indexCount==item.indexCount && draw.instanceCount==expected.size() &&
+                    draw.firstInstance==0 && draw.firstIndex==(mesh ? mesh->geometry.firstIndex : 0) &&
+                    draw.vertexOffset==(mesh ? mesh->geometry.vertexBase : 0),"GPU indirect arguments differ from live particles");
+                culled+=range.surfaceCount-expected.size();
+                if (expected.empty()) continue;
+                auto bytes=ReadRange(device,item.instanceBuffer,item.instanceOffset,draw.instanceCount*sizeof(VansParticleInstanceData));
+                const bool capture = device.GetTransparencyConfig().enabled &&
+                    device.GetEffectiveRenderMode() == VansRenderMode::Raster;
+                if (capture) Check(item.motionDataAvailable && !item.sortKeyOffsetWords,
+                    "Transparency capture requires stable motion streams instead of sorted streams");
+                if (!capture && range.renderSortMode==VansParticleRenderSortMode::ByDistance)
+                {
+                    // Sorting is defined on the GPU's float dot product. A CPU dot
+                    // (or sin/cos) can round neighboring depths to a different tie.
+                    Check(item.sortKeyOffsetWords!=0,"Missing final GPU sort keys");
+                    auto keys=ReadRange(device,item.indirectBuffer,VkDeviceSize(item.sortKeyOffsetWords)*4,
+                        draw.instanceCount*sizeof(glm::uvec2));
+                    std::vector<uint32_t> live;
+                    uint32_t next=range.surfaceFirst;
+                    for (uint32_t b=0;b<source.gpuBatchCount;++b)
+                    {
+                        const auto& batch=effect.data->gpuBatches.at(source.gpuBatch+b);
+                        for (size_t slot=0;slot<batch.page->records.size();++slot)
+                        {
+                            const auto ref=batch.Visible(slot) ? next++ : UINT32_MAX;
+                            live.push_back(ref!=UINT32_MAX && visible(ref) ? ref : UINT32_MAX);
+                        }
+                    }
+                    Check(next-range.surfaceFirst==range.surfaceCount,"Wrong live slot count");
+                    glm::uvec2 last{};
+                    for (size_t i=0;i<expected.size();++i)
+                    {
+                        glm::uvec2 key;
+                        std::memcpy(&key,keys.data()+i*sizeof(key),sizeof(key));
+                        Check(!i || last.x<key.x || (last.x==key.x && last.y<key.y),"Unstable GPU depth order");
+                        Check(key.y<live.size() && live[key.y]!=UINT32_MAX,"Dead or duplicate particle in GPU sort");
+                        expected[i]=live[key.y];
+                        live[key.y]=UINT32_MAX;
+                        VansParticleInstanceData actual{};
+                        std::memcpy(&actual,bytes.data()+i*sizeof(actual),sizeof(actual));
+                        const auto pos=glm::vec4(actual.m_WorldPosition,1);
+                        const float z=glm::uintBitsToFloat(key.x&0x80000000u ? key.x^0x80000000u : ~key.x);
+                        const auto row=glm::vec4(view[0][2],view[1][2],view[2][2],view[3][2]);
+                        const float bound=8.f*std::numeric_limits<float>::epsilon()*glm::dot(glm::abs(pos),glm::abs(row));
+                        Check(std::isfinite(z) && std::abs(glm::dot(row,pos)-z)<=bound,"Incorrect GPU view depth");
+                        last=key;
+                    }
+                }
+                for (size_t i=0;i<expected.size();++i)
+                {
+                    VansParticleInstanceData actual{};
+                    std::memcpy(&actual,bytes.data()+i*sizeof(actual),sizeof(actual));
+                    const auto& e=reference.instances[expected[i]];
+                    float error=glm::length(e.m_WorldPosition-actual.m_WorldPosition)+glm::length(e.m_Color-actual.m_Color)
+                        +std::abs(e.m_FrameIndex-actual.m_FrameIndex)+std::abs(e.m_Size-actual.m_Size)
+                        +std::abs(e.m_Rotation-actual.m_Rotation);
+                    if (!(error<.0003f && actual.m_Padding==e.m_Padding))
+                    {
+                        const auto& pos=actual.m_WorldPosition;
+                        const auto& ref=e.m_WorldPosition;
+                        std::cerr << "[ParticleStream] draw=" << index << " point=" << i << " original=" << expected[i]
+                                  << " err=" << error << " expected=" << ref.x << "," << ref.y << "," << ref.z
+                                  << " actual=" << pos.x << "," << pos.y << "," << pos.z
+                                  << " depthDelta=" << (view*glm::vec4(pos-ref,0)).z << std::endl;
+                        Check(false,"Particle GPU point or stable depth order differs");
+                    }
+                    peak=std::max(peak,error);
+                }
+                points+=draw.instanceCount;
+            }
+        }
+        Check(index==draws.size() && (index || !metadata.at("particles").at("instances").get<size_t>()),
+              "Unexpected extra particle draws");
+        metadata["particles"]["verifiedCommands"]=index;
+        metadata["particles"]["verifiedInstances"]=points;
+        metadata["particles"]["verifiedCulled"]=culled;
+        metadata["particles"]["maxAttributeError"]=peak;
     }
     void Image(VansVKDevice& device, const char* name, VansVKImage& image)
     {
@@ -215,6 +441,8 @@ public:
         bool captureWorldShadows,const Json& selection)
         : scene(scene), output(std::move(output)), metadata(metadata), captureProbeAtlases(captureProbeAtlases),captureWorldShadows(captureWorldShadows)
     {
+        verifyParticleStreams=selection.value("verifyParticleStreams",false);
+        verifyOffscreenSplit=selection.value("particleOffscreenSplit",false);
         if(selection.contains("captureImages"))
         {
             imageNames=selection.at("captureImages").get<std::vector<std::string>>();
@@ -235,6 +463,44 @@ public:
     {
         auto& device = static_cast<VansVKDevice&>(backend);
         Check(device.WaitForIdle(), "GI capture device wait failed");
+        if (verifyParticleStreams)
+        {
+            try { VerifyParticleStreams(device); }
+            catch (const std::exception& e)
+            {
+                std::cerr << "[ParticleStream] " << e.what() << std::endl;
+                throw;
+            }
+        }
+        if (metadata.contains("particles") && metadata.at("particles").contains("clipmapWorld"))
+        {
+            auto& particles = metadata["particles"];
+            const bool world = particles.at("clipmapWorld").get<bool>();
+            const auto& rt = device.GetRayTracingContext();
+            const auto& gi = rt.GetAppliedSettings();
+            const bool mixed=particles.value("mixed",false);
+            const unsigned expectedRegions=mixed ? 2u : 1u;
+            const auto* region = rt.GetGIRegionResolved(0);
+            unsigned primary=0;
+            if (mixed)
+            {
+                const auto* second=rt.GetGIRegionResolved(1);
+                Check(region && second && region->worldOnly!=second->worldOnly,
+                      "Expected overlapping world and local probe regions");
+                if (!region->worldOnly) { region=second; primary=1; }
+            }
+            Check(gi.mode == VansGIMode::ClipmapDDGI && rt.GetGIRegionCount() == expectedRegions &&
+                gi.regions.size() == expectedRegions && gi.regions[primary].worldOnly == world &&
+                gi.regions[primary].followView == world && (rt.GetGIWorld() != nullptr) == world &&
+                region && region->scrolling == world && region->worldOnly == world,
+                "The six-way fixture did not activate its requested clipmap GI source");
+            particles["followView"] = gi.regions[primary].followView;
+            particles["regions"] = rt.GetGIRegionCount();
+            particles["minimum"] = {region->volumeMin.x, region->volumeMin.y, region->volumeMin.z};
+            particles["ring"] = {region->scrollOffset.x, region->scrollOffset.y, region->scrollOffset.z};
+            particles["spacing"] = region->probeSpacing;
+            particles["grid"] = {region->gridDimensions.x,region->gridDimensions.y,region->gridDimensions.z};
+        }
         std::filesystem::create_directories(output);
         if (captureWorldShadows)
         {
@@ -375,6 +641,7 @@ public:
         Image(device, "position", passes->GetGbuffer2(target));
         Image(device, "normal", passes->GetNormal(target));
         Image(device, "material", passes->GetGbuffer1(target));
+        if (!imageNames.empty()) Image(device, "sceneColor", passes->GetColor());
         Image(device, "display", device.GetFinalDisplayImage());
         auto& camera = device.GetCameraDataBuffer(device.GetFrameResourceSlot());
         Check(camera.PersistentMap(), "Camera publication not readable");
@@ -440,6 +707,10 @@ bool TestGIReceiverMotionEditorContract(const std::string& projectRoot, const st
                 Check(std::isfinite(delta) && delta>0 && delta<=.1,"Invalid fixed preview simulation delta");
                 frameSource.fixedDelta=delta;
             }
+            frameSource.advanceSimulation=config.value("advanceSimulation", false);
+            frameSource.expandParticleReference=config.value("expandParticleReference",false);
+            Check(!frameSource.advanceSimulation || (frameSource.fixedDelta && config.value("play", false)),
+                "Advancing the test clock requires a runtime scene and an explicit fixed delta");
             auto owner = std::make_unique<VansTests::ScenePreviewFixture>(
                 *device, frameSource.fixedDelta ? &frameSource : nullptr);
             auto& fixture = *owner;
@@ -447,6 +718,14 @@ bool TestGIReceiverMotionEditorContract(const std::string& projectRoot, const st
             fixture.Load(projectRoot, config.value("scene", std::string{}), config.value("projectRendering", true),
                 config.value("play",false)?Vans::EditorAPI::RuntimeSceneLoadMode::Runtime:Vans::EditorAPI::RuntimeSceneLoadMode::Editor,
                 config.value("giOverride", Json(nullptr)), validateProbeCacheDispatch && device->SupportsRayQuery());
+            if (config.value("startParticleFixtureScripts",false))
+            {
+                Check(config.value("play",false),"The graph script fixture requires a runtime scene");
+                std::string error;
+                if (!fixture.scripts.RuntimePluginsReady())
+                    Check(fixture.scripts.StartRuntimePlugins(error),error);
+                fixture.scripts.VansScriptUpdateNonCameraScripts();
+            }
             if(config.value("requireDirectionalWork",false))
                 Check(device->GetSSGI().directional,
                     "Scene initialization did not select directional SSGI resources");
@@ -567,13 +846,92 @@ bool TestGIReceiverMotionEditorContract(const std::string& projectRoot, const st
             const std::vector<unsigned> captures = config.at("captureFrames").get<std::vector<unsigned>>();
             const auto fullCaptures=config.value("fullCaptureFrames",std::vector<unsigned>{});
             const bool serializeFrames=config.value("serializeFrames",true);
+            std::optional<ParticleShaderEdit> shaderEdit;
+            if (config.value("testParticleShaderReload",false))
+                shaderEdit.emplace().Start(projectRoot,fixture.api);
             VansEditorCameraController navigation;
+            std::unique_ptr<Vans::EditorAPI::IParticlePreviewSession> particlePreview;
+            if (config.contains("particlePreview"))
+            {
+                auto& api=fixture.api;
+                // An editor does not advance scene time. Explicitly seed the two control
+                // components at t=0 so solo visibility and release have a nonempty reference.
+                auto& particles=fixture.scene.GetParticleManager();
+                Check(particles.ForEachRuntime([&](auto handle,const auto& runtime) {
+                    Check(particles.Queue(handle,VansParticleControl::EmitInitialFrame),"Cannot seed preview control");
+                }),"Cannot read the control instances");
+                particlePreview=api.CreateParticlePreview();
+                std::string error;
+                const auto program=Vans::DecodeSerializedValueJson(config.at("particlePreview"));
+                Check(particlePreview && particlePreview->Compile(program,error),error);
+                if (config.contains("liveParticleEdit"))
+                {
+                    const auto swatch=[&](int dir,int frame) {
+                        const auto& view=particlePreview->Material(0,frame,{float(dir),0,0},{1,1,1});
+                        Check(view.sixWay && view.frames==64 && view.outputs==1 &&
+                              view.rgba.size()==view.Resolution*view.Resolution,"Missing independent material swatch");
+                        return view.rgba;
+                    };
+                    auto left=swatch(-1,15),right=swatch(1,15);
+                    Check(left!=right && right!=swatch(1,20) && left==swatch(-1,15),"Material controls did not isolate light/frame");
+                    WriteBytes(output/"left.rgba",left.data(),left.size()*4);
+                    WriteBytes(output/"right.rgba",right.data(),right.size()*4);
+                }
+                Check(api.SetParticleScenePreview(*particlePreview,true,{-.85f,0.f,0.f},true,error),error);
+                Check(particlePreview->Tick(Vans::EditorAPI::ParticlePreviewAction::Advance,.25f,error),error);
+                Check(particlePreview->Snapshot().alive==1 && particlePreview->Snapshot().seconds==.25f,
+                      "Particle material preview did not advance on its private clock");
+            }
+            if (config.contains("particleLightingView"))
+                fixture.scene.GetPreparedParticles().RequestLightingView(config.at("particleLightingView").get<uint32_t>());
             auto& profiler = Vans::VansProfiler::Get(); profiler.SetCaptureEnabled(true);
             VansTimer::Reset(); VansTimer::SetTimePaused(true);
             uint64_t lastProfile = UINT64_MAX;
             for (unsigned frame=0; frame<frames; ++frame)
             {
                 VANS_SET_FRAME_PHASE(VansFramePhase::GameLogic);
+                if (shaderEdit && (frame==48 || frame==51))
+                {
+                    Check(fixture.renderer.WaitForIdle(),"Reload requires retired frames");
+                    shaderEdit->Apply(fixture.api,frame==51);
+                }
+                if (particlePreview && frame==48 && config.contains("liveParticleEdit"))
+                {
+                    const auto before=particlePreview->Snapshot();
+                    std::string error;
+                    Check(particlePreview->Compile(Vans::DecodeSerializedValueJson(config.at("liveParticleEdit")),error),error);
+                    const auto& after=particlePreview->Snapshot();
+                    Check(after.continued && after.revision==before.revision+1 && after.alive==before.alive &&
+                        after.seconds==before.seconds,"Live material edit reset particle simulation");
+                    Check(fixture.api.SetParticleScenePreview(*particlePreview,true,{-.85f,0.f,0.f},true,error),error);
+                }
+                if (particlePreview && config.value("releasePreviewFrame",UINT32_MAX)==frame)
+                    particlePreview.reset();
+                if (config.contains("volumeQualityKeys")) for (const auto& key:config.at("volumeQualityKeys"))
+                    if (key.at("frame").get<unsigned>()==frame)
+                    {
+                        auto quality=fixture.api.GetVolumeQuality();
+                        const auto tier=key.at("tier").get<unsigned>();
+                        Check(tier<=3,"Invalid SVT quality tier");
+                        quality.resolution=static_cast<VansGraphics::VansVolumeResolution>(tier);
+                        quality.temporalReconstruction=key.value("temporal",false);
+                        std::string message;
+                        Check(fixture.api.ApplyVolumeQuality(quality,message),"Live SVT quality change rejected");
+                        const auto saved=fixture.api.GetVolumeQuality();
+                        Check(saved.resolution==quality.resolution &&
+                            saved.temporalReconstruction==quality.temporalReconstruction,"SVT project settings not updated");
+                        result["volumeEvents"].push_back(key);
+                    }
+                if(config.contains("volumeKeys"))for(const auto& key:config.at("volumeKeys"))
+                    if(key.at("frame").get<unsigned>()==frame)
+                    {
+                        Vans::EditorAPI::RuntimeEntityPreviewChange edit;
+                        const auto& component=key.at("component");
+                        edit.sparseVolumeEdits.push_back({key.at("entityGuid").get<std::string>(),
+                            component.at("id").get<std::string>(),Vans::DecodeSerializedValueJson(component)});
+                        Check(fixture.api.ApplyRuntimeEntityPreviewChange(edit),"Sparse volume preview edit rejected");
+                        result["volumeEvents"].push_back(key);
+                    }
                 if(config.contains("transformKeys"))for(const auto& key:config.at("transformKeys"))
                     if(key.at("frame").get<unsigned>()==frame)
                     {
@@ -621,10 +979,17 @@ bool TestGIReceiverMotionEditorContract(const std::string& projectRoot, const st
                     view.pose.rotationDegrees += glm::mix(Vector(a.at("rotation")),Vector(b.at("rotation")),t);
                     fixture.camera.ApplyView(view);
                 }
-                VansTimer::Update(); profiler.BeginFrame();
+                if (config.value("cameraCutFrame",UINT32_MAX)==frame) fixture.camera.NotifyCameraCut();
+                frameSource.Tick(); profiler.BeginFrame();
                 const auto frameStart=std::chrono::steady_clock::now();
                 VANS_SET_FRAME_PHASE(VansFramePhase::GameLogic);
                 Check(fixture.renderer.BeginFrame(fixture.camera), "GI Editor frame prepare failed");
+                const auto& timing=fixture.renderer.GetOpenFrameForDiagnostics()->Timing();
+                const auto renderStep=timing.renderDeltaSeconds;
+                if(frameSource.fixedDelta)
+                    Check(renderStep==*frameSource.fixedDelta &&
+                          timing.deltaSeconds==(frameSource.advanceSimulation ? renderStep : 0.0),
+                          "Fixed preview timing did not reach the GPU frame packet");
                 if(config.value("clothPreview",false))
                 {
                     const auto& cloth=fixture.renderer.GetOpenFrameForDiagnostics()->Scene().cloth;
@@ -660,6 +1025,21 @@ bool TestGIReceiverMotionEditorContract(const std::string& projectRoot, const st
                 result[serializeFrames?"serializedFrameMs":"submissionFrameMs"].push_back(std::chrono::duration<double,std::milli>(
                     std::chrono::steady_clock::now()-frameStart).count());
                 profiler.EndFrame();
+                if (config.value("saveProfile",false) && (serializeFrames || captureFrame))
+                {
+                    const auto h=VansVKMemoryAllocator::Get().QueryLargestDeviceLocalHeap();
+                    const auto v=device->GetVolumeDiagnostics();
+                    result["volumes"].push_back({{"frame",frame},{"heapBudget",h.budget},{"heapUsage",h.usage},
+                        {"blocks",h.blockBytes},{"allocations",h.allocationBytes},{"fine",v.fine},{"coarse",v.coarse},
+                        {"held",v.held},{"missing",v.missing},{"first",v.firstFrame},{"next",v.nextFrame},
+                        {"fraction",v.fraction},{"decodeUs",v.decodeUs},{"waitUs",v.waitUs},{"reads",v.reads},
+                        {"readBytes",v.readBytes},{"requestedBytes",v.requestedBytes},{"uploadBytes",v.uploadBytes},
+                        {"canceled",v.canceled},{"corrupt",v.corrupt},{"throttled",v.throttled},
+                        {"hostBytes",v.hostBytes},{"textureBytes",v.textureBytes},{"stagingBytes",v.stagingBytes},
+                        {"screenBytes",v.screenBytes},{"screenWidth",v.screenWidth},{"screenHeight",v.screenHeight},
+                        {"historyUsed",v.historyUsed},
+                        {"lightingBytes",v.lightingBytes},{"tableBytes",v.tableBytes},{"distant",v.distant}});
+                }
                 const auto& timeline=profiler.GetLatestGpuTimeline();
                 if(timeline.gpuStatus == Vans::VansProfileGpuStatus::Complete && timeline.frameIndex!=lastProfile)
                 {
@@ -675,12 +1055,58 @@ bool TestGIReceiverMotionEditorContract(const std::string& projectRoot, const st
                 }
                 if(captureFrame)
                 {
-                    Json metadata={{"frame",frame},{"motionFrame",motionFrame},{"position",{view.pose.position.x,view.pose.position.y,view.pose.position.z}},
+                    Json metadata={{"frame",frame},{"motionFrame",motionFrame},{"renderDeltaSeconds",renderStep},{"position",{view.pose.position.x,view.pose.position.y,view.pose.position.z}},
                         {"rotation",{view.pose.rotationDegrees.x,view.pose.rotationDegrees.y,view.pose.rotationDegrees.z}}};
                     const auto& windFrame=device->GetCurrentRenderSceneSnapshot();
+                    if (config.contains("expectedSurfaceInstances"))
+                    {
+                        if (config.contains("particlePreview"))
+                        {
+                            auto& particles=fixture.scene.GetParticleManager();
+                            Check(particles.ForEachRuntime([&](auto,const auto& runtime) {
+                                Check(runtime.GetPlayTime()==0.f && runtime.AliveInstanceCount()==1,
+                                      "Editor preview changed a scene component or its clock");
+                            }),"Preview scene manager was busy after capture");
+                        }
+                        std::size_t count = 0;
+                        for (const auto& effect : windFrame.particles)
+                            if (effect.data) count += effect.data->SurfaceCount();
+                        const auto draws = fixture.scene.GetPreparedParticles().Diagnostics();
+                        metadata["particles"] = {{"instances",count},{"draws",draws.drawCount},
+                            {"uploadBytes",draws.uploadBytes},{"allocatedBytes",draws.allocatedBytes},
+                            {"pointLights",windFrame.light.pointLights.size()},{"unsupported",draws.unsupportedOutputs},
+                            {"simulationDispatches",draws.simulationDispatches},{"compactionDispatches",draws.compactionDispatches},
+                            {"savedDispatches",draws.savedDispatches},{"gpuBatches",draws.gpuBatches},{"gpuPoints",draws.gpuPoints},
+                            {"fieldSlots",draws.fieldSlots},{"residentFieldSlots",draws.residentFieldSlots},
+                            {"poolSlots",draws.poolSlots},{"indirectDraws",draws.indirectDraws},
+                            {"programPoints",draws.programPoints},{"sortedPoints",draws.sortedPoints},
+                            {"birthUploadBytes",draws.birthUploadBytes},{"cpuExpandedPoints",draws.cpuExpandedPoints},
+                            {"usesProbeLighting",windFrame.features.usesParticleGI}};
+                        if (config.contains("expectedParticleStrips"))
+                        {
+                            std::size_t strips=0;
+                            for (const auto& effect : windFrame.particles)
+                                if (effect.data) strips+=effect.data->ribbons.size();
+                            metadata["particles"]["strips"]=strips;
+                            Check(strips==config.at("expectedParticleStrips").get<std::size_t>() &&
+                                !draws.rejectedRibbonPoints && !draws.splitRibbonRuns,"Unexpected particle strips or breaks");
+                        }
+                        if (config.contains("expectedClipmapWorld"))
+                        {
+                            metadata["particles"]["clipmapWorld"] = config.at("expectedClipmapWorld").get<bool>();
+                            metadata["particles"]["mixed"] = config.value("mixedParticleGI",false);
+                        }
+                        const auto expected=particlePreview ? 1u : config.at("expectedSurfaceInstances").get<std::size_t>();
+                        Check(count >= expected && count <= config.value("maxSurfaceInstances",expected) &&
+                            (count == 0 || draws.drawCount != 0) && draws.droppedDraws == 0,
+                            "Particle publication or draw preparation differs from the fixture");
+                        if (config.contains("expectedParticleGI"))
+                            Check(windFrame.features.usesParticleGI == config.at("expectedParticleGI").get<bool>(),
+                                "Particle GI variant selection differs from the fixture");
+                    }
                     metadata["wind"]={{"speedMetersPerSecond",windFrame.wind.speedMetersPerSecond},{"timeSeconds",windFrame.wind.timeSeconds},
-                        {"responseSpeed",windFrame.treeWind.directionSpeed.w},
-                        {"phase",{windFrame.treeWind.phase.x,windFrame.treeWind.phase.y,windFrame.treeWind.phase.z,windFrame.treeWind.phase.w}}};
+                        {"responseSpeed",windFrame.vegetationWind.directionSpeed.w},
+                        {"phase",{windFrame.vegetationWind.phase.x,windFrame.vegetationWind.phase.y,windFrame.vegetationWind.phase.z,windFrame.vegetationWind.phase.w}}};
                     if(config.value("captureDisplayOnly",false))
                         Check(fixture.renderer.ExecuteRenderThreadTransaction(std::make_unique<VansTests::CaptureEditorFrame>(
                             output/(std::to_string(frame)+".ppm"))),"Display capture transaction failed");
@@ -769,6 +1195,35 @@ bool TestGIReceiverMotionEditorContract(const std::string& projectRoot, const st
                 }
             }
             profiler.SetCaptureEnabled(false);
+            if (config.value("checkParticleProjectPT",false))
+            {
+                const auto drawFrame=[&]() {
+                    frameSource.Tick();
+                    VANS_SET_FRAME_PHASE(VansFramePhase::GameLogic);
+                    Check(fixture.renderer.BeginFrame(fixture.camera) && bool(fixture.renderer.SubmitFrame()) &&
+                        fixture.renderer.WaitForIdle(),"Project particle frame failed");
+                };
+                auto pt=fixture.project.GetProjectSettings().GetPathTracingConfig();
+                pt.mode=VansRenderMode::PathTracingReference;
+                pt.samplesPerPixel=1;
+                pt.targetSamples=2;
+                const auto started=fixture.api.ApplyPathTracingSettings(pt);
+                Check(started.accepted,started.message);
+                drawFrame();
+                drawFrame();
+                const auto status=fixture.api.GetPathTracingSettings();
+                const auto draws=fixture.scene.CaptureParticleDiagnostics().rendering;
+                Check(status.effectiveMode==VansRenderMode::PathTracingReference && status.sampling.accumulatedSamples==2 &&
+                    !device->GetCurrentRenderSceneSnapshot().features.usesParticleGI && draws.drawCount==2 && !draws.droppedDraws,
+                    "Project shader leaked raster GI or lost a draw");
+                Check(fixture.renderer.ExecuteRenderThreadTransaction(std::make_unique<VansTests::CaptureEditorFrame>(
+                    output/"project-pt.ppm")),"Project particle PT capture failed");
+                pt.mode=VansRenderMode::Raster;
+                Check(fixture.api.ApplyPathTracingSettings(pt).accepted,"Project particle raster restore failed");
+                drawFrame();
+                Check(fixture.api.GetPathTracingSettings().effectiveMode==VansRenderMode::Raster,"Raster did not resume");
+                std::cout << "[ParticleProject] PT_RESTORE_OK" << std::endl;
+            }
         }
         std::cout << "GI_EDITOR_MOTION_CAPTURE_PASS frames=" << result["presentedFrames"] << " captures=" << result["captures"].size() << std::endl;
         return true;

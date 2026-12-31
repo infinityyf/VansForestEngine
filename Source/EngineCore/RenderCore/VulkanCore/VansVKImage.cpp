@@ -51,13 +51,14 @@ namespace VansGraphics
 		return VansGraphics::vkCreateImageView(device, &info, nullptr, &result) == VK_SUCCESS ? result : VK_NULL_HANDLE;
 	}
 
-	VkImageView VansVKImage::CreateMipArrayView(VkDevice device, uint32_t mipLevel) const
+	VkImageView VansVKImage::CreateMipArrayView(VkDevice device, uint32_t mipLevel, uint32_t count) const
 	{
-		if (mipLevel >= m_ImageCreateInfo.mipLevels) return VK_NULL_HANDLE;
+		if (mipLevel >= m_ImageCreateInfo.mipLevels || !count || count > m_ImageCreateInfo.mipLevels - mipLevel)
+			return VK_NULL_HANDLE;
 		VkImageViewCreateInfo info{}; info.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
 		info.image = m_VansVKImage; info.viewType = VK_IMAGE_VIEW_TYPE_2D_ARRAY; info.format = m_ImageCreateInfo.format;
 		info.components = { VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY, VK_COMPONENT_SWIZZLE_IDENTITY };
-		info.subresourceRange = { m_ImageAspect, mipLevel, 1u, 0u, m_ImageCreateInfo.arrayLayers };
+		info.subresourceRange = { m_ImageAspect, mipLevel, count, 0u, m_ImageCreateInfo.arrayLayers };
 		VkImageView result = VK_NULL_HANDLE;
 		return VansGraphics::vkCreateImageView(device, &info, nullptr, &result) == VK_SUCCESS ? result : VK_NULL_HANDLE;
 	}

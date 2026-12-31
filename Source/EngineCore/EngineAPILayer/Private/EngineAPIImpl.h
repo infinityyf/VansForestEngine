@@ -128,6 +128,7 @@ namespace Vans::EditorAPI
 			const std::filesystem::path& directory) override;
 		AssetGuidResolution ResolveAssetGuid(const std::string& assetGuid) const override;
         ParticleAuthoringSchemaSnapshot GetParticleAuthoringSchema() const override;
+        std::unique_ptr<IParticlePreviewSession> CreateParticlePreview() const override;
 		ShaderAuthoringSchemaSnapshot GetShaderAuthoringSchema(
 			const std::string& shaderAssetGuid) const override;
 		LocalFogFieldPreviewSnapshot GetLocalFogFieldPreview(
@@ -182,6 +183,8 @@ namespace Vans::EditorAPI
 		ApplyUpscalerSettingsResult ApplyUpscalerSettings(
 			const UpscalerSettingsSnapshot& settings) override;
 		CommandRecordingSettingsSnapshot GetCommandRecordingSettings() const override;
+        VansGraphics::VansSparseVolumeQuality GetVolumeQuality() const override;
+        bool ApplyVolumeQuality(const VansGraphics::VansSparseVolumeQuality& quality, std::string& message) override;
 		TransparencySettingsSnapshot GetTransparencySettings() const override;
 		ApplyTransparencySettingsResult ApplyTransparencySettings(const TransparencySettingsSnapshot& settings) override;
         PathTracingSettingsSnapshot GetPathTracingSettings() const override;
@@ -264,6 +267,8 @@ namespace Vans::EditorAPI
 		const std::vector<std::string>& GetProjectScriptSearchPaths() const override;
 		bool IsRuntimeSceneReady() const override;
 		bool IsRuntimeSceneSwitching() const override;
+        std::string PendingPlaySceneName() const override;
+        void FinishPlaySceneRequest(bool loaded) override;
 		RuntimeSceneLoadResult LoadRuntimeScene(const RuntimeSceneLoadRequest& request) override;
 		void UnloadRuntimeScene() override;
 		void UnloadRuntimeProjectResources() override;
@@ -291,6 +296,9 @@ namespace Vans::EditorAPI
 			const SceneSkeletonNodePoseRequest& request) const override;
 		SkeletonDebugSnapshot GetSkeletonDebugSnapshot(const std::string& entityGuidFilter) const override;
 		ParticleDebugSnapshot GetParticleDebugSnapshot() const override;
+        bool SetParticleScenePreview(IParticlePreviewSession& preview, bool enabled, Vec3 position,
+            bool solo, std::string& error) override;
+        void SetParticleLightingView(std::uint32_t view) override;
 		AssetSkeletonSnapshot GetAssetSkeletonSnapshot(const std::string& assetGuid) const override;
 		AnimatorDocumentDecodeResult DecodeAnimatorDocument(
 			const std::string& canonicalJson) const override;

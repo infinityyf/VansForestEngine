@@ -6,6 +6,7 @@
 #include "../TerrainCore/VansTerrainInteraction.h"
 #include "BRDFData/VansLightCookie.h"
 #include "Particles/VansParticleRenderAsset.h"
+#include "VolumeCore/VansVolumeFrame.h"
 #include "../ParticleCore/VansParticleFrameData.h"
 #include "../RuntimeCore/VansGenerationPool.h"
 #include "SkyLightingCore/VansSkyLightingTypes.h"
@@ -157,6 +158,7 @@ namespace VansGraphics
         bool pathUpscaling = false;
         bool pathRRBloom = false;
         bool hasSurfaceParticles = false;
+        bool usesParticleGI = false;
         bool usesFixedWorldGI = false;
     bool ssgiEnabled = true;
     bool ssrEnabled = true;
@@ -311,7 +313,7 @@ namespace VansGraphics
     {
         Vans::VansGenerationHandle instance;
         std::shared_ptr<const VansParticleRenderAsset> asset;
-        VansParticleFrameData data;
+        std::shared_ptr<const VansParticleFrameData> data;
         bool volumetricInjectionEnabled = false;
     };
 
@@ -408,6 +410,7 @@ namespace VansGraphics
 		std::vector<std::vector<VansCrowdRenderInstance>> crowd;
 		std::vector<VansRenderClothFrameData> cloth;
 		std::vector<VansRenderParticleFrameData> particles;
+		std::vector<VansVolumeFrame> volumes;
 		std::vector<VansRenderRectLightVideoFrameData> rectLightVideos;
 		VansRenderMaterialFrameData materials;
 		VansProjectRenderPassFrameInput projectPasses;
@@ -415,7 +418,7 @@ namespace VansGraphics
 		VansRenderPostProcessFrameData postProcess;
 		VansSurfaceWeatherFrameData surfaceWeather;
 		Vans::VansWindSample wind;
-        VansTreeWindFrame treeWind;
+        VansVegetationWindFrame vegetationWind;
 		std::vector<VansRenderTerrainRegionUpload> terrainUploads;
 		Vans::VansTerrainInteraction terrainInteraction;
 		std::shared_ptr<const Vans::VansPcgSplineFieldSnapshot> splineFieldUpdate;

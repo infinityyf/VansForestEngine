@@ -883,7 +883,7 @@ void VansVegetationCollection::PrepareTreeTemporalTarget(
 }
 
 void VansVegetationCollection::RecordSimulation(VansVKCommandBuffer& command, uint32_t frameSlot,
-    bool sameQueue, float deltaTime, const Vans::VansWindSample& wind,
+    bool sameQueue, float deltaTime,
     const VansDirectionalLightGPU* shadowLight, bool producesHZB, const VansCameraDataGPU& camera) const
 {
     const auto lane = sameQueue ? Vans::VansGpuQueueLane::Graphics : Vans::VansGpuQueueLane::Compute;
@@ -993,7 +993,7 @@ void VansVegetationCollection::RecordSimulation(VansVKCommandBuffer& command, ui
             // Off-camera grass can still contribute to cascade shadows and needs current bone poses.
             auto& system = *item.system;
             if (!system.GetInstanceCount()) continue;
-            system.UpdateGrassSimulation(command, deltaTime, static_cast<float>(wind.timeSeconds), wind,
+            system.UpdateGrassSimulation(command, deltaTime,
                 !m_WholeWorld && item.grassCullReady && !system.CastsShadows(), sameQueue, frameSlot);
         }
     }

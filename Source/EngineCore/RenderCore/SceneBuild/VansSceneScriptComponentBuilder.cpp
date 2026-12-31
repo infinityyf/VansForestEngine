@@ -37,11 +37,8 @@ VansSceneScriptBuildResult VansSceneScriptComponentBuilder::Build(
 		uiComp->m_ComponentGuid = descriptor.componentGuid;
 		uiComp->m_AutoOpenScreenAssetGuids = descriptor.autoOpenScreenAssetGuids;
 		uiComp->m_PreloadScreenAssetGuids = descriptor.preloadScreenAssetGuids;
-		uiComp->m_Enabled = false;
-
+		uiComp->MirrorRuntimeEnabledState(descriptor.enabled, false);
 		object.AddComponent(uiComp);
-		if (descriptor.enabled)
-			uiComp->SetEnabled(true);
 		result.uiControllers.push_back(uiComp);
 	}
 
@@ -54,8 +51,7 @@ VansSceneScriptBuildResult VansSceneScriptComponentBuilder::Build(
 		luaComp->m_ScriptPath = descriptor.scriptPath;
 		luaComp->m_EntryName = descriptor.entryName;
 		luaComp->m_SerializedFields = descriptor.serializedFields;
-		luaComp->m_OwnerObject = &object;
-		luaComp->m_EnableRequested = descriptor.enabled;
+		luaComp->m_InitialEnabled = descriptor.enabled;
 
 		object.AddComponent(luaComp);
 		if (!scriptContext->RegisterScriptComponent(&object, luaComp))

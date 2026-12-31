@@ -417,6 +417,21 @@ namespace
             {
                 const auto asset=repository.ResolveLatest<VansGraphics::VansParticleAsset>(record.guid);
                 if (!asset) { AppendDependencyError(result,"Particle asset has no memory object: "+guid); continue; }
+                for (const auto& mesh : asset->MeshDependencies())
+                {
+                    const auto model=records.find(mesh.ToString());
+                    if (model==records.end() || model->second.type!=VansAssetType::Model || model->second.state==VansAssetState::Missing)
+                        AppendDependencyError(result,"Particle "+guid+" requires a registered static model: "+mesh.ToString());
+                    else { result.requiredModels.insert(mesh.ToString()); result.requiredAssets.insert(mesh.ToString()); }
+                }
+                for (const auto& shader : asset->ShaderDependencies())
+                {
+                    const auto program=records.find(shader.ToString());
+                    if (program==records.end() || program->second.type!=VansAssetType::Shader ||
+                        program->second.state==VansAssetState::Missing)
+                        AppendDependencyError(result,"Particle "+guid+" requires a registered shader: "+shader.ToString());
+                    else { result.requiredShaders.insert(shader.ToString()); result.requiredAssets.insert(shader.ToString()); }
+                }
                 for (const auto& texture : asset->TextureDependencies())
                 {
                     const auto textureRecord=records.find(texture.ToString());
@@ -1095,7 +1110,7 @@ namespace
 		}
 	}
 
-	void CollectCameraMediaDependencies(
+	void CollectMediaDependencies(
 		const VansSerializedValue& entities,
 		std::vector<TypedAssetDependency>& dependencies,
 		VansSceneAssetDependencyBuildResult& result)
@@ -1111,12 +1126,13 @@ namespace
 			for (const VansSerializedValue& component : components->arrayItems)
 			{
 				const std::string type = ReadSerializedStringField(component, "type");
-				if (type != "Audio" && type != "Video")
+				if (type != "Audio" && type != "Video" && type != "SparseVolume")
 					continue;
 				const VansSerializedValue* data = ReadSerializedObjectField(component, "data");
 				CollectGuidObjectAssetReference(
 					data ? FindObjectField(*data, "source") : nullptr,
-					type == "Audio" ? VansAssetType::Audio : VansAssetType::Video,
+					type == "Audio" ? VansAssetType::Audio :
+					type == "Video" ? VansAssetType::Video : VansAssetType::SparseVolume,
 					"scene entity '" + entityName + "' " + type + ".source",
 					dependencies,
 					result);
@@ -1446,7 +1462,7 @@ VansSceneAssetDependencyBuildResult VansSceneAssetDependencyBuilder::BuildResour
 	std::vector<TypedAssetDependency> animationDependencies;
 	std::vector<TypedAssetDependency> timelineDependencies;
 	std::vector<TypedAssetDependency> aiDependencies;
-	std::vector<TypedAssetDependency> cameraMediaDependencies;
+	std::vector<TypedAssetDependency> mediaDependencies;
 	std::vector<TypedAssetDependency> audioReverbZoneDependencies;
 	std::vector<TypedAssetDependency> lodGroupDependencies;
 	std::vector<TypedAssetDependency> multiMeshRootDependencies;
@@ -1467,7 +1483,7 @@ VansSceneAssetDependencyBuildResult VansSceneAssetDependencyBuilder::BuildResour
 		CollectAnimationDependencies(entityArray, animationDependencies, result);
 		CollectTimelineDependencies(entityArray, timelineDependencies, result);
 		CollectAIDependencies(entityArray, aiDependencies, result);
-		CollectCameraMediaDependencies(entityArray, cameraMediaDependencies, result);
+		CollectMediaDependencies(entityArray, mediaDependencies, result);
 		CollectAudioReverbZoneDependencies(
 			entityArray, audioReverbZoneDependencies, result);
 		CollectLodGroupDependencies(entityArray, lodGroupDependencies, result);
@@ -1577,7 +1593,7 @@ VansSceneAssetDependencyBuildResult VansSceneAssetDependencyBuilder::BuildResour
 	pendingDependencies.insert(pendingDependencies.end(),
 		aiDependencies.begin(), aiDependencies.end());
 	pendingDependencies.insert(pendingDependencies.end(),
-		cameraMediaDependencies.begin(), cameraMediaDependencies.end());
+		mediaDependencies.begin(), mediaDependencies.end());
 	pendingDependencies.insert(pendingDependencies.end(),
 		audioReverbZoneDependencies.begin(), audioReverbZoneDependencies.end());
 	pendingDependencies.insert(pendingDependencies.end(),
@@ -1969,6 +1985,12 @@ VansSceneAssetDependencyBuildResult VansSceneAssetDependencyBuilder::BuildResour
 		if (record.state == VansAssetState::Missing)
 			continue;
 		const auto recordGuid = record.guid.ToString();
+		if (record.type == VansAssetType::SparseVolume)
+		{
+			if (result.requiredAssets.count(recordGuid))
+				result.resourcePlan.sparseVolumes.push_back({recordGuid, recordGuid, record.sourcePath.generic_u8string()});
+			continue;
+		}
 		if ((record.type == VansAssetType::Model && !result.requiredModels.count(recordGuid)) ||
 			(record.type == VansAssetType::Texture && !result.requiredTextures.count(recordGuid)) ||
 			(record.type == VansAssetType::Shader && !result.requiredShaders.count(recordGuid)) ||

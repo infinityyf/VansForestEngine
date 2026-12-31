@@ -52,6 +52,16 @@ void MergeMaterialAuthoringSchema(
     if (materialRoot.kind != VansSerializedValue::Kind::Object)
         return;
 
+    if (ReadSerializedStringField(materialRoot, "materialType") == "grass")
+    {
+        auto& parameters = EnsureSerializedObjectField(materialRoot, "parameters");
+        if (!FindObjectField(parameters, "rootAoStrength"))
+            SetSerializedObjectField(parameters, "rootAoStrength", VansSerializedValue::Float(0.0));
+        if (!FindObjectField(parameters, "rootAoFalloff"))
+            SetSerializedObjectField(parameters, "rootAoFalloff", VansSerializedValue::Float(1.0));
+        return;
+    }
+
     if (ReadSerializedStringField(materialRoot, "materialType") == "cloth")
     {
         auto& parameters = EnsureSerializedObjectField(materialRoot, "parameters");

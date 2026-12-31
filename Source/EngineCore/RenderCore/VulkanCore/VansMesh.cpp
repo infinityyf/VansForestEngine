@@ -656,10 +656,12 @@ bool VansGraphics::VansMesh::TryLoadMeshCache(
             (!mesh.m_VegetationWind.Empty() && mesh.m_VegetationWind.vertices.size()!=size_t(mesh.m_VertexCount))) return false;
 		mesh.m_LodSkin={};
 		auto& skin=mesh.m_LodSkin;
+		std::vector<VansGraphics::VansSkinInfluenceRow> skinRows;
 		if ((chunk.flags & kMeshChunkHasLodSkin) &&
 			(!mesh.m_VegetationWind.Empty() || !expectMultiMesh ||
 			 !ReadPod(in,skin.paletteSignature) || !ReadPod(in,skin.boneCount) ||
-			 !ReadPod(in,skin.sourceSection) || !ReadVector(in,skin.vertices) ||
+			 !ReadPod(in,skin.sourceSection) || !ReadVector(in,skinRows) ||
+			 !VansGraphics::VansSkinInfluenceRow::Unpack(skinRows,size_t(chunk.vertexCount),skin.vertices) ||
 			 !skin.IsValid(size_t(chunk.vertexCount))))
 			return false;
 		mesh.ConfigureVertexInputLayout(import_tangent);

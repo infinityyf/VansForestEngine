@@ -106,13 +106,16 @@ void VerifySimulation(VansVKDevice& device, VansVegetationSystem& system, const 
         ready.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
         command.PipelineBarrier(VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, {ready});
         SimPushCapture capture;
-        const Vans::VansWindSample wind{{-.6f,0.f,.8f},2.75f};
-        system.UpdateGrassSimulation(command, 1.f / 60.f, float(tick) + 3.25f, wind, useMask, sameQueue, slot);
+        const Vans::VansWindSample wind{{-.6f,0.f,.8f},2.75f,0.,.25f,4.67f,{1.,0.,double(tick)}};
+        VansVegetationWindRuntime runtime;
+        system.PrepareWindFrame(runtime.Update(wind, 1.f / 60.f));
+        system.UpdateGrassSimulation(command, 1.f / 60.f, useMask, sameQueue, slot);
         const auto& grass = plant.grass;
-        const GrassSimPushConstants expected{1.f / 60.f, float(tick) + 3.25f,
-            wind.speedMetersPerSecond, wind.direction[0], wind.direction[2], grass.stiffness, grass.damping, grass.softness,
-            grass.simulationFullDistance, grass.simulationFadeDistance, int(grass.subBladeCount), grass.bladeHeight,
-            useMask ? 1u : 0u, grass.boneCount, 0u};
+        const auto velocity = wind.VelocityMetersPerSecond();
+        const GrassSimPushConstants expected{1.f / 60.f, velocity[0], velocity[2],
+            grass.stiffness, grass.damping, grass.softness,
+            grass.simulationFullDistance, grass.simulationFadeDistance, grass.bladeHeight,
+            useMask ? 1u : 0u, grass.boneCount, 0u, wind.HorizontalHarmonics(1.f / 60.f)};
         Require(capture.valid && capture.calls == 1 && std::memcmp(&capture.value, &expected, sizeof(expected)) == 0,
             "Plant simulation configuration did not reach the actual GPU command intact");
         Require(command.EndCommandBufferRecord(), "Simulation end failed");

@@ -52,17 +52,17 @@ public:
         { entry.second.used=false;entry.second.surfaces.clear();entry.second.points.clear(); }
         m_PendingCamera=camera;m_Prepared=true;m_DiscardPrevious=resetHistory;
     }
-    const Group* Previous(Vans::VansGenerationHandle instance,std::uint32_t emitter,
+    const Group* Previous(Vans::VansGenerationHandle instance,std::uint32_t output,
         const std::shared_ptr<const VansParticleRenderAsset>& asset) const
     {
         if(m_DiscardPrevious || !instance.IsValid()) return nullptr;
-        const auto found=m_Previous.find({instance.index,instance.generation,emitter});
+        const auto found=m_Previous.find({instance.index,instance.generation,output});
         return found!=m_Previous.end() && found->second.asset==asset ? &found->second : nullptr;
     }
-    Group& Stage(Vans::VansGenerationHandle instance,std::uint32_t emitter,
+    Group& Stage(Vans::VansGenerationHandle instance,std::uint32_t output,
         const std::shared_ptr<const VansParticleRenderAsset>& asset)
     {
-        auto& group=m_Pending[{instance.index,instance.generation,emitter}];
+        auto& group=m_Pending[{instance.index,instance.generation,output}];
         group.asset=asset;group.used=true;return group;
     }
     void SealFrame()

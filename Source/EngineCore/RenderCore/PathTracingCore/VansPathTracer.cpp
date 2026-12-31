@@ -2435,7 +2435,10 @@ void VansPathTracer::RecordParticles(VansVKCommandBuffer& command)
     std::stable_sort(sorted.begin(),sorted.end(),[](const auto& a,const auto& b){return a.first<b.first;});
     for (const auto& [depth,item] : sorted)
     {
-        Require(item->material->Draw(command,drawState,particles.UploadBuffer(),*item,surface(item->material->ForwardProgram())),
+        auto* program=item->material->UsesProjectMaterial() ? item->material->ProjectPathTracingShader(*surface("Particle")) :
+            surface(item->material->ForwardProgram());
+        Require(program!=nullptr,"Particle project material lacks an independent PT shader");
+        Require(item->material->Draw(command,drawState,particles.UploadBuffer(),*item,program),
             "Path tracing particle draw failed");
     }
 }

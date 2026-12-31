@@ -1,4 +1,6 @@
 #include "VansParticleEmitterJsonCodec.h"
+#include "../VansParticleProjectShader.h"
+#include "../VansParticleCompute.h"
 #include "../../AssetCore/Serialization/VansSerializedValueJsonAdapter.h"
 #include "../../AssetCore/VansAssetDocumentJson.h"
 
@@ -23,6 +25,15 @@ namespace VansGraphics
 {
 namespace
 {
+uint32_t NodeId(const ParticleJsonValue& source)
+{
+    const auto it = source.find("nodeId");
+    if (it == source.end()) return 0;
+    if (!it->is_number_integer() || it->get<int64_t>() <= 0 || it->get<uint64_t>() > UINT32_MAX)
+        throw std::invalid_argument("Particle nodeId must be a positive 32-bit integer");
+    return it->get<uint32_t>();
+}
+
 ParticleJsonValue EncodeCurveKeys(const std::vector<CurveKey>& curve)
 {
     auto keys = ParticleJsonValue::array();
@@ -207,15 +218,27 @@ ParticleJsonValue EncodeSpawnConfig(const VansParticleSpawnConfig& config)
     auto bursts = ParticleJsonValue::array();
     for (const auto& burst : config.m_Bursts)
         bursts.push_back({{"time", burst.time}, {"count", burst.count}, {"cycles", burst.cycles}, {"interval", burst.interval}});
-    return {{"type", config.m_Type == VansSpawnType::Burst ? "Burst" : "RateOverTime"},
+    return {{"type", config.m_Type == VansSpawnType::Event ? "Event" :
+                     config.m_Type == VansSpawnType::Burst ? "Burst" : "RateOverTime"},
+        {"eventName", config.m_EventName}, {"eventCount", config.m_EventCount},
         {"rate", config.m_Rate}, {"bursts", bursts}};
 }
 
 void DecodeSpawnConfig(const ParticleJsonValue& root, VansParticleSpawnConfig& config)
 {
     const std::string type = root.value("type", "RateOverTime");
-    if (type != "Burst" && type != "RateOverTime") throw std::invalid_argument("Unsupported spawn.type: " + type);
-    config.m_Type = type == "Burst" ? VansSpawnType::Burst : VansSpawnType::RateOverTime;
+    if (type != "Event" && type != "Burst" && type != "RateOverTime") throw std::invalid_argument("Unsupported spawn.type: " + type);
+    config.m_Type = type == "Event" ? VansSpawnType::Event :
+                    type == "Burst" ? VansSpawnType::Burst : VansSpawnType::RateOverTime;
+    config.m_EventName = root.value("eventName", "Impact");
+    if (config.m_EventName.empty() || config.m_EventName.size() > 64 ||
+        config.m_EventName.find_first_not_of(" ") == std::string::npos ||
+        std::any_of(config.m_EventName.begin(), config.m_EventName.end(), [](unsigned char c){return c<32 || c==127;}))
+        throw std::invalid_argument("spawn.eventName must be a nonblank name of up to 64 bytes");
+    if (root.contains("eventCount") && (!root["eventCount"].is_number_integer() ||
+        root["eventCount"] < 1 || root["eventCount"] > 65536))
+        throw std::invalid_argument("spawn.eventCount must be an integer in [1,65536]");
+    config.m_EventCount = root.value("eventCount", 1u);
     {
         config.m_Bursts.clear();
         if (root.contains("bursts"))
@@ -251,13 +274,22 @@ ParticleJsonValue EncodeSixWayLighting(const VansParticleSixWayLightingConfig& c
     root["ambientIntensity"] = config.m_AmbientIntensity;
     root["emissiveIntensity"] = config.m_EmissiveIntensity;
     root["absorptionStrength"] = config.m_AbsorptionStrength;
+    root["premultipliedAxes"] = config.m_PremultipliedAxes;
     root["lightmapRemapMin"] = config.m_LightmapRemapMin;
     root["lightmapRemapMax"] = config.m_LightmapRemapMax;
+    root["blendFrames"] = config.m_BlendFrames;
+    root["castSmokeShadow"] = config.m_CastSmokeShadow;
+    root["shadowDensity"] = config.m_ShadowDensity;
+    root["shadowSoftness"] = config.m_ShadowSoftness;
+    root["shadowFadeStartMeters"] = config.m_ShadowFadeStartMeters;
+    root["shadowFadeEndMeters"] = config.m_ShadowFadeEndMeters;
+    root["receiveShadowStrength"] = config.m_ReceiveShadowStrength;
     return root;
 }
 
 void DecodeSixWayLighting(const ParticleJsonValue& root, VansParticleSixWayLightingConfig& config)
 {
+    if (!root.is_object()) throw std::invalid_argument("sixWayLighting must be an object");
     for (const char* field : {"enabled", "positiveAxesTexture", "negativeAxesTexture", "columns", "rows", "fps", "alphaFromPositiveA", "emissiveFromNegativeA"})
         if (root.contains(field)) throw std::invalid_argument(std::string("Removed sixWayLighting field: ") + field);
     config.m_PositiveAxesTextureGuid = root.value("positiveAxesTextureGuid", "");
@@ -266,14 +298,26 @@ void DecodeSixWayLighting(const ParticleJsonValue& root, VansParticleSixWayLight
     config.m_AmbientIntensity = root.value("ambientIntensity", 0.25f);
     config.m_EmissiveIntensity = root.value("emissiveIntensity", 1.0f);
     config.m_AbsorptionStrength = root.value("absorptionStrength", 0.0f);
+    config.m_PremultipliedAxes = root.value("premultipliedAxes", false);
     config.m_LightmapRemapMin = root.value("lightmapRemapMin", 0.0f);
     config.m_LightmapRemapMax = root.value("lightmapRemapMax", 1.0f);
+    config.m_BlendFrames = root.value("blendFrames", config.m_BlendFrames);
+    config.m_CastSmokeShadow = root.value("castSmokeShadow", config.m_CastSmokeShadow);
+    config.m_ShadowDensity = root.value("shadowDensity", config.m_ShadowDensity);
+    config.m_ShadowSoftness = root.value("shadowSoftness", config.m_ShadowSoftness);
+    config.m_ShadowFadeStartMeters = root.value("shadowFadeStartMeters", config.m_ShadowFadeStartMeters);
+    config.m_ShadowFadeEndMeters = root.value("shadowFadeEndMeters", config.m_ShadowFadeEndMeters);
+    config.m_ReceiveShadowStrength = root.value("receiveShadowStrength", config.m_ReceiveShadowStrength);
+    if ((config.m_ShadowFadeStartMeters != 0 || config.m_ShadowFadeEndMeters != 0) &&
+        !(config.m_ShadowFadeStartMeters < config.m_ShadowFadeEndMeters))
+        throw std::invalid_argument("sixWayLighting shadow fade requires start < end or both distances zero");
+    if (!(config.m_LightmapRemapMin < config.m_LightmapRemapMax))
+        throw std::invalid_argument("sixWayLighting requires lightmapRemapMin < lightmapRemapMax");
 }
 
 ParticleJsonValue EncodeVolumetricConfig(const VansParticleVolumetricConfig& config)
 {
     return {
-        { "enabled", config.m_Enabled },
         { "radiusScale", config.m_RadiusScale },
         { "maxDistanceMeters", config.m_MaxDistanceMeters },
         { "densityMultiplier", config.m_DensityMultiplier },
@@ -288,6 +332,11 @@ ParticleJsonValue EncodeVolumetricConfig(const VansParticleVolumetricConfig& con
             config.m_EmissivePerMeter.g,
             config.m_EmissivePerMeter.b } },
         { "edgeSoftness", config.m_EdgeSoftness },
+        { "castSmokeShadow", config.m_CastSmokeShadow },
+        { "noiseScaleMeters", config.m_NoiseScaleMeters },
+        { "noiseStrength", config.m_NoiseStrength },
+        { "noiseVelocity", {config.m_NoiseVelocity.x, config.m_NoiseVelocity.y, config.m_NoiseVelocity.z} },
+        { "rollSpeed", config.m_RollSpeed },
         { "directLightingScale", config.m_DirectLightingScale },
         { "skyLightingScale", config.m_SkyLightingScale },
         { "receiveCloudShadows", config.m_ReceiveCloudShadows },
@@ -298,14 +347,18 @@ ParticleJsonValue EncodeVolumetricConfig(const VansParticleVolumetricConfig& con
 void DecodeVolumetricConfig(
     const ParticleJsonValue& root, VansParticleVolumetricConfig& config)
 {
-    if (root.contains("keepSurfaceRenderer")) throw std::invalid_argument("Use renderer.type=None for volume-only particles");
-    config.m_Enabled = root.value("enabled", false);
+    if (root.contains("keepSurfaceRenderer") || root.contains("enabled"))
+        throw std::invalid_argument("Use an enabled Volume output for particle injection");
     config.m_RadiusScale = root.value("radiusScale", 1.0f);
     config.m_MaxDistanceMeters = root.value("maxDistanceMeters", 100.0f);
     config.m_DensityMultiplier = root.value("densityMultiplier", 1.0f);
     config.m_ExtinctionPerMeter = root.value("extinctionPerMeter", 0.1f);
     config.m_Anisotropy = root.value("anisotropy", 0.0f);
     config.m_EdgeSoftness = root.value("edgeSoftness", 0.35f);
+    config.m_CastSmokeShadow = root.value("castSmokeShadow", false);
+    config.m_NoiseScaleMeters = root.value("noiseScaleMeters", 1.f);
+    config.m_NoiseStrength = root.value("noiseStrength", 0.f);
+    config.m_RollSpeed = root.value("rollSpeed", .6f);
     config.m_DirectLightingScale = root.value("directLightingScale", 1.0f);
     config.m_SkyLightingScale = root.value("skyLightingScale", 1.0f);
     config.m_ReceiveCloudShadows = root.value("receiveCloudShadows", true);
@@ -316,6 +369,13 @@ void DecodeVolumetricConfig(
             return fallback;
         return glm::vec3(value[0].get<float>(), value[1].get<float>(), value[2].get<float>());
     };
+    if (root.contains("noiseVelocity"))
+    {
+        const auto& v = root["noiseVelocity"];
+        if (!v.is_array() || v.size() != 3)
+            throw std::invalid_argument("volumetric.noiseVelocity needs three components in m/s");
+        config.m_NoiseVelocity = readVec3(v, {});
+    }
     if (root.contains("singleScatteringAlbedo"))
         config.m_SingleScatteringAlbedo = readVec3(
             root["singleScatteringAlbedo"], glm::vec3(0.9f));
@@ -340,6 +400,10 @@ void DecodeVolumetricConfig(
         isFiniteVec3(config.m_SingleScatteringAlbedo) &&
         isFiniteVec3(config.m_EmissivePerMeter);
     const bool ranges = config.m_RadiusScale > 0.0f &&
+        config.m_NoiseScaleMeters >= .01f && config.m_NoiseScaleMeters <= 1000.f &&
+        config.m_NoiseStrength >= 0 && config.m_NoiseStrength <= 1 &&
+        std::abs(config.m_RollSpeed) <= 20.f &&
+        glm::all(glm::lessThanEqual(glm::abs(config.m_NoiseVelocity), glm::vec3(100.f))) &&
         config.m_MaxDistanceMeters > 0.0f &&
         config.m_DensityMultiplier >= 0.0f &&
         config.m_ExtinctionPerMeter >= 0.0f &&
@@ -360,7 +424,14 @@ ParticleJsonValue EncodeRendererConfig(const VansParticleRendererConfig& config)
     auto typeToString = [](VansParticleRendererType type) -> std::string {
         switch (type)
         {
-        case VansParticleRendererType::None: return "None";
+        case VansParticleRendererType::Light: return "Light";
+        case VansParticleRendererType::Decal: return "Decal";
+        case VansParticleRendererType::Distortion: return "Distortion";
+        case VansParticleRendererType::Mesh: return "Mesh";
+        case VansParticleRendererType::Volume: return "Volume";
+        case VansParticleRendererType::StretchedBillboard: return "StretchedBillboard";
+        case VansParticleRendererType::Beam: return "Beam";
+        case VansParticleRendererType::Trail: return "Trail";
         case VansParticleRendererType::Ribbon: return "Ribbon";
         default: return "Billboard";
         }
@@ -376,6 +447,8 @@ ParticleJsonValue EncodeRendererConfig(const VansParticleRendererConfig& config)
     auto lightingToString = [](VansParticleLightingMode mode) -> std::string {
         switch (mode)
         {
+        case VansParticleLightingMode::MeshLit: return "MeshLit";
+        case VansParticleLightingMode::ProjectGLSL: return "ProjectGLSL";
         case VansParticleLightingMode::SixWayLit: return "SixWayLit";
         case VansParticleLightingMode::SpriteCard: return "SpriteCard";
         default: return "UnlitFlipbook";
@@ -384,7 +457,13 @@ ParticleJsonValue EncodeRendererConfig(const VansParticleRendererConfig& config)
 
     ParticleJsonValue root;
     root["type"] = typeToString(config.m_Type);
+    if (config.m_NodeId) root["nodeId"] = config.m_NodeId;
     root["textureGuid"] = config.m_TextureGuid;
+    root["meshGuid"] = config.m_MeshGuid;
+    root["light"]={{"radius",config.m_LightRadius},{"intensity",config.m_LightPower},{"limit",config.m_LightLimit}};
+    root["distortion"]={{"pixels",config.m_DistortionPixels}};
+    root["decal"]={{"depth",config.m_DecalDepth},{"plane",config.m_DecalPlane==2 ? "YZ" : config.m_DecalPlane==1 ? "XZ" : "XY"}};
+    root["stretch"] = {{"lengthScale",config.m_LengthScale},{"velocityScale",config.m_VelocityScale}};
     root["spriteSheet"] = {
         {"enabled", config.m_SpriteSheetEnabled},
         {"columns", config.m_SpriteColumns},
@@ -393,10 +472,20 @@ ParticleJsonValue EncodeRendererConfig(const VansParticleRendererConfig& config)
     if (config.m_SimulationOrder != VansParticleSimulationOrder::Stable &&
         config.m_RenderSortMode != VansParticleRenderSortMode::None)
         throw std::invalid_argument("Particle renderer cannot combine simulation ordering and render depth sorting");
+    root["enabled"] = config.m_Enabled;
     root["simulationOrder"] = simulationOrderToString(config.m_SimulationOrder);
     root["renderSortMode"] = config.m_RenderSortMode == VansParticleRenderSortMode::ByDistance
         ? "ByDistance" : "None";
     root["lightingMode"] = lightingToString(config.m_LightingMode);
+    const auto& shader=config.m_ProjectShader;
+    root["projectShader"]={{"detailGuid",shader ? shader->detailGuid : ""},{"maskGuid",shader ? shader->maskGuid : ""},
+        {"forwardGuid",shader ? shader->forwardGuid : ""},
+        {"captureGuid",shader ? shader->captureGuid : ""},
+        {"pathTracingGuid",shader ? shader->pathTracingGuid : ""},
+        {"parameters",shader ? Vans::EncodeSerializedValueJson<ParticleJsonValue>(shader->parameters) : ParticleJsonValue::object()}};
+    root["meshPbr"] = config.m_MeshPbr;
+    root["meshMetallic"] = config.m_MeshMetallic;
+    root["meshRoughness"] = config.m_MeshRoughness;
     root["sixWayLighting"] = EncodeSixWayLighting(config.m_SixWayLighting);
     root["volumetric"] = EncodeVolumetricConfig(config.m_Volumetric);
     {
@@ -423,6 +512,10 @@ ParticleJsonValue EncodeRendererConfig(const VansParticleRendererConfig& config)
                 : card.alphaClock == VansParticleCardAlphaClock::EmissionPointSeconds ? "EmissionPointSeconds" : "NormalizedEffect"}};
     }
     {
+        const auto& trail = config.m_Trail;
+        root["trail"] = {{"samples",trail.samples},{"lifetime",trail.lifetime},
+            {"minDistance",trail.minDistance},{"maxDistance",trail.maxDistance},
+            {"tailWidth",trail.tailWidth},{"tailAlpha",trail.tailAlpha},{"taperExponent",trail.taperExponent}};
         const auto& ribbon = config.m_Ribbon;
         root["ribbon"] = {
             {"rootMode", ribbon.rootMode == VansRibbonRootMode::FollowSource ? "FollowSource" : "None"},
@@ -430,6 +523,7 @@ ParticleJsonValue EncodeRendererConfig(const VansParticleRendererConfig& config)
             {"rootWidth", ribbon.rootWidth},
             {"rootColor", {ribbon.rootColor.r, ribbon.rootColor.g, ribbon.rootColor.b, ribbon.rootColor.a}},
             {"maxSegmentLength", ribbon.maxSegmentLength}, {"uvFlowSpeed", ribbon.uvFlowSpeed},
+            {"uvTileLength",ribbon.uvTileLength},{"edgeSoftness",ribbon.edgeSoftness},
             {"softIntersection", ribbon.softIntersection}, {"tipFadeDistance", ribbon.tipFadeDistance}
         };
     }
@@ -439,9 +533,18 @@ ParticleJsonValue EncodeRendererConfig(const VansParticleRendererConfig& config)
 void DecodeRendererConfig(const ParticleJsonValue& root, VansParticleRendererConfig& config)
 {
     const std::string type = root.value("type", "Billboard");
-    if (type == "None") config.m_Type = VansParticleRendererType::None;
+    config.m_NodeId = NodeId(root);
+    config.m_Enabled = root.value("enabled", true);
+    if (type == "Volume") config.m_Type = VansParticleRendererType::Volume;
+    else if (type == "Light") config.m_Type=VansParticleRendererType::Light;
+    else if (type == "Decal") config.m_Type=VansParticleRendererType::Decal;
+    else if (type == "Distortion") config.m_Type=VansParticleRendererType::Distortion;
+    else if (type == "Mesh") config.m_Type = VansParticleRendererType::Mesh;
+    else if (type == "Trail") config.m_Type = VansParticleRendererType::Trail;
     else if (type == "Ribbon") config.m_Type = VansParticleRendererType::Ribbon;
     else if (type == "Billboard") config.m_Type = VansParticleRendererType::Billboard;
+    else if (type == "StretchedBillboard") config.m_Type = VansParticleRendererType::StretchedBillboard;
+    else if (type == "Beam") config.m_Type = VansParticleRendererType::Beam;
     else throw std::invalid_argument("Unsupported renderer.type: " + type);
 
     if (root.contains("texture") || root.contains("blendMode") || root.contains("castShadows") || root.contains("receiveShadows"))
@@ -451,6 +554,12 @@ void DecodeRendererConfig(const ParticleJsonValue& root, VansParticleRendererCon
     if (!Vans::VansAssetGuid::TryParse(config.m_TextureGuid, texture) || !texture.IsValid())
         throw std::invalid_argument("renderer.textureGuid requires a valid asset GUID");
 
+    if (root.contains("stretch"))
+    {
+        const auto& stretch = root.at("stretch");
+        config.m_LengthScale = stretch.value("lengthScale",config.m_LengthScale);
+        config.m_VelocityScale = stretch.value("velocityScale",config.m_VelocityScale);
+    }
     if (root.contains("spriteSheet"))
     {
         const auto& spriteSheet = root["spriteSheet"];
@@ -475,10 +584,116 @@ void DecodeRendererConfig(const ParticleJsonValue& root, VansParticleRendererCon
         throw std::invalid_argument("Particle renderer cannot combine simulation ordering and render depth sorting");
 
     const std::string lightingMode = root.value("lightingMode", "UnlitFlipbook");
-    if (lightingMode == "SixWayLit") config.m_LightingMode = VansParticleLightingMode::SixWayLit;
+    if (lightingMode=="MeshLit" && config.m_Type==VansParticleRendererType::Mesh) config.m_LightingMode=VansParticleLightingMode::MeshLit;
+    else if (lightingMode == "SixWayLit") config.m_LightingMode = VansParticleLightingMode::SixWayLit;
     else if (lightingMode == "UnlitFlipbook") config.m_LightingMode = VansParticleLightingMode::UnlitFlipbook;
     else if (lightingMode == "SpriteCard") config.m_LightingMode = VansParticleLightingMode::SpriteCard;
+    else if (lightingMode == "ProjectGLSL") config.m_LightingMode=VansParticleLightingMode::ProjectGLSL;
     else throw std::invalid_argument("Invalid lightingMode");
+
+    config.m_MeshPbr=root.value("meshPbr",false);
+    config.m_MeshMetallic=root.value("meshMetallic",0.f);
+    config.m_MeshRoughness=root.value("meshRoughness",.5f);
+    if (!(config.m_MeshMetallic>=0 && config.m_MeshMetallic<=1 &&
+          config.m_MeshRoughness>=0 && config.m_MeshRoughness<=1))
+        throw std::invalid_argument("Mesh material values must be in [0,1]");
+
+    if (root.contains("projectShader"))
+    {
+        const auto& data=root.at("projectShader");
+        auto shader=std::make_shared<VansParticleProjectShader>();
+        shader->forwardGuid=data.value("forwardGuid",std::string{});
+        shader->captureGuid=data.value("captureGuid",std::string{});
+        shader->pathTracingGuid=data.value("pathTracingGuid",std::string{});
+        shader->detailGuid=data.value("detailGuid",std::string{});
+        shader->maskGuid=data.value("maskGuid",std::string{});
+        for (auto* ref : {&shader->forwardGuid,&shader->captureGuid,&shader->pathTracingGuid,&shader->detailGuid,&shader->maskGuid})
+        {
+            if (ref->empty()) continue;
+            Vans::VansAssetGuid guid;
+            if (!Vans::VansAssetGuid::TryParse(*ref,guid) || !guid.IsValid())
+                throw std::invalid_argument("projectShader requires valid resource GUIDs");
+            *ref=guid.ToString();
+        }
+        const auto params=data.value("parameters",ParticleJsonValue::object());
+        if (!params.is_object() || params.size()>16)
+            throw std::invalid_argument("projectShader supports up to sixteen named parameters in four float4 slots");
+        const auto scalar=[](const auto& v) {
+            if (!v.is_number() || !std::isfinite(v.template get<float>()))
+                throw std::invalid_argument("projectShader parameters must be finite floats");
+            return Vans::VansSerializedValue::Float(v.template get<float>());
+        };
+        for (auto it=params.begin();it!=params.end();++it)
+        {
+            const auto& name=it.key();
+            if (name.empty() || name.size()>64 ||
+                name.find_first_not_of("abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_")!=std::string::npos)
+                throw std::invalid_argument("Invalid projectShader parameter name");
+            auto value=Vans::VansSerializedValue::Array({});
+            if (it->is_array())
+            {
+                if (it->size()<2 || it->size()>4) throw std::invalid_argument("Expected a float2, float3 or float4");
+                for (const auto& lane : *it) value.arrayItems.push_back(scalar(lane));
+            }
+            else value=scalar(*it);
+            shader->parameters.objectFields.emplace_back(name,std::move(value));
+        }
+        if (!shader->detailGuid.empty() || !shader->maskGuid.empty() ||
+            !shader->forwardGuid.empty() || !shader->captureGuid.empty() || !shader->pathTracingGuid.empty() || !params.empty())
+            config.m_ProjectShader=std::move(shader);
+    }
+    if (root.contains("light"))
+    {
+        const auto& lamp=root.at("light");
+        config.m_LightRadius=lamp.value("radius",config.m_LightRadius);
+        config.m_LightPower=lamp.value("intensity",config.m_LightPower);
+        config.m_LightLimit=lamp.value("limit",config.m_LightLimit);
+        if (config.m_LightLimit<1 || config.m_LightLimit>16 || !(config.m_LightPower>=0 && config.m_LightPower<=100000 &&
+            config.m_LightRadius>=.01f && config.m_LightRadius<=1000))
+            throw std::invalid_argument("Invalid particle light radius, intensity or limit");
+    }
+    if (root.contains("distortion"))
+    {
+        config.m_DistortionPixels=root.at("distortion").value("pixels",config.m_DistortionPixels);
+        if (!(config.m_DistortionPixels>=0 && config.m_DistortionPixels<=128))
+            throw std::invalid_argument("Particle distortion pixels must be in [0,128]");
+    }
+    if (root.contains("decal"))
+    {
+        const auto& decal=root.at("decal");
+        const auto plane=decal.value("plane","XY");
+        config.m_DecalPlane=plane=="XY" ? 0 : plane=="XZ" ? 1 : 2;
+        config.m_DecalDepth=decal.value("depth",config.m_DecalDepth);
+        if ((plane!="XY" && plane!="XZ" && plane!="YZ") || !(config.m_DecalDepth>=.001f && config.m_DecalDepth<=1))
+            throw std::invalid_argument("Invalid particle decal plane or projection depth");
+    }
+    if (config.m_Type==VansParticleRendererType::Light || config.m_Type==VansParticleRendererType::Decal ||
+        config.m_Type==VansParticleRendererType::Distortion)
+    {
+        if (config.m_LightingMode!=VansParticleLightingMode::UnlitFlipbook || config.m_SpriteSheetEnabled)
+            throw std::invalid_argument("Light, Decal and Distortion have dedicated outputs without a sheet or surface lighting");
+    }
+    config.m_MeshGuid=root.value("meshGuid",config.m_MeshGuid);
+    if (config.m_Type==VansParticleRendererType::Mesh)
+    {
+        Vans::VansAssetGuid model;
+        if (!Vans::VansAssetGuid::TryParse(config.m_MeshGuid,model) || !model.IsValid())
+            throw std::invalid_argument("Mesh particle output requires a valid meshGuid");
+        if (config.m_LightingMode!=VansParticleLightingMode::UnlitFlipbook &&
+            config.m_LightingMode!=VansParticleLightingMode::MeshLit &&
+            config.m_LightingMode!=VansParticleLightingMode::ProjectGLSL)
+            throw std::invalid_argument("Mesh particles require UnlitFlipbook, MeshLit or ProjectGLSL");
+    }
+    if (config.m_LightingMode==VansParticleLightingMode::ProjectGLSL)
+    {
+        if (config.m_Type!=VansParticleRendererType::Billboard && config.m_Type!=VansParticleRendererType::Mesh && !config.UsesViewAxis())
+            throw std::invalid_argument("ProjectGLSL requires Billboard, StretchedBillboard, Beam or Mesh geometry");
+        const auto& shader=config.m_ProjectShader;
+        if (!shader || shader->forwardGuid.empty() || shader->captureGuid.empty() || shader->forwardGuid==shader->captureGuid)
+            throw std::invalid_argument("ProjectGLSL requires distinct forward and capture shader assets");
+        if (shader->pathTracingGuid==shader->forwardGuid || shader->pathTracingGuid==shader->captureGuid)
+            throw std::invalid_argument("ProjectGLSL needs an independent path tracing program");
+    }
 
     if (root.contains("spriteCard"))
     {
@@ -567,13 +782,18 @@ void DecodeRendererConfig(const ParticleJsonValue& root, VansParticleRendererCon
             }
         }
     }
-    if (config.m_LightingMode == VansParticleLightingMode::SpriteCard && config.m_Type != VansParticleRendererType::Billboard)
-        throw std::invalid_argument("SpriteCard requires Billboard geometry");
+    if (config.UsesViewAxis() && config.m_LightingMode==VansParticleLightingMode::SpriteCard)
+    {
+        if (config.m_Card.orientation!=VansParticleCardOrientation::Camera)
+            throw std::invalid_argument("StretchedBillboard and Beam define their own axis. Use Camera orientation");
+        if (config.m_Type==VansParticleRendererType::Beam && (config.m_Card.pivotY!=0.f || config.m_Card.aspectRatio!=1.f))
+            throw std::invalid_argument("Beam fixes both endpoints. Use aspectRatio 1 and pivotY 0");
+    }
     if (root.contains("sixWayLighting"))
     {
         DecodeSixWayLighting(root["sixWayLighting"], config.m_SixWayLighting);
     }
-    if (config.m_Type != VansParticleRendererType::None && config.m_LightingMode == VansParticleLightingMode::SixWayLit)
+    if (config.m_Type != VansParticleRendererType::Volume && config.m_LightingMode == VansParticleLightingMode::SixWayLit)
         for (const auto* guid : { &config.m_SixWayLighting.m_PositiveAxesTextureGuid, &config.m_SixWayLighting.m_NegativeAxesTextureGuid })
             if (!Vans::VansAssetGuid::TryParse(*guid, texture) || !texture.IsValid())
                 throw std::invalid_argument("SixWayLit requires two texture asset GUIDs");
@@ -585,9 +805,31 @@ void DecodeRendererConfig(const ParticleJsonValue& root, VansParticleRendererCon
         DecodeVolumetricConfig(root["volumetric"], config.m_Volumetric);
     }
 
-    if (config.m_Type == VansParticleRendererType::Ribbon &&
+    if (config.UsesPolyline() &&
         (config.m_LightingMode != VansParticleLightingMode::UnlitFlipbook || config.m_SpriteSheetEnabled))
-        throw std::invalid_argument("Ribbon requires UnlitFlipbook lighting and disabled spriteSheet");
+        throw std::invalid_argument("Ribbon and Trail require UnlitFlipbook lighting and disabled spriteSheet");
+    if (config.m_Type==VansParticleRendererType::Trail &&
+        (config.m_SimulationOrder!=VansParticleSimulationOrder::Stable || config.m_RenderSortMode!=VansParticleRenderSortMode::None))
+        throw std::invalid_argument("Trail requires stable strip order and no particle sorting");
+    if (root.contains("trail"))
+    {
+        const auto& trail=root.at("trail");
+        auto& target=config.m_Trail;
+        if (trail.contains("samples") && !trail.at("samples").is_number_integer())
+            throw std::invalid_argument("Trail samples must be an integer");
+        const auto samples=trail.value("samples",int64_t(target.samples));
+        target.lifetime=trail.value("lifetime",target.lifetime);
+        target.minDistance=trail.value("minDistance",target.minDistance);
+        target.maxDistance=trail.value("maxDistance",target.maxDistance);
+        target.tailWidth=trail.value("tailWidth",target.tailWidth);
+        target.tailAlpha=trail.value("tailAlpha",target.tailAlpha);
+        target.taperExponent=trail.value("taperExponent",target.taperExponent);
+        if (!(samples>=2 && samples<=64 && target.lifetime>=.001f && target.lifetime<=60.f &&
+              target.minDistance>=.0001f && target.minDistance<=target.maxDistance && target.maxDistance<=100.f &&
+              target.tailWidth>=0.f && target.tailWidth<=1.f && target.tailAlpha>=0.f && target.tailAlpha<=1.f))
+            throw std::invalid_argument("Invalid Trail history length, distances, or taper");
+        target.samples=static_cast<uint32_t>(samples);
+    }
     // 未启用的配置也要往返保留，切换渲染类型不会丢失调好的参数。
     {
         const auto ribbon = root.value("ribbon", ParticleJsonValue::object());
@@ -601,6 +843,8 @@ void DecodeRendererConfig(const ParticleJsonValue& root, VansParticleRendererCon
         target.rootWidth = ribbon.value("rootWidth", target.rootWidth);
         target.maxSegmentLength = ribbon.value("maxSegmentLength", target.maxSegmentLength);
         target.uvFlowSpeed = ribbon.value("uvFlowSpeed", target.uvFlowSpeed);
+        target.uvTileLength=ribbon.value("uvTileLength",target.uvTileLength);
+        target.edgeSoftness=ribbon.value("edgeSoftness",target.edgeSoftness);
         target.softIntersection = ribbon.value("softIntersection", target.softIntersection);
         target.tipFadeDistance = ribbon.value("tipFadeDistance", target.tipFadeDistance);
         if (ribbon.contains("rootColor"))
@@ -943,6 +1187,54 @@ void DecodeUpdateSprite(const ParticleJsonValue& root, VansUpdateSpriteAnimModul
     module.m_FPS = root.value("fps", 0.0f);
 }
 
+ParticleJsonValue EncodeForce(const VansGpuForceField& f)
+{
+    return {{"module","GpuForceField"},{"center",{f.center.x,f.center.y,f.center.z}},
+        {"axis",{f.axis.x,f.axis.y,f.axis.z}},{"radius",f.radius},{"drag",f.drag},
+        {"attraction",f.attraction},{"vortex",f.vortex},{"turbulence",f.turbulence},{"duration",f.duration}};
+}
+void DecodeForce(const ParticleJsonValue& root,VansGpuForceField& f)
+{
+    const auto vector=[&](const char* key,glm::vec3& value) {
+        if (!root.contains(key)) return;
+        const auto& a=root.at(key);
+        if (!a.is_array() || a.size()!=3) throw std::invalid_argument("GpuForceField requires float3 vectors");
+        value={a[0].get<float>(),a[1].get<float>(),a[2].get<float>()};
+        if (!std::isfinite(glm::length(value))) throw std::invalid_argument("GpuForceField vector must be finite");
+    };
+    vector("center",f.center);
+    vector("axis",f.axis);
+    f.radius=root.value("radius",f.radius);
+    f.drag=root.value("drag",f.drag);
+    f.attraction=root.value("attraction",f.attraction);
+    f.vortex=root.value("vortex",f.vortex);
+    f.turbulence=root.value("turbulence",f.turbulence);
+    f.duration=root.value("duration",f.duration);
+}
+
+ParticleJsonValue EncodeExpression(const VansGpuExpression& module)
+{
+    const auto& p=module.param;
+    return {{"module","GpuExpression"},{"code",module.code},{"param",{p.x,p.y,p.z,p.w}}};
+}
+
+void DecodeExpression(const ParticleJsonValue& root,VansGpuExpression& module)
+{
+    module.code=root.value("code",module.code);
+    if (root.contains("param"))
+    {
+        const auto& values=root.at("param");
+        if (!values.is_array() || values.size()!=4) throw std::invalid_argument("GpuExpression expects a float4 parameter");
+        for (int i=0;i<4;++i)
+        {
+            module.param[i]=values[i].get<float>();
+            if (!std::isfinite(module.param[i])) throw std::invalid_argument("GpuExpression parameter must be finite");
+        }
+    }
+    VansParticleProgram check;
+    module.Compile(check);
+}
+
 struct ModuleEntry
 {
     VansParticleModuleSchema schema;
@@ -1040,7 +1332,11 @@ const auto& ModuleCatalog()
                 ChoiceRule("/fadeIn/timeDomain", {"Lifetime", "Seconds"}),
                 ChoiceRule("/fadeOut/timeDomain", {"Lifetime", "Seconds"}),
                 ChoiceRule("/fadeIn/easing", {"Linear", "SmoothStep"}),
-                ChoiceRule("/fadeOut/easing", {"Linear", "SmoothStep"})})
+                ChoiceRule("/fadeOut/easing", {"Linear", "SmoothStep"})}),
+        MakeModuleEntry<VansGpuForceField,EncodeForce,DecodeForce>("GpuForceField",VansParticleModulePhase::Update,
+            {RangeRule("/radius",.001,10000),RangeRule("/drag",0,100),RangeRule("/attraction",-100,100),
+             RangeRule("/vortex",-100,100),RangeRule("/turbulence",0,100),RangeRule("/duration",.033334,12)}),
+        MakeModuleEntry<VansGpuExpression,EncodeExpression,DecodeExpression>("GpuExpression",VansParticleModulePhase::Update)
     };
     return entries;
 }
@@ -1060,6 +1356,7 @@ std::unique_ptr<VansParticleModule> DecodeModule(
     {
         if (entry.schema.name != name || entry.schema.phase != phase) continue;
         auto module = entry.create();
+        module->m_NodeId = NodeId(root);
         module->m_Enabled = root.value("enabled", true);
         entry.decode(root, *module);
         return module;
@@ -1110,8 +1407,11 @@ Vans::VansSerializedValue VansParticleEmitterJsonCodec::ModuleDefaults()
 Vans::VansSerializedValue VansParticleEmitterJsonCodec::EncodeEmitter(const VansParticleEmitter& emitter)
 {
     ParticleJsonValue root;
+    if (emitter.m_NodeId) root["nodeId"] = emitter.m_NodeId;
     root["name"] = emitter.m_Name;
     root["enabled"] = emitter.m_Enabled;
+    root["backend"] = emitter.m_Backend==VansParticleBackend::Auto ? "Auto" :
+        emitter.m_Backend==VansParticleBackend::GPU ? "GPU" : "CPU";
     root["maxParticles"] = emitter.m_MaxParticles;
     root["emissionChannel"] = emitter.m_EmissionChannel;
     root["spawn"] = EncodeSpawnConfig(emitter.m_SpawnConfig);
@@ -1122,6 +1422,7 @@ Vans::VansSerializedValue VansParticleEmitterJsonCodec::EncodeEmitter(const Vans
         if (!module)
             throw std::invalid_argument("Null particle module in initialize phase");
         auto encoded = EncodeModule(*module);
+        if (module->m_NodeId) encoded["nodeId"] = module->m_NodeId;
         encoded["enabled"] = module->m_Enabled;
         initialize.push_back(std::move(encoded));
     }
@@ -1133,12 +1434,15 @@ Vans::VansSerializedValue VansParticleEmitterJsonCodec::EncodeEmitter(const Vans
         if (!module)
             throw std::invalid_argument("Null particle module in update phase");
         auto encoded = EncodeModule(*module);
+        if (module->m_NodeId) encoded["nodeId"] = module->m_NodeId;
         encoded["enabled"] = module->m_Enabled;
         update.push_back(std::move(encoded));
     }
     root["update"] = std::move(update);
 
-    root["renderer"] = EncodeRendererConfig(emitter.m_RendererConfig);
+    auto outputs = ParticleJsonValue::array();
+    for (const auto& output : emitter.m_Outputs) outputs.push_back(EncodeRendererConfig(output));
+    root["outputs"] = std::move(outputs);
     return Vans::DecodeSerializedValueJson(root);
 }
 
@@ -1148,8 +1452,14 @@ void VansParticleEmitterJsonCodec::DecodeEmitter(
 {
     const ParticleJsonValue root =
         Vans::EncodeSerializedValueJson<ParticleJsonValue>(serializedRoot);
+    emitter.m_NodeId = NodeId(root);
     emitter.m_Name = root.value("name", "Emitter");
     emitter.m_Enabled = root.value("enabled", true);
+    const auto backend=root.value("backend","CPU");
+    if (backend=="Auto") emitter.m_Backend=VansParticleBackend::Auto;
+    else if (backend=="CPU") emitter.m_Backend=VansParticleBackend::CPU;
+    else if (backend=="GPU") emitter.m_Backend=VansParticleBackend::GPU;
+    else throw std::invalid_argument("Unknown particle backend: "+backend);
     emitter.m_MaxParticles = root.value("maxParticles", 1000u);
     emitter.m_EmissionChannel = root.value("emissionChannel",0u);
     if (emitter.m_EmissionChannel>255) throw std::invalid_argument("emissionChannel must be in [0,255]");
@@ -1178,19 +1488,67 @@ void VansParticleEmitterJsonCodec::DecodeEmitter(
         std::unordered_set<std::string> names;
         for (const auto& moduleJson : root["update"])
         {
-            if (!names.insert(moduleJson.value("module", "")).second)
+            const auto name=moduleJson.value("module", "");
+            if (name!="GpuExpression" && !names.insert(name).second)
                 throw std::invalid_argument("Duplicate particle module in update");
             emitter.m_UpdateModules.push_back(
                 DecodeModule(moduleJson, VansParticleModulePhase::Update));
         }
     }
 
-    if (root.contains("renderer"))
-        DecodeRendererConfig(root["renderer"], emitter.m_RendererConfig);
-    if (emitter.m_RendererConfig.m_Type == VansParticleRendererType::Ribbon
-        && (emitter.m_MaxParticles < 2 || emitter.m_SpawnConfig.m_Type != VansSpawnType::RateOverTime))
-        throw std::invalid_argument("Ribbon requires at least two points and RateOverTime emission");
+    if (root.contains("renderer")) throw std::invalid_argument("Replace the retired renderer with outputs");
+    if (root.contains("outputs"))
+    {
+        const auto& outputs = root.at("outputs");
+        if (!outputs.is_array()) throw std::invalid_argument("Particle outputs must be an array");
+        emitter.m_Outputs.clear();
+        emitter.m_Outputs.reserve(outputs.size());
+        bool ribbon = false, volume = false, trail = false;
+        for (const auto& source : outputs)
+        {
+            try
+            {
+                auto& output = emitter.m_Outputs.emplace_back();
+                DecodeRendererConfig(source, output);
+                if (!output.m_Enabled) continue;
+                if (output.m_Type == VansParticleRendererType::Volume)
+                {
+                    if (volume) throw std::invalid_argument("Only one active Volume may contribute extinction");
+                    volume = true;
+                }
+                if (output.m_Type == VansParticleRendererType::Trail)
+                {
+                    if (trail) throw std::invalid_argument("Only one active Trail may own particle history");
+                    if (uint64_t(emitter.m_MaxParticles)*output.m_Trail.samples>VansParticleTrailConfig::MaxHistoryPoints)
+                        throw std::invalid_argument("Trail history exceeds 65536 points per emitter");
+                    trail=true;
+                }
+                if (output.m_Type == VansParticleRendererType::Ribbon)
+                {
+                    if (ribbon) throw std::invalid_argument("Only one active Ribbon can own the emitter root");
+                    if (emitter.m_MaxParticles < 2 || emitter.m_SpawnConfig.m_Type != VansSpawnType::RateOverTime)
+                        throw std::invalid_argument("Ribbon requires at least two points and RateOverTime emission");
+                    ribbon = true;
+                }
+            }
+            catch (const std::exception& error)
+            {
+                throw std::invalid_argument(emitter.m_Name + "/outputs/" +
+                    std::to_string(emitter.m_Outputs.size()-1) + ": " + error.what());
+            }
+        }
+    }
 
+    const bool custom=std::any_of(emitter.m_UpdateModules.begin(),emitter.m_UpdateModules.end(),
+        [](auto& node){return node && node->m_Enabled && (dynamic_cast<const VansGpuExpression*>(node.get()) ||
+            dynamic_cast<const VansGpuForceField*>(node.get()));});
+    if (custom && emitter.m_Backend==VansParticleBackend::CPU)
+        throw std::invalid_argument(emitter.m_Name+"/GpuExpression or GpuForceField requires Auto or GPU backend");
+    if (emitter.m_Backend==VansParticleBackend::GPU || custom)
+    {
+        const auto reason=emitter.GpuRestriction();
+        if (!reason.empty()) throw std::invalid_argument(emitter.m_Name+"/backend: "+reason);
+    }
     // 发布的定义不包含活粒子；创建 Runtime 时才分配模拟池。
 }
 }

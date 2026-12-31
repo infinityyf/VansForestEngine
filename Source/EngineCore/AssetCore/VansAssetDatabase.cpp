@@ -28,6 +28,7 @@ constexpr VansAssetTypeDescriptor AssetTypes[] =
 	{ VansAssetType::RenderPass, "renderPass", ".vrenderpass", "RenderPassImporter" },
 	{ VansAssetType::Audio, "audio", ".wav", "AudioImporter" },
 	{ VansAssetType::Video, "video", ".mp4", "VideoImporter" },
+	{ VansAssetType::SparseVolume, "sparseVolume", ".svt", "SparseVolumeImporter" },
 	{ VansAssetType::Scene, "scene", ".vscene", "SceneImporter" },
 	{ VansAssetType::Particle, "particle", ".particle", "ParticleImporter" },
 	{ VansAssetType::AnimationClip, "animationClip", ".vclip", "AnimationClipImporter" },

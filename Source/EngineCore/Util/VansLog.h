@@ -12,7 +12,8 @@
 // -----------------------------------------------------------------------
 
 #include <string>
-#include <fstream>
+#include <cstdio>
+#include <memory>
 #include <filesystem>
 #include <mutex>
 #include <sstream>
@@ -54,7 +55,7 @@ private:
     size_t m_Bytes = 0;
 
     std::mutex  m_Mutex;
-    std::ofstream m_File;
+    std::unique_ptr<std::FILE, decltype(&std::fclose)> m_File{nullptr, &std::fclose};
     bool m_Initialized = false;
 };
 

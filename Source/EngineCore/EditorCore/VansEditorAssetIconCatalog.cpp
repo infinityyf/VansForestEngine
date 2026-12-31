@@ -1644,6 +1644,7 @@ constexpr VansAssetIconDescriptor Icons[] = {
     {Vans::EditorAPI::AssetType::Video, "Video", 0xE86A92, video, std::size(video)},
     {Vans::EditorAPI::AssetType::Scene, "Scene", 0x5FB865, scene, std::size(scene)},
     {Vans::EditorAPI::AssetType::Particle, "Particle", 0x7C8CE8, particle, std::size(particle)},
+    {Vans::EditorAPI::AssetType::SparseVolume, "SparseVolume", 0x4FC3C3, particle, std::size(particle)},
     {Vans::EditorAPI::AssetType::AnimationClip, "AnimationClip", 0xE8A04C, clip, std::size(clip)},
     {Vans::EditorAPI::AssetType::AnimatorController, "AnimatorController", 0xE8A04C, animator, std::size(animator)},
     {Vans::EditorAPI::AssetType::AnimationRig, "AnimationRig", 0xE8A04C, rig, std::size(rig)},

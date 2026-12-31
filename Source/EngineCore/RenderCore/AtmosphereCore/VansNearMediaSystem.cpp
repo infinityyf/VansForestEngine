@@ -1,5 +1,6 @@
 #include <iterator>
 #include "VansNearMediaSystem.h"
+#include "../../Util/VansProfiler.h"
 
 #include "../../../Graphics/Vulkan/VansVKFunctions.h"
 #include "../VansCamera.h"
@@ -70,7 +71,8 @@ namespace
 			{ 19, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
 			{ 20, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
 			{ 21, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
-			{ 22, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr }
+			{ 22, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr },
+			{ 23, VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr }
 		});
 		return bindings;
 	}
@@ -646,7 +648,7 @@ bool VansNearMediaSystem::ValidateLocalFogFieldDescriptorSupport() const
 	const VkPhysicalDeviceLimits& limits = m_Device->GetDeviceProperties().limits;
 	const std::uint32_t sampledImages =
 		MaxLocalFogFieldTextureDescriptors +
-		VANS_PUNCTUAL_SHADOW_ATLAS_COUNT + 4u;
+		VANS_PUNCTUAL_SHADOW_ATLAS_COUNT + 5u;
 	VkPhysicalDeviceDescriptorIndexingProperties descriptorIndexing{};
 	descriptorIndexing.sType =
 		VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_PROPERTIES;
@@ -800,6 +802,10 @@ bool VansNearMediaSystem::GrowPassSlots(bool withParticles, std::uint32_t count)
 				VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
 				{{ m_MaterialScatteringExtinction.GetSampler(),
 				   m_MaterialScatteringExtinction.GetImageView(), VK_IMAGE_LAYOUT_GENERAL }});
+			descriptors->WriteImageDescriptor(passSet, 23,
+				VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,
+				{{ m_MaterialEmissiveWeight.GetSampler(),
+				   m_MaterialEmissiveWeight.GetImageView(), VK_IMAGE_LAYOUT_GENERAL }});
 			descriptors->CommitDescriptorUpdates();
         }
 	}
@@ -963,6 +969,7 @@ void VansNearMediaSystem::CollectLocalFogVolumes(std::uint32_t slot)
 		std::uint32_t minimumTileY = 0u;
 		std::uint32_t maximumTileX = m_GridWidth - 1u;
 		std::uint32_t maximumTileY = m_GridHeight - 1u;
+		bool visible = true;
 		if (camera)
 		{
 			const glm::vec3 cameraLocal = glm::vec3(
@@ -997,13 +1004,12 @@ void VansNearMediaSystem::CollectLocalFogVolumes(std::uint32_t slot)
 				minimumUv = glm::min(minimumUv, uv);
 				maximumUv = glm::max(maximumUv, uv);
 			}
-			if (!anyInFront)
-				continue;
-			if (!cameraInside && !anyBehindNearPlane)
+			visible = anyInFront;
+			if (visible && !cameraInside && !anyBehindNearPlane)
 			{
 				if (maximumUv.x < 0.0f || minimumUv.x > 1.0f ||
 					maximumUv.y < 0.0f || minimumUv.y > 1.0f)
-					continue;
+					visible = false;
 				minimumUv = glm::clamp(minimumUv, glm::vec2(0.0f), glm::vec2(1.0f));
 				maximumUv = glm::clamp(maximumUv, glm::vec2(0.0f), glm::vec2(1.0f));
 				minimumTileX = (std::min)(static_cast<std::uint32_t>(
@@ -1017,6 +1023,7 @@ void VansNearMediaSystem::CollectLocalFogVolumes(std::uint32_t slot)
 			}
 		}
 
+		if (!visible && !settings.castSmokeShadow) continue;
 		std::uint32_t featureFlags = 0u;
 		std::uint32_t shapeHandle = 0u;
 		if (settings.shapeMask.enabled && settings.shapeMask.influence > 1.0e-6f)
@@ -1083,10 +1090,19 @@ void VansNearMediaSystem::CollectLocalFogVolumes(std::uint32_t slot)
 			settings.flow.phaseOffset01, settings.flow.lodBias);
 		volume.flowFallbackDirectionPadding = glm::vec4(
 			settings.flow.fallbackDirectionLocalXZ[0],
-			settings.flow.fallbackDirectionLocalXZ[1], 0.0f, 0.0f);
+			settings.flow.fallbackDirectionLocalXZ[1], settings.noiseScaleMeters, settings.noiseStrength);
+		volume.noiseVelocityRoll = glm::vec4(ToVec3(settings.noiseVelocity), settings.rollSpeed);
+		volume.medium.extinctionAnisotropyCloudPadding.w = settings.castSmokeShadow ? 1.f : 0.f;
 		const std::uint32_t volumeIndex =
 			static_cast<std::uint32_t>(m_LocalFogVolumeScratch.size());
 		m_LocalFogVolumeScratch.push_back(volume);
+		if (settings.castSmokeShadow)
+		{
+			const float radius = .5f * glm::length(glm::vec3(volume.medium.dimensionsAndEdgeFade));
+			m_MediumCasters.push_back({ glm::vec4(glm::vec3(localToWorld[3]), radius),
+				{}, {}, {1u, volumeIndex, 0u, 0u} });
+		}
+		if (!visible) continue;
 
 		for (std::uint32_t tileY = minimumTileY; tileY <= maximumTileY; ++tileY)
 		for (std::uint32_t tileX = minimumTileX; tileX <= maximumTileX; ++tileX)
@@ -1096,6 +1112,15 @@ void VansNearMediaSystem::CollectLocalFogVolumes(std::uint32_t slot)
 		}
 	}
 	m_LocalFogFieldDescriptorsDirty[slot] |= m_LocalFogFieldResources.EndBuild(slot);
+}
+
+void VansNearMediaSystem::Prepare(const VansRenderViewSnapshot& view, bool featureRequested,
+	const std::vector<VansVolumetricParticleInstanceData>& instances)
+{
+	m_MediumCasters.clear();
+	if (!m_Initialized) return;
+	PrepareVolumetricParticles(view, featureRequested, instances);
+	UploadParameters(m_Device->GetFrameResourceSlot());
 }
 
 void VansNearMediaSystem::PrepareVolumetricParticles(
@@ -1189,7 +1214,15 @@ void VansNearMediaSystem::PrepareVolumetricParticles(
 		const glm::vec3 relative = center - view.position;
 		const float viewDepth = glm::dot(relative, view.forward);
 		const float maximumDistance = (std::min)(
-			particle.m_DistanceAndPadding.x, farDistance);
+			particle.m_DistanceNoiseShadow.x, farDistance);
+		const auto noise = particle.m_DistanceNoiseShadow;
+		if (noise.w > .5f && particle.m_ScatteringAlbedoExtinction.a > 0.f &&
+			glm::length(relative) <= maximumDistance + radius && m_MediumCasters.size() < MaxVolumetricParticles)
+			m_MediumCasters.push_back({particle.m_WorldPositionRadius,
+				glm::vec4(particle.m_ScatteringAlbedoExtinction.a, particle.m_LightingEdgeCloud.z, noise.y, noise.z),
+				particle.m_NoisePhase});
+		else
+			particle.m_DistanceNoiseShadow.w = 0.f;
 		if (radius <= 1.0e-5f || viewDepth + radius < nearDistance ||
 			viewDepth - radius > maximumDistance)
 			continue;
@@ -1394,7 +1427,6 @@ void VansNearMediaSystem::Record(VansVKCommandBuffer& commandBuffer)
 	if (!m_Initialized)
 		return;
 	const std::uint32_t slot = m_Device->GetFrameResourceSlot();
-	UploadParameters(slot);
 	const std::uint32_t target = m_FrameParity & 1u;
 	const std::uint32_t previous = target ^ 1u;
 	const bool withVolumetricParticles =
@@ -1441,7 +1473,10 @@ void VansNearMediaSystem::Record(VansVKCommandBuffer& commandBuffer)
 	const auto groupsY = DivideRoundUp(m_GridHeight, 4u);
 	const auto groupsZ = DivideRoundUp(m_Quality.slices, 4u);
 	commandBuffer.EnsureComputeShader(injection, { globalLayout, layout });
-	commandBuffer.DispatchCompute(injection, groupsX, groupsY, groupsZ, { globalSet, passSet });
+	{
+		VANS_GPU_SCOPE(commandBuffer.GetVKCommandBuffer(),"Near Media Injection");
+		commandBuffer.DispatchCompute(injection, groupsX, groupsY, groupsZ, { globalSet, passSet });
+	}
 	if (withVolumetricParticles)
 	{
 		BarrierForSampling(commandBuffer,
@@ -1458,16 +1493,22 @@ void VansNearMediaSystem::Record(VansVKCommandBuffer& commandBuffer)
 	TransitionForWrite(commandBuffer, m_RawInjection,
 		m_RawInjectionInitialized);
 	commandBuffer.EnsureComputeShader(*m_LightingShader, { globalLayout, layout });
-	commandBuffer.DispatchCompute(*m_LightingShader,
-		DivideRoundUp(m_GridWidth, 8u), groupsY, DivideRoundUp(m_Quality.slices, 2u),
-		{ globalSet, passSet });
+	{
+		VANS_GPU_SCOPE(commandBuffer.GetVKCommandBuffer(),"Near Media Lighting");
+		commandBuffer.DispatchCompute(*m_LightingShader,
+			DivideRoundUp(m_GridWidth, 8u), groupsY, DivideRoundUp(m_Quality.slices, 2u),
+			{ globalSet, passSet });
+	}
 	BarrierForSampling(commandBuffer, m_RawInjection);
 	m_RawInjectionInitialized = true;
 
 	TransitionForWrite(commandBuffer, m_Injection[target],
 		m_InjectionInitialized[target]);
 	commandBuffer.EnsureComputeShader(temporal, { globalLayout, layout });
-	commandBuffer.DispatchCompute(temporal, groupsX, groupsY, groupsZ, { globalSet, passSet });
+	{
+		VANS_GPU_SCOPE(commandBuffer.GetVKCommandBuffer(),"Near Media Temporal");
+		commandBuffer.DispatchCompute(temporal, groupsX, groupsY, groupsZ, { globalSet, passSet });
+	}
 	if (withVolumetricParticles && !m_VolumetricParticleFirstDispatchLogged &&
 		!m_VolumetricParticleScratch.empty())
 	{
@@ -1482,9 +1523,12 @@ void VansNearMediaSystem::Record(VansVKCommandBuffer& commandBuffer)
 	TransitionForWrite(commandBuffer, m_OpticalDepth, m_OutputInitialized);
 	commandBuffer.EnsureComputeShader(*m_IntegrationShader,
 		{ globalLayout, m_PassLayout });
-	commandBuffer.DispatchCompute(*m_IntegrationShader,
-		DivideRoundUp(m_GridWidth, 8u), DivideRoundUp(m_GridHeight, 8u), 1u,
-		{ globalSet, m_PassSets[slot][target] });
+	{
+		VANS_GPU_SCOPE(commandBuffer.GetVKCommandBuffer(),"Near Media Integration");
+		commandBuffer.DispatchCompute(*m_IntegrationShader,
+			DivideRoundUp(m_GridWidth, 8u), DivideRoundUp(m_GridHeight, 8u), 1u,
+			{ globalSet, m_PassSets[slot][target] });
+	}
 	BarrierForSampling(commandBuffer, m_Scattering);
 	BarrierForSampling(commandBuffer, m_OpticalDepth);
 	m_HistoryValid = true;

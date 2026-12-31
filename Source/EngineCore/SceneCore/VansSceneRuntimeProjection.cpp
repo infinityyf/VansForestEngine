@@ -1198,6 +1198,11 @@ ReadAuthoringLocalVolumetricFogComponentValue(const VansSerializedValue& compone
 	config.edgeFadeDistanceMeters = ReadFloatFieldClamped(
 		componentData, "edgeFadeDistanceMeters",
 		config.edgeFadeDistanceMeters, 0.0f, 100000.0f);
+	config.castSmokeShadow = ReadSerializedBoolField(componentData, "castSmokeShadow", false);
+	config.noiseScaleMeters = ReadFloatFieldClamped(componentData, "noiseScaleMeters", config.noiseScaleMeters, .01f, 1000.f);
+	config.noiseStrength = ReadFloatFieldClamped(componentData, "noiseStrength", config.noiseStrength, 0.f, 1.f);
+	config.noiseVelocity = ReadSerializedFloat3ArrayField(componentData, "noiseVelocity", config.noiseVelocity);
+	config.rollSpeed = ReadFloatFieldClamped(componentData, "rollSpeed", config.rollSpeed, -20.f, 20.f);
 	config.distanceFadeStartMeters = ReadFloatFieldClamped(
 		componentData, "distanceFadeStartMeters",
 		config.distanceFadeStartMeters, 0.0f, 1000000.0f);
@@ -1550,6 +1555,11 @@ bool AppendAuthoringEntityToContentPlan(
 		return false;
 	objectConfig.localVolumetricFog =
 		ReadAuthoringLocalVolumetricFogComponent(entity);
+	if (const auto* component = FindComponent(entity, "SparseVolume"))
+	{
+		if (!VansSceneRuntimeProjection::ProjectSparseVolumeComponent(
+			*component, objectConfig.sparseVolume.emplace(), outError)) return false;
+	}
     if(const auto* component=FindComponent(entity,"PostProcessVolume"))
     {
         const auto* data=FindSerializedObjectField(*component,"data");
@@ -1600,6 +1610,42 @@ bool AppendAuthoringEntitiesToContentPlan(
 }
 }
 
+bool VansSceneRuntimeProjection::ProjectSparseVolumeComponent(
+	const VansSerializedValue& component, VansSceneSparseVolumeConfig& outConfig, std::string& outError)
+{
+	if (ReadSerializedStringField(component, "type") != "SparseVolume")
+	{ outError="Expected SparseVolume"; return false; }
+	const auto* data = FindSerializedObjectField(component, "data");
+	if (!data) { outError="SparseVolume requires data"; return false; }
+	VansSceneSparseVolumeConfig v;
+	v.enabled=ReadSerializedBoolField(component,"enabled",true);
+	if (const auto* reference=FindObjectField(*data,"source"))
+	{
+		std::optional<VansAssetGuid> guid;
+		if (!TryReadOptionalAssetGuidReference(*reference,guid))
+		{ outError="SparseVolume.source requires a single asset guid"; return false; }
+		if (guid) v.source=guid->ToString();
+	}
+	v.nearMedia=ReadSerializedBoolField(*data,"nearMedia",v.nearMedia);
+	v.playing=ReadSerializedBoolField(*data,"playing",v.playing);
+	v.loop=ReadSerializedBoolField(*data,"loop",v.loop);
+	v.castSmokeShadow=ReadSerializedBoolField(*data,"castSmokeShadow",v.castSmokeShadow);
+	v.timeSeconds=ReadFloatFieldClamped(*data,"timeSeconds",v.timeSeconds,-1e6f,1e6f);
+	v.playbackRate=ReadFloatFieldClamped(*data,"playbackRate",v.playbackRate,-64.f,64.f);
+	v.firstFrame=ReadIntFieldClamped(*data,"firstFrame",0,0,16383);
+	v.lastFrame=ReadIntFieldClamped(*data,"lastFrame",-1,-1,16383);
+	if (v.lastFrame>=0 && v.lastFrame<v.firstFrame)
+	{ outError="SparseVolume.lastFrame must be -1 or >= firstFrame"; return false; }
+	v.extinctionPerMeter=ReadFloatFieldClamped(*data,"extinctionPerMeter",v.extinctionPerMeter,0.f,1000.f);
+	v.albedo=ClampFloat3(ReadSerializedFloat3ArrayField(*data,"albedo",v.albedo),0.f,1.f);
+	v.anisotropy=ReadFloatFieldClamped(*data,"anisotropy",v.anisotropy,-.95f,.95f);
+	v.emission=ClampFloat3(ReadSerializedFloat3ArrayField(*data,"emission",v.emission),0.f,1000.f);
+	v.emissionPower=ReadFloatFieldClamped(*data,"emissionPower",v.emissionPower,.1f,8.f);
+	v.stepVoxels=ReadFloatFieldClamped(*data,"stepVoxels",v.stepVoxels,.25f,4.f);
+	outConfig=std::move(v);
+	return true;
+}
+
 bool VansSceneRuntimeProjection::ProjectLocalVolumetricFogComponent(
 	const VansSerializedValue& component,
 	VansSceneLocalVolumetricFogComponentConfig& outConfig)
@@ -1642,6 +1688,16 @@ bool VansSceneRuntimeProjection::ProjectAuthoringEntity(
 		EraseSerializedObjectField(state.unprojectedData, "enabled");
 		if (type == "LocalVolumetricFog")
 			state.localVolumetricFogComponent = component;
+		if (type == "SparseVolume")
+		{
+			state.sparseVolumeComponent = component;
+			// A new source needs the scene resource plan. A seek or a lighting edit does not.
+			if (auto* residual = FindObjectField(state.unprojectedData, "data"))
+				for (const char* key : {"nearMedia", "playing", "loop", "castSmokeShadow", "timeSeconds",
+					"playbackRate", "firstFrame", "lastFrame", "extinctionPerMeter", "albedo",
+					"anisotropy", "emission", "emissionPower", "stepVoxels"})
+					EraseSerializedObjectField(*residual, key);
+		}
 		if (type=="NavigationSurface" || type=="NavigationSource" || type=="NavigationModifier" || type=="NavigationAgent" || type=="NavigationObstacle" || type=="NavigationLink")
 			if(const auto* navigationData=FindSerializedObjectField(component,"data")) state.navigationData=*navigationData;
 		if (state.localVolumetricFogComponent || state.navigationData)

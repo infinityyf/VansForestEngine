@@ -175,7 +175,8 @@ struct Fixture
 
     void Dispatch(std::uint32_t count, const std::filesystem::path& shaderPath,
         std::uint32_t outputBinding = 1u, std::uint32_t selectionPixelCount = 0u,
-        const VkDescriptorImageInfo* sampledBackground=nullptr,VkImage sampledImage=VK_NULL_HANDLE)
+        const VkDescriptorImageInfo* sampledBackground=nullptr,VkImage sampledImage=VK_NULL_HANDLE,
+        std::uint32_t inputBinding=0)
     {
         const auto words=ReadTestShader(shaderPath);
         VkShaderModuleCreateInfo shaderInfo{VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO};
@@ -184,6 +185,7 @@ struct Fixture
         std::vector<VkDescriptorSetLayoutBinding> bindings(2);
         for (std::uint32_t i = 0; i < 2; ++i)
             bindings[i] = {i, VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 1, VK_SHADER_STAGE_COMPUTE_BIT, nullptr};
+        bindings[0].binding = inputBinding;
         bindings[1].binding = outputBinding;
         if(sampledBackground) bindings.push_back({2u,VK_DESCRIPTOR_TYPE_COMBINED_IMAGE_SAMPLER,1u,VK_SHADER_STAGE_COMPUTE_BIT,nullptr});
         VkDescriptorSetLayoutCreateInfo setInfo{VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO};
@@ -214,6 +216,7 @@ struct Fixture
             writes[i].descriptorCount = 1; writes[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
             writes[i].pBufferInfo = &buffers[i];
         }
+        writes[0].dstBinding = inputBinding;
         writes[1].dstBinding = outputBinding;
         if(sampledBackground)
         {
@@ -629,6 +632,12 @@ bool RunTransparencyGpuContractTests()
             Check(std::abs(double(output.hairLocalApplied.w)-localT) < 2e-6,
                 "GPU local Hair query lost FP32 optical depth");
             Close(output.applied, VansApplyTransmission(surface, glm::dvec3(input.background)), "GPU surface transport differs");
+            if (i == 0)
+            {
+                Check(output.applied.w == 0.125f, "Second pane lost the particle behind it");
+                Check(std::abs(output.cameraFactored.w - std::pow(1.0 - 1.0/8192.0,512)) < 2e-5,
+                    "Packed scalar opacity lost attenuation at low alpha");
+            }
             Close(output.cameraFactored, VansApplyTransmission(VansSurfaceInCameraSpace(surface, prefix, input.keyArgs.z),
                 VansApplyTransmission(background, glm::dvec3(input.background))), "GPU camera factoring differs");
             Close(output.rainFactored,glm::dvec3(input.surfaceC)*double(input.farTau.w)+
@@ -674,6 +683,22 @@ bool RunTransparencyGpuContractTests()
             Check(bytes[i] == 0xa5, "Partial GPU workgroup wrote beyond requested count");
         Check(fixture.validationErrors == 0, "Transparency Vulkan validation errors");
       }
+        {
+            Fixture fixture; fixture.Initialize();
+            constexpr std::uint32_t pixels=256;
+            fixture.Allocate(fixture.input,pixels*64u);
+            fixture.Allocate(fixture.output,pixels*64u);
+            fixture.Dispatch(64u*pixels,"Source/Tests/Shaders/TransparencyCompactContractcomp.spv",
+                VANS_TRANSPARENCY_BINDING_RECORDS,0u,nullptr,VK_NULL_HANDLE,VANS_TRANSPARENCY_BINDING_METADATA);
+            for (std::uint32_t i=0;i<pixels;++i)
+            {
+                const auto* p=static_cast<const float*>(fixture.output.mapped)+16u*i;
+                const float blue=0.25f*(1.f-std::pow(0.96875f,62.f));
+                Check(std::abs(p[0]-0.5f)<1e-5f && std::abs(p[1]-0.25f)<1e-5f && std::abs(p[2]-blue)<1e-5f,
+                    "Compact capture lost nearest panes, far opacity, or colour under contention");
+            }
+            Check(fixture.validationErrors==0u,"Compact transparency validation failed");
+        }
         TestTemporalSurfaceReduction();
         TestGpuSelection();
         TestScreenRayGeometry();

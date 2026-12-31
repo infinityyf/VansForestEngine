@@ -2242,6 +2242,16 @@ bool VansGraphics::VansMaterialManager::ApplyMaterialParameter(
             grass->m_GrassParams.indirectDiffuseStrength = std::clamp(scalar, 0.0f, 2.0f);
             return true;
         }
+        if (key == "rootAoStrength" && ReadMaterialFloat(value, scalar))
+        {
+            grass->m_GrassParams.rootAoStrength = std::clamp(scalar, 0.0f, 1.0f);
+            return true;
+        }
+        if (key == "rootAoFalloff" && ReadMaterialFloat(value, scalar))
+        {
+            grass->m_GrassParams.rootAoFalloff = std::clamp(scalar, 0.1f, 8.0f);
+            return true;
+        }
 	}
 
 	return false;

@@ -83,6 +83,13 @@ namespace Vans
 		const VansProjectAtmosphereQualitySettings& GetAtmosphereQualitySettings() const { return m_Render.atmosphere; }
 		const VansProjectNearMediaQualitySettings& GetNearMediaQualitySettings() const { return m_Render.nearMedia; }
 		const VansProjectCloudShadowQualitySettings& GetCloudShadowQualitySettings() const { return m_Render.cloudShadow; }
+        const VansGraphics::VansSparseVolumeQuality& GetVolumeQuality() const { return m_Render.startupResources.sparseVolume; }
+        bool SetVolumeQuality(const VansGraphics::VansSparseVolumeQuality& quality)
+        {
+            if (!quality.Valid()) return false;
+            m_Render.startupResources.sparseVolume = quality;
+            return true;
+        }
 		const VansProjectTransparencySettings& GetTransparencySettings() const { return m_Render.transparency; }
 		bool SetTransparencySettings(const VansProjectTransparencySettings& settings, std::string& error);
         const VansGraphics::VansPathTracingConfig& GetPathTracingConfig() const { return m_Render.pathTracing; }

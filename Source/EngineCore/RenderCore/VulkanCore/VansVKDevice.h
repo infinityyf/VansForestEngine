@@ -14,6 +14,8 @@
 #include "../../SceneCore/VansSceneRenderSettingsConfig.h"
 #include "../TransparencyCore/VansTransparencyCaptureResources.h"
 #include "../ShadowCore/VansPunctualShadowFrameState.h"
+#include "../ShadowCore/VansSmokeShadowSystem.h"
+#include "../VolumeCore/VansVolumeRenderer.h"
 #include "vulkan/vulkan.h"
 #include "VansVKSurface.h"
 #include "VansVKCascadeShadowReuse.h"
@@ -211,6 +213,8 @@ namespace VansGraphics
 		std::uint64_t m_IndexedTransformSceneEpoch=0;
         VansShadowCasterStore m_ShadowCasterStore;
 		VansPunctualShadowFrameState m_PunctualShadowFrameState;
+        VansSmokeShadowSystem m_SmokeShadows;
+        VansVolumeRenderer m_Volumes;
 		VansMainCameraVisibilityState m_MainCameraVisibilityState;
         VansVKMainOpaqueDraw m_MainOpaqueGpuDraw;
         bool m_MainOpaqueGpuPrepared=false;
@@ -244,6 +248,7 @@ namespace VansGraphics
 		void ResetFrameStageUploadAllocator();
 		// Resource management entry points. Texture consumers use the published texture binding.
 		void SetTextureStreamingIO(std::shared_ptr<Vans::VansAsyncIO> io);
+        VansVolumeDiagnostics GetVolumeDiagnostics() const { return m_Volumes.Diagnostics(); }
 		static std::uint64_t GetTextureStreamHandle(const VansTexture& texture);
 		static bool MatchesTextureStreamSampler(const VansTexture& texture, VkSamplerAddressMode addressMode);
 		bool RegisterTextureStream(VansTexture& texture, VansTextureStreamSource source,
@@ -792,9 +797,9 @@ namespace VansGraphics
 		bool BindFrameOpaqueDepthReaders(VansRenderPassManager* renderPassManager,
 			std::uint32_t frameSlot, std::uint32_t gbufferTargetSlot);
 		bool PrepareTransparencyFrameResources(VansRenderPassManager* renderPassManager, std::string& error);
-        bool ConfigureBoundedTransparencyResources(VansRenderPassManager* passes,const VansTransparencyCaptureWorkload& workload,std::string& error);
+        bool ConfigureBoundedTransparencyResources(VansRenderPassManager* passes,VansTransparencyCaptureWorkload&& workload,std::string& error);
         void BindTransparencyWorkspace();
-        void BindTransparencyResolveInputs(VansRenderPassManager* passes, const VansTransparencyCaptureWorkload& workload);
+        void BindTransparencyResolveInputs(VansRenderPassManager* passes);
         void MeasureTransparencyFrame(VansRenderPassManager* passes,VansVKCommandBuffer& command);
         void RecordTransparencyWindow(VansRenderPassManager* passes, VansVKCommandBuffer& command, bool raw);
         void PrepareSceneMediaBackgroundResources(VansRenderPassManager* renderPassManager);
@@ -1057,7 +1062,6 @@ namespace VansGraphics
             VansComputeShader* rainInverseClear = nullptr;
             VansComputeShader* rainPrefix = nullptr;
             VansGraphicsShader* composite = nullptr;
-            VansGraphicsShader* compositeAlpha = nullptr;
         };
         TransparencyResolveResources m_TransparencyResolve;
         VansVKTemporalSurface m_TemporalSurface;

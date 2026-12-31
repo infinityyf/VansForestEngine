@@ -61,6 +61,7 @@ if(MSVC)
 endif()
 
 target_link_libraries(ForestRuntimeCommon
+    PRIVATE ForestZstd
     PUBLIC
         Forest::IOCore
         ForestUICore

@@ -73,7 +73,7 @@ namespace VansGraphics
 		using CommandHandler = std::function<void(const VansEditorShellCommand&)>;
 		using EmbeddedDraw = std::function<void()>;
 
-		static const std::array<VansEditorAssetMenuEntry, 20>& AssetCreationEntries();
+		static const std::array<VansEditorAssetMenuEntry, 21>& AssetCreationEntries();
 
 		static VansEditorWorkspaceRequest Draw(
 			const VansEditorShellMenuState& state,

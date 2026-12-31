@@ -85,6 +85,11 @@ struct VansSceneAudioResourceRequest
 	VansReadFileLease input; // Runtime only. Never serialized.
 };
 
+struct VansSceneSparseVolumeRequest
+{
+	std::string assetGuid, name, path;
+};
+
 struct VansSceneVideoResourceRequest
 {
 	std::string name;
@@ -131,6 +136,7 @@ struct VansSceneResourceBuildPlan
 	std::vector<VansSceneShaderResourceRequest> shaders;
 	std::vector<VansSceneAudioResourceRequest> audios;
 	std::vector<VansSceneVideoResourceRequest> videos;
+	std::vector<VansSceneSparseVolumeRequest> sparseVolumes;
 	struct ProjectRenderPass
 	{
 		VansAssetGuid guid;

@@ -386,15 +386,6 @@ void VansGraphics::VansScene::DrawTransParentNodes()
     VansVKCommandBuffer& cmd = vkDevice->GetCommandBuffer();
     GlobalStateData globalStateData = vkDevice->GetGlobalRenderStateData();
     const glm::mat4 viewMatrix = vkDevice->GetCurrentRenderViewSnapshot().view;
-    const bool glassOverflow = vkDevice->GetCurrentRenderSceneSnapshot().features.usesUnifiedTransparency;
-    const auto* glassProgram = glassOverflow ? VansShaderManager::Get().FindGraphicsShader("TransmissionGlass") : nullptr;
-    const auto* captureProgram = glassOverflow ? VansShaderManager::Get().FindGraphicsShader("TransmissionGlassCapture") : nullptr;
-    const auto usesProgram = [](const VansGraphicsShader* shader, const VansGraphicsShader* reference)
-    {
-        return shader && reference && (shader == reference ||
-            (shader->GetShaderBinaryHash() != 0u && shader->GetShaderBinaryHash() == reference->GetShaderBinaryHash()));
-    };
-
     struct TransparentItem
     {
         VansRenderNode* node = nullptr;
@@ -406,16 +397,12 @@ void VansGraphics::VansScene::DrawTransParentNodes()
     for (auto* node : m_TransParentRenderNodes)
     {
         if (!IsRenderNodeEnabledForCurrentFrame(node) || !ShouldDrawMainCameraNode(node)) continue;
-        if (glassOverflow &&
-            (!node->m_Material || !usesProgram(node->m_Material->GetPassShader(VansPass::TRANSPARENCY_CAPTURE), captureProgram) ||
-             !usesProgram(node->m_Material->GetPassShader(VansPass::FORWARD_TRANSPARENT), glassProgram))) continue;
         const auto* transform = FindRenderNodeTransformForCurrentFrame(node);
         const glm::vec3 center = transform ? glm::vec3(transform->position) : glm::vec3(0);
         sorted.push_back({node,nullptr,-(viewMatrix*glm::vec4(center,1)).z});
     }
-    if (!glassOverflow)
-        for (const auto& particle : m_ParticleRenderSystem.DrawItems())
-            sorted.push_back({nullptr,&particle,-(viewMatrix*glm::vec4(particle.center,1)).z});
+    for (const auto& particle : m_ParticleRenderSystem.DrawItems())
+        sorted.push_back({nullptr,&particle,-(viewMatrix*glm::vec4(particle.center,1)).z});
     std::stable_sort(sorted.begin(),sorted.end(),[](const auto& a,const auto& b) { return a.depth > b.depth; });
 
     VansDrawSubmissionList submission;
@@ -441,7 +428,7 @@ void VansGraphics::VansScene::DrawTransParentNodes()
         VansDrawPacket packet;
         if (node->BuildPrimaryDrawPacket(
             vkDevice->GetLogicDevice(), globalStateData, VansPass::FORWARD_TRANSPARENT,
-            static_cast<int>(glassOverflow), 0, stableOrder++, 0.0f, packet))
+            0, 0, stableOrder++, 0.0f, packet))
         {
             submission.packets.push_back(std::move(packet));
         }
@@ -679,8 +666,9 @@ bool VansGraphics::VansScene::QueryTransparencyCaptureInput(std::uint32_t width,
             }
             else projected = projector->Project(bounds);
         }
-        // 内建 transmission 材质声明查询需求；最终准入仍由任意 Capture producer 的同帧能力标记决定。
-        const bool queries = node->m_Material->m_MaterialType == VansMaterialType::VAN_PBR_TRANSMISSION;
+        // Only the builtin glass exporter guarantees a query-free zero-transmission path.
+        const bool queries = node->m_Material->m_MaterialType == VansMaterialType::VAN_PBR_TRANSMISSION &&
+            (shader->m_AssetName != "TransmissionGlassCapture" || node->m_Material->m_CustomMaterialPayload.values[1].y > 0.0f);
         const auto parent = projected.value_or(VansRasterPixelBounds{full.x, full.y, full.width, full.height});
         if (!parent.width)
         {
@@ -697,6 +685,12 @@ bool VansGraphics::VansScene::QueryTransparencyCaptureInput(std::uint32_t width,
         { error = "Transparency primitive identities exceed the full 32-bit key range"; return false; }
         primitiveCount += triangles;
         if (!triangles) continue;
+        if (item.instanceBuffer)
+        {
+            // Positions are evaluated on the GPU. Measurement supplies their exact coverage.
+            footprints.push_back({full.x,full.y,full.width,full.height,triangles,item.material->SamplesOpaque()});
+            continue;
+        }
         const auto& camera = device->GetCameraData();
         const VansRasterBoundsProjector projector(glm::mat4(1.0f),camera.viewMatrix,
             camera.projectionMatrix,width,height,device->GetCurrentRenderViewSnapshot().nearClip,false);
@@ -708,8 +702,9 @@ bool VansGraphics::VansScene::QueryTransparencyCaptureInput(std::uint32_t width,
         {
             const auto bounds=m_ParticleRenderSystem.QueryCaptureBounds(item,device->GetCurrentRenderViewSnapshot(),instance);
             const auto projected=projector.Project(bounds);
-            if (projected) footprints.push_back({projected->x,projected->y,projected->width,projected->height,instanceTriangles});
-            else footprints.push_back({full.x,full.y,full.width,full.height,instanceTriangles});
+            const bool samplesOpaque=item.material->SamplesOpaque();
+            if (projected) footprints.push_back({projected->x,projected->y,projected->width,projected->height,instanceTriangles,samplesOpaque});
+            else footprints.push_back({full.x,full.y,full.width,full.height,instanceTriangles,samplesOpaque});
         }
     }
     if (!m_ParticleRenderSystem.DrawItems().empty() && !m_ParticleRenderSystem.UploadBuffer())
@@ -722,7 +717,7 @@ bool VansGraphics::VansScene::QueryTransparencyCaptureInput(std::uint32_t width,
     { error="Rain source owner or global primitive identity range is unavailable";return false; }
     auto candidate = VansTransparencyCaptureWorkload::Build(width,height,std::move(footprints),error,
         m_VolumetricCloudSystem && GetEnvironmentSettings().volumetricClouds.enabled,
-        m_VolumetricCloudSystem && GetEnvironmentSettings().volumetricClouds.enabled && hairPrimitives,rainKernelSources, &workload,m_ParticleRenderSystem.MotionResourceBytesPerSlot());
+        m_VolumetricCloudSystem && GetEnvironmentSettings().volumetricClouds.enabled && hairPrimitives,rainKernelSources, m_ParticleRenderSystem.MotionResourceBytesPerSlot());
     if (!candidate) return false;
 
     if (candidate->RequiresRadianceQueries())

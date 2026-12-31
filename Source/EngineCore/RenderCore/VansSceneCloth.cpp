@@ -457,8 +457,8 @@ bool VansScene::ApplyClothComponents(const std::vector<VansClothComponentUpdate>
             const auto entity=m_RuntimeWorld->Entities().FindByGuid(value.entityGuid);
             m_RuntimeWorld->Commands().AddClothComponent(entity,value.componentGuid,
                 Vans::VansRuntimeClothComponent{std::move(*edit.value.config),runtime.instance},value.enabled);
-            m_RuntimeWorld->CommitCommands(m_SceneState==VansSceneState::Ready?
-                Vans::VansRuntimeCommandCommitPoint::AuthoringTransaction:Vans::VansRuntimeCommandCommitPoint::SceneAssembly);
+            ApplyRuntimeActivity(m_RuntimeWorld->CommitCommands(m_SceneState==VansSceneState::Ready?
+                Vans::VansRuntimeCommandCommitPoint::AuthoringTransaction:Vans::VansRuntimeCommandCommitPoint::SceneAssembly));
             runtime.component=m_RuntimeWorld->FindComponentByGuid(value.componentGuid,Vans::VansRuntimeComponentType_Cloth);
             if(!runtime.component.IsValid())throw std::logic_error("Prevalidated Cloth component publication failed");
         }

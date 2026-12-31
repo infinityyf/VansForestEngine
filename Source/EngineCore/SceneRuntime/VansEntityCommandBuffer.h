@@ -95,12 +95,10 @@ public:
 	void AddUIComponent(
 		VansEntityHandle entity,
 		std::string stableGuid,
-		VansRuntimeUIComponent uiComponent,
 		bool enabled);
 	void AddScriptComponent(
 		VansEntityHandle entity,
 		std::string stableGuid,
-		VansRuntimeScriptComponent scriptComponent,
 		bool enabled);
 	void AddVideoComponent(
 		VansEntityHandle entity,

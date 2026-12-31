@@ -18,7 +18,7 @@ namespace VansGraphics
 	struct VansRefreshPipelineCachePath {};
 
 	using VansRenderSettingsChange = std::variant<VansRenderRuntimeConfig, VansUpscalerSettingsChange,
-		VansCommandRecordingConfig, VansTransparencyConfig, VansPathTracingConfig, VansRefreshPipelineCachePath>;
+		VansCommandRecordingConfig, VansTransparencyConfig, VansSparseVolumeQuality, VansPathTracingConfig, VansRefreshPipelineCachePath>;
 
 	struct VansRenderSettingsResult
 	{

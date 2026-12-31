@@ -54,6 +54,10 @@ void AddShaderIncludeRoots(Vans::VansShaderCompileRequest& request, const std::f
         request.featureDefines.emplace_back("VANS_VEGETATION_NO_HIZ");
     if (request.programId.rfind("PathTracing/Particle",0) == 0 || request.programId.rfind("PathTracing/Rain",0) == 0)
         request.featureDefines.emplace_back("VANS_PT_PARTICLE");
+    if (request.programId == "ParticleSixWayGI" || request.programId == "ParticleSixWayGICapture")
+        request.featureDefines.emplace_back("VANS_PARTICLE_GI");
+    if (request.programId == "ParticleFrameArrayHigh")
+        request.featureDefines.emplace_back("VANS_FRAME_ARRAY_HIGH_PRECISION");
     if (request.programId.rfind("PathTracing/",0) == 0)
         request.includeRoots.push_back(root.parent_path().parent_path() / "External/RTXDI/Include");
 }
@@ -294,7 +298,7 @@ void VisitBuiltInShaderPrograms(VansShaderTargetCapabilities target, VansBuiltIn
             "HairComposite",
             "EngineAssets/Shaders/Hair/Composite",
             VK_FALSE, VK_FALSE, VK_COMPARE_OP_NEVER, VK_CULL_MODE_NONE,
-            sizeof(std::uint32_t), false, false, -1, false, 0, true
+            0u, false, false, -1, false, 0, true
         });
 
         captureSurface("HairCapture", "Hair/Capture", "HairCapture", VansPass::TRANSPARENCY_CAPTURE);
@@ -315,10 +319,6 @@ void VisitBuiltInShaderPrograms(VansShaderTargetCapabilities target, VansBuiltIn
         transparencyComposite.explicitStageFiles={{VK_SHADER_STAGE_VERTEX_BIT,"TransparencyComposite.vert"},
             {VK_SHADER_STAGE_FRAGMENT_BIT,"TransparencyComposite.frag"}};
         RegisterGraphicsShader("TransparencyComposite",transparencyComposite);
-        transparencyComposite.name="TransparencyCompositeAlpha";
-        transparencyComposite.colorAttachmentCount=-1;
-        transparencyComposite.enablePremultipliedAlphaBlend=true;
-        RegisterGraphicsShader("TransparencyCompositeAlpha",transparencyComposite);
     }
 
     RegisterGraphicsShader("TransparentSimpleColor", {
@@ -475,6 +475,16 @@ void VisitBuiltInShaderPrograms(VansShaderTargetCapabilities target, VansBuiltIn
             RegisterGraphicsShader("PathTracing/"+name,entry);
         RegisterGraphicsShader(name,std::move(entry));
     };
+    RegisterComputeShaderFile("ParticleBatch","EngineAssets/Shaders/Particle","ParticleBatch.comp",80);
+    RegisterComputeShaderFile("ParticleFrameArray","EngineAssets/Shaders/ParticleSixWay","ParticleFrameArray.comp",8);
+    RegisterComputeShaderFile("ParticleFrameArrayHigh","EngineAssets/Shaders/ParticleSixWay","ParticleFrameArray.comp",8);
+    RegisterComputeShaderFile("SmokeMoments","EngineAssets/Shaders/Smoke","SmokeMoments.comp",32);
+    RegisterComputeShaderFile("SmokeMediumMoments","EngineAssets/Shaders/Smoke","SmokeMediumMoments.comp",32);
+    RegisterComputeShaderFile("VolumeLighting","EngineAssets/Shaders/Smoke","VolumeLighting.comp");
+    RegisterComputeShaderFile("ParticleBlock","EngineAssets/Shaders/Particle","ParticleBlock.comp",80);
+    RegisterComputeShaderFile("ParticlePrefix","EngineAssets/Shaders/Particle","ParticlePrefix.comp",80);
+    RegisterComputeShaderFile("ParticleMerge","EngineAssets/Shaders/Particle","ParticleMerge.comp",80);
+    RegisterComputeShaderFile("ParticleGather","EngineAssets/Shaders/Particle","ParticleGather.comp",80);
     // Particle billboard shader.
     // - Depth test enabled and depth write disabled for transparent pass.
     // - CULL_NONE keeps billboards visible from both sides.
@@ -487,6 +497,15 @@ void VisitBuiltInShaderPrograms(VansShaderTargetCapabilities target, VansBuiltIn
         16, true
     };
     particle.explicitStageFiles = {{VK_SHADER_STAGE_VERTEX_BIT,"Particle.vert"},{VK_SHADER_STAGE_FRAGMENT_BIT,"Particle.frag"}};
+    for (const std::string name:{"ParticleDecal","ParticleDistortion"})
+    {
+        auto effect=particle;
+        effect.name=name;
+        effect.explicitStageFiles={{VK_SHADER_STAGE_VERTEX_BIT,name=="ParticleDecal" ? "ParticleDecal.vert" : "Particle.vert"},
+            {VK_SHADER_STAGE_FRAGMENT_BIT,name+".frag"}};
+        if (name=="ParticleDecal") particleSurface(name,std::move(effect));
+        else RegisterGraphicsShader(name,std::move(effect));
+    }
     particleSurface("Particle", std::move(particle));
 
     for (const std::string output : {"Alpha", "Additive", "HalfBlendAdd"})
@@ -553,14 +572,20 @@ void VisitBuiltInShaderPrograms(VansShaderTargetCapabilities target, VansBuiltIn
     // Six-way smoke lighting particle shader.
     // - Keeps the regular transparent particle render state.
     // - Set 1 binds positive/negative axis lightmaps.
-    // - Push constant: 80 bytes, flipbook plus six-way lighting and reserved main-light data.
+    // - 帧网格和六向材质参数。主光来自全局灯光数据。
     VansShaderEntry sixWay{
         "ParticleSixWay",
         "EngineAssets/Shaders/ParticleSixWay",
         VK_TRUE, VK_FALSE, VK_COMPARE_OP_LESS_OR_EQUAL, VK_CULL_MODE_NONE,
-        80, true
+        64, true
     };
     sixWay.explicitStageFiles = {{VK_SHADER_STAGE_VERTEX_BIT,"ParticleSixWay.vert"},{VK_SHADER_STAGE_FRAGMENT_BIT,"ParticleSixWay.frag"}};
+    if (target.rayTracing)
+    {
+        auto indirect = sixWay;
+        indirect.name = "ParticleSixWayGI";
+        RegisterGraphicsShader("ParticleSixWayGI", std::move(indirect));
+    }
     particleSurface("ParticleSixWay", std::move(sixWay));
 
     if (target.features.capture)
@@ -577,7 +602,11 @@ void VisitBuiltInShaderPrograms(VansShaderTargetCapabilities target, VansBuiltIn
             RegisterGraphicsShader(name+"Capture", std::move(capture));
         };
         captureParticle("Particle", "EngineAssets/Shaders/Particle", "ParticleCapture.vert", "ParticleCapture.frag");
+        captureParticle("ParticleDecal","EngineAssets/Shaders/Particle","ParticleDecalCapture.vert","ParticleDecalCapture.frag");
+        captureParticle("ParticleDistortion","EngineAssets/Shaders/Particle","ParticleCapture.vert","ParticleDistortionCapture.frag");
         captureParticle("ParticleSixWay", "EngineAssets/Shaders/ParticleSixWay", "ParticleSixWayCapture.vert", "ParticleSixWayCapture.frag");
+        if (target.rayTracing)
+            captureParticle("ParticleSixWayGI", "EngineAssets/Shaders/ParticleSixWay", "ParticleSixWayCapture.vert", "ParticleSixWayCapture.frag");
         for (const bool soft : {false,true})
         {
             const std::string suffix = soft ? "Soft" : "";
@@ -762,6 +791,8 @@ void VisitBuiltInShaderPrograms(VansShaderTargetCapabilities target, VansBuiltIn
 		RegisterComputeShaderFile("AtmosphereAerialPerspective", "EngineAssets/Shaders/Atmosphere", "AerialPerspective.comp");
 	}
 	RegisterComputeShaderFile("SceneMediaBackgroundResolve", "EngineAssets/Shaders/Transparency", "SceneMediaBackgroundResolve.comp");
+    RegisterComputeShaderFile("VolumeScreenIntegrate", "EngineAssets/Shaders/Transparency", "VolumeScreenIntegrate.comp", 32);
+    RegisterComputeShaderFile("VolumeScreenResolve", "EngineAssets/Shaders/Transparency", "VolumeScreenResolve.comp", 32);
     if (target.features.capture && target.features.weather)
     {
         RegisterComputeShaderFile("TransparencyRainSourceInit","EngineAssets/Shaders/Transparency","TransparencyRainSourceInit.comp",0);
@@ -1002,7 +1033,8 @@ bool PrepareBuiltInShaderArtifacts(const std::filesystem::path& engineRoot,
             defines.emplace_back("VANS_NO_VEGETATION");
         if (!target.features.terrain && (deferred || name == "ScreenSpaceShadow"))
             defines.emplace_back("VANS_NO_TERRAIN");
-        if (!target.features.water && name == "SceneMediaBackgroundResolve")
+        if (!target.features.water && (name == "SceneMediaBackgroundResolve" ||
+            name == "VolumeScreenIntegrate" || name == "VolumeScreenResolve"))
             defines.emplace_back("VANS_NO_WATER");
         if (!target.features.pcg && (name == "WaterGBuffer" || name.find("Terrain") == 0))
             defines.emplace_back("VANS_NO_PCG");

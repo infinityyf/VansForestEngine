@@ -92,6 +92,13 @@ namespace VansGraphics
 		{
 			const auto& boneData = submeshIndex<perSubmeshBoneData.size() ? perSubmeshBoneData[submeshIndex]
 				: lodMeshes[submeshIndex-perSubmeshBoneData.size()]->GetLodSkin().vertices;
+            std::vector<VansSkinInfluenceRow> rows;
+            if (!VansSkinInfluenceRow::Pack(boneData, rows) || rows.size() > INT_MAX / sizeof(VertexBoneID))
+            {
+                VANS_LOG_ERROR("[AnimationGpuBinding] " << debugName << ": invalid skin stream");
+                DestroyGpuResources();
+                return false;
+            }
             auto& support=m_SkinWeightSupport[submeshIndex];support={};
             support.vertexCount=boneData.size();support.minimumSum=std::numeric_limits<double>::infinity();
             std::array<bool,MAX_BONES> contributing{};
@@ -109,10 +116,10 @@ namespace VansGraphics
                 if (contributing[bone]) support.contributingBones.push_back(bone);
 			const VkDeviceSize idBufferSize = boneData.empty()
 				? 64
-				: sizeof(VertexBoneID) * boneData.size();
+				: sizeof(VertexBoneID) * rows.size();
 			const VkDeviceSize weightBufferSize = boneData.empty()
 				? 64
-				: sizeof(VertexBoneWeight) * boneData.size();
+				: sizeof(VertexBoneWeight) * rows.size();
 			if (!m_BoneIdBuffers[submeshIndex].CreatVulkanBuffer(
 				m_Device, idBufferSize, VK_FORMAT_R32_SFLOAT,
 				VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
@@ -130,21 +137,12 @@ namespace VansGraphics
 
 			if (boneData.empty())
 				continue;
-			std::vector<VertexBoneID> boneIds(boneData.size());
-			std::vector<VertexBoneWeight> boneWeights(boneData.size());
-			for (std::size_t vertexIndex = 0; vertexIndex < boneData.size(); ++vertexIndex)
+			std::vector<VertexBoneID> boneIds(rows.size());
+			std::vector<VertexBoneWeight> boneWeights(rows.size());
+			for (std::size_t i = 0; i < rows.size(); ++i)
 			{
-				for (std::uint32_t influenceIndex = 0;
-					influenceIndex < MAX_BONE_INFLUENCE;
-					++influenceIndex)
-				{
-                    const int sourceId=boneData[vertexIndex].boneIDs[influenceIndex];
-                    // 保持上传索引合法；正权重非法 ID 已由 ValidateSkinWeights 拒绝。
-                    boneIds[vertexIndex].boneIDs[influenceIndex] =
-                        sourceId>=0 && sourceId<static_cast<int>(MAX_BONES) ? sourceId : 0;
-					boneWeights[vertexIndex].weights[influenceIndex] =
-						boneData[vertexIndex].weights[influenceIndex];
-				}
+				boneIds[i] = rows[i].ids;
+				boneWeights[i] = rows[i].values;
 			}
 			if (!m_BoneIdBuffers[submeshIndex].SetBufferData(boneIds.data(), 0, idBufferSize) ||
 				!m_BoneWeightBuffers[submeshIndex].SetBufferData(boneWeights.data(), 0, weightBufferSize))

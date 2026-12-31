@@ -1132,10 +1132,30 @@ void TestAnimationRenderBindingGpu(VansGraphics::VansVKDevice& device)
     const auto* ids = static_cast<const VertexBoneID*>(binding.GetBoneIdBuffer(0).GetMappedPtr());
     const auto* values = static_cast<const VertexBoneWeight*>(binding.GetBoneWeightBuffer(0).GetMappedPtr());
     for (std::size_t vertex = 0; vertex < weights[0].size(); ++vertex)
-        for (std::uint32_t influence = 0; influence < MAX_BONE_INFLUENCE; ++influence)
+        for (std::uint32_t influence = 0; influence < 4; ++influence)
             Require(ids[vertex].boneIDs[influence] == std::max(0,weights[0][vertex].boneIDs[influence]) &&
                 values[vertex].weights[influence] == weights[0][vertex].weights[influence],
                 "Skin buffer packing changed");
+    Require(binding.GetBoneIdBuffer(0).GetBufferSize() == weights[0].size()*16 &&
+        binding.GetBoneWeightBuffer(0).GetBufferSize() == weights[0].size()*16, "Narrow skin streams grew");
+    {
+        VansAnimationRenderBinding wide;
+        auto expanded = weights;
+        auto& vertex = expanded[0].emplace_back();
+        for (int i=0; i<8; ++i) vertex.AddBoneInfluence(255-i, float(i+1));
+        vertex.AddBoneInfluence(231,0.25f);
+        vertex.Normalize();
+        Require(wide.Initialize(device.GetLogicDevice(),1,initial,"Skin8") &&
+            wide.UploadSkinWeights(expanded,"Skin8"),"Wide skin buffer upload failed");
+        const auto* joints = static_cast<const VertexBoneID*>(wide.GetBoneIdBuffer(0).GetMappedPtr());
+        const auto* amounts = static_cast<const VertexBoneWeight*>(wide.GetBoneWeightBuffer(0).GetMappedPtr());
+        Require(wide.GetSkinVertexCount(0)==3 && wide.GetBoneIdBuffer(0).GetBufferSize()==64 &&
+            wide.GetBoneWeightBuffer(0).GetBufferSize()==64 && joints[2].boneIDs[0]==511,
+            "Sparse skin extension changed the vertex count or palette");
+        for (int i=0; i<8; ++i)
+            Require((joints[2+i/4].boneIDs[i%4]&255)==255-i &&
+                std::abs(amounts[2+i/4].weights[i%4]-float(i+1)/36.f)<1.e-6f, "Skin8 weight mismatch");
+    }
     Require(binding.GetBoneIdBuffer(1).GetBufferSize() == 64 &&
         binding.GetBoneWeightBuffer(1).GetBufferSize() == 64, "Empty submesh allocation changed");
     Require(binding.CaptureRasterSkinningBounds(0,0,2).has_value() && !binding.CaptureRasterSkinningBounds(0,0,3) &&

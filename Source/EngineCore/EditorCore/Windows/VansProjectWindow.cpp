@@ -101,7 +101,9 @@ void VansGraphics::VansProjectWindow::ProcessAssetCreation(
 
     const std::filesystem::path createdPath(creation.assetPath);
     Vans::VansEditorSelectionService::Get().SelectAsset(createdPath, "ProjectWindow");
-    if (request == Vans::EditorAPI::ProjectAssetCreationKind::BoneMask)
+    if (request == Vans::EditorAPI::ProjectAssetCreationKind::Particle)
+        VansEditorWindow::OpenAssetForAuthoring(createdPath.string());
+    else if (request == Vans::EditorAPI::ProjectAssetCreationKind::BoneMask)
         VansEditorWindow::OpenAnimationAsset(createdPath.string());
 	else if (Vans::VansGameplayAssetSchemaRegistry::IsGameplayAssetType(
 		Vans::VansAssetDatabase::Classify(createdPath)))

@@ -261,6 +261,8 @@ void CheckSubtreeRemovalRuntimeTransactions()
         EditorAPI::RuntimeEntityReparentResult ReparentRuntimeEntity(const EditorAPI::RuntimeEntityReparentRequest&) override { return {}; }
         bool IsRuntimeSceneReady() const override { return true; }
         bool IsRuntimeSceneSwitching() const override { return false; }
+        std::string PendingPlaySceneName() const override { return {}; }
+        void FinishPlaySceneRequest(bool) override {}
         EditorAPI::RuntimeSceneLoadResult LoadRuntimeScene(const EditorAPI::RuntimeSceneLoadRequest&) override { return {}; }
         void UnloadRuntimeScene() override {}
         void UnloadRuntimeProjectResources() override {}

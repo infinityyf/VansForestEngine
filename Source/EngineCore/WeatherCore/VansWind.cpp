@@ -1,8 +1,44 @@
 #include "VansWind.h"
+#include <algorithm>
 #include <cmath>
 
 namespace Vans
 {
+namespace
+{
+struct Mode { double kx,ky,kz,ax,ay,az,phase; };
+constexpr Mode WindModes[] = {
+#define VANS_WIND_MODE(index, ...) {__VA_ARGS__},
+#include "../../../EngineAssets/Shaders/Weather/WindModes.glsl"
+#undef VANS_WIND_MODE
+};
+static_assert(sizeof(WindModes)/sizeof(Mode) == VansWindHarmonics::Count);
+}
+
+VansWindHarmonics VansWindSample::HorizontalHarmonics(float sampleInterval) const
+{
+    VansWindHarmonics result{};
+    if (turbulenceIntensity == 0.f || speedMetersPerSecond == 0.f) return result;
+    const double length = turbulenceLengthMeters;
+    const auto velocity = VelocityMetersPerSecond();
+    const double amplitude = speedMetersPerSecond * turbulenceIntensity / std::sqrt(3.);
+    result.inverseLength = float(1. / length);
+    for (unsigned i = 0; i < VansWindHarmonics::Count; ++i)
+    {
+        const auto& m = WindModes[i];
+        // Reduce before narrowing to float. Integrating velocity in Weather keeps turns continuous.
+        const double cycles = m.phase / 6.283185307179586 -
+            (m.kx*advectionMeters[0] + m.ky*advectionMeters[1] + m.kz*advectionMeters[2]) / length;
+        result.offset[i] = float(cycles - std::floor(cycles));
+        const double step = std::abs(m.kx*velocity[0] + m.kz*velocity[2]) * sampleInterval / length;
+        const double t = std::clamp(4.*step - 1., 0., 1.);
+        // Fade unresolved waves between a quarter and half a cycle per render sample.
+        result.gain[i] = float(amplitude * (1. - t*t*(3.-2.*t)) /
+            std::sqrt(m.ax*m.ax + m.ay*m.ay + m.az*m.az));
+    }
+    return result;
+}
+
 bool ValidateWindSettings(const VansWindSettings& settings, std::string& error)
 {
     error.clear();
@@ -36,20 +72,12 @@ std::array<float,3> VansWindSample::VelocityAt(const std::array<float,3>& positi
     if(turbulenceIntensity==0.f || speedMetersPerSecond==0.f)return velocity;
     // 冻结湍流的 Fourier 合成：每个模态的扰动方向垂直于波矢，因而散度为零。
     // 模态固定于世界空间；相邻发束采到相关气流，不按发丝 ID 随机抖动。
-    struct Mode {double kx,ky,kz,ax,ay,az,phase;};
-    static constexpr Mode modes[]{
-        {1., .7, .3, -.7, 1., 0., .31},
-        {.47, -.6, .8, .8, 0., -.47, 1.73},
-        {1.7, .4, -.9, 0., .9, .4, 2.91},
-        {.23, .17, -.11, -.17, .23, 0., 4.13},
-        {2.31, -.83, .61, -.61, 0., 2.31, 5.37},
-        {.91, 1.37, .72, 0., -.72, 1.37, .97}};
     const double scale=turbulenceLengthMeters,dt=sampleTimeSeconds-timeSeconds;
     const double x=(position[0]-advectionMeters[0]-velocity[0]*dt)/scale;
     const double y=(position[1]-advectionMeters[1]-velocity[1]*dt)/scale;
     const double z=(position[2]-advectionMeters[2]-velocity[2]*dt)/scale;
     double ux=0,uy=0,uz=0;
-    for(const auto& m:modes)
+    for(const auto& m:WindModes)
     {
         const double norm=std::sqrt(m.ax*m.ax+m.ay*m.ay+m.az*m.az);
         const double wave=std::sin(std::remainder(6.283185307179586*(m.kx*x+m.ky*y+m.kz*z)+m.phase,6.283185307179586))/norm;

@@ -3450,6 +3450,29 @@ namespace Vans::EditorAPI
 		return result;
 	}
 
+    VansGraphics::VansSparseVolumeQuality EngineAPIImpl::GetVolumeQuality() const
+    {
+        const auto& projects = Vans::VansProjectManager::Get();
+        return projects.IsProjectLoaded() ? projects.GetProjectSettings().GetVolumeQuality() :
+            VansGraphics::VansSparseVolumeQuality{};
+    }
+
+    bool EngineAPIImpl::ApplyVolumeQuality(const VansGraphics::VansSparseVolumeQuality& quality, std::string& message)
+    {
+        VANS_ASSERT_MAIN_THREAD();
+        auto& projects = Vans::VansProjectManager::Get();
+        if (!projects.IsProjectLoaded()) { message = "No project is loaded"; return false; }
+        if (!quality.Valid()) { message = "Invalid SVT settings"; return false; }
+        if (auto* device = static_cast<VansGraphics::VansVKDevice*>(m_Device))
+        {
+            const auto applied = VansGraphics::ApplyRenderSettings(*device, m_RenderSystem, quality);
+            if (!applied.accepted) { message = applied.error; return false; }
+        }
+        if (!projects.SetProjectVolumeQuality(quality)) { message = "Project settings unavailable"; return false; }
+        message = u8"已应用。保存项目后生效于下次启动。";
+        return true;
+    }
+
 	TransparencySettingsSnapshot EngineAPIImpl::GetTransparencySettings() const
 	{
 		TransparencySettingsSnapshot snapshot;
@@ -5143,7 +5166,18 @@ namespace Vans::EditorAPI
 		return scene && scene->IsSceneSwitching();
 	}
 
-	RuntimeSceneLoadResult EngineAPIImpl::LoadRuntimeScene(const RuntimeSceneLoadRequest& request)
+	std::string EngineAPIImpl::PendingPlaySceneName() const
+    {
+        if (m_PlayState != EnginePlayState::Play || !m_ScriptContext) return {};
+        return m_ScriptContext->m_PlayScene.pendingScene;
+    }
+
+    void EngineAPIImpl::FinishPlaySceneRequest(bool loaded)
+    {
+        if (m_ScriptContext) m_ScriptContext->m_PlayScene.Finish(loaded);
+    }
+
+    RuntimeSceneLoadResult EngineAPIImpl::LoadRuntimeScene(const RuntimeSceneLoadRequest& request)
 	{
 		RuntimeSceneLoadResult result;
 		const auto splineFinished=FinishPcgSplineEdit();
@@ -5255,8 +5289,15 @@ namespace Vans::EditorAPI
 		m_PcgSceneRecipeGuid.clear();
 		m_PcgPreviewError.clear();
 		m_EditorSceneQueryCache.reset();
-		const VansGraphics::VansSceneLoadResult sceneLoad =
-			scene->LoadSceneForRendering(prepared, sceneProject, device, runtimeMode, &shaderReplacements, true);
+		// All fallible preparation above runs with the old world intact. At
+        // the replacement boundary pause is insufficient: join the last physics substep.
+        if (request.playTransition)
+        {
+            VansEngine::VansPhysicsSystem::GetInstance().StopSimulation();
+            ClearRuntimePhysicsStepCallback();
+        }
+        const VansGraphics::VansSceneLoadResult sceneLoad =
+            scene->LoadSceneForRendering(prepared, sceneProject, device, runtimeMode, &shaderReplacements, true);
 		if (!sceneLoad.m_Loaded || !scene->IsSceneReady())
 		{
 			result.finalState = scene->IsSceneReady()
@@ -5841,11 +5882,46 @@ namespace Vans::EditorAPI
 		return snapshot;
 	}
 
+    void EngineAPIImpl::SetParticleLightingView(std::uint32_t view)
+    {
+        auto* scene=static_cast<VansGraphics::VansScene*>(m_Scene);
+        if (scene && IsRuntimeSceneReady() && !IsRuntimeSceneSwitching())
+            scene->GetPreparedParticles().RequestLightingView(view);
+    }
+
 	ParticleDebugSnapshot EngineAPIImpl::GetParticleDebugSnapshot() const
 	{
 		ParticleDebugSnapshot result;
 		const auto* scene = static_cast<const VansGraphics::VansScene*>(m_Scene);
 		if (!scene || !IsRuntimeSceneReady() || IsRuntimeSceneSwitching()) return result;
+        const auto draws=scene->GetPreparedParticles().Diagnostics();
+        result.drawCount=draws.drawCount;
+        result.droppedDraws=draws.droppedDraws;
+        result.gpuBatches=draws.gpuBatches;
+        result.poolSlots=draws.poolSlots;
+        result.sortedPoints=draws.sortedPoints;
+        result.indirectDraws=draws.indirectDraws;
+        result.programPoints=draws.programPoints;
+        result.gpuPoints=draws.gpuPoints;
+        result.cpuExpandedPoints=draws.cpuExpandedPoints;
+        result.unsupportedOutputs=draws.unsupportedOutputs;
+        result.uploadBytes=draws.uploadBytes;
+        result.allocatedBytes=draws.allocatedBytes;
+        result.birthUploadBytes=draws.birthUploadBytes;
+        result.prepareUs=draws.prepareMilliseconds*1000;
+        result.usesProbeLighting=draws.probes;
+        const auto& profiler=Vans::VansProfiler::Get();
+        if (draws.gpuBatches && profiler.IsCaptureEnabled())
+        {
+            const auto& timeline=profiler.GetLatestGpuTimeline();
+            if (timeline.gpuStatus==Vans::VansProfileGpuStatus::Complete)
+                for (unsigned i=0;i<timeline.eventCount;++i)
+                {
+                    const auto& e=timeline.events[i];
+                    if ((e.flags & Vans::ProfileEventFlagGpu) && std::string_view(e.name)=="Particle Batch")
+                        result.gpuBatchUs=std::max(0.0,result.gpuBatchUs)+(e.endUs-e.startUs);
+                }
+        }
 		const auto native = scene->CaptureParticleDebugSnapshot();
 		result.available = true;
 		result.sceneGeneration = scene->GetSceneObjectCollectionGeneration();
@@ -8670,6 +8746,27 @@ namespace Vans::EditorAPI
 			failed = !lightApplied || failed;
 		}
 
+		// Playback lives on the scene thread. The renderer only reads the published snapshot.
+		for (const auto& edit : change.sparseVolumeEdits)
+		{
+			auto* object = scene->FindObjectByGuid(edit.entityGuid);
+			auto* volume = object ? object->GetComponent<VansScriptSparseVolumeComponent>() : nullptr;
+			Vans::VansSceneSparseVolumeConfig settings;
+			std::string error;
+			if (!volume || edit.componentGuid.empty() || volume->m_ComponentGuid != edit.componentGuid ||
+				!Vans::VansSceneRuntimeProjection::ProjectSparseVolumeComponent(edit.component, settings, error) ||
+				volume->m_Settings.source != settings.source)
+			{
+				failed = true;
+				continue;
+			}
+			if (settings.timeSeconds != volume->m_Settings.timeSeconds ||
+				settings.firstFrame != volume->m_Settings.firstFrame || settings.lastFrame != volume->m_Settings.lastFrame)
+				volume->m_PlayedSeconds = 0.;
+			volume->m_Settings = std::move(settings);
+			applied = true;
+		}
+
 		if (!change.localVolumetricFogEdits.empty())
 		{
 			struct PreparedLocalFogEdit final
@@ -8763,7 +8860,7 @@ namespace Vans::EditorAPI
 					found->second = (std::max)(found->second, requiredChannels);
 			};
 
-			for (const RuntimeLocalVolumetricFogEdit& edit :
+			for (const RuntimeVolumeComponentEdit& edit :
 				change.localVolumetricFogEdits)
 			{
 				Vans::VansSceneLocalVolumetricFogComponentConfig settings;
@@ -8859,63 +8956,26 @@ namespace Vans::EditorAPI
 			return false;
 
 		const std::string runtimeKey = Vans::CanonicalRuntimeComponentKeyForName(componentType);
-		Vans::VansComponentHandle runtimeComponent;
-		bool projectedByRuntime = false;
-		bool runtimeEffectiveEnabled = enabled;
 		if (auto* runtimeWorld = scene->GetRuntimeWorld())
 		{
-			const std::uint16_t typeId = Vans::VansRuntimeComponentTypeIdForKey(runtimeKey);
-			runtimeComponent = runtimeWorld->FindComponentByGuid(componentGuid, typeId);
-			if (runtimeComponent.IsValid())
+			const auto typeId = Vans::VansRuntimeComponentTypeIdForKey(runtimeKey);
+			const auto handle = runtimeWorld->FindComponentByGuid(componentGuid, typeId);
+			if (const auto* header = runtimeWorld->GetComponentHeader(handle))
 			{
-				runtimeWorld->Commands().SetComponentEnabled(runtimeComponent, enabled);
-				runtimeWorld->CommitCommands(
-					Vans::VansRuntimeCommandCommitPoint::AuthoringTransaction);
-				runtimeEffectiveEnabled = runtimeWorld->IsComponentEffectivelyEnabled(runtimeComponent);
-				if (runtimeComponent.typeId == Vans::VansRuntimeComponentType_Vehicle)
-					return scene->ApplyRuntimeComponentEnabled(runtimeComponent, runtimeEffectiveEnabled);
-				projectedByRuntime = scene->ApplyRuntimeComponentEnabled(
-					runtimeComponent,
-					runtimeEffectiveEnabled);
+				if (!entityGuid.empty() && runtimeWorld->Entities().FindByGuid(entityGuid) != header->owner)
+					return false;
+				runtimeWorld->Commands().SetComponentEnabled(handle, enabled);
+				return scene->ApplyRuntimeActivity(runtimeWorld->CommitCommands(
+					Vans::VansRuntimeCommandCommitPoint::AuthoringTransaction));
 			}
 		}
 
-		VansScriptObject* obj = entityGuid.empty() ? nullptr : scene->FindObjectByGuid(entityGuid);
-		if (!obj)
-			return projectedByRuntime;
-
-		for (auto* comp : obj->GetComponents())
-		{
-			if (!comp)
-				continue;
-			if (comp->m_ComponentGuid == componentGuid)
-			{
-				const std::string componentRuntimeKey =
-					Vans::CanonicalRuntimeComponentKeyForName(comp->m_ComponentName);
-				if (!runtimeKey.empty() && componentRuntimeKey != runtimeKey)
-				{
-					VANS_LOG_WARN("[RuntimePreview] Component enabled edit type mismatch: entity='"
-						<< entityGuid << "' component='" << componentGuid
-						<< "' expected='" << runtimeKey << "' actual='" << componentRuntimeKey << "'");
-				}
-				if (projectedByRuntime)
-				{
-					comp->MirrorRuntimeEnabledState(enabled, runtimeEffectiveEnabled);
-					if (runtimeComponent.typeId == Vans::VansRuntimeComponentType_UI)
-					{
-						std::vector<std::uint64_t> openScreens;
-						if (scene->CopyRuntimeUIOpenScreens(runtimeComponent, openScreens))
-							comp->MirrorRuntimeOpenScreens(openScreens);
-					}
-				}
-				else
-				{
-					comp->SetEnabled(enabled);
-				}
-				return true;
-			}
-		}
-		return projectedByRuntime;
+		auto* obj = scene->FindObjectByGuid(entityGuid);
+		auto* comp = obj ? obj->FindComponentByGuid(componentGuid) : nullptr;
+		if (!comp || (!runtimeKey.empty() && Vans::CanonicalRuntimeComponentKeyForName(comp->m_ComponentName) != runtimeKey))
+			return false;
+		comp->SetEnabled(enabled);
+		return true;
 	}
 
 	bool EngineAPIImpl::ApplyRuntimeMaterialPreviewChange(const RuntimeMaterialPreviewChange& change)
@@ -9296,7 +9356,12 @@ namespace Vans::EditorAPI
             { VANS_LOG_ERROR("[Navigation] Cannot enter Gameplay: "<<navigationError); return; }
         }
 		if (m_ScriptContext && state == EnginePlayState::Edit)
-			m_ScriptContext->StopRuntimePlugins();
+        {
+            m_ScriptContext->m_PlayScene = {};
+            m_ScriptContext->StopRuntimeScripts();
+        }
+        if (m_ScriptContext && state == EnginePlayState::Play)
+            m_ScriptContext->m_PlayScene.enabled = true;
 		if (m_ScriptContext && state != EnginePlayState::Edit)
 		{
 			std::string error;
@@ -9647,7 +9712,7 @@ namespace Vans::EditorAPI
 	void EngineAPIImpl::ReloadRuntimeScripts()
 	{
 		if (m_ScriptContext)
-			m_ScriptContext->ReloadAllLuaScripts();
+			m_ScriptContext->ReloadAllLuaScripts(m_PlayState != EnginePlayState::Edit);
 	}
 
 	void EngineAPIImpl::DiscardStaleRuntimeRedo() const

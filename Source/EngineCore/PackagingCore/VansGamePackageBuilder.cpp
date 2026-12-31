@@ -911,6 +911,8 @@ namespace
             if (!registerMedia(audio, Vans::VansAssetType::Audio)) return false;
         for (const auto& video : cookedPlan.packagePlan.resourcePlan.videos)
             if (!registerMedia(video, Vans::VansAssetType::Video)) return false;
+        for (const auto& volume : cookedPlan.packagePlan.resourcePlan.sparseVolumes)
+            if (!registerMedia(volume, Vans::VansAssetType::SparseVolume)) return false;
 
         // Project shader descriptors are indexed memory assets. The renderer selects
         // compiled stages by program ID and never needs a copy of a GLSL directory.

@@ -407,6 +407,8 @@ bool VansPackagedResourcePlanIO::Save(
 		resourcePlan["videos"] = Json::array();
 		for (const auto& video : plan.resourcePlan.videos)
 			resourcePlan["videos"].push_back(EncodeVideo(video));
+		for (const auto& volume : plan.resourcePlan.sparseVolumes)
+			resourcePlan["sparseVolumes"].push_back(volume.assetGuid);
 
 		root["resourcePlan"] = std::move(resourcePlan);
 		root["resourcePlan"]["projectRenderPasses"] = Json::array();
@@ -522,6 +524,11 @@ bool VansPackagedResourcePlanIO::Load(
 			loaded.resourcePlan.audios.push_back(DecodeAudio(audio));
 		for (const auto& video : resourcePlan.value("videos", Json::array()))
 			loaded.resourcePlan.videos.push_back(DecodeVideo(video));
+		for (const auto& volume : resourcePlan.value("sparseVolumes", Json::array()))
+		{
+			const auto guid = volume.get<std::string>();
+			loaded.resourcePlan.sparseVolumes.push_back({guid, guid, {}});
+		}
 
 		loaded.runtimeAssetBindings =
 			root.value("runtimeAssetBindings", std::map<std::string, std::string>{});
@@ -629,6 +636,7 @@ bool VansPackagedResourcePlanIO::PrepareRuntime(VansPackagedResourcePlan& plan,
         }
         for (const auto& entry : plan.resourcePlan.audios) require(entry.assetGuid, VansAssetType::Audio);
         for (const auto& entry : plan.resourcePlan.videos) require(entry.assetGuid, VansAssetType::Video);
+        for (const auto& entry : plan.resourcePlan.sparseVolumes) require(entry.assetGuid, VansAssetType::SparseVolume);
         for (const auto& entry : plan.resourcePlan.shaders) require(entry.assetGuid, VansAssetType::Shader);
         for (const auto& guid : plan.resourcePlan.materialGuids) require(guid, VansAssetType::Material);
         for (const auto& binding : plan.runtimeAssetBindings) require(binding.second, VansAssetType::Model);

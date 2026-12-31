@@ -1015,7 +1015,7 @@ struct CheckReGIRScene final : IVansRenderThreadTransaction
         return false;
     }
 };
-void CheckSurfaceParticles(ScenePreviewFixture& fixture,const fs::path& path,const fs::path& output)
+void CheckSurfaceParticles(ScenePreviewFixture& fixture,const fs::path& path,const fs::path& output, bool particlesOnly)
 {
     const auto base = ReadRaw(fixture,path,10);
     const auto capture = [&](const std::string& name)
@@ -1027,15 +1027,25 @@ void CheckSurfaceParticles(ScenePreviewFixture& fixture,const fs::path& path,con
     };
     const auto background = capture("off");
     auto& pool = fixture.scene.GetParticleManager();
-    for (std::string kind : {"UnlitFlipbook","SpriteCard"})
+    for (std::string kind : {"UnlitFlipbook","SpriteCard","SixWayLit"})
     {
+        if (kind == "SixWayLit" && !particlesOnly) continue;
         auto source = nlohmann::json::parse(R"({"name":"PTCard","global":{"duration":5,"fixedStep":0},
             "emitters":[{"name":"card","maxParticles":1,"spawn":{"type":"Burst","bursts":[{"time":0,"count":1}]},
             "initialize":[{"module":"InitLifetime","lifetime":{"mode":"Constant","value":4}},
                 {"module":"InitSize","size":{"mode":"Constant","value":0.34}},
                 {"module":"InitColor","color":[1,0,0,1]}],
-            "renderer":{"type":"Billboard","textureGuid":"2287a177-5033-4a4f-9ca9-bebdc1b8288f"}}]})");
-        source["emitters"][0]["renderer"]["lightingMode"]=kind;
+            "outputs":[{"type":"Billboard","textureGuid":"2287a177-5033-4a4f-9ca9-bebdc1b8288f"}]}]})");
+        source["emitters"][0]["outputs"][0]["lightingMode"]=kind;
+        if (kind == "SixWayLit")
+        {
+            auto& emitter = source["emitters"][0];
+            emitter["initialize"][2]["color"] = {1,1,1,1};
+            auto& material = emitter["outputs"][0];
+            const auto texture = material.at("textureGuid");
+            material["sixWayLighting"]={{"positiveAxesTextureGuid",texture},{"negativeAxesTextureGuid",texture},
+                {"ambientIntensity",0},{"emissiveIntensity",0},{"lightIntensity",1}};
+        }
         auto asset = std::make_shared<VansParticleAsset>();
         std::string error;
         Check(VansParticleAssetJsonCodec::Decode(Vans::DecodeSerializedValueJson(source),{},*asset,error),error);
@@ -1052,12 +1062,19 @@ void CheckSurfaceParticles(ScenePreviewFixture& fixture,const fs::path& path,con
             Check(fixture.scene.CaptureParticleDiagnostics().rendering.drawCount==unsigned(z!=0),"Particle was not submitted");
             Check(ReadRaw(fixture,path,10)==base,"Particle changed the converged raw image");
             const auto frame = capture(kind+label);
-            int changed=0;
+            int changed=0, point=0, spot=0;
             for (int y=60;y<78;++y) for (int x=151;x<169;++x)
             {
                 const auto i=(y*320+x)*3;
+                if (int(frame.rgb[i]) > int(frame.rgb[i+2])+30) ++point;
+                if (int(frame.rgb[i+1]) > int(frame.rgb[i+2])+30) ++spot;
                 if (std::abs(int(frame.rgb[i+1])-background.rgb[i+1])>8 ||
                     std::abs(int(frame.rgb[i])-background.rgb[i])>8) ++changed;
+            }
+            if (kind=="SixWayLit" && std::string(label)=="Front")
+            {
+                std::cout<<"PT_SIX_WAY point="<<point<<" spot="<<spot<<std::endl;
+                Check(point>40 && spot>40,"PT six-way smoke did not receive both local lights");
             }
             return changed;
         };
@@ -1066,6 +1083,7 @@ void CheckSurfaceParticles(ScenePreviewFixture& fixture,const fs::path& path,con
         Check(front>80 && behind==0 && off==0,"Particle visibility, depth occlusion or retirement failed");
         Check(pool.Destroy(handle),"Particle removal failed");
     }
+    if (particlesOnly) return;
     const auto original = fixture.scene.GetRainSettings();
     auto rain = original;
     rain.enabled = true;
@@ -1747,7 +1765,7 @@ void TestPathTracingProjectGpu(VansGraphics::VansVKDevice& device,const char* ro
     }
 }
 
-void TestPathTracingSceneGpu(VansGraphics::VansVKDevice& device, bool glass)
+void TestPathTracingSceneGpu(VansGraphics::VansVKDevice& device, bool glass, bool particlesOnly)
 {
     VANS_INIT_MAIN_THREAD();
     VANS_SET_FRAME_PHASE(VansFramePhase::GameLogic);
@@ -2530,7 +2548,29 @@ void TestPathTracingSceneGpu(VansGraphics::VansVKDevice& device, bool glass)
     Check(!fixture.api.ApplyPathTracingSettings(VansPathTracingConfig{VansRenderMode::PathTracing, 9u}).accepted &&
         fixture.api.GetPathTracingSettings().effectiveMode == VansRenderMode::Raster, "Invalid real-time SPP changed the raster mode");
     Frame(fixture);
-    const auto output = fs::current_path().parent_path().parent_path() / "EngineDoc/07_Evidence/Rendering/PathTracing_GPU_Contract";
+    const auto output = particlesOnly ? project.root / "captures" :
+        fs::current_path().parent_path().parent_path() / "EngineDoc/07_Evidence/Rendering/PathTracing_GPU_Contract";
+    if (particlesOnly)
+    {
+        fs::create_directories(output);
+        auto& lights = *fixture.scene.GetLightManager();
+        VansPointLight point{};
+        point.m_Position={496.f,67.08f,379.95f};
+        point.m_Color={1,0,0};
+        point.m_Radius=1.5f;
+        point.m_Intensity=4.f;
+        point.m_IESProfileIndex=-1.f;
+        VansSpotLight spot{};
+        spot.m_Position=point.m_Position;
+        spot.m_Direction={0,0,1};
+        spot.m_OuterCutOff=.75f;
+        spot.m_Color={0,1,0};
+        spot.m_Radius=point.m_Radius;
+        spot.m_Intensity=point.m_Intensity;
+        spot.m_IESProfileIndex=-1.f;
+        Check(lights.AddPointLight(point) && lights.AddSpotLight(spot),"Particle local lights unavailable");
+        Frame(fixture);
+    }
     Check(fixture.renderer.ExecuteRenderThreadTransaction(std::make_unique<CaptureEditorFrame>(output / "raster.ppm")),
         "Baseline raster capture is black or unavailable");
     auto config = fixture.project.GetProjectSettings().GetPathTracingConfig();
@@ -2550,7 +2590,16 @@ void TestPathTracingSceneGpu(VansGraphics::VansVKDevice& device, bool glass)
         std::cout << "PATH_TRACING_NATIVE_SPP frame_spp=" << status.sampling.lastFrameSpp
             << " accepted_samples=" << status.sampling.accumulatedSamples << '\n';
     }
-    CheckSurfaceParticles(fixture,project.root/"raw",output);
+    CheckSurfaceParticles(fixture,project.root/"raw",output,particlesOnly);
+    if (particlesOnly)
+    {
+        config.mode=VansRenderMode::Raster;
+        Check(fixture.api.ApplyPathTracingSettings(config).accepted,"Particle test could not restore raster");
+        Frame(fixture);
+        Check(fixture.api.GetPathTracingSettings().effectiveMode == VansRenderMode::Raster,"Raster mode not restored");
+        std::cout << "PT_PARTICLE_PASS extent=320x180 rawUnchanged=1 restoredRaster=1\n";
+        return;
+    }
     auto* streamed = static_cast<VansTexture*>(fixture.scene.FindTextureAssetByGuid("2287a177-5033-4a4f-9ca9-bebdc1b8288f"));
     Check(streamed,"Expected a sampled material texture");
     fixture.scene.GetMaterialManager()->OnTextureViewChanged(*streamed,false);

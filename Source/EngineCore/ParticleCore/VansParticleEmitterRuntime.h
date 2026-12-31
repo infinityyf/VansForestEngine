@@ -1,6 +1,7 @@
 #pragma once
 #include "VansParticleEmitter.h"
 #include "VansParticleFrameData.h"
+#include "VansParticleTrailHistory.h"
 
 namespace VansGraphics
 {
@@ -10,8 +11,11 @@ public:
     explicit VansParticleEmitterRuntime(const VansParticleEmitter& definition);
     const VansParticleEmitter& Definition() const { return m_Definition; }
     bool IsEnabled() const { return m_Enabled; }
+    // CPU storage only. GPU emitters keep it empty. Use SamplePoint for either backend.
     const VansParticlePool& ParticlePool() const { return m_ParticlePool; }
-    uint32_t AliveCount() const { return m_ParticlePool.m_AliveCount; }
+    bool SamplePoint(uint32_t index, VansParticlePointSample& sample) const;
+    bool UsesGpuBatches() const { return m_Gpu; }
+    uint32_t AliveCount() const { return m_Gpu ? m_GpuAlive : m_ParticlePool.m_AliveCount; }
     uint64_t DroppedSpawns() const { return m_DroppedSpawns; }
     uint64_t BreakCount() const { return m_BreakCount; }
     void ResetSimulation();
@@ -26,18 +30,38 @@ public:
     void SetAnchor(const glm::mat4& transform);
     void ResetAnchor(const glm::mat4& transform);
     void SetRenderAnchor(const glm::vec3& position) { m_RenderRootPosition = position; }
-    void ClearParticles() { m_ParticlePool.m_AliveCount = 0; m_RootAttached = false; }
-    void FillInstanceData(std::vector<VansParticleInstanceData>& outBuffer,
-        std::vector<std::uint64_t>& identities, float effectAge = 0, float effectSeconds = 0) const;
+    void ClearParticles() { m_Batches.clear(); m_GpuAlive = m_ParticlePool.m_AliveCount = 0; m_RootAttached = false; }
+    void FillInstanceData(uint32_t outputIndex, VansParticleFrameData& frame,
+        float effectAge = 0, float effectSeconds = 0) const;
     void FillVolumetricInstanceData(std::vector<VansVolumetricParticleInstanceData>& outBuffer) const;
     void FillRibbonData(std::vector<VansParticleRibbonStrip>& strips) const;
 private:
     friend class VansParticleRuntime;
-    uint32_t SpawnParticles(uint32_t count, const glm::mat4& transform, float remainingTime,
-        bool detachedRoot = false, float scale = 1, float collectionBorn = 0, float collectionAge = 0);
+    uint32_t SpawnParticles(uint32_t count, const VansParticleBirthContext& birth,
+        float scale = 1, float collectionBorn = 0, bool detachedRoot = false);
     void DetachRoot();
     uint32_t NextRandomSeed();
-    bool IsRibbon() const { return m_Definition.m_RendererConfig.m_Type == VansParticleRendererType::Ribbon; }
+    struct Surface { uint32_t index, payload; };
+    std::vector<Surface> m_Surfaces;
+    std::vector<uint32_t> m_LightOutputs;
+    bool m_Gpu=false;
+    std::shared_ptr<const VansParticleProgram> m_Program;
+    glm::vec3 m_Gravity{0};
+    glm::vec2 m_UniformFade{0};
+    float m_BatchDrag=0;
+    bool m_BatchOperators=false;
+    std::vector<VansParticleGpuBatch> m_Batches;
+    void InitializeBackend();
+    uint32_t m_GpuAlive=0;
+    void InitializeBirthRange(VansParticlePool& pool,uint32_t start,uint32_t count,uint64_t firstSequence,
+        const VansParticleBirthContext& birth,float scale,float collectionBorn);
+    void StoreBatch(uint32_t count,uint64_t firstSequence,const VansParticleBirthContext& birth,float scale);
+    void AdvanceBatches(float seconds,bool skipped);
+    uint32_t m_BillboardStreams = 0;
+    std::unique_ptr<VansParticleTrailHistory> m_Trail;
+    const VansParticleRibbonConfig* m_Ribbon = nullptr;
+    const VansParticleVolumetricConfig* m_Volume = nullptr;
+    bool IsRibbon() const { return m_Ribbon != nullptr; }
     const VansParticleEmitter& m_Definition;
     bool m_Enabled = true;
     VansParticlePool m_ParticlePool;

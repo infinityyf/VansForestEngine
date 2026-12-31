@@ -30,6 +30,8 @@ namespace VansGraphics
 		bool hasPrefabSession = false;
 		bool sceneDirty = false;
 		bool canReuseCurrentDocument = false;
+        // Play-to-Play loads borrow a temporary runtime snapshot, never ownership of an edit document.
+        bool playTransition = false;
 	};
 
 	struct VansEditorRuntimeSceneLoadStatus

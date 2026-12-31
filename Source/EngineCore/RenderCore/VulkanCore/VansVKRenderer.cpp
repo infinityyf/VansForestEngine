@@ -616,6 +616,7 @@ namespace VansGraphics
         features.pathRRBloom = features.pathUpscaling && m_PathTracingConfig.RequestsRR() &&
             m_CurrentRenderSceneSnapshot.postProcess.enableBloom && !IsIsolatedDeferredDebugOutput(m_CurrentRenderSceneSnapshot);
         features.hasSurfaceParticles = m_PathTracer && !m_Scene->GetPreparedParticles().DrawItems().empty();
+        features.usesParticleGI = !m_PathTracer && m_Scene && m_Scene->GetPreparedParticles().UsesProbeLighting();
 		features.usesUnifiedTransparency = m_TransparencyFrameActive;
 		features.usesResolvedTemporalSurfaces = UsesTemporalSurfaceOutputs();
         features.usesRayTracingGI = SupportsRayTracing();
@@ -1644,6 +1645,10 @@ namespace VansGraphics
         m_Scene->PrepareRenderBackendData(m_CurrentRenderView,m_CurrentRenderSceneSnapshot,
             drawContext(preparePasses->m_VansGBufferPass),drawContext(preparePasses->m_VansShadowPass),
             drawContext(preparePasses->m_VansPunctualShadowPass),drawContext(preparePasses->m_WorldShadowPass));
+        m_Volumes.Prepare(*this,*m_Scene,m_StartupResources,m_TextureStreamingIO,frameResourceSlot);
+        m_SmokeShadows.Prepare(*this,m_StartupResources.smokeShadows,m_CurrentRenderView,
+            m_CurrentRenderSceneSnapshot,m_PunctualShadowFrameState.GetGPUShadowData(),
+            *m_Scene,m_Volumes.Casters(),frameResourceSlot);
 		m_DrawInstanceArena.BeginFrame(frameResourceSlot);
         if (!m_Scene->BindProjectRenderPassOutputs(frameResourceSlot))
             throw std::runtime_error("Project RenderTexture frame descriptor binding failed.");
@@ -1693,7 +1698,7 @@ namespace VansGraphics
             const auto& lights = snapshot.light.directionalLights;
             vegetation->RecordSimulation(command, GetFrameResourceSlot(), !m_AsyncComputeEnabled,
                 static_cast<float>(GetCurrentRenderTimingSnapshot().renderDeltaSeconds),
-                snapshot.wind, lights.empty() ? nullptr : &lights.front(), producesHZB, m_CameraData);
+                lights.empty() ? nullptr : &lights.front(), producesHZB, m_CameraData);
         };
 
 
@@ -1921,6 +1926,8 @@ namespace VansGraphics
             RecordFrameStep(m_CurrentFramePlan, VansRenderPassNames::VideoTextureUpload, [&]() {
                 m_Scene->RecordFrameUploads(command, GetFrameResourceSlot(), m_CurrentRenderSceneSnapshot, m_GILightingContentChanges);
             });
+            m_Volumes.RecordUploads(command,GetFrameResourceSlot());
+            m_SmokeShadows.Record(command,GetFrameResourceSlot());
             if (m_TextureStreaming)
                 m_TextureStreaming->RecordUploads(command, GetFrameResourceSlot());
             RecordFrameStep(m_CurrentFramePlan, VansRenderPassNames::ClothVertexUpload, [&]() {
@@ -2465,6 +2472,8 @@ namespace VansGraphics
             if (!point)
                 point = CurrentFrameSubmitGraph().GetSubmittedTimelinePoint(VansFrameSubmitNodeNames::GraphicsFrame);
             const bool uploadsSubmitted = submitted || (graphExecuted && point.has_value());
+            m_Volumes.ResolveUploads(GetFrameResourceSlot(), uploadsSubmitted);
+            m_Volumes.ResolveScreen(submitted);
             if (m_Scene)
                 m_Scene->GetVideoManager()->ResolveRecordedUploads(uploadsSubmitted);
             if (m_TextureStreaming)
@@ -3520,7 +3529,9 @@ namespace VansGraphics
 				appendShadows(graphicsMain, fragment);
 				appendAtmosphere(graphicsMain, false, true);
 				AppendPhysicalImage(graphicsMain, "SurfaceWeatherRippleNormal", surfaceRipple, VK_PIPELINE_STAGE_VERTEX_SHADER_BIT | fragment, VK_ACCESS_SHADER_READ_BIT, false);
-                if (trace) graphicsMain.resources.push_back({ "RayTracingGI", VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VK_ACCESS_SHADER_READ_BIT,
+                const VkPipelineStageFlags giSampleStages = fragment |
+                    (m_CurrentRenderSceneSnapshot.features.usesParticleGI ? VK_PIPELINE_STAGE_VERTEX_SHADER_BIT : 0u);
+                if (trace) graphicsMain.resources.push_back({ "RayTracingGI", giSampleStages, VK_ACCESS_SHADER_READ_BIT,
                         VK_IMAGE_LAYOUT_GENERAL, true, false, true, false });
 				appendGBufferImages(graphicsMain, fragment, VK_ACCESS_SHADER_READ_BIT, false);
 				if (frame.giDataRecorded)
@@ -3553,7 +3564,7 @@ namespace VansGraphics
 				AppendPhysicalImage(graphicsMain, "PunctualShadowDebugPreview",
 					preview->GetImage(), VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT,
 					VK_ACCESS_SHADER_READ_BIT, false);
-			rayTracingContext.AppendFrameResources(graphicsMain, VK_PIPELINE_STAGE_FRAGMENT_SHADER_BIT, VansGIFrameAccess::Sample);
+			rayTracingContext.AppendFrameResources(graphicsMain, giSampleStages, VansGIFrameAccess::Sample);
 			if (m_UpscalerOutputImage.GetImage()) graphicsMain.resources.push_back({ "UpscalerOutput",
 				VK_PIPELINE_STAGE_ALL_COMMANDS_BIT,
 				VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT,
@@ -4248,6 +4259,7 @@ namespace VansGraphics
 				nearMedia->InvalidateHistory();
 			m_NearMediaFrameRecorded = true;
 			nearMedia->Record(commandBuffer);
+            m_Volumes.RecordLighting(commandBuffer,*m_Scene,GetFrameResourceSlot());
 		}
 	}
 

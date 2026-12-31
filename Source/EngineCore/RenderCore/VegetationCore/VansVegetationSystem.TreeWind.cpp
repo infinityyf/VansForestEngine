@@ -49,7 +49,7 @@ void VansVegetationSystem::InitializeTreeWind()
     if(!source)
     {
         UploadWindBuffer(m_Device,m_TreeWindPoseBuffer,&identity,sizeof(identity));
-        const glm::uvec4 owner(0);
+        const TreeWindOwnerGPU owner{};
         UploadWindBuffer(m_Device,m_TreeWindOwnerBuffer,&owner,sizeof(owner));
         for(auto& frame:m_TreeWindFrames)
         {
@@ -77,7 +77,7 @@ void VansVegetationSystem::InitializeTreeWind()
         throw std::runtime_error("LOD0 tree wind capacity exceeded");
     std::vector<TreeWindStateGPU> states(static_cast<size_t>(elements));
     std::vector<TreeWindPoseGPU> poses(static_cast<size_t>(elements));
-    std::vector<glm::uvec4> owners(m_TreeWindCapacity,glm::uvec4(0));
+    std::vector<TreeWindOwnerGPU> owners(m_TreeWindCapacity);
     m_TreeWindSlots.assign(m_TreeInstancesCPU.size(),NoWindSlot);
     m_TreeWindFreeSlots.clear();
     for(uint32_t slot=0;slot<m_TreeWindCapacity;++slot)m_TreeWindFreeSlots.push_back(slot);
@@ -199,8 +199,9 @@ void VansVegetationSystem::UpdateTreeWind(VansVKCommandBuffer& command,float del
     VANS_GPU_SCOPE_LANE(command.GetVKCommandBuffer(),"Vegetation Tree Wind",
         sameQueue?Vans::VansGpuQueueLane::Graphics:Vans::VansGpuQueueLane::Compute);
     TreeWindPushConstants pc;
-    pc.directionSpeed=m_TreeWindCurrent.directionSpeed;
-    pc.phase=m_TreeWindCurrent.phase;pc.phaseDelta=m_TreeWindCurrent.phaseDelta;
+    pc.directionSpeed=m_WindCurrent.directionSpeed;
+    pc.gust=m_WindCurrent.gust;
+    pc.phase=m_WindCurrent.phase;pc.phaseDelta=m_WindCurrent.phaseDelta;
     pc.deltaTime=deltaTime;pc.boneCount=m_TreeWindBoneCount;
     pc.instanceCount=frame.count;
     pc.frameSerial=frame.serial;
@@ -228,6 +229,6 @@ void VansVegetationSystem::CleanupTreeWind(VkDevice device)
     m_TreeStaticWindVertexBuffer.reset();m_TreeWindSlots.clear();m_TreeWindFreeSlots.clear();m_TreeWindNeighborhood.Clear();
     m_TreeWindViewPosition.reset();m_TreeWindViewRadius=0;std::vector<glm::uvec2>().swap(m_TreeWindEntries);
     m_TreeWindCapacity=0;m_TreeWindFrameSerial=0;
-    m_TreeWindBoneCount=0;m_TreeWindCurrent={};m_TreeWindPrevious={};m_TreeWindShader=nullptr;
+    m_TreeWindBoneCount=0;m_WindCurrent={};m_PreviousWindPhase={};m_TreeWindShader=nullptr;
 }
 }

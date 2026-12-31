@@ -1,6 +1,7 @@
 #pragma once
 
 #include "../../../../EngineAssets/Shaders/Lights/LightCapacity.h"
+#include "../../../../EngineAssets/Shaders/Smoke/VolumeBindings.h"
 #include <vulkan/vulkan.h>
 #include <array>
 #include <vector>
@@ -81,6 +82,8 @@ namespace VansGraphics
         GLOBAL_BINDING_WORLD_SHADOW_DEPTH        = LIGHT_WORLD_SHADOW_DEPTH_BINDING,
         GLOBAL_BINDING_WORLD_SHADOW_VIEW         = LIGHT_WORLD_SHADOW_VIEW_BINDING,
         GLOBAL_BINDING_PUNCTUAL_SHADOW_RAW       = LIGHT_PUNCTUAL_SHADOW_RAW_BINDING,
+        GLOBAL_BINDING_SMOKE_VIEWS               = LIGHT_SMOKE_VIEWS_BINDING,
+        GLOBAL_BINDING_SMOKE_MOMENTS             = LIGHT_SMOKE_MOMENTS_BINDING,
 	};
 
 	// ====================================================================
@@ -188,11 +191,8 @@ namespace VansGraphics
 		VEG_SIM_BINDING_INSTANCE_DATA    = 0,  // SSBO (read) — per-instance position/scale/cosR/sinR
 		VEG_SIM_BINDING_BONE_DATA        = 1,  // SSBO (read/write) — bone positions + velocities
 		VEG_SIM_BINDING_BONE_MATRICES    = 2,  // SSBO (write) — output bone mat4 matrices
-		VEG_SIM_BINDING_TERRAIN_HEIGHTMAP = 3, // COMBINED_IMAGE_SAMPLER — terrain heightmap for ground placement
-		VEG_SIM_BINDING_LOD_FACTORS      = 4,  // SSBO (write) — per-instance LOD factor (1=full sim, 0=skip)
-		VEG_SIM_BINDING_SCATTER_OFFSETS  = 5,  // UBO (read) — shared sub-blade scatter offsets (P6a)
-		VEG_SIM_BINDING_VISIBILITY_FLAGS = 6,  // SSBO（读）— cull 结果，用于跳过不可见实例模拟
-		VEG_SIM_BINDING_WORKGROUPS       = 7,  // SSBO（读）— 当前帧槽的实例段工作表
+		VEG_SIM_BINDING_VISIBILITY_FLAGS = 3,  // SSBO（读）— cull 结果，用于跳过不可见实例模拟
+		VEG_SIM_BINDING_WORKGROUPS       = 4,  // SSBO（读）— 当前帧槽的实例段工作表
 	};
 
 	// ====================================================================
@@ -205,9 +205,7 @@ namespace VansGraphics
 		VEG_DRAW_BINDING_BONE_WEIGHTS     = 1,  // SSBO (read) — per-vertex vec4(boneIdx0, boneIdx1, w0, w1)
 		VEG_DRAW_BINDING_INSTANCE_REMAP   = 2,  // SSBO (read) — uint[] maps draw instance → global bone chain
 		VEG_DRAW_BINDING_SCATTER_OFFSETS  = 3,  // UBO (read) — shared sub-blade scatter offsets (P6a)
-		VEG_DRAW_BINDING_LOD_FACTORS      = 4,  // SSBO (read) — per-instance LOD factor
-		VEG_DRAW_BINDING_INSTANCE_DATA    = 5,  // SSBO (read) — per-instance position/scale/cosR/sinR
-		VEG_DRAW_BINDING_TERRAIN_HEIGHTMAP = 6, // COMBINED_IMAGE_SAMPLER — terrain heightmap for VS sub-blade Y
+		VEG_DRAW_BINDING_INSTANCE_DATA    = 4,  // SSBO (read) — per-instance position/scale/cosR/sinR
 	};
 
 	// ====================================================================

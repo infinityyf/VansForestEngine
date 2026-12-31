@@ -187,6 +187,66 @@ std::uint64_t Skeleton::ComputeSignature() const
     return result;
 }
 
+VertexBoneData VansSkinInfluenceRow::Expand(const VansSkinInfluenceRow* extra) const
+{
+	VertexBoneData vertex{};
+	for (unsigned i = 0; i < 4; ++i)
+	{
+		vertex.boneIDs[i] = i ? ids.boneIDs[i] : ids.boneIDs[0] & 255;
+		vertex.weights[i] = values.weights[i];
+		vertex.boneIDs[i + 4] = extra ? extra->ids.boneIDs[i] : 0;
+		vertex.weights[i + 4] = extra ? extra->values.weights[i] : 0.f;
+	}
+	return vertex;
+}
+
+bool VansSkinInfluenceRow::Pack(const std::vector<VertexBoneData>& vertices,
+	std::vector<VansSkinInfluenceRow>& rows)
+{
+	const auto hasExtra = [](const VertexBoneData& v) {
+		return v.weights[4] != 0 || v.weights[5] != 0 || v.weights[6] != 0 || v.weights[7] != 0;
+	};
+	const size_t extras = std::count_if(vertices.begin(), vertices.end(), hasExtra);
+	if (extras && vertices.size() > 0xffffffu) return false;
+	rows.resize(vertices.size() + extras);
+	size_t tail = vertices.size();
+	for (size_t index = 0; index < vertices.size(); ++index)
+	{
+		const auto& vertex = vertices[index];
+		const bool wide = hasExtra(vertex);
+		for (unsigned i = 0; i < (wide ? 8u : 4u); ++i)
+		{
+			const float weight = vertex.weights[i];
+			const auto joint = vertex.boneIDs[i];
+			if (!std::isfinite(weight) || weight < 0 || (weight && uint32_t(joint) >= MAX_BONES)) return false;
+			auto& row = rows[i < 4 ? index : tail];
+			row.ids.boneIDs[i % 4] = uint32_t(joint) < MAX_BONES ? joint : 0;
+			row.values.weights[i % 4] = weight;
+		}
+		if (wide)
+		{
+			rows[index].ids.boneIDs[0] |= static_cast<int>(uint32_t(tail - index) << 8);
+			++tail;
+		}
+	}
+	return true;
+}
+
+bool VansSkinInfluenceRow::Unpack(const std::vector<VansSkinInfluenceRow>& rows, size_t count,
+	std::vector<VertexBoneData>& vertices)
+{
+	if (count > rows.size() || rows.size() - count > count) return false;
+	size_t tail = count;
+	vertices.resize(count);
+	for (size_t i = 0; i < count; ++i)
+	{
+		const auto offset = rows[i].ExtraOffset();
+		if (offset && (tail >= rows.size() || offset != tail - i)) return false;
+		vertices[i] = rows[i].Expand(offset ? &rows[tail++] : nullptr);
+	}
+	return tail == rows.size();
+}
+
 void VansGraphics::VertexBoneData::AddBoneInfluence(int boneID, float weight)
 {
 	// Find an empty slot first

@@ -1,0 +1,25 @@
+{
+    "license": "CC0-1.0",
+    "licenseURL": "https://pixor.art/library/license/",
+    "author": "Pixor",
+    "converter": "Tools/Volumes/ImportSparseVolume.py",
+    "arguments": ["--up", "z", "--fps", "24"],
+    "assets": [
+        {
+            "file": "smoke.svt",
+            "title": "Smoke Puff",
+            "source": "https://pixor.art/library/elements/smoke-puff-vdb/",
+            "frames": 30,
+            "channels": ["density", "temperature"],
+            "sha256": "685ec5f0e9a0226e61400180ed9d9b429c3ee64f0d0ae65cb9d470cac9741f70"
+        },
+        {
+            "file": "campfire.svt",
+            "title": "Campfire Flames",
+            "source": "https://pixor.art/library/elements/campfire-flames-vdb/",
+            "frames": 24,
+            "channels": ["density", "flame"],
+            "sha256": "9d6e90430ed02e35fe84ca11a1d3ed80ac09b14ff4269efc0fa48245c01f5b1b"
+        }
+    ]
+}
